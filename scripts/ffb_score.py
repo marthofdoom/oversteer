@@ -197,18 +197,20 @@ def _sandbox():
     """The car-property store and the INI settings away from the user's files (deterministic, nothing written). The store
     starts as a COPY of the live one (see use_store; the original is only read); the replay learns into the copy."""
     tmp = tempfile.mkdtemp(prefix='ffb-score-')
-    kept = (cp.STORE.path, cp.ASYNC, cp.CONFIG_PATH)
+    from oversteer import rbr_install
+    kept = (cp.STORE.path, cp.ASYNC, cp.CONFIG_PATH, rbr_install.ASYNC)
     src, _label = seed_path()
     if src:
         shutil.copyfile(src, os.path.join(tmp, 'props.json'))
     cp.STORE.use(os.path.join(tmp, 'props.json'))
     cp.ASYNC = False
+    rbr_install.ASYNC = False       # (the RBR install search and its ini read on threads made two replays of one drive differ)
     cp.CONFIG_PATH = os.path.join(tmp, 'no-config.ini')
     try:
         yield tmp
     finally:
         cp.STORE.use(kept[0])
-        cp.ASYNC, cp.CONFIG_PATH = kept[1], kept[2]
+        cp.ASYNC, cp.CONFIG_PATH, rbr_install.ASYNC = kept[1], kept[2], kept[3]
         shutil.rmtree(tmp, ignore_errors=True)
 
 
