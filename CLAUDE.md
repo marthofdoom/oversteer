@@ -16,6 +16,7 @@
 - Tests: `python3 -m pytest -q --ignore=tests/test_proxy.py` (about 2 minutes). CI adds `-k "not uinput"` and runs under xvfb.
 - FFB parity: `scripts/ffb-parity.py [CAPTURE] [--ref CAPTURE] [--json PATH]` compares a recorded FFB drive with a reference drive and flags gaps over 25 %; log in `~/.cache/ffb-parity/latest.log`; run `tests/test_ffb_parity.py` after editing it.
 - FFB benchmark (ACR as the reference, read-only): `nice -n 15 scripts/ffb-benchmark.py build`, then `... compare CAPTURE`; log `~/.cache/ffb-benchmark/latest.log`; STALE once `ffb_engine.py`, `ffb_carprops.py` or `wheel_torque.py` change.
+- Seat shaker (a pad's rumble motors under the seat; `docs/seat-shaker.md`): the synth over recordings, no device: `scripts/seat-shaker-check.py CAPTURE [...]`; log `~/.cache/seat-shaker-check/latest.log`.
 - Release steps: `RELEASING.md`; the version lives in `meson.build`, `data/io.github.berarma.Oversteer.appdata.xml.in`,
   `CHANGELOG.md` and the oversteer module's `tag:` line in `flatpak/io.github.berarma.Oversteer.yaml`.
 
