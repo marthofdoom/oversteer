@@ -2082,14 +2082,15 @@ def test_derived_parking_speed_twist_is_friction_and_the_constant_force_is_jacki
     assert still.low_kp == 0.0 and rim_s == pytest.approx(0.0, abs=1e-9) and still.twist_hands() > 0.0   # (no angle, no jacking; the friction coefficient stands)
 
 
-def test_derived_jacking_uses_the_left_right_front_load_difference_for_the_caster_term():
+def test_derived_jacking_has_no_caster_term_while_its_sign_is_unresolved():
+    # (ffb_forza.JACK_CASTER is 0: two derivations disagree on the sign of the left-right load difference's moment, so only the kingpin term plays)
     even, uneven = derived_rack(), derived_rack()
     for rack, load in ((even, (3000.0, 3000.0)), (uneven, (2500.0, 3500.0))):
         for i in range(300):
             s = physics_sample(i / 236.0, ay=0.0, speed=0.0, steer=0.3)
             s.tyre_load = load + (3000.0, 3000.0)
             rack.feed(i / 236.0, s, None)
-    assert uneven.low_kp < even.low_kp < 0.0                                    # (the right front carries more)
+    assert uneven.low_kp == pytest.approx(even.low_kp) and even.low_kp < 0.0    # (the axle load is the same: the split does not matter)
 
 
 def test_derived_parking_speed_torque_does_not_step_where_the_derived_torque_comes_in():
