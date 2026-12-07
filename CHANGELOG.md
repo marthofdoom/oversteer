@@ -22,6 +22,7 @@
 - Lock stop (ACR, RBR, FH6): as strong as the wheel can safely be (0.92 of full scale, 2.83 Nm on a G29, was 1.85 Nm), reached over 12 degrees past the lock (stiffness as before, damping 0.003 FS per deg/s instead of 0.005); the stiffness and damping are the stiffest that stay still at the real write rates (100 Hz and up) in a closed-loop simulation of the calibrated wheel.
 - The power steering assist fades out with the engine off without a step.
 - ACR: two one-sample steps in the force are gone. The trail clamp no longer switches on as the front lateral force crosses 500 N (it cut the kingpin torque by up to 6 Nm at once; a tyre torque out of line with a small lateral force is now bounded at speed too, and left alone below 2.5 m/s where it is the tyres' twist), and the reversing bound comes in between 1.5 and 2.5 m/s backwards instead of at 1.5 (a 0.7 Nm step at the rim).
+- FH6: the car's mass is learnt all the time and played as a slewed blend (4 % per second at most) toward the live estimate, weighted by the fit's quality instead of accepted by a gate and a 700 kg floor (a weight tune settles within about 1-2 minutes of driving; 440 kg and 3 t cars are accepted, sanity bound 300-4000 kg); the engine's power is taken to the wheels by a stated driveline efficiency (0.90 front or rear drive, 0.85 all-wheel).
 
 ### Telemetry
 - Data view: browse every run with filters, run details, each stage's PB history and trend, and Open in Run.

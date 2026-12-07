@@ -711,7 +711,7 @@ def _solve2(a, b, c, rhs0, rhs1):
 
 
 class MassLearner:
-    """The car's mass from its own acceleration (see the module's docstring), updated with every sample.
+    """The car's mass from its own acceleration (see the module's docstring), updated with every sample and never held.
 
     Gates (a sample counts only when all hold, and its smoothing window of SMOOTH s is clean): speed over V_MIN;
     brake, clutch and handbrake 0; the gear unchanged within +-GEAR_WINDOW s (the samples wait that long before they
@@ -719,16 +719,21 @@ class MassLearner:
     SLIP_RATIO; every normalised suspension travel inside SUSP; |a_y| under AY_MAX_G; no gap over GAP s. P / v and
     a = dv/dt + g grade (grade from the height, clipped to +-0.3) are averaged causally over SMOOTH s. The moments
     are exponentially weighted over TAU s; [1, v^2] is partialled out, the engine's inertia J (w_e / v)^2 a taken
-    off, and m = sqrt(m_ols m_reverse). Accepted when r >= R_MIN, sd(a) >= SD_MIN and QUALIFY_S s have qualified (counted
-    without the decay);
-    clamped to LIMITS. Without a mass the car has not been learnt (from `prior`: PRIOR): the mass is slewed SLEW kg/s toward the
-    accepted estimate until it gets there. From then on, and from the start with a stored mass, the mass is held, and every
-    UPDATE_S s of driving (speed over V_MIN) the next accepted estimate moves it by at most UPDATE_STEP of itself toward the
-    estimate (`moved` then holds (old, new, estimate) for the caller to log and save): one bad stretch cannot swing it."""
+    off, and the estimate is eta sqrt(m_ols m_reverse), eta the driveline's efficiency (ETA: P is the engine's, the
+    regression's slope is m / eta; the slope cannot give eta and m apart, so eta is a stated constant by drivetrain),
+    clamped to LIMITS (a sanity bound, not a gate: light cars exist).
+    The mass played slews (SLEW_REL of itself per second) toward `target`, and the target follows the estimate: it moves
+    toward it at rate conf / TAU_M, conf (0..1) the fit's quality, ramps of the qualified time (QUALIFY_FROM to QUALIFY_S s),
+    of r (R_FLOOR to R_MIN) and of sd(a) (SD_FLOOR to SD_MIN) multiplied. Before any confidence the target is the prior (the
+    stored mass, else PRIOR); a poor stretch pauses the target, it never goes back to the prior. `known` once conf has been
+    over 0.5 (or from a stored mass); `moved` then holds (prior, estimate, estimate) once, for the caller to log."""
 
     PRIOR = 1400.0
-    LIMITS = (700.0, 2600.0)
-    SLEW = 50.0                          # kg/s
+    LIMITS = (300.0, 4000.0)
+    SLEW_REL = 0.04                      # of the mass per second: the played mass never steps
+    TAU_M = 15.0                         # s: the target's time constant toward the estimate at full confidence
+    ETA = {'fwd': 0.90, 'rwd': 0.90, 'awd': 0.85}    # P is the engine's: the wheels' share (a front or rear drive, a manual or dual-clutch
+    ETA_DEFAULT = 0.88                   # box and one diff, 0.88-0.92; AWD adds a transfer case and a second diff, 0.82-0.88)
     TAU = 120.0                          # s: the moments' memory
     SMOOTH = 0.15                        # s
     J = 0.3                              # kg m^2: the engine's inertia, a prior
@@ -740,24 +745,26 @@ class MassLearner:
     GAP = 0.05                           # s
     GEAR_WINDOW = 0.15                   # s
     GRADE_MAX = 0.3
-    R_MIN = 0.75                         # (0.85 refused the 207, r 0.76, leaving it on the 1400 kg prior: 23 % heavy)
-    SD_MIN = 0.8                         # m/s^2: the spread of a (partialled): without it the slope is nothing
-    QUALIFY_S = 20.0                     # s of qualifying samples (weighted)
+    R_FLOOR, R_MIN = 0.5, 0.75           # r of the fit: no confidence at the floor, full from R_MIN (the 207's 0.76 and the light 3852's 0.64-0.89
+                                         # fits are in; the gate was 0.75 as a switch, which left 3852 on 1400 kg for 440)
+    SD_FLOOR, SD_MIN = 0.2, 0.5          # m/s^2: the spread of a (partialled): without it the slope is nothing (the weak cars' 0.35-0.45 is in)
+    QUALIFY_FROM, QUALIFY_S = 8.0, 20.0  # s of qualifying samples (weighted, not decayed): confidence ramps over them
     SOLVE_EVERY = 0.25                   # s
-    UPDATE_S = 300.0                     # s of driving between two updates of a held mass
-    UPDATE_STEP = 0.05                   # of the mass: the most one update moves it
 
     def __init__(self, mass=None):
         self.mass = float(mass) if mass else self.PRIOR
+        self.target = self.mass
         self.known = bool(mass)
-        self._prior = float(mass) if mass else self.PRIOR
-        self.holding = bool(mass)        # the mass is held and moves only at the updates (a learnt car), else it slews to the first estimate
-        self.moved = None                # (old, new, estimate) of the last update, until the caller takes it
-        self.driven = 0.0                # s of driving since the last update (or the start)
+        self._prior = self.mass
+        self.moved = None                # (prior, target, estimate) when the car first becomes learnt, until the caller takes it
         self.r = self.sd = self.m_ols = self.m_rev = None
-        self.estimate = None             # sqrt(m_ols m_rev) of the last solve, accepted or not (diagnostic)
+        self.estimate = None             # eta sqrt(m_ols m_rev) of the last solve, whatever its quality (diagnostic)
         self.qualified = 0.0             # s of qualifying samples seen (not decayed)
-        self.accepted = False
+        self.conf = 0.0                  # the last solve's confidence
+        self.accepted = False            # conf over 0.5 at the last solve
+        self.live = False                # conf has been over 0.5: the target is the live estimate's, not the prior's
+        self.eta = self.ETA_DEFAULT
+        self._clock = None
         self.reset()
 
     def reset(self):
@@ -796,6 +803,8 @@ class MassLearner:
     def add(self, t, sample):
         """One telemetry sample at time t (the game's clock where it has one); True when the mass was re-solved."""
         gt = sample.game_time if finite(sample.game_time) else t
+        self._slew(gt)
+        self.eta = self.ETA.get(sample.drivetrain, self.ETA_DEFAULT)
         v, pos, power, rpm = sample.speed, sample.pos, sample.power, sample.rpm
         if not (finite(v) and pos is not None and len(pos) > 1 and finite(pos[1]) and finite(power) and finite(rpm)):
             self._prev = None
@@ -807,8 +816,6 @@ class MassLearner:
             self._gear = sample.gear
             return False
         dt = gt - prev[0]
-        if v > self.V_MIN:
-            self.driven += dt
         if sample.gear != self._gear:
             self._gear, self._gear_at = sample.gear, gt
             self._pending.clear()        # the samples within GEAR_WINDOW before it do not count either
@@ -833,6 +840,14 @@ class MassLearner:
             self._solve(gt)
         return solved
 
+    def _slew(self, gt):
+        """The played mass toward the target, SLEW_REL of itself per second at most."""
+        last, self._clock = self._clock, gt
+        if last is None or not 0.0 < gt - last <= 1.0:
+            return
+        step = self.SLEW_REL * self.mass * (gt - last)
+        self.mass += min(max(self.target - self.mass, -step), step)
+
     def _moments(self, gt, dt, z):
         last, self._moment_t = self._moment_t, gt
         decay = math.exp(-min(max(gt - last, 0.0), 1.0) / self.TAU) if last is not None else 1.0
@@ -852,11 +867,16 @@ class MassLearner:
             return None
         return s[i][j] - ci[0] * s[1][j] - ci[1] * s[2][j]
 
+    @staticmethod
+    def _ramp(x, lo, hi):
+        return min(max((x - lo) / (hi - lo), 0.0), 1.0)
+
     def _solve(self, gt):
         last, self._last_solve = self._last_solve, gt
         elapsed = 0.0 if last is None else min(max(gt - last, 0.0), 1.0)
         self.accepted = False
-        if self.qualified < self.QUALIFY_S or self._w <= 0.0:
+        self.conf = 0.0
+        if self.qualified < self.QUALIFY_FROM or self._w <= 0.0:
             return
         saa, say, syy = self._partial(0, 0), self._partial(0, 3), self._partial(3, 3)
         if saa is None or say is None or syy is None or saa <= 0.0 or syy <= 0.0:
@@ -864,26 +884,19 @@ class MassLearner:
         self.r = say / math.sqrt(saa * syy)
         self.sd = math.sqrt(saa / self._w)
         self.m_ols, self.m_rev = say / saa, syy / say if say else None
-        if self.m_ols > 0.0 and self.m_rev and self.m_rev > 0.0:
-            self.estimate = math.sqrt(self.m_ols * self.m_rev)
-        if not (self.r >= self.R_MIN and self.sd >= self.SD_MIN and self.m_ols > 0.0 and self.m_rev and self.m_rev > 0.0):
+        if not (self.m_ols > 0.0 and self.m_rev and self.m_rev > 0.0):
             return
-        target = min(max(math.sqrt(self.m_ols * self.m_rev), self.LIMITS[0]), self.LIMITS[1])
-        self.accepted = True
-        if self.holding:
-            if self.driven >= self.UPDATE_S:
-                step = self.UPDATE_STEP * self.mass
-                old = self.mass
-                self.mass += min(max(target - old, -step), step)
-                self.driven = 0.0
-                self.moved = (old, self.mass, target)
+        self.estimate = self.eta * math.sqrt(self.m_ols * self.m_rev)
+        conf = (self._ramp(self.qualified, self.QUALIFY_FROM, self.QUALIFY_S) * self._ramp(self.r, self.R_FLOOR, self.R_MIN)
+                * self._ramp(self.sd, self.SD_FLOOR, self.SD_MIN))
+        self.conf, self.accepted = conf, conf > 0.5
+        if conf <= 0.0:
             return
-        step = self.SLEW * elapsed
-        self.mass += min(max(target - self.mass, -step), step)
-        self.known = True
-        if abs(target - self.mass) < 1e-6:
-            self.holding, self.driven = True, 0.0
-            self.moved = (self._prior, self.mass, target)
+        live = min(max(self.estimate, self.LIMITS[0]), self.LIMITS[1])
+        self.target += (live - self.target) * min(conf * elapsed / self.TAU_M, 1.0)
+        if self.accepted and not self.live:
+            self.live = self.known = True
+            self.moved = (self._prior, live, live)
 
 
 class SlipLead:

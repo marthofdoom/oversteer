@@ -165,16 +165,16 @@ def test_the_constants_ratio_14_wheel_375_assist_1_model():
 
 # -- the mass --
 
-def pulls(learner, mass=1300.0, seconds=60.0, hz=60.0, c0=250.0, c2=0.4, j=0.3, t0=0.0, **gate):
+def pulls(learner, mass=1300.0, seconds=60.0, hz=60.0, c0=250.0, c2=0.4, j=0.3, t0=0.0, eta=0.90, **gate):
     """A drive under power with the car's acceleration swinging +-2 m/s^2: the power it takes is m a + c0 + c2 v^2 at the wheels
-    plus the engine's inertia."""
+    plus the engine's inertia, all over the driveline's efficiency (the power the game sends is the engine's)."""
     t, v, n = t0, 22.0, int(seconds * hz)
     for i in range(n):
         a = 1.8 * math.sin(2 * math.pi * t / 7.0) + 0.7 * math.sin(2 * math.pi * t / 2.3)
         v += a / hz
         omega = 3000.0 * math.pi / 30.0 * (v / 22.0)
         force = mass * a + c0 + c2 * v * v + j * (omega / v) ** 2 * a
-        s = fsample(t, speed=v, power=force * v, rpm=3000.0 * v / 22.0)
+        s = fsample(t, speed=v, power=force * v / eta, rpm=3000.0 * v / 22.0)
         s.pos = (0.0, 0.0, 0.0)
         for k, val in gate.items():
             setattr(s, k, val)
@@ -184,22 +184,48 @@ def pulls(learner, mass=1300.0, seconds=60.0, hz=60.0, c0=250.0, c2=0.4, j=0.3, 
 
 
 def test_the_mass_learner_converges_on_synthetic_pulls():
-    learner = pulls(fz.MassLearner())
-    assert learner.accepted and learner.r >= 0.85 and learner.sd >= 0.8
-    assert learner.mass == pytest.approx(1300.0, rel=0.05)
-    assert learner.holding and learner.moved is not None       # (reached the estimate: held from now on)
-    # the first estimate of a car without a mass slews at 50 kg/s
+    learner = pulls(fz.MassLearner(), seconds=150.0)
+    assert learner.accepted and learner.r >= 0.85 and learner.sd >= 0.8 and learner.live and learner.known
+    assert learner.estimate == pytest.approx(1300.0, rel=0.05)          # (the driveline's loss taken out)
+    assert learner.mass == pytest.approx(1300.0, rel=0.06) and learner.target == pytest.approx(1300.0, rel=0.05)
+    assert learner.moved is not None and learner.moved[0] == fz.MassLearner.PRIOR
+    # the played mass slews, it never steps: SLEW_REL of itself per second at most
     slew = fz.MassLearner()
-    pulls(slew, seconds=25.0)
-    assert slew.mass <= fz.MassLearner.PRIOR + 50.0 * 25.0 + 1e-6
-    # from a stored mass it holds, and moves only at the updates (below)
-    other = pulls(fz.MassLearner(1290.0), seconds=40.0)
-    assert other.accepted and other.mass == 1290.0 and other.moved is None
+    prev, worst = slew.mass, 0.0
+    for k in range(60 * 60):
+        pulls(slew, seconds=1.0 / 60.0, t0=k / 60.0)
+        worst = max(worst, abs(slew.mass - prev))
+        prev = slew.mass
+    assert worst <= fz.MassLearner.SLEW_REL * 1400.0 / 60.0 * 1.05 + 1e-6
+    # from a stored mass the live estimate still takes over (no 5 % / 5 min hold): a weight tune settles within a couple of minutes
+    other = pulls(fz.MassLearner(1000.0), seconds=120.0)
+    assert other.accepted and other.mass == pytest.approx(1300.0, rel=0.06)
+
+
+@pytest.mark.parametrize('mass', [440.0, 620.0, 3000.0])
+def test_a_light_or_heavy_car_is_accepted_by_its_fit_not_a_floor(mass):
+    learner = pulls(fz.MassLearner(), mass=mass, seconds=150.0)
+    assert learner.accepted and learner.mass == pytest.approx(mass, rel=0.08)
+
+
+def test_the_driveline_loss_is_by_drivetrain_and_the_estimate_is_clamped_to_the_sanity_bound():
+    assert fz.MassLearner.ETA['awd'] < fz.MassLearner.ETA['rwd'] <= fz.MassLearner.ETA['fwd']
+    absurd = pulls(fz.MassLearner(), mass=9000.0, seconds=150.0)
+    assert absurd.target <= fz.MassLearner.LIMITS[1] and absurd.mass <= fz.MassLearner.LIMITS[1]
+
+
+def test_a_poor_stretch_pauses_the_estimate_it_does_not_send_the_mass_back_to_the_prior():
+    learner = pulls(fz.MassLearner(), seconds=150.0)
+    mass = learner.mass
+    for i in range(60 * 30):                       # a clean cruise: nothing qualifies a regression
+        t = 160.0 + i / 60.0
+        learner.add(t, fsample(t, speed=25.0, power=(250.0 + 0.4 * 625.0) * 25.0, rpm=3000.0))
+    assert learner.mass == pytest.approx(mass, rel=0.02)
 
 
 def test_the_mass_learner_waits_for_enough_clean_time_and_swing():
-    short = pulls(fz.MassLearner(), seconds=12.0)
-    assert not short.accepted and short.mass == fz.MassLearner.PRIOR
+    short = pulls(fz.MassLearner(), seconds=6.0)
+    assert not short.accepted and short.mass == fz.MassLearner.PRIOR and short.conf == 0.0
     # constant speed: nothing to regress on (sd(a) too small)
     flat = fz.MassLearner()
     for i in range(60 * 40):
@@ -219,22 +245,6 @@ def test_the_mass_learner_rejects_gated_samples(gate):
             t = i / 60.0
             learner.add(t, fsample(t, speed=7.0, power=50000.0, rpm=2000.0))
     assert learner._w == 0.0 and not learner.accepted and learner.mass == fz.MassLearner.PRIOR
-
-
-def test_a_held_mass_moves_5_percent_at_most_every_5_minutes_of_driving():
-    learner = pulls(fz.MassLearner(1000.0), seconds=290.0)            # 290 s of driving: no update yet
-    assert learner.accepted and learner.mass == 1000.0 and learner.moved is None
-    pulls_more = pulls(learner, seconds=30.0, t0=290.5)                          # past 300 s: one update, 5 % toward ~1300 kg
-    assert pulls_more.moved is not None
-    old, new, estimate = pulls_more.moved
-    assert old == 1000.0 and new == pytest.approx(1050.0) and estimate == pytest.approx(1300.0, rel=0.05)
-    assert pulls_more.driven < 30.0                                     # the clock started again
-    pulls_more.moved = None
-    pulls(pulls_more, seconds=60.0, t0=321.0)
-    assert pulls_more.moved is None and pulls_more.mass == pytest.approx(1050.0)
-    # an estimate within the step is taken whole
-    near = pulls(fz.MassLearner(1290.0), seconds=330.0)
-    assert near.moved is not None and near.mass == pytest.approx(near.moved[2]) and abs(near.mass - 1290.0) < 0.05 * 1290.0
 
 
 def test_a_gear_change_and_a_gap_drop_their_samples():
@@ -299,11 +309,11 @@ def test_the_mass_is_kept_per_tune_with_the_car_as_the_fallback(tmp_path):
         assert store.get_mass(CAR, 884) == 1500.0 and store.get_mass(CAR, 700) == 1200.0
         rack = fe.ForzaRack()
         rack.feed(0.0, pi_sample(CAR, 884), None)
-        assert rack.mass == 1500.0 and rack.mass_l.holding
-        rack.feed(0.02, pi_sample(CAR, 700, 0.02), None)               # a tune edit: the other tune's mass, the car's until it has one
-        assert rack.mass == 1200.0
+        assert rack.mass == 1500.0 and rack.mass_l.known
+        rack.feed(0.02, pi_sample(CAR, 700, 0.02), None)               # a tune edit: the other tune's mass, the car's until it has one (the played one slews there)
+        assert rack.mass_l.target == 1200.0 and rack.mass == 1500.0
         rack.feed(0.04, pi_sample(CAR, 884, 0.04), None)
-        assert rack.mass == 1500.0
+        assert rack.mass_l.target == 1500.0
     finally:
         ffb_carprops.ASYNC = old
 

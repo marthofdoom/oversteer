@@ -2271,8 +2271,8 @@ class ForzaRack(RackForce):
 
     - Torque (`_front`): m (b/L) (a_y + DI a rdot) through -(0.027 + tp), tp the axle law (ffb_forza.axle_trail): the no-slip
       value from the grip measured at the slip limit (ffb_forza.LimitGrip, trail_tp0; TP0 until it has a sample) times the fade
-      with the grip in use r / mu (r = Fy_f over m b/L g) and with the slip over FORZA_SLIP_PEAK, m the car's learnt mass (MassLearner, per car,
-      ffb_carprops.STORE; 1400 kg until learnt), rdot the yaw rate's central difference over the game's clock (known one
+      with the grip in use r / mu (r = Fy_f over m b/L g) and with the slip over FORZA_SLIP_PEAK, m the car's mass (MassLearner: live all the time, slewed to the estimate; the stored value
+      of the car and tune (ffb_carprops.STORE) or 1400 kg until it has one), rdot the yaw rate's central difference over the game's clock (known one
       packet late: the difference is centred on the packet before the newest). A puddle under both fronts halves tp; one
       under a single front adds Drive pull's couple, scrub x PULL_FRACTION m_f g / 2 (only while Drive pull is on, as the
       scrub passed in is 0 otherwise).
@@ -2647,7 +2647,9 @@ class ForzaRack(RackForce):
         elif pi is not None and pi != self._pi:         # a tune edit: the mass is the new tune's (the car's until it has one)
             self._pi = pi
             stored = ffb_carprops.STORE.get_mass(self.car, pi)
-            self.mass_l = ffb_forza.MassLearner(stored or (self.mass_l.mass if self.mass_l.known else None))
+            played = self.mass_l.mass                     # (the played mass carries over: it slews to the new tune's)
+            self.mass_l = ffb_forza.MassLearner(stored or (self.mass_l.target if self.mass_l.known else None))
+            self.mass_l.mass, self.mass_l.known = played, bool(stored) or self.mass_l.known
             self._mass_saved = None
         dt = 0.0 if self._last is None else min(max(t - self._last, 0.0), 1.0)
         self._last = self._now = t
@@ -2662,12 +2664,9 @@ class ForzaRack(RackForce):
         moved, self.mass_l.moved = self.mass_l.moved, None
         if moved is not None and self.car is not None:
             logging.info("Countersteer FFB: %s (PI %s) mass %.0f -> %.0f kg (estimate %.0f)", self.car, self._pi, *moved)
+        if self.car is not None and self.mass_l.live and (self._mass_saved is None or t - self._mass_saved >= self.MASS_SAVE_EVERY):
             self._mass_saved = t
-            ffb_carprops.STORE.set_mass(self.car, self.mass, self._pi)
-        elif self.car is not None and self.mass_l.accepted and not self.mass_l.holding \
-                and (self._mass_saved is None or t - self._mass_saved >= self.MASS_SAVE_EVERY):
-            self._mass_saved = t
-            ffb_carprops.STORE.set_mass(self.car, self.mass, self._pi)
+            ffb_carprops.STORE.set_mass(self.car, self.mass_l.target, self._pi)
         self._pull(t, sample)
         self._events(t, sample, ffb_forza.front_share(sample.drivetrain))
         self.rdot_tyre = self._tyre_rdot(t, sample)

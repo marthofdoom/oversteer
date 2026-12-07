@@ -38,7 +38,7 @@ TRAIL_RANGE = (0.0, 0.060)               # m
 # cars and a negative scrub is a known layout, so the bound admits all of them (and nothing past what a road wheel can have).
 SCRUB_RANGE = (-0.040, 0.140)
 TRAIL_DEFAULT, SCRUB_DEFAULT = 0.027, 0.0155    # m: ffb_engine.CASTER_TRAIL, SCRUB (a car stored for its mass alone)
-MASS_RANGE = (700.0, 2600.0)             # kg: a learnt mass (ffb_forza.MassLearner) is kept in this
+MASS_RANGE = (300.0, 4000.0)             # kg: a learnt mass (ffb_forza.MassLearner) is kept in this (a sanity bound: light cars and trucks exist)
 MASS_SAVE_STEP = 10.0                    # kg: a mass moved this far from what was saved is worth saving
 TRAIL_SLEW = 0.001                       # m per second at most
 SCRUB_SLEW = 0.0005
@@ -81,7 +81,7 @@ SAT_ORDER = 4
 P99_RANGE = (5.0, 4000.0)                # Nm: the front steering torque's p99 kept per car
 SAVE_P99_STEP = 0.03                     # a p99 moved this share from what was saved is worth saving
 FRAME_SLOPE_RANGE = (0.3, 2.0)           # the wheel's position per expected degree kept per car (ffb_dynamics.FrameCheck.SLOPE)
-LOCK_RANGE = (0.3, 0.8)                  # rad: the road wheels' steering lock per unit of steer, kept in this
+LOCK_RANGE = (0.3, 0.8)                  # rad: the road wheels' steering lock per unit of steer (RatioLearner's), believed in this
 MIN_A = 0.05                             # share of the strength hint: a fit with a lower Mz weight says nothing
 
 
