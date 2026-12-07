@@ -499,7 +499,7 @@ def test_drive_pull_plays_the_cars_own_scrub_couple_at_its_level_in_both_mapping
 
 
 def test_drive_pull_keeps_the_constant_where_no_scrub_is_learnt():
-    assert fe.RbrRack().pull_scrub() == fe.PULL_SCRUB * fe.RbrRack.pull_level        # (RBR plays it on the brakes' estimated dFx)
+    assert fe.RbrRack().pull_scrub() == fe.RBR_PULL_SCRUB * fe.RbrRack.pull_level        # (RBR plays it on the brakes' estimated dFx)
     for cls in (fe.ForzaRack, fe.BeamNGRack):
         rack = cls()
         rack.scrub, rack.pull_on, rack.pull_level = 0.05, True, 1.0

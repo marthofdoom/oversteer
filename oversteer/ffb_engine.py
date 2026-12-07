@@ -1447,6 +1447,11 @@ class BeamNGRack(RackForce):
         return centre * side * min(push, self.SOFTLOCK_MAX) * gate * FULL
 
 
+# RBR's Drive pull scrub where ACR has not learnt the same car: the modern rally cars ACR measured (the Fabia RS Rally2 21-38 mm, the middle 30 mm; the
+# Audi Gr4 38-73, the classics 61-137, the Delta S4 -4 to -21 are other eras), RBR's table being WRC / Rally2-era cars. The i20 N is not measured.
+RBR_PULL_SCRUB = 0.030                  # m
+
+
 class RbrRack(RackForce):
     """Richard Burns Rally through the same chain as ACR: the column torque NGP computes, recovered from the game's
     raw level, goes through the boost curve (driver_from_column, assist class 1.0: hydraulic), the hand-force
@@ -1473,6 +1478,8 @@ class RbrRack(RackForce):
     cut_hz = float(OVERALL_RBR_CUT)      # the column torque's low-pass corner (Hz); None: off (RBR_CUT_OFF and above)
     K_COLUMN = 0.062862                  # Nm per unit of u * S: 1 / (100 * -ln 0.975 * 2 pi)
     S_DEFAULT = 100.0                    # S when the car is not in the table (WRC 2017-21)
+    _pull_scrub = RBR_PULL_SCRUB
+    pull_scrub_source = "default"
     PEDAL_FULL = 6.4e6                   # Pa: the foot brake's pressure at full pedal
     SIGN_AY = 1.5                        # m/s^2: lateral acceleration under which the latch looks
     SIGN_SPEED = 5.0                     # m/s
@@ -1602,6 +1609,19 @@ class RbrRack(RackForce):
         if car != self._frame_car:       # (self.car alone misses it: field, ratio_known False all drive with the car already set)
             self._frame_car = car
             self._table_frame(car)
+            self._car_pull_scrub(car)
+
+    def _car_pull_scrub(self, car):
+        """Drive pull's scrub for this car: the one ACR learnt for the same real car (the car table's screen name against ACR's car names:
+        a car has one scrub in every game), else RBR_PULL_SCRUB. Logged with its source."""
+        entry = car_data.entry(car)
+        learnt = ffb_carprops.STORE.acr_scrub_of(entry.get('screen_name') if entry else None)
+        self._pull_scrub, self.pull_scrub_source = (learnt, 'ACR') if learnt is not None else (RBR_PULL_SCRUB, 'default')
+        logging.info("Countersteer FFB: RBR %s: Drive pull scrub %.1f mm (%s)", car, self._pull_scrub * 1000.0, self.pull_scrub_source)
+
+    def pull_scrub(self, own=None):
+        """Drive pull's radius (m): the car's scrub (_car_pull_scrub) times the level; 0 with Drive pull off."""
+        return self._pull_scrub * self.pull_level if self.pull_on else 0.0
 
     def set_level(self, t, level, s, strength=1.0):
         """The game's raw level now (None: none fresh), S (None: not known) and the game's STRENGTH (ffb_rbr.StrengthFit,

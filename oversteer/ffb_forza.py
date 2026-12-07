@@ -245,7 +245,9 @@ def front_lateral(mass, bl, ay, rdot, wheelbase=WHEELBASE, di=DI):
 # car's brake bias is not sent; a balanced brake lands on it at the limit: ACR's true front share 0.51-0.74 against this 0.54-0.71). The grip mu is
 # the braking grip the car has shown: BRAKE_PULL_MU_SHARE of the p90 of its braking deceleration over g (the lateral grip the rack knows
 # overshoots the tyre's longitudinal one by 10-50 % and cost the fit all of its r2). BRAKE_PULL_GAIN is the pooled best scale of the prediction
-# on ACR's true Fx_FL - Fx_FR over braking (scripts/ffb-pull-fit.py; per car 0.40-0.93, mean 0.61).
+# on ACR's true Fx_FL - Fx_FR over braking: a FITTED CALIBRATION (per car 0.40-0.84 at gain 1, spread kept in scripts/ffb-pull-fit.py's log), not a
+# derived factor. The friction circle was tried as its cause (Fx_max = sqrt((mu Fz)^2 - Fy^2), Fy_f = m b/L a_y split by load): the scale stayed
+# 0.54 (0.55 without) and held r2 fell .48 -> .46, so it does not explain it; pressure-to-torque and bias differences per wheel are not sent.
 BRAKE_PULL_GAIN = 0.6
 BRAKE_PULL_MIN = 0.05                    # the pedal (0..1) over which the car is braking
 BRAKE_PULL_AX = -1.0                     # m/s^2: and it is decelerating this much

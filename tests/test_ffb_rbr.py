@@ -649,7 +649,7 @@ def test_drive_pull_reaches_rbr_and_kickback_is_forced_off(tmp_path):
     engine.step(0.0)
     assert engine.model.pull_on and engine.model.kick_on                 # ACR has them
     rack = engine.rbr_rack
-    assert rack.pull_on and rack.pull_level == 1.0 and not rack.kick_on and rack.pull_scrub() == fe.PULL_SCRUB
+    assert rack.pull_on and rack.pull_level == 1.0 and not rack.kick_on and rack.pull_scrub() == fe.RBR_PULL_SCRUB
     assert rack.knee == engine.model.knee and rack.damping_pct == 30.0   # the rest of the settings are shared
 
 
@@ -1946,3 +1946,20 @@ def test_drive_pull_plays_the_brakes_couple_through_the_column():
     assert abs(even.pull_dfx) < 1.0
     # the column torque moves by -scrub dFx / ratio, which the boost curve then carries to the rim: the same sign
     assert (played - base) * (-on.pull_dfx) > 0.0
+
+
+def test_rbr_pull_scrub_takes_acrs_learnt_value_for_the_same_car(monkeypatch):
+    rack = fe.RbrRack()
+    monkeypatch.setattr(fe.ffb_carprops.STORE, 'acr_scrub_of', lambda name: 0.031 if name == 'Skoda Fabia RS Rally2' else None)
+    rack._car_pull_scrub('rbr/106')
+    assert rack.pull_scrub_source == 'ACR' and rack._pull_scrub == 0.031
+    rack._car_pull_scrub('rbr/11')
+    assert rack.pull_scrub_source == 'default' and rack._pull_scrub == fe.RBR_PULL_SCRUB
+
+
+def test_acr_scrub_of_matches_names_and_ignores_the_prior():
+    store = fe.ffb_carprops.Store.__new__(fe.ffb_carprops.Store)
+    import threading
+    store._lock, store._cars = threading.RLock(), {'acr/Skoda Fabia RS Rally2': (0.027, 0.031), 'acr/Lancia Delta S4': (0.027, 0.0155)}
+    assert store.acr_scrub_of('Skoda Fabia RS Rally2') == 0.031
+    assert store.acr_scrub_of('Lancia Delta S4') is None and store.acr_scrub_of('Ford Fiesta') is None

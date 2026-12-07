@@ -14,6 +14,7 @@ import configparser
 import json
 import logging
 import math
+import re
 import os
 import tempfile
 import threading
@@ -166,6 +167,19 @@ class Store:
         with self._lock:
             self._load()
             return self._cars.get(car)
+
+    def acr_scrub_of(self, name):
+        """The scrub (m) ACR's learner stored for the real car called `name` (a car table's screen name: the same car has the same scrub in every
+        game), None where no ACR car of that name has one learnt (a scrub still at SCRUB_DEFAULT is the prior, not a learning)."""
+        want = re.sub(r'[\W_]+', ' ', name or '').strip().lower()
+        if not want:
+            return None
+        with self._lock:
+            self._load()
+            for key, (_trail, scrub) in self._cars.items():
+                if key.startswith('acr/') and re.sub(r'[\W_]+', ' ', key[4:]).strip().lower() == want and abs(scrub - SCRUB_DEFAULT) > 1e-4:
+                    return scrub
+        return None
 
     def get_p99(self, car):
         """The car's learnt p99 of |front steering torque| (Nm), None if not learnt."""

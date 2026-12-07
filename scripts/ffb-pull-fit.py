@@ -101,6 +101,7 @@ for name in args.captures:
         a = np.array([r[:1] + r[2:] for r in rows if r[1] == car], float)
         if len(a) >= 3000:
             rows_by_car.setdefault((name, car), a)
+print("BRAKE_PULL_GAIN %.2f is a fitted calibration (best scale per car at the played gain below: its spread); the friction-circle cap was tried and does not explain it" % ff.BRAKE_PULL_GAIN)
 print("pull fit on ACR: %d capture/car groups; the estimate sees only the route's channels" % len(rows_by_car))
 for route in (('rbr', 'fh6') if args.route == 'both' else (args.route,)):
     print('\n== route %s ==' % route)
