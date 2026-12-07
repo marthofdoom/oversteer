@@ -1312,3 +1312,40 @@ def test_a_single_output_with_compensation_is_unchanged_by_the_per_component_spl
     m = hd.HdMapper(compensate=True)
     m._rand = lambda: 0.0
     assert m.bands(mixed, 1.0)[0][1] == pytest.approx(hd.feel(160.0, 0.6))          # a traction event over the engine: as before
+
+
+def test_single_output_matches_the_one_level_formula_on_random_mixes():
+    import random
+    rng = random.Random(7)
+    for _ in range(300):
+        hz = rng.choice([27.0, 40.0, 90.0, 120.0, 200.0, 350.0, 900.0])
+        parts = {'hz': hz, 'engine': rng.random() * rng.choice([0.01, 0.2, 1.0]), 'thump': rng.random() * rng.choice([0.0, 0.05, 0.5]),
+                 'surge': rng.random() * 0.05, 'surge_hz': 4.5}
+        parts['surge'] = min(parts['surge'], parts['thump'])
+        scale = rng.choice([1.0, 0.5])
+        boost = rng.choice([0.0, 0.5])
+        side = hd.HdMapper(boost=boost, compensate=True).bands(parts, 0.0, 'full', 80.0, scale)[0]
+        x = min(parts['engine'] + parts['thump'], 1.0) * scale
+        played = hz
+        while played > hd.ENGINE_HZ[1]:
+            played *= 0.5
+        if side is None:
+            assert parts['engine'] + parts['thump'] < hd.FLOOR
+            continue
+        assert side[0] == max(played, 41.0)
+        assert side[1] == hd.feel(side[0], x) and side[3] == hd.feel(320.0, x * boost, band='high')       # exactly, no rounding
+
+
+def test_a_faded_minor_component_never_dims_the_dominant_one_and_does_not_dip_across_the_split():
+    base = {'hz': 200.0, 'engine': 0.1, 'thump': 0.0}
+    alone = hd.HdMapper(compensate=True).bands(base, 0.0, 'high', 80.0)[0][1]
+    with_clunk = hd.HdMapper(compensate=True).bands(dict(base, thump=0.7), 0.0, 'high', 80.0)[0][1]
+    assert with_clunk >= alone - 1e-12                                                # (the clunk is at a 0.025 share, faded to 0)
+    mix = {'hz': 200.0, 'engine': 0.05, 'thump': 0.3}
+    for split in (100.0, 50.0, 40.0):                                                   # the clunk's share passing 0.1 .. 0.3
+        without = hd.HdMapper(compensate=True).bands(dict(mix, thump=0.0), 0.0, 'high', split)
+        withit = hd.HdMapper(compensate=True).bands(mix, 0.0, 'high', split)[0]
+        assert withit[1] >= (without[0][1] if without[0] else 0.0) - 1e-9
+    sweep = [hd.HdMapper(compensate=True).bands(dict(mix, thump=0.3), 0.0, 'high', float(sp))[0] for sp in range(30, 120, 2)]
+    ys = [side[1] if side else 0.0 for side in sweep]
+    assert all(abs(b - a) < 0.1 for a, b in zip(ys, ys[1:]))                           # (no dip as the share crosses 0.1 .. 0.3)
