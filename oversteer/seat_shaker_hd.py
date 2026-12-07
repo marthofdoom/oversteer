@@ -291,7 +291,8 @@ class HdMapper:
             frequencies = (terms[1], CLUNK_HZ, terms[5] or SURGE_HZ)
             parts_in = [(a * keep * scale, lr_weights(f, split)[1] if route == 'high' else 1.0)
                         for a, f in zip(terms[2:5], frequencies)]
-            if self._share(terms, route, split) * min(total, 1.0) >= FLOOR:
+            # the full mix keeps its old gate (_terms: FLOOR); a shared one plays while the summed levels encode above 0
+            if route != 'high' or amp_step(sum(a * h for a, h in parts_in)) > 0:
                 engine = terms[0]
         if engine is None and traction is None:
             return None, None

@@ -949,7 +949,8 @@ def test_in_the_pair_the_clunk_goes_to_the_strong_motor_and_not_to_the_switch_co
     m = hd.HdMapper()
     clunk = {'hz': 40.0, 'engine': 0.0, 'thump': 0.6}
     assert m.bands(clunk, 0.0)[0] is not None                         # alone, the Switch controller plays it
-    assert m.bands(clunk, 0.0, 'high') == (None, None)                # in the pair it does not
+    side = m.bands(clunk, 0.0, 'high')[0]
+    assert side is None or side[1] == side[3] == 0.0                    # in the pair it does not (silence: zero amplitudes)
     erm = ss.ErmMapper()
     wave = [0.6 * math.sin(2 * math.pi * ss.CLUNK_HZ * i / ss.RATE) for i in range(400)]
     magnitudes = erm.magnitudes(*erm.feed(wave))
@@ -1349,3 +1350,18 @@ def test_a_faded_minor_component_never_dims_the_dominant_one_and_does_not_dip_ac
     sweep = [hd.HdMapper(compensate=True).bands(dict(mix, thump=0.3), 0.0, 'high', float(sp))[0] for sp in range(30, 120, 2)]
     ys = [side[1] if side else 0.0 for side in sweep]
     assert all(abs(b - a) < 0.1 for a, b in zip(ys, ys[1:]))                           # (no dip as the share crosses 0.1 .. 0.3)
+
+
+def test_a_shared_engine_part_plays_while_its_summed_levels_encode():
+    parts = {'hz': 60.0, 'engine': 0.05, 'thump': 0.0}
+    last = None
+    for i in range(0, 200):
+        split = 60.0 + i * 0.05
+        side = hd.HdMapper(compensate=True).bands(parts, 0.0, 'high', split)[0]
+        level = side[1] if side else 0.0
+        share = ss.lr_weights(60.0, split)[1]
+        if 0.05 * share >= 0.005:                                         # the sum encodes: it plays, whatever FLOOR x share says
+            assert level > 0.0, split
+        if last is not None and share >= 0.3:
+            assert abs(level - last) < 0.1                               # no step to silence on the way
+        last = level
