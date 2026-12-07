@@ -6,7 +6,16 @@ traction from telemetry. FFB tab, "Seat shaker" list (also the web page's Counte
 FF_CONSTANT/FF_SPRING), engine and traction level in % (`seat_shaker_engine`, `seat_shaker_traction`). It needs no wheel: the choice is also kept app-wide in `seat_shaker.ini` in the config folder, which a profile without the keys falls back to.
 The pad list reads /sys/class/input/eventN/device/capabilities/ff (no device node is opened until a pad is chosen).
 
-Output: `seat_shaker_output` is `controller` (default) or `audio`; `seat_shaker_audio_device` is a sound sink name (empty: the
+Outputs are a set, any number at once (`seat_shaker_outputs`, a JSON list of ids: `pad:NAME` a rumble controller by
+name, `pad:` the first one, `audio`, `hd` the Switch Pro Controller's HD rumble; profile key with the app-wide fallback).
+The window and the web page show one checkbox per output found on the machine (and per chosen one that is not connected).
+Every chosen output gets the same synth through its own mapping and is opened, retried (every 2 s) and lost on its own:
+one unplugged does not stop the others. No device node is opened twice (a pad another output plays is skipped; the Switch
+controller is listed once, as HD). The older single choice still loads: a profile or `seat_shaker.ini` with only
+`seat_shaker_output` / `seat_shaker_device` reads as that one output, and those two keys keep following the first
+chosen output for an older version.
+
+Older single output: `seat_shaker_output` is `controller` (default), `audio` or `hd`; `seat_shaker_audio_device` is a sound sink name (empty: the
 system default; the window lists the sinks with Gst.DeviceMonitor, Audio/Sink). Both are profile keys with the app-wide
 fallback. Nothing plays unless the switch is on and Audio is chosen.
 
@@ -46,3 +55,84 @@ A cheap USB sound card keeps game audio separate from the shaker. It needs no dr
 output), plays the engine's real frequency and delivers far more force than a controller. Mount it on the seat frame or
 under the seat, choose Audio as the output and the sound card as the Sound output, and set the amplifier's volume so the
 engine level at 100 % is firm but not clipping.
+
+## Switch Pro Controller HD rumble
+
+`oversteer/seat_shaker_hd.py` (its module text has the evidence, with the kernel functions by name). Output id `hd`, the
+Pro Controller (057e:2009) on its USB cable with the kernel's `hid_nintendo` bound; nothing is unbound and no root or
+setup is needed where udev gives the seat's user the hidraw node (the rules Steam and most distributions ship). Where it
+does not, or on Bluetooth, the same controller plays through the generic FF_RUMBLE path and the line under the outputs
+says why.
+
+- The driver's FF_RUMBLE has fixed frequencies (160 and 320 Hz) and one amplitude, so the frequencies need the raw
+  rumble report 0x10 on the hidraw node, beside the driver. The driver sends rumble only for an FF effect, so nothing
+  overrides the packets while no game plays rumble on that controller (Steam Input with the controller enabled would).
+- Each actuator plays two sines: a low band (41 to 626 Hz) and a high band (82 to 1253 Hz), each with its own amplitude
+  (101 steps, 0 to 1.003), four bytes a side; the encoder is checked against the documented tables.
+- Mapping (the same on both actuators): the low band plays the engine's firing frequency (41 to 300 Hz, above it the
+  half order) at the engine's amplitude with the limiter's cuts and the gear thump. Traction plays as pulses at the
+  actuators' resonance (160 and 320 Hz), silent between them: lock-up and ABS at 17 and 14 Hz, wheelspin and sliding
+  irregular. An event of 0.3 or more takes both bands and mutes the engine; a weaker one plays on the high band over
+  it. The carrier is the event's own frequency where one is believable (below), else the resonance. `ENGINE_BOOST` (0, off) adds the engine at the high band's resonance. No measured response curve of the actuators
+  was found: resonance near 160 and 320 Hz is from the driver's defaults and from the test on the seat, where 100 Hz
+  could not be felt.
+- A packet every 12.5 to 15 ms while something plays; silence three times, then nothing.
+- Silence whatever happens: on stop, exit, SIGTERM, the window's death and unplugging the output sends silence twice;
+  and it holds an endless zero FF_RUMBLE effect on the controller's event node, which the kernel stops when the process
+  ends in any way (kill -9 too), making the driver send silence itself. Without that node the raw path is not used.
+
+Traction frequencies (`HdMapper`; the speeds are `Synth.motion`, from the same telemetry channels as the amplitudes).
+A carrier is physical only where one frequency is believable, and that is a tyre that rolls: its tread blocks enter the
+contact patch at wheel surface speed / tread pitch (the tread-pattern frequency of tyre noise).
+
+| Event | Carrier | Pulse |
+| --- | --- | --- |
+| Wheelspin | (ground speed + slip speed) / tread pitch: the spinning wheel's surface speed; slip speed = slip ratio x max(speed, 3 m/s) | irregular |
+| ABS, part lock | (ground speed - slip speed) / tread pitch: the braked wheel still turns | the wheel's lock-and-release rate measured from the slip passing its peak (4 to 25 Hz, the last cycle); none measured: 17 Hz lock-up, 14 Hz ABS (the synth's) |
+| Full lock | resonance: a wheel that stands still has no blocks passing | as above |
+| Slide | resonance | irregular, softer |
+
+Why the resonance for a locked wheel and a slide: rubber dragged over the road is excited by the road's texture, and the
+macrotexture alone spans wavelengths of 0.5 to 50 mm (ISO 13473-1's definition), so the excitation at speed v covers two
+decades, v / 0.05 to v / 0.0005 Hz: noise, not a pitch. A stick-slip frequency would come from the tyre's and the
+suspension's own modes, which no game sends. The tread pitch is 30 mm, an assumption (about 64 blocks round a 1.9 m
+circumference), not taken from a checked source. A game that sends slip already divided by the tyre's peak (Forza) is
+turned back into a speed with the synth's nominal peak (slip ratio 0.15), so its carriers are approximate.
+
+No octave jump: the carrier is moved by octaves into 113 to 226 Hz on the low band (the octave around the 160 Hz
+resonance) and plays an octave higher on the high band, each weighted by its place in the two-octave span 113 to 453 Hz:
+with x the carrier's place in its octave (0 to 1), min(1, 2 sin^2(pi x / 2)) for the low one and min(1, 2 cos^2(pi x / 2))
+for the high one. At the edges the tone that enters (113 Hz) or leaves (453 Hz) is at zero and the 226 Hz one, which only
+changes band, is at full, so rising speed is heard as one rising pitch; both are at full near the resonances. Under
+20 Hz (hardly any wheel speed) the resonance plays. A weak event (under 0.3) plays on the high band's resonance.
+
+The loop never waits for the controller: a hidraw write is synchronous whatever the open flags (usbhid sends with
+`usb_interrupt_msg`, about one endpoint interval, and up to 5 s on a controller that hangs), so a thread of the output
+writes, holding only the newest packet. Closing hands it the silence and returns; on the way out of the process it is
+given 0.5 s, and if it is stuck the guard is stopped so the driver sends silence itself.
+
+## A chosen controller belongs to the shaker
+
+While a controller is ticked by name its input nodes are held with EVIOCGRAB (the pad's event node; the Switch
+controller's buttons and its motion sensors' node): no other program gets its buttons, sticks or motion from
+/dev/input (evdev readers, SDL's evdev backend, joydev's /dev/input/js). Nothing is unbound, removed or re-created, so
+no program sees a device come or go; the hold ends when the output is unticked or the process ends (the kernel releases
+it when the node closes). If another program already holds the grab, the shaker plays on without it. The unnamed
+default (`pad:`, the first controller with rumble) is never held: it may be the pad the user drives with; its checkbox
+names the pad it picks and says so. In fallback the Switch controller's motion node is held as well.
+
+What stays visible, and why:
+- The device is still listed (its nodes exist); it is only silent. A program can still send rumble to a held pad
+  through its own evdev handle: the grab stops what a device sends, not what it is sent.
+- Any controller with a raw HID node (PlayStation, Switch, Xbox on Bluetooth) is still read there by Steam and SDL's
+  HIDAPI drivers; an Xbox-type pad on USB (xpad) has none.
+- The Switch Pro Controller's raw HID node (/dev/hidrawN) cannot be held: hidraw has no exclusive open, and the one
+  revoke call (HIDIOCREVOKE) only revokes the caller's own handle. Steam Input, SDL's HIDAPI driver and Proton read
+  the controller there, so they still see its buttons and can still make it rumble. Hiding that node needs root: a
+  udev rule that changes its mode or owner. The rules this app installs natively cannot do it either, because a rule
+  is static (it would hide the controller from Steam always, not while it is chosen), and a Flatpak cannot install udev
+  rules at all. So nothing is installed; the line under the outputs says this, and the way out is Steam's own
+  controller settings (switch the controller off there).
+
+Mounting: clamp each controller firmly to the chair's frame tube with a layer of rubber or cloth between, so nothing
+rattles or buzzes loose. A controller that only lies on the seat loses most of its force.

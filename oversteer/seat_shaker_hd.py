@@ -1,0 +1,515 @@
+"""Seat shaker output for the Nintendo Switch Pro Controller's "HD rumble": two linear resonant actuators (left and
+right grip), each playing the sum of two sines, a low band (41 to 626 Hz) and a high band (82 to 1253 Hz), each with
+its own amplitude. So the engine's firing frequency is played as a frequency, not as a motor's speed.
+
+    Synth.parts --HdMapper.bands()--> ((low Hz, amp, high Hz, amp) left, (...) right) --packet()--> report 0x10
+
+The device (kernel 7.0 drivers/hid/hid-nintendo.c, the driver that stays bound; nothing is unbound, no root):
+- The driver's own FF_RUMBLE plays fixed frequencies (JC_RUMBLE_DFLT_LOW_FREQ 160, _HIGH_FREQ 320) and one amplitude
+  for both bands (joycon_set_rumble), so frequencies need the raw report: output report 0x10, written to the
+  controller's hidraw node. hidraw and the driver send through the same call (hid_hw_output_report: hidraw.c
+  hidraw_send_report, hid-nintendo.c __joycon_hid_send); the report is the driver's own struct joycon_rumble_output
+  (ten bytes), padded with zeros to 49 as SDL sends it and as the trial on the real controller (2026-12-06) did.
+- The driver sends rumble only for an FF effect (joycon_handle_rumble_report: while its queue is not empty or for
+  JC_RUMBLE_ZERO_AMP_PKT_CNT = 5 packets after one), and it has enabled vibration at probe (joycon_enable_rumble).
+  With no effect playing it sends nothing, so nothing overrides these packets. A subcommand (a player LED written)
+  carries the driver's last rumble data, silence: one packet of ours is replaced then, until the next.
+- Rate: one packet every PERIOD = 12.5 ms (the process passes every 5 ms while this output is open: 12.5 to 15 ms),
+  the cadence of the controller's own input reports (the driver's JC_INPUT_REPORT_MIN/MAX_DELTA, 8 to 17 ms) and what
+  the trial on the real controller played cleanly over USB. SDL's driver (SDL_hidapi_switch.c) is more careful, 30 ms
+  ("the motors can miss the command in USB mode"), and refreshes a held rumble every 50 ms to keep it running: a missed
+  packet is replaced by the next one here, a level is sent again every period while it plays (the refresh), and
+  silence is sent three times, then nothing; on closing twice, 30 ms apart.
+- The packet number (byte 1) counts 0..15 with every packet (the driver's subcmd_num does the same for its own).
+- Silence however the process ends: this output also holds one FF_RUMBLE effect of zero strength playing on the
+  controller's event node (endless: replay length 0). When its file closes (exit, crash, kill -9) the kernel stops
+  the effect (ff-core.c input_ff_flush -> erase_effect -> ff-memless.c ml_ff_playback: FF_EFFECT_ABORTING), which
+  calls the driver with zero and makes it send the neutral packet itself. Without that node the raw path is not used.
+- Raw only on USB with the nintendo driver bound and both nodes writable (udev's uaccess, as Steam's rules give); else
+  the same controller plays through the generic FF_RUMBLE path (seat_shaker_process.PadOutput) and the window says why.
+  Over Bluetooth the driver times every packet against the input reports to avoid disconnections; not done here.
+
+Encoding (dekuNukem's Nintendo_Switch_Reverse_Engineering rumble_data_table.md, the tables the kernel carries): four
+bytes a side, left then right. With c = round(32 x log2(f / 10)): the high band's 9 bits are (c - 0x60) x 4 (byte 0, and
+bit 0 of byte 1), the low band's 7 bits c - 0x40 (byte 2). An amplitude is a step i of 0..100 (AMPLITUDES, 0 to 1.003):
+the high band's is 2 i in byte 1, the low band's 0x40 + i / 2 in byte 3 with the odd step in bit 7 of byte 2.
+Neutral (silence) is 00 01 40 40: 320 Hz and 160 Hz at amplitude 0."""
+import ctypes
+import math
+import os
+import threading
+import time
+
+VENDOR, PRODUCT = 0x057E, 0x2009            # the Switch Pro Controller (Joy-Cons are Bluetooth only: not played raw)
+BUS_USB = 0x0003
+FF_RUMBLE = 0x50
+REPORT_RUMBLE = 0x10
+PERIOD = 0.0125                              # s between packets (see above)
+CLOSE_GAP = 0.030                            # s between the two silences on closing
+PACKET_LEN = 49
+ZERO_PACKETS = 3                             # silence is sent this many times, then nothing
+LOW_HZ = (41.0, 626.0)
+HIGH_HZ = (82.0, 1253.0)
+NEUTRAL = bytes((0x00, 0x01, 0x40, 0x40))
+FLOOR = 0.02                                 # amplitude below which a part is not played
+ENGINE_HZ = (41.0, 300.0)                    # the low band's range for the engine; above it the half order is played
+RESONANCE = (160.0, 320.0)                   # Hz, low and high band: where the actuators are far stronger (see HdMapper)
+CHATTER_RATE = {'lock': 17.0, 'abs': 14.0}   # Hz (the synth's): lock-up and ABS pulse at the part's own rate
+TREAD = 0.030                                # m: a road tyre's tread pitch; assumed (about 64 blocks round 1.9 m), not from a checked source
+STRONG_HZ = (RESONANCE[0] / 2 ** 0.5, RESONANCE[0] * 2 ** 0.5)     # the octave around the low resonance (113 to 226 Hz)
+BELIEVABLE = 20.0                            # Hz: a texture frequency under this (hardly any sliding speed) is not used
+STRONG = 0.3                                 # traction amplitude from which an event takes both bands and mutes the engine
+ENGINE_BOOST = 0.0                           # 0..1: the engine also at the high band's resonance, this share of its amplitude
+
+# amplitude x 1000 of each step 0..100 (the kernel's joycon_rumble_amplitudes)
+AMPLITUDES = (0, 10, 12, 14, 17, 20, 24, 28, 33, 40, 47, 56, 67, 80, 95, 112, 117, 123, 128, 134, 140, 146, 152, 159, 166,
+              173, 181, 189, 198, 206, 215, 225, 230, 235, 240, 245, 251, 256, 262, 268, 273, 279, 286, 292, 298, 305,
+              311, 318, 325, 332, 340, 347, 355, 362, 370, 378, 387, 395, 404, 413, 422, 431, 440, 450, 460, 470, 480,
+              491, 501, 512, 524, 535, 547, 559, 571, 584, 596, 609, 623, 636, 650, 665, 679, 694, 709, 725, 741, 757,
+              773, 790, 808, 825, 843, 862, 881, 900, 920, 940, 960, 981, 1003)
+
+
+# -- the encoding (pure) --
+
+def freq_code(hz):
+    """c = round(32 x log2(hz / 10)): the table's step of a frequency."""
+    return int(round(32.0 * math.log2(max(hz, 1.0) / 10.0)))
+
+
+def code_hz(code):
+    return 10.0 * 2.0 ** (code / 32.0)
+
+
+def encode_high(hz):
+    """The high band's 9-bit frequency value (0x004 at 82 Hz to 0x1FC at 1253 Hz); clamped to the band."""
+    return (min(max(freq_code(hz), 0x61), 0xDF) - 0x60) * 4
+
+
+def encode_low(hz):
+    """The low band's 7-bit frequency value (0x01 at 41 Hz to 0x7F at 626 Hz); clamped to the band."""
+    return min(max(freq_code(hz), 0x41), 0xBF) - 0x40
+
+
+def amp_step(amplitude):
+    """The step 0..100 whose amplitude is nearest (0 below half the smallest, 0.010; 100 from 1.003 up)."""
+    a = amplitude * 1000.0
+    if not a >= 5.0:
+        return 0
+    lo, hi = 1, len(AMPLITUDES) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if AMPLITUDES[mid] < a:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo - 1 if lo > 1 and a - AMPLITUDES[lo - 1] < AMPLITUDES[lo] - a else lo
+
+
+def encode_side(low_hz, low_amp, high_hz, high_amp):
+    """One actuator's four bytes. Both amplitudes 0: the neutral pattern."""
+    hi_step, lo_step = amp_step(high_amp), amp_step(low_amp)
+    if not hi_step and not lo_step:
+        return NEUTRAL
+    hf, lf = encode_high(high_hz), encode_low(low_hz)
+    return bytes((hf & 0xFF, (hf >> 8) | hi_step * 2, lf | (0x80 if lo_step & 1 else 0), 0x40 + lo_step // 2))
+
+
+def packet(counter, left=None, right=None):
+    """Output report 0x10: the id, the packet number (0..15), the left actuator's bytes, the right's, zeros up to
+    PACKET_LEN. A side is (low Hz, low amplitude, high Hz, high amplitude); None: neutral."""
+    return (bytes((REPORT_RUMBLE, counter & 0x0F)) + (encode_side(*left) if left else NEUTRAL)
+            + (encode_side(*right) if right else NEUTRAL)).ljust(PACKET_LEN, b'\0')
+
+
+class HdMapper:
+    """Synth.parts to the two bands, the same on both actuators (on a seat left and right cannot be told apart).
+
+    The actuators' response: no measured curve was found in the sources read for this (the kernel driver, SDL, the
+    protocol notes), so none is assumed. What is known: they are resonant, strongest near RESONANCE (the frequencies
+    the kernel driver itself plays, JC_RUMBLE_DFLT_LOW_FREQ 160 and _HIGH_FREQ 320), and on the real controller on a
+    seat (2026-12-06) a 100 Hz high-band carrier at 0.85 could not be felt. So what must be felt is played at resonance,
+    and only the engine's pitch is played away from it.
+
+    The engine, low band: its firing frequency, held inside ENGINE_HZ (41 Hz at the bottom; above the top the half
+    order, an octave down, until it fits), at the engine's amplitude (load, the idle lope and the limiter's cuts are in
+    the block's mean) plus the gear change's thump. `boost` (ENGINE_BOOST) adds the high band at its resonance at that
+    share of the amplitude, for more force at the cost of a fixed tone over the pitch.
+    Traction: pulses, silent between them. Lock-up and ABS switch on and off at the wheel's own lock-and-release
+    rate where the telemetry shows the cycle (Synth: 4 to 25 Hz), else at the synth's rate for the part; wheelspin is
+    irregular (each packet on or off at random, its strength following the slip); sliding and the road are the same,
+    softer. The strongest of the three plays. From STRONG up it takes both bands and the engine is muted so that the
+    event reads; a weaker one plays on the high band's resonance alone, over the engine.
+    The carrier of a strong event is physical only where one frequency is believable: a rolling tyre's tread blocks
+    enter the contact patch at wheel surface speed / TREAD (the tread-pattern frequency of tyre noise). So wheelspin
+    uses the spinning wheel's surface speed (ground + slip) and a braked wheel that still turns (ABS, a part lock) its
+    own (ground - slip). A wheel that does not turn has no blocks passing, and neither it nor a sideways slide has one
+    frequency: the road's macrotexture spans wavelengths of 0.5 to 50 mm (ISO 13473-1), two decades of v / wavelength,
+    and a stick-slip frequency depends on the tyre and suspension, which no game sends. Those play at the resonance.
+    A physical frequency is played without an octave jump: it is moved by octaves into STRONG_HZ on the low band and
+    plays an octave above on the high band, and the two are weighted (`weights`) so that the one that enters or
+    leaves at an edge of the two-octave span does so at zero, while the 226 Hz one that changes band is at full."""
+
+    def __init__(self, boost=None):
+        self.boost = ENGINE_BOOST if boost is None else min(max(float(boost), 0.0), 1.0)
+        self._noise = 0x1F123BB5
+        self._chatter, self._last = 0.0, None        # the pulse's phase (cycles) and when it was last moved on
+
+    @staticmethod
+    def carrier(speed):
+        """The low band's carrier (Hz) for a tyre whose surface moves at `speed` m/s through the contact patch:
+        speed / TREAD by octaves into STRONG_HZ; None where that is not believable (under BELIEVABLE Hz, no speed)."""
+        hz = (speed or 0.0) / TREAD
+        if not hz >= BELIEVABLE:
+            return None
+        while hz >= STRONG_HZ[1]:
+            hz *= 0.5
+        while hz < STRONG_HZ[0]:
+            hz *= 2.0
+        return hz
+
+    @staticmethod
+    def weights(carrier):
+        """(low, high) amplitude shares 0..1 of the carrier and its octave. With x the carrier's place in STRONG_HZ in
+        octaves (0 to 1): min(1, 2 sin^2(pi x / 2)) and min(1, 2 cos^2(pi x / 2)). At the bottom edge the low one is 0
+        and at the top the high one, so the octave fold changes nothing that sounds; both are full near resonance."""
+        x = math.log2(carrier / STRONG_HZ[0])
+        low = math.sin(0.5 * math.pi * x) ** 2
+        return min(1.0, 2.0 * low), min(1.0, 2.0 * (1.0 - low))
+
+    def _rand(self):
+        x = self._noise
+        x ^= (x << 13) & 0xFFFFFFFF
+        x ^= x >> 17
+        x ^= (x << 5) & 0xFFFFFFFF
+        self._noise = x
+        return x / 4294967296.0
+
+    @staticmethod
+    def engine(parts):
+        """The low band (Hz, amplitude); None where the engine is silent."""
+        hz, amp = parts.get('hz') or 0.0, (parts.get('engine') or 0.0) + (parts.get('thump') or 0.0)
+        if hz < 1.0 or amp < FLOOR:
+            return None
+        while hz > ENGINE_HZ[1]:
+            hz *= 0.5
+        return max(hz, ENGINE_HZ[0]), min(amp, 1.0)
+
+    def traction(self, parts, now):
+        """(the pulse's amplitude now, the event's strength, the low band's carrier Hz or None for the resonance);
+        None where the tyres grip."""
+        spin = parts.get('spin') or 0.0
+        kind = max(CHATTER_RATE, key=lambda k: parts.get(k) or 0.0)
+        chatter = parts.get(kind) or 0.0
+        slide = math.hypot(parts.get('slide') or 0.0, parts.get('road') or 0.0)
+        strength = min(max(spin, chatter, slide), 1.0)
+        dt, self._last = (0.0 if self._last is None else min(max(now - self._last, 0.0), 0.1)), now
+        if strength < FLOOR:
+            return None
+        if chatter >= spin and chatter >= slide:
+            self._chatter = (self._chatter + dt * (parts.get('lock_rate') or CHATTER_RATE[kind])) % 1.0
+            return (strength if self._chatter < 0.5 else 0.0), strength, self.carrier(parts.get('v_braked'))
+        if spin >= slide:
+            return (strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spinning'))
+        return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, None
+
+    def bands(self, parts, now=0.0):
+        """(left, right), each (low Hz, low amplitude, high Hz, high amplitude), the two the same; None for silence."""
+        engine, traction = self.engine(parts), self.traction(parts, now)
+        if engine is None and traction is None:
+            return None, None
+        low_hz, low = engine or (RESONANCE[0], 0.0)
+        high_hz, high = RESONANCE[1], low * self.boost
+        if traction is not None:
+            pulse, strength, carrier = traction
+            high = pulse
+            if strength >= STRONG:                      # both bands around resonance, nothing between the pulses
+                low_hz, low = RESONANCE[0], pulse
+                if carrier is not None:
+                    share = self.weights(carrier)
+                    low_hz, low, high_hz, high = carrier, pulse * share[0], 2.0 * carrier, pulse * share[1]
+        side = (low_hz, low, high_hz, high)
+        return side, side
+
+
+# -- the device --
+
+SYSFS_HIDRAW = '/sys/class/hidraw'
+
+
+def _ff_rumble(text):
+    """Whether a sysfs capabilities/ff bitmask (words, the highest first) has FF_RUMBLE. Words are one long each."""
+    bits = 8 * ctypes.sizeof(ctypes.c_ulong)
+    try:
+        value = 0
+        for word in text.split():
+            value = value << bits | int(word, 16)
+    except ValueError:
+        return False
+    return bool(value >> FF_RUMBLE & 1)
+
+
+def hd_candidates(root=SYSFS_HIDRAW, dev='/dev', access=os.access):
+    """Every Switch Pro Controller here, from sysfs (no device node is opened): dicts of name, hidraw (path), event
+    (the input node with FF_RUMBLE; None where there is none), others (its other input nodes: the motion sensors'),
+    raw (whether the raw path can be used) and reason (why not, a sentence for the window; '' where raw)."""
+    out = []
+    try:
+        nodes = sorted(n for n in os.listdir(root) if n.startswith('hidraw'))
+    except OSError:
+        return out
+    for node in nodes:
+        base = os.path.join(root, node, 'device')
+        info = {}
+        try:
+            with open(os.path.join(base, 'uevent')) as f:
+                for line in f:
+                    key, _, value = line.strip().partition('=')
+                    info[key] = value
+            bus, vendor, product = (int(x, 16) for x in info.get('HID_ID', '').split(':'))
+        except (OSError, ValueError):
+            continue
+        if (vendor, product) != (VENDOR, PRODUCT):
+            continue
+        event, name, nodes_all = None, info.get('HID_NAME') or 'Pro Controller', []
+        try:
+            inputs = sorted(os.listdir(os.path.join(base, 'input')))
+        except OSError:
+            inputs = []
+        for entry in inputs:
+            folder = os.path.join(base, 'input', entry)
+            try:
+                events = sorted(n for n in os.listdir(folder) if n.startswith('event'))
+                nodes_all += [os.path.join(dev, 'input', n) for n in events]
+                with open(os.path.join(folder, 'capabilities', 'ff')) as f:
+                    if not _ff_rumble(f.read()):
+                        continue
+                if events and event is None:
+                    with open(os.path.join(folder, 'name')) as f:
+                        name = f.read().strip() or name
+                    event = os.path.join(dev, 'input', events[0])
+            except OSError:
+                continue
+        hidraw = os.path.join(dev, node)
+        if info.get('DRIVER') != 'nintendo' or event is None:
+            reason = "the kernel's Nintendo driver is not handling it"
+        elif bus != BUS_USB:
+            reason = "it is connected over Bluetooth, where only the kernel driver can time the packets safely (use the USB cable)"
+        elif not access(hidraw, os.W_OK):
+            reason = "this system gives no write access to {}".format(hidraw)
+        elif not access(event, os.R_OK | os.W_OK):         # (evdev opens the node for reading and writing)
+            reason = "this system gives no read and write access to {}".format(event)
+        else:
+            reason = ''
+        out.append({'name': name, 'hidraw': hidraw, 'event': event, 'raw': not reason, 'reason': reason,
+                    'others': [n for n in nodes_all if n != event]})
+    return out
+
+
+def pick_hd(candidates, name=None):
+    """The candidate named `name` (its name or event node), else the first that can play raw, else the first; None."""
+    for c in candidates:
+        if name and name in (c['name'], c['event'], c['hidraw']):
+            return c
+    for c in candidates:
+        if c['raw']:
+            return c
+    return candidates[0] if candidates else None
+
+
+HELD_NOTE = ("While it is chosen its buttons, sticks and motion sensors are held: no game or other program reads them "
+             "from /dev/input. Steam, SDL's HIDAPI driver and Proton read this controller through its raw HID node "
+             "instead, which a program without root cannot hold: they still see it and can still make it rumble. "
+             "If a game picks it up, switch the controller off for it in Steam's controller settings.")
+PAD_HELD_NOTE = ("While ticked, this controller's buttons and sticks are held: programs that read /dev/input (most games, "
+                 "joystick tools) get nothing from it, though they may still list it. Programs that read a controller "
+                 "through its raw HID node still see it: Steam and SDL do that for PlayStation and Switch controllers, "
+                 "and for Xbox controllers on Bluetooth. An Xbox-type pad on USB (the xpad driver) has no raw HID node.")
+FIRST_PAD_NOTE = ("Not held: it may be the controller you drive with, so it stays visible to games. Tick a controller "
+                  "by its name to keep it for the shaker alone.")
+
+
+def status_text(candidate):
+    """The window's line under the output for the controller that would play (pick_hd's)."""
+    if candidate is None:
+        return "No Switch Pro Controller found: nothing plays. Connect one with its USB cable."
+    if candidate['raw']:
+        return "{}: plays the engine's own frequency (HD rumble). {}".format(candidate['name'], HELD_NOTE)
+    if candidate['event']:
+        return ("{}: plays as an ordinary rumble controller, without frequency control, because {}. {}"
+                .format(candidate['name'], candidate['reason'], HELD_NOTE))
+    return "{}: cannot play, because {}.".format(candidate['name'], candidate['reason'])
+
+
+def grab(dev):
+    """EVIOCGRAB on an open evdev device: while it is held, no other reader of the input device (a game or SDL on
+    its event node, joydev's /dev/input/js) gets its buttons and sticks; a raw HID node of the same controller is not
+    covered. Nothing is unbound or re-created; closing the node releases it. It works on a node opened read-only too.
+    Returns whether it holds (False: another program holds the grab)."""
+    try:
+        dev.grab()
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
+class HdOutput:
+    """The raw rumble reports to one controller, with the kernel-side guard (see the module's text).
+
+    set() takes HdMapper.bands()' two sides at most every PERIOD and never waits for the device: a hidraw write is
+    synchronous whatever the open flags (usbhid's usb_interrupt_msg: about one endpoint interval, up to 5 s on a
+    controller that hangs), so a thread of this output writes, holding only the newest packet (an older one that was
+    not sent yet is dropped). close() asks that thread to leave the actuators silent (twice, CLOSE_GAP apart), stop
+    the guard and close the nodes; it returns at once unless `wait`. If the thread is stuck in a write, the guard is
+    stopped from here so that the driver sends silence itself.
+    The controller's input nodes are grabbed while it is open (`grab`): `event` by the guard, `others` read-only."""
+
+    JOIN = 0.5                                         # s close(wait=True) gives the thread to finish
+
+    def __init__(self, hidraw, event, opener=None, raw_opener=None, sleep=None, others=(), writer=None):
+        self.path = hidraw
+        self.counter = 0
+        self.sent_at = -1e9
+        self.zeros = 0                                 # neutral packets still to send
+        self.error = None                              # the writer's OSError: set() raises it
+        self.grabbed = []                              # the input nodes held
+        self._sleep = sleep or time.sleep
+        self._write_raw = writer or os.write
+        self._opener = opener
+        self.guard, self.guard_id, self.fd, self._others = None, -1, None, []
+        self._cond = threading.Condition()
+        self._slot, self._busy, self._closing = None, False, False
+        try:
+            self._arm_guard(event, opener)
+            self.fd = (raw_opener or self._open_raw)(hidraw)
+        except BaseException:
+            self._drop_guard()
+            raise
+        if grab(self.guard):
+            self.grabbed.append(event)
+        for node in others:                            # (the motion sensors: silent to other programs too)
+            try:
+                dev = self._open_other(node)
+            except OSError:
+                continue
+            self._others.append(dev)
+            if grab(dev):
+                self.grabbed.append(node)
+        self._thread = threading.Thread(target=self._run, name='seat-shaker-hd', daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _open_raw(path):
+        return os.open(path, os.O_WRONLY | os.O_CLOEXEC)
+
+    def _open_other(self, node):
+        from evdev import InputDevice
+        return (self._opener or InputDevice)(node)
+
+    def _arm_guard(self, event, opener):
+        """An endless zero FF_RUMBLE effect, playing: whatever ends this process, the kernel stops it and the driver
+        sends silence."""
+        from evdev import InputDevice, ecodes, ff
+        self.guard = (opener or InputDevice)(event)
+        effect = ff.Effect(ecodes.FF_RUMBLE, -1, 0, ff.Trigger(0, 0), ff.Replay(0, 0),
+                           ff.EffectType(ff_rumble_effect=ff.Rumble(strong_magnitude=0, weak_magnitude=0)))
+        self.guard_id = self.guard.upload_effect(effect)
+        self.guard.write(ecodes.EV_FF, self.guard_id, 1)
+
+    def _drop_guard(self):
+        with self._cond:
+            guard, self.guard = self.guard, None
+        if guard is None:
+            return
+        try:
+            if self.guard_id >= 0:
+                from evdev import ecodes
+                guard.write(ecodes.EV_FF, self.guard_id, 0)       # (the driver sends its neutral packet)
+                guard.erase_effect(self.guard_id)
+        except OSError:
+            pass
+        try:
+            guard.close()                                         # (the grab ends with it)
+        except OSError:
+            pass
+        self.guard_id = -1
+
+    def _write(self, left, right):
+        data = packet(self.counter, left, right)
+        self.counter = (self.counter + 1) & 0x0F
+        if self._write_raw(self.fd, data) != len(data):
+            raise OSError("short write to {}".format(self.path))
+
+    def _run(self):
+        """The writer: the newest packet, one at a time; at the end silence twice, the guard, the nodes."""
+        try:
+            while True:
+                with self._cond:
+                    while self._slot is None and not self._closing:
+                        self._cond.wait()
+                    if self._slot is None:
+                        break
+                    sides, self._slot, self._busy = self._slot, None, True
+                try:
+                    self._write(*sides)
+                finally:
+                    with self._cond:
+                        self._busy = False
+                        self._cond.notify_all()
+            self._write(None, None)
+            self._sleep(CLOSE_GAP)
+            self._write(None, None)
+        except OSError as e:
+            self.error = e
+        finally:
+            fd, self.fd = self.fd, None
+            self._drop_guard()
+            for dev in self._others:
+                try:
+                    dev.close()
+                except OSError:
+                    pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            with self._cond:
+                self._busy = False
+                self._cond.notify_all()
+
+    def set(self, left, right, now):
+        """One packet when PERIOD has passed: the two sides, or silence (ZERO_PACKETS times, then nothing), handed to
+        the writer. Returns whether it handed one over. OSError: the controller is gone (the writer's error)."""
+        if self.error is not None:
+            raise OSError(getattr(self.error, 'errno', None) or 0, "{}: {}".format(self.path, self.error))
+        if now - self.sent_at < PERIOD:
+            return False
+        if packet(0, left, right)[2:10] == NEUTRAL + NEUTRAL:
+            if self.zeros <= 0:
+                return False
+            self.zeros -= 1
+            left = right = None
+        else:
+            self.zeros = ZERO_PACKETS
+        with self._cond:
+            self._slot = (left, right)                 # (replaces one the writer has not taken yet)
+            self._cond.notify_all()
+        self.sent_at = now
+        return True
+
+    def flush(self, timeout=1.0):
+        """Wait until the writer has sent what it was handed (the tests; the process never waits). Whether it has."""
+        with self._cond:
+            return self._cond.wait_for(lambda: self._slot is None and not self._busy, timeout)
+
+    def close(self, wait=False):
+        """Silence, the guard stopped, the grabs released and the nodes closed, by the writer; a packet not sent yet
+        is dropped for it. Returns at once; `wait`: up to JOIN s for it (on the way out of the process). A writer
+        stuck in the device: the guard is stopped here, so the kernel driver sends silence itself."""
+        with self._cond:
+            self._closing, self._slot = True, None
+            self._cond.notify_all()
+        if wait:
+            self._thread.join(self.JOIN)
+            if self._thread.is_alive():
+                self._drop_guard()

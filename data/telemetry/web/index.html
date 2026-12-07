@@ -2843,13 +2843,46 @@ function buildCs() {
   for (const [part, label] of [["road", "Road"], ["impact", "Landings"], ["lock", "Front lock"], ["engine", "Engine"]])
     tex.appendChild(reg(T("Texture: " + label, null, "countersteer_texture_" + part)));
   const shk = mkPanel(b, "Seat shaker");
-  shk.appendChild(reg(T("Seat shaker", "Plays the engine and the traction (wheelspin, lock-up, ABS, sliding) as vibration on a game controller's rumble motors on or under the seat. Pick the controller in the window. Off by default.", "seat_shaker")));
-  shk.appendChild(reg(Object.assign(mkSeg("Output", "Controller: a game controller's rumble motors. Audio: a sound output for a tactile transducer (bass shaker) on an amplifier, the engine's real frequency. Pick the sound output in the window.",
-    [["controller", "Controller"], ["audio", "Audio"]], (v) => change("seat_shaker_output", v)), {key: "seat_shaker_output"})));
-  const advice = el("div", "A dedicated seat shaker works better: a tactile transducer (a \"bass shaker\") with a small amplifier, driven from any sound output. It is an ordinary sound output to Linux, needs no driver, plays the engine's real frequency and shakes far harder than a controller's motors; a separate, inexpensive USB sound card keeps game audio apart. Choose Audio as the output.", "hint");
+  shk.appendChild(reg(T("Seat shaker", "Plays the engine and the traction (wheelspin, lock-up, ABS, sliding) as vibration on the outputs ticked below, on or under the seat. Off by default.", "seat_shaker")));
+  // the outputs are a set: one checkbox per output found on the machine (and per chosen one that is not connected)
+  const outs = el("div", null, "row"), outsHead = el("div", null, "row-h"), outsList = el("div"), outsNote = el("div", "", "hint");
+  outsHead.appendChild(el("span", "Outputs", "name"));
+  outs.append(outsHead, el("div", "Where the vibration goes, any number at once: each controller with rumble, a sound output for a tactile transducer (bass shaker) on an amplifier, and a Nintendo Switch Pro Controller's HD rumble on its USB cable (the engine's real frequency). One that is unplugged does not stop the others. A controller ticked by name is held for the shaker: programs reading /dev/input get no buttons or sticks from it (Steam and SDL may still read a PlayStation, Switch or Bluetooth Xbox controller through its raw HID node). The automatic first controller is not held and stays visible to games. Pick the sound output in the window. Mounting: clamp each controller firmly to the chair's frame tube with a layer of rubber or cloth between, so nothing rattles or buzzes loose.", "hint"), outsList, outsNote);
+  const outsRow = {root: outs, key: "seat_shaker_outputs", boxes: [], shown: ""};
+  const outsTouch = guard(outsRow);
+  outsRow.update = (spec, can) => {
+    outs.hidden = !spec;
+    if (!spec) return;
+    const shape = JSON.stringify(spec.options);
+    if (shape !== outsRow.shown) {
+      outsRow.shown = shape;
+      outsList.textContent = "";
+      outsRow.boxes = spec.options.map(([id, text]) => {
+        const label = el("label"), box = document.createElement("input");
+        box.type = "checkbox";
+        label.style.cssText = "display:flex;align-items:center;gap:10px;min-height:34px";
+        label.append(box, el("span", text));
+        box.addEventListener("change", () => {
+          outsTouch();
+          change("seat_shaker_outputs", outsRow.boxes.filter(([, b]) => b.checked).map(([i]) => i));
+        });
+        outsList.appendChild(label);
+        return [id, box];
+      });
+    }
+    for (const [id, box] of outsRow.boxes) {
+      box.disabled = spec.enabled === false;
+      if (!busy(outsRow)) box.checked = spec.value.includes(id);
+    }
+    const note = spec.value.includes("hd") && spec.notes && spec.notes.hd;
+    outsNote.textContent = note || "";
+    outsNote.hidden = !note;
+  };
+  shk.appendChild(reg(outsRow));
+  const advice = el("div", "A dedicated seat shaker works better: a tactile transducer (a \"bass shaker\") with a small amplifier, driven from any sound output. It is an ordinary sound output to Linux, needs no driver, plays the engine's real frequency and shakes far harder than a controller's motors; a separate, inexpensive USB sound card keeps game audio apart. Tick the sound output.", "hint");
   shk.appendChild(reg({root: advice, update: (spec, can, state) => {
-    const out = state && state.settings && state.settings.seat_shaker_output;
-    advice.hidden = !out || out.value === "audio";
+    const out = state && state.settings && state.settings.seat_shaker_outputs;
+    advice.hidden = !out || out.value.includes("audio") || !out.value.length;
   }}));
   shk.appendChild(reg(S("Engine level", percent, "The engine's vibration, 0 to 100 %.", "seat_shaker_engine")));
   shk.appendChild(reg(S("Traction level", percent, "The traction vibration, 0 to 100 %.", "seat_shaker_traction")));

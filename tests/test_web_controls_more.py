@@ -234,10 +234,20 @@ def test_the_seat_shaker_switch_and_levels_work_from_the_web(rig):  # noqa: F811
     assert settings['seat_shaker']['value'] is True and settings['seat_shaker_engine'] == dict(
         value=40, min=0, max=100, step=1, enabled=True)
     assert set_(rig, seat_shaker='yes')[0] == 400
-    assert settings['seat_shaker_output'] == dict(value='controller', options=['controller', 'audio'], enabled=True)
+    assert settings['seat_shaker_output'] == dict(value='controller', options=['controller', 'audio', 'hd'], enabled=True)
     assert set_(rig, seat_shaker_output='audio')[0] == 200 and rig.model.get_seat_shaker_output() == 'audio'
     assert rig.state()['settings']['seat_shaker_output']['value'] == 'audio'
     assert set_(rig, seat_shaker_output='speakers')[0] == 400 and rig.model.get_seat_shaker_output() == 'audio'
+    outputs = rig.state()['settings']['seat_shaker_outputs']                 # the set: the older single choice reads as one
+    assert outputs['value'] == ['audio'] and outputs['options'][0][0] == 'audio' and outputs['enabled'] is True
+    assert set_(rig, seat_shaker_outputs=['hd', 'pad:GuliKit'])[0] == 200
+    assert rig.model.get_seat_shaker_outputs() == ('hd', 'pad:GuliKit')
+    outputs = rig.state()['settings']['seat_shaker_outputs']
+    assert outputs['value'] == ['hd', 'pad:GuliKit'] and {'hd', 'pad:GuliKit'} <= {o[0] for o in outputs['options']}
+    assert 'hd' in outputs['notes']                                          # which controller plays, or why not
+    assert set_(rig, seat_shaker_outputs=[])[0] == 200 and rig.model.get_seat_shaker_outputs() == ()
+    for bad in ('hd', ['speakers'], ['hd', 'hd'], [3]):
+        assert set_(rig, seat_shaker_outputs=bad)[0] == 400
 
 
 def test_the_seat_shaker_works_from_the_web_with_no_wheel(rig):  # noqa: F811
