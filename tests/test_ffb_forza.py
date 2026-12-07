@@ -378,59 +378,149 @@ def fp_drive(rack, seconds=40.0, t0=0.0, **kw):
         rack.feed(t, fp_sample(t, **kw), None)
 
 
-def test_a_fingerprint_that_matches_keeps_the_stored_mass_and_one_that_changed_drops_it(tmp_path):
+def stored_fp(**kw):
+    snap = fz.TuneFingerprint()
+    for i in range(600):
+        snap.add(i / 6.0, fp_sample(i / 6.0, **kw))
+    return snap.snapshot(fp_sample(0.0, **kw))
+
+
+@pytest.fixture
+def store(tmp_path):
     ffb_carprops.STORE.use(str(tmp_path / 'props.json'))
     old = ffb_carprops.ASYNC
     ffb_carprops.ASYNC = False
-    try:
-        snap = fz.TuneFingerprint()
-        for i in range(600):
-            snap.add(i / 60.0 * 10.0, fp_sample(i / 6.0))
-        stored = snap.snapshot(fp_sample(0.0))
-        assert stored['rad'] == pytest.approx(0.32, rel=0.01) and set(stored['gears']) == {'1', '2', '3'}
-        assert stored['drv'] == 'rwd' and stored['cyl'] == 4 and stored['cls'] == 5
-        cases = {'same': ({}, None), 'drivetrain': ({'drivetrain': 'awd'}, 'drivetrain'), 'cylinders': ({'cylinders': 6}, 'cylinders'),
-                 'tyres': ({'radius': 0.36}, 'tyres'), 'gearing': ({'gear_ratio': (30.0, 20.0, 12.0)}, 'gearing')}
-        for name, (kw, why) in cases.items():
-            ffb_carprops.STORE.use(str(tmp_path / ('%s.json' % name)))
-            ffb_carprops.STORE.set_mass(CAR, 900.0, 600)
-            ffb_carprops.STORE.set_lock(CAR, 0.6)
-            ffb_carprops.STORE.set_fp(CAR, 600, stored)
-            rack = fe.ForzaRack()
-            rack._pi = 600
-            rack.reset(CAR)
-            assert rack.mass_l.target == 900.0 and rack.lock == 0.6               # the stored ones start it
-            fp_drive(rack, **kw)
-            if why is None:
-                assert rack.mass_l.target == 900.0 and rack.lock_prior == 0.6 and rack._fp_state == 'ok', name
-            else:
-                assert rack._fp_state == 'changed', name
-                assert rack.mass_l.target == fz.MassLearner.PRIOR and rack.lock_target == rack.ALIGN_LOCK and rack.lock_prior is None, name
-    finally:
-        ffb_carprops.ASYNC = old
+    yield ffb_carprops.STORE
+    ffb_carprops.ASYNC = old
 
 
-def test_an_entry_from_before_fingerprints_is_a_prior_and_gets_one(tmp_path):
-    path = tmp_path / 'props.json'
-    path.write_text('{"%s": {"trail": 0.03, "scrub": 0.02, "mass": 1100.0, "lock": 0.85}}' % CAR)
-    ffb_carprops.STORE.use(str(path))
-    old = ffb_carprops.ASYNC
-    ffb_carprops.ASYNC = False
-    try:
-        assert ffb_carprops.STORE.get_fp(CAR, 600) is None and ffb_carprops.STORE.get_lock(CAR) == 0.85
+def test_a_fingerprint_change_touches_only_what_it_can_change(store, tmp_path):
+    stored = stored_fp()
+    assert stored['rad'] == pytest.approx(0.32, rel=0.01) and set(stored['gears']) == {'1', '2', '3'}
+    assert stored['drv'] == 'rwd' and stored['cyl'] == 4 and stored['cls'] == 5
+    # (changed kwarg, why, mass prior widened, lock prior dropped)
+    cases = {'same': ({}, None, False, False), 'drivetrain': ({'drivetrain': 'awd'}, 'drivetrain', True, False),
+             'cylinders': ({'cylinders': 6}, 'cylinders', True, False), 'class': ({'cls': 3}, 'class', True, True),
+             'tyres': ({'radius': 0.36}, 'tyres', False, False), 'gearing': ({'gear_ratio': (30.0, 20.0, 12.0)}, 'gearing', False, False)}
+    for name, (kw, why, widened, lock_dropped) in cases.items():
+        store.use(str(tmp_path / ('%s.json' % name)))
+        store.set_mass(CAR, 900.0, 600)
+        store.set_flock(CAR, 0.6)
+        store.set_fp(CAR, 600, stored)
         rack = fe.ForzaRack()
-        rack.feed(0.0, fp_sample(0.0), None)
-        assert rack.mass_l.target == 1100.0 and rack.lock == 0.85            # loads as a prior, nothing to check against
-        fp_drive(rack, seconds=30.0)
-        assert rack._fp_state == 'ok' and rack.mass_l.target == 1100.0
-        rack.mass_l.live = True                                              # (learnt: the mass save runs, with the fingerprint)
-        fp_drive(rack, seconds=2.0, t0=31.0)
-        ffb_carprops.STORE.set_fp(CAR, 600, rack._fp_snap)
-        ffb_carprops.STORE.put(CAR, 0.03, 0.02, force=True)
-        ffb_carprops.STORE.use(str(path))
-        assert ffb_carprops.STORE.get_fp(CAR, 600)['drv'] == 'rwd' and ffb_carprops.STORE.get_mass(CAR) == 1100.0
-    finally:
-        ffb_carprops.ASYNC = old
+        rack._pi = 600
+        rack.reset(CAR)
+        assert rack.mass_l.target == 900.0 and rack.lock == 0.6 and rack.mass_l.prior_sd == fz.MassLearner.PRIOR_SD_OWN
+        fp_drive(rack, **kw)
+        assert rack._fp_state == ('ok' if why is None else 'changed'), name
+        assert rack.mass_l.target == 900.0 and rack.mass_l.mass == 900.0, name         # the car's own mass stays the prior, never the generic one
+        assert (rack.mass_l.prior_sd > fz.MassLearner.PRIOR_SD_OWN) == widened, name
+        assert (rack.lock_prior is None and rack.lock_target == rack.ALIGN_LOCK) == lock_dropped, name
+
+
+def test_a_tune_that_changes_mid_drive_does_not_step_the_mass_or_the_lock(store):
+    stored = stored_fp()
+    store.set_mass(CAR, 900.0, 600)
+    store.set_flock(CAR, 0.6)
+    store.set_fp(CAR, 600, stored)
+    rack = fe.ForzaRack()
+    rack._pi = 600
+    rack.reset(CAR)
+    fp_drive(rack, seconds=70.0)                                           # verified on the stored tune (state 'ok')
+    assert rack._fp_state == 'ok'
+    mass, lock = [], []
+    t0 = 70.0
+    for i in range(60 * 60):
+        t = t0 + i / 60.0
+        rack.feed(t, fp_sample(t, drivetrain='awd', cls=3), None)         # then a swap shows
+        mass.append(rack.mass)
+        lock.append(rack.lock)
+    assert rack._fp_state == 'changed'
+    assert max(abs(b - a) for a, b in zip(mass, mass[1:])) <= fz.MassLearner.SLEW_REL * 900.0 / 60.0 * 1.05
+    assert max(abs(b - a) for a, b in zip(lock, lock[1:])) <= rack.LOCK_SLEW / 60.0 * 1.05 + 1e-9
+    assert rack.mass_l.target == 900.0                                     # (no clean pulls here: nothing moved the target)
+
+
+def test_wheelspin_samples_do_not_make_a_false_change(store):
+    stored = stored_fp()
+    store.set_mass(CAR, 900.0, 600)
+    store.set_fp(CAR, 600, stored)
+    rack = fe.ForzaRack()
+    rack._pi = 600
+    rack.reset(CAR)
+    for i in range(60 * 60):
+        t = i / 60.0
+        s = fp_sample(t)
+        if i % 2:                                       # every other packet the wheels spin up 40 % over the road speed
+            s.wheel_rot, s.slip_ratio = tuple(x * 1.4 for x in s.wheel_rot), (0.4,) * 4
+        rack.feed(t, s, None)
+    assert rack._fp_state == 'ok' and rack.mass_l.target == 900.0
+
+
+def test_a_bad_stored_fingerprint_falls_back_instead_of_raising(store, tmp_path):
+    path = tmp_path / 'bad.json'
+    bad = {'cls': 'x', 'drv': 5, 'rad': 'wide', 'gears': {'1': 'a'}}
+    path.write_text('{"%s": {"trail": 0.03, "scrub": 0.02, "mass": 900.0, "fps": {"600": %s, "700": [1], "x": {}, "800": {"gears": 3}}}}'
+                    % (CAR, __import__('json').dumps(bad)))
+    store.use(str(path))
+    assert store.get_fp(CAR, 600) is None and store.get_mass(CAR) == 900.0
+    store.set_fp(CAR, 600, bad)                                           # not kept either
+    assert store.get_fp(CAR, 600) is None
+    rack = fe.ForzaRack()
+    rack._pi = 600
+    rack.reset(CAR)
+    fp_drive(rack, seconds=12.0)                                          # no TypeError; no stored fingerprint: nothing to check
+    assert rack._fp_state == 'ok' and rack.mass_l.target == 900.0
+
+
+def test_a_none_field_is_not_a_change():
+    stored = {'cls': 5, 'drv': 'rwd', 'cyl': None, 'rad': 0.32, 'gears': {}}
+    assert fz.TuneFingerprint.compare(stored, {'cls': 5, 'drv': 'rwd', 'cyl': 4, 'rad': 0.32, 'gears': {}}) is None
+    assert fz.TuneFingerprint.compare(stored, {'cls': 5, 'drv': None, 'cyl': None}) is None
+    assert fz.TuneFingerprint.compare(stored, {'cls': 3, 'drv': 'rwd', 'cyl': None}) == 'class'
+
+
+def test_a_tune_not_seen_starts_from_the_cars_own_last_mass_not_the_generic_one(store):
+    store.set_mass(CAR, 440.0, 600)
+    store.put(CAR, 0.027, 0.0155, force=True)
+    rack = fe.ForzaRack()
+    rack.feed(0.0, pi_sample(CAR, 884), None)                              # another tune of the same car
+    assert rack.mass_l.target == 440.0 and rack.mass_l.prior_sd == fz.MassLearner.PRIOR_SD_SWAP
+    rack.feed(0.02, pi_sample(CAR, 600, 0.02), None)                       # its own stored tune
+    assert rack.mass_l.target == 440.0 and rack.mass_l.prior_sd == fz.MassLearner.PRIOR_SD_OWN
+    other = fe.ForzaRack()
+    other.feed(0.0, pi_sample(CAR + '9', 600), None)                       # a car never seen: generic
+    assert other.mass_l.target == fz.MassLearner.PRIOR and other.mass_l.prior_sd == fz.MassLearner.PRIOR_SD_GENERIC
+
+
+def test_the_old_ratio_learners_lock_is_not_a_prior_on_forza(store, tmp_path):
+    path = tmp_path / 'old.json'
+    path.write_text('{"%s": {"trail": 0.03, "scrub": 0.02, "lock": 0.55}}' % CAR)
+    store.use(str(path))
+    rack = fe.ForzaRack()
+    rack.reset(CAR)
+    assert rack.lock == rack.ALIGN_LOCK and store.get_flock(CAR) is None
+    store.set_flock(CAR, 0.9)
+    store.set_flock(CAR, 2.5)                                              # outside the FH6 range: not kept
+    assert store.get_flock(CAR) == 0.9
+
+
+def test_a_biased_stretch_moves_a_known_mass_by_a_fraction_not_all_the_way():
+    learner = pulls(fz.MassLearner(900.0), mass=900.0, seconds=120.0)       # the car's own mass confirmed
+    assert learner.mass == pytest.approx(900.0, rel=0.06)
+    drafted = pulls(learner, mass=1500.0, seconds=60.0, t0=130.0)           # 60 s that look like a 1500 kg car
+    assert drafted.target < 900.0 * 1.45                                    # a wrong prior is not held for ever, a stretch does not take all of it
+
+
+def test_a_contact_leaves_its_stretch_out():
+    learner = fz.MassLearner()
+    pulls(learner, seconds=40.0)
+    before = learner.qualified
+    s = fsample(40.0 + 1.0 / 60.0, speed=22.0, power=50000.0, rpm=3000.0)
+    s.pos, s.accel = (0.0, 0.0, 0.0), (0.0, 12.0, 0.0)                      # a 12 m/s^2 jump in a packet
+    learner.add(40.0 + 1.0 / 60.0, s)
+    pulls(learner, seconds=0.4, t0=40.0 + 2.0 / 60.0)
+    assert learner.qualified == before
 
 
 # -- the output filter --

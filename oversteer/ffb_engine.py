@@ -2321,8 +2321,7 @@ class ForzaRack(RackForce):
         return self.mass_l.mass
 
     def reset(self, car=None):
-        stored = ffb_carprops.STORE.get_mass(car, self._pi) if car is not None else None
-        self.mass_l = ffb_forza.MassLearner(stored)
+        self.mass_l = self._new_mass(car)
         self._fp_reset(car)
         self._lock_l = ffb_forza.ForzaLock()
         self._yaw = collections.deque(maxlen=3)         # (game time, yaw rate)
@@ -2343,13 +2342,22 @@ class ForzaRack(RackForce):
         self.moving = False
         self._low, self.low_kp, self._low_speed = ffb_forza.LowSpeedTorque(), 0.0, None      # (the parking-speed jacking torque, ffb_forza.LowSpeedTorque)
         super().reset(car)
-        self.lock_prior = ffb_carprops.STORE.get_lock(car) if car is not None else None
-        self.lock_prior = self.lock_prior if self.lock_prior and ffb_forza.ForzaLock.RANGE[0] <= self.lock_prior <= ffb_forza.ForzaLock.RANGE[1] else None
+        self.lock_prior = ffb_carprops.STORE.get_flock(car) if car is not None else None      # (ForzaLock's only: RatioLearner's on a Forza car is noise)
         self.lock, self.lock_known = self.lock_prior or self.ALIGN_LOCK, True        # (the stored or approximate lock plays at once; _learn_lock moves it)
         self.lock_target, self.lock_live = self.lock, False
         self.ratio, self.assist = self._mapped_ratio(), self.ASSIST
         self.ratio_known = True
         self.lock_learnt_at = None
+
+    def _new_mass(self, car, carry=None):
+        """A MassLearner for the car's tune: this tune's stored mass (sd 20 %), else the car's latest live one (sd 35 %: another tune), else
+        the live one carried over from the tune before, else the generic 1400 kg (sd 50 %)."""
+        store = ffb_carprops.STORE
+        exact = store.get_mass(car, self._pi, exact=True) if car is not None else None
+        if exact:
+            return ffb_forza.MassLearner(exact)
+        own = (store.get_mass(car, self._pi) if car is not None else None) or carry
+        return ffb_forza.MassLearner(own, sd=ffb_forza.MassLearner.PRIOR_SD_SWAP) if own else ffb_forza.MassLearner()
 
     def _mapped_ratio(self):
         """The overall ratio as the hands feel it: the wheel's half range over the road wheels' lock now (ForzaLock's, slewed; as ACR's is
@@ -2372,7 +2380,7 @@ class ForzaRack(RackForce):
                     if self.lock_prior and abs(learnt / self.lock_prior - 1.0) > self.LOCK_DISAGREE:
                         logging.info("Countersteer FFB: %s lock %.2f rad (stored %.2f): the live one plays", self.car, learnt, self.lock_prior)
                 self.lock_target = learnt
-                ffb_carprops.STORE.set_lock(self.car, learnt)
+                ffb_carprops.STORE.set_flock(self.car, learnt)
             elif self._fp_state == 'changed' and not self.lock_live:
                 self.lock_target = self.ALIGN_LOCK        # (the stored lock is another tune's)
         self.lock += min(max(self.lock_target - self.lock, -self.LOCK_SLEW * dt), self.LOCK_SLEW * dt)
@@ -2387,12 +2395,17 @@ class ForzaRack(RackForce):
         self._fp_first = None
         self._lock_since = 0.0
 
+    MASS_CHANGES = ('drivetrain', 'cylinders', 'class')     # what a fingerprint change can move: the mass (a swap), the lock (the class); gearing
+    LOCK_CHANGES = ('class',)                                # and tyres move neither (they are re-stored, nothing else)
+
     def _fp_changed(self, why, sample):
         self._fp_state = 'changed'
-        self.mass_l.drop_prior()
-        if not self.lock_live:
+        if why in self.MASS_CHANGES:
+            self.mass_l.widen_prior()                        # (the car's own stored mass stays the prior, with a wider sd)
+        if why in self.LOCK_CHANGES and not self.lock_live:
             self.lock_prior, self.lock_target = None, self.ALIGN_LOCK
-        logging.info("Countersteer FFB: %s (PI %s) %s changed since its mass and lock were learnt: they restart from the priors", self.car, self._pi, why)
+        logging.info("Countersteer FFB: %s (PI %s) %s changed since its mass and lock were learnt%s", self.car, self._pi, why,
+                     ": the mass prior is wider" if why in self.MASS_CHANGES else "")
 
     def _fingerprint(self, t, sample):
         """The tune's fingerprint against the stored one: the static fields at once, the tyre radius and gear ratios once seen; a change
@@ -2409,7 +2422,11 @@ class ForzaRack(RackForce):
         self._fp_at = t
         snap = self._fp.snapshot(sample)
         self._fp_snap = snap
-        if snap is not None and self._fp_state is None:
+        if snap is not None and self._fp_state == 'ok' and self._fp_stored is not None:
+            why = ffb_forza.TuneFingerprint.compare(self._fp_stored, snap)         # (the ratios and radius seen later still count)
+            if why:
+                self._fp_changed(why, sample)
+        elif snap is not None and self._fp_state is None:
             if self._fp_stored is None:
                 self._fp_state = 'ok'              # nothing stored to check (an old entry, or a new car): this is the tune's fingerprint now
             else:
@@ -2707,10 +2724,9 @@ class ForzaRack(RackForce):
             self.reset(sample.car)
         elif pi is not None and pi != self._pi:         # a tune edit: the mass is the new tune's (the car's until it has one)
             self._pi = pi
-            stored = ffb_carprops.STORE.get_mass(self.car, pi)
             played = self.mass_l.mass                     # (the played mass carries over: it slews to the new tune's)
-            self.mass_l = ffb_forza.MassLearner(stored or (self.mass_l.target if self.mass_l.known else None))
-            self.mass_l.mass, self.mass_l.known = played, bool(stored) or self.mass_l.known
+            self.mass_l = self._new_mass(self.car, self.mass_l.target if self.mass_l.known else None)
+            self.mass_l.mass = played
             self._mass_saved = None
             self._fp_reset(self.car)
         dt = 0.0 if self._last is None else min(max(t - self._last, 0.0), 1.0)

@@ -710,6 +710,10 @@ def _solve2(a, b, c, rhs0, rhs1):
     return ((c * rhs0 - b * rhs1) / det, (a * rhs1 - b * rhs0) / det)
 
 
+TRIM_MAX_SHARE = 0.25                    # of the samples a fit may cut before it is distrusted (MassLearner)
+TRIM_R_MIN = 0.8                         # the fit's r over which its residuals are the trimming's yardstick
+
+
 class MassLearner:
     """The car's mass from its own acceleration (see the module's docstring), updated with every sample and never held.
 
@@ -722,36 +726,51 @@ class MassLearner:
     off, and the estimate is eta sqrt(m_ols m_reverse), eta the driveline's efficiency (ETA: P is the engine's, the
     regression's slope is m / eta; the slope cannot give eta and m apart, so eta is a stated constant by drivetrain),
     clamped to LIMITS (a sanity bound, not a gate: light cars exist).
-    The mass played slews (SLEW_REL of itself per second) toward `target`, and the target follows the estimate: it moves
-    toward it at rate conf / TAU_M, conf (0..1) the fit's quality, ramps of the qualified time (QUALIFY_FROM to QUALIFY_S s),
-    of r (R_FLOOR to R_MIN) and of sd(a) (SD_FLOOR to SD_MIN) multiplied. Before any confidence the target is the prior (the
-    stored mass, else PRIOR); a poor stretch pauses the target, it never goes back to the prior. `known` once conf has been
-    over 0.5 (or from a stored mass); `moved` then holds (prior, estimate, estimate) once, for the caller to log."""
+    The mass played slews (SLEW_REL of itself per second) toward `target`. The target is a posterior: the prior (the stored mass of
+    the car, sd PRIOR_SD_OWN; else PRIOR, sd PRIOR_SD_GENERIC; widened to PRIOR_SD_SWAP when a swap changed the car; its sd grows with
+    the qualified time, so a wrong prior is not held for ever) combined in the log domain with the regression's evidence, whose sd
+    comes from its own residuals (sqrt((1 - r^2) / r^2) over the independent stretches, and MODEL_SD for what the regression does not
+    see: a drafting or pushed stretch looks clean), and a departure of the evidence from the prior over its sd widens the evidence's sd
+    in proportion (a big departure needs proportionally more). Samples whose residual from the last fit is over TRIM_SD of its rms,
+    and a stretch after a contact (an acceleration or yaw jump between packets), are left out. The target follows the posterior at rate
+    1 / TAU_M, ramped in over the qualified time (QUALIFY_FROM to QUALIFY_S s); no evidence (r under R_FLOOR, sd(a) under SD_FLOOR)
+    pauses it, it never goes back to the prior. `known` once the evidence has weighed over half (or from a stored mass); `moved` then
+    holds (prior, estimate, estimate) once, for the caller to log."""
 
     PRIOR = 1400.0
     LIMITS = (300.0, 4000.0)
     SLEW_REL = 0.04                      # of the mass per second: the played mass never steps
     TAU_M = 15.0                         # s: the target's time constant toward the estimate at full confidence
-    ETA = {'fwd': 0.90, 'rwd': 0.90, 'awd': 0.85}    # P is the engine's: the wheels' share (a front or rear drive, a manual or dual-clutch
-    ETA_DEFAULT = 0.88                   # box and one diff, 0.88-0.92; AWD adds a transfer case and a second diff, 0.82-0.88)
+    # ASSUMED, not in the data (the slope is m / eta; the two cannot be told apart): P is the engine's, so the wheels get a share of it
+    # (real drivelines: a front or rear drive, one gearbox and one diff, 0.88-0.92; AWD adds a transfer case and a second diff, 0.82-0.88).
+    # FH6 may model no loss at all: then every mass here reads 10-15 % light (and the force with it, linearly).
+    ETA = {'fwd': 0.90, 'rwd': 0.90, 'awd': 0.85}
+    ETA_DEFAULT = 0.88
+    PRIOR_SD_OWN, PRIOR_SD_GENERIC, PRIOR_SD_SWAP = 0.20, 0.50, 0.35     # relative sd of the prior: this car's own live mass, the generic one, after a swap
+    PRIOR_SD_GROW_S = 90.0               # s of qualified time over which the prior's sd doubles
+    MODEL_SD = 0.08                      # relative: what the regression's own residuals do not show (a draft, a push, a bias)
+    TRIM_SD = 5.0                        # a sample this many residual rms from the last fit is left out
+    JUMP_A, JUMP_YAW, CONTACT_S = 6.0, 1.5, 0.5     # m/s^2 per packet, rad/s per packet, s left out after: a contact, not the road
     TAU = 120.0                          # s: the moments' memory
     SMOOTH = 0.15                        # s
     J = 0.3                              # kg m^2: the engine's inertia, a prior
     V_MIN = 8.0                          # m/s
     SLIP_ANGLE = 0.5
-    SLIP_RATIO = 0.3
+    SLIP_RATIO = 0.3                     # normalised (1 = the tyre's limit): wheelspin and lock are out well before the limit. 0.2 instead: masses -7..+9 % on 10 of 11
+                                         # cars (3629 +29 %), but 2-5x less qualifying time (4090, 2470 and 323 would not qualify in a session): kept
     SUSP = (0.01, 0.99)
     AY_MAX_G = 6.0                       # m/s^2: (3 left 10 s of 20 qualifying in 215 s of 20261105-202640's car 2470 and 8 s of ACR's Fabia, 20261105-162134; the estimate is flat from 6 to 10: 2470 1417-1423 kg, ACR 925-940 kg on its tyre-force input with J 0.3, wrongly: tyre Fx is past the engine, and with J 0 three ACR drives read 1268-1314 kg against 1307 from the tyres' Fy over ay; 6 is the first to qualify both)
     GAP = 0.05                           # s
     GEAR_WINDOW = 0.15                   # s
     GRADE_MAX = 0.3
-    R_FLOOR, R_MIN = 0.5, 0.75           # r of the fit: no confidence at the floor, full from R_MIN (the 207's 0.76 and the light 3852's 0.64-0.89
-                                         # fits are in; the gate was 0.75 as a switch, which left 3852 on 1400 kg for 440)
-    SD_FLOOR, SD_MIN = 0.2, 0.5          # m/s^2: the spread of a (partialled): without it the slope is nothing (the weak cars' 0.35-0.45 is in)
+    R_FLOOR = 0.5                        # r of the fit under which the estimate says nothing (the light 3852's 0.64-0.89 fits are in; the old
+                                         # gate was 0.75 as a switch, which left 3852 on 1400 kg for 440): above it the residuals set its weight
+    SD_FLOOR = 0.2                       # m/s^2: the spread of a (partialled): without it the slope is nothing (the weak cars' 0.35-0.45 is in)
     QUALIFY_FROM, QUALIFY_S = 8.0, 20.0  # s of qualifying samples (weighted, not decayed): confidence ramps over them
     SOLVE_EVERY = 0.25                   # s
 
-    def __init__(self, mass=None):
+    def __init__(self, mass=None, sd=None):
+        self.prior_sd = sd or (self.PRIOR_SD_OWN if mass else self.PRIOR_SD_GENERIC)
         self.mass = float(mass) if mass else self.PRIOR
         self.target = self.mass
         self.known = bool(mass)
@@ -760,17 +779,23 @@ class MassLearner:
         self.r = self.sd = self.m_ols = self.m_rev = None
         self.estimate = None             # eta sqrt(m_ols m_rev) of the last solve, whatever its quality (diagnostic)
         self.qualified = 0.0             # s of qualifying samples seen (not decayed)
-        self.conf = 0.0                  # the last solve's confidence
+        self.conf = 0.0                  # the evidence's weight in the last posterior (0..1)
+        self.trimmed = 0                 # samples left out as outliers of the fit
+        self._seen = self._cut = 0       # samples checked / left out since the last solve
+        self._fit = None                 # (coefficients on a, 1, v^2 / 1000, rms) of the last solve, for the trimming
+        self._contact_until = None
+        self._last_motion = None
         self.accepted = False            # conf over 0.5 at the last solve
         self.live = False                # conf has been over 0.5: the target is the live estimate's, not the prior's
         self.eta = self.ETA_DEFAULT
         self._clock = None
         self.reset()
 
-    def drop_prior(self):
-        """The stored mass is not this car (its fingerprint changed): back to PRIOR unless the live estimate has already taken over."""
+    def widen_prior(self, sd=None):
+        """A swap changed the car (drivetrain, cylinders, class): the stored mass stays the prior (this car's own is the best guess)
+        with a wider sd, until the live estimate has taken over."""
         if not self.live:
-            self.target, self._prior, self.known = self.PRIOR, self.PRIOR, False
+            self.prior_sd = max(self.prior_sd, sd or self.PRIOR_SD_SWAP)
 
     def reset(self):
         """The window starts again (a gap, a new car's samples); the mass stays."""
@@ -811,6 +836,7 @@ class MassLearner:
         self._slew(gt)
         self.eta = self.ETA.get(sample.drivetrain, self.ETA_DEFAULT)
         v, pos, power, rpm = sample.speed, sample.pos, sample.power, sample.rpm
+        self._contact(gt, sample)
         if not (finite(v) and pos is not None and len(pos) > 1 and finite(pos[1]) and finite(power) and finite(rpm)):
             self._prev = None
             return False
@@ -824,7 +850,7 @@ class MassLearner:
         if sample.gear != self._gear:
             self._gear, self._gear_at = sample.gear, gt
             self._pending.clear()        # the samples within GEAR_WINDOW before it do not count either
-        if not self._gates(sample, v):
+        if not self._gates(sample, v) or (self._contact_until is not None and gt < self._contact_until):
             self._clear_window(gt)
             return False
         boxes = self._boxes
@@ -845,6 +871,18 @@ class MassLearner:
             self._solve(gt)
         return solved
 
+    def _contact(self, gt, sample):
+        """A jump of the acceleration or the yaw rate between two packets is a contact (a wall, a car, a kerb's edge): the stretch after
+        it is left out for CONTACT_S."""
+        accel, yaw = sample.accel, sample.yaw_rate
+        if accel is None or len(accel) < 3 or not (finite(yaw) and all(finite(x) for x in accel[:3])):
+            self._last_motion = None
+            return
+        last, self._last_motion = self._last_motion, (accel[0], accel[1], accel[2], yaw)
+        if last is not None and (max(abs(accel[i] - last[i]) for i in range(3)) > self.JUMP_A or abs(yaw - last[3]) > self.JUMP_YAW):
+            self._contact_until = gt + self.CONTACT_S
+            self._clear_window(gt)
+
     def _slew(self, gt):
         """The played mass toward the target, SLEW_REL of itself per second at most."""
         last, self._clock = self._clock, gt
@@ -854,6 +892,13 @@ class MassLearner:
         self.mass += min(max(self.target - self.mass, -step), step)
 
     def _moments(self, gt, dt, z):
+        if self._fit is not None:
+            c, rms = self._fit
+            self._seen += 1
+            if abs(z[3] - c[0] * z[0] - c[1] - c[2] * z[2]) > self.TRIM_SD * rms:
+                self.trimmed += 1
+                self._cut += 1
+                return
         last, self._moment_t = self._moment_t, gt
         decay = math.exp(-min(max(gt - last, 0.0), 1.0) / self.TAU) if last is not None else 1.0
         s = self._s
@@ -876,6 +921,23 @@ class MassLearner:
     def _ramp(x, lo, hi):
         return min(max((x - lo) / (hi - lo), 0.0), 1.0)
 
+    def _regress(self):
+        """(coefficients of y on a, 1, v^2 / 1000, residual rms) from the moments, None when singular."""
+        s = self._s
+        m = [[s[i][j] for j in range(3)] + [s[i][3]] for i in range(3)]
+        for k in range(3):
+            piv = max(range(k, 3), key=lambda r: abs(m[r][k]))
+            if abs(m[piv][k]) < 1e-12:
+                return None
+            m[k], m[piv] = m[piv], m[k]
+            for r in range(3):
+                if r != k:
+                    f = m[r][k] / m[k][k]
+                    m[r] = [x - f * y for x, y in zip(m[r], m[k])]
+        c = [m[i][3] / m[i][i] for i in range(3)]
+        sse = s[3][3] - sum(c[i] * s[i][3] for i in range(3))
+        return c, math.sqrt(max(sse, 0.0) / max(self._w, 1e-9))
+
     def _solve(self, gt):
         last, self._last_solve = self._last_solve, gt
         elapsed = 0.0 if last is None else min(max(gt - last, 0.0), 1.0)
@@ -891,14 +953,29 @@ class MassLearner:
         self.m_ols, self.m_rev = say / saa, syy / say if say else None
         if not (self.m_ols > 0.0 and self.m_rev and self.m_rev > 0.0):
             return
+        if self._cut > TRIM_MAX_SHARE * self._seen:      # most of the data far from the fit: the fit is wrong, not the data
+            self._fit = None
+        self._seen = self._cut = 0
+        fit = self._regress() if self.r >= TRIM_R_MIN and self.qualified >= self.QUALIFY_S else None
+        if fit is not None and fit[1] > 0.0:
+            self._fit = fit
         self.estimate = self.eta * math.sqrt(self.m_ols * self.m_rev)
-        conf = (self._ramp(self.qualified, self.QUALIFY_FROM, self.QUALIFY_S) * self._ramp(self.r, self.R_FLOOR, self.R_MIN)
-                * self._ramp(self.sd, self.SD_FLOOR, self.SD_MIN))
-        self.conf, self.accepted = conf, conf > 0.5
-        if conf <= 0.0:
+        if self.r < self.R_FLOOR or self.sd < self.SD_FLOOR:
             return
         live = min(max(self.estimate, self.LIMITS[0]), self.LIMITS[1])
-        self.target += (live - self.target) * min(conf * elapsed / self.TAU_M, 1.0)
+        # evidence (log mass) against the prior, each with its sd
+        n_eff = max(self._w / 2.0, 1.0)                  # independent stretches: a is correlated over about 2 s
+        r2 = min(max(self.r * self.r, 0.05), 0.999)
+        se = math.sqrt((1.0 - r2) / r2 / n_eff + self.MODEL_SD ** 2)
+        prior_sd = self.prior_sd * (1.0 + self.qualified / self.PRIOR_SD_GROW_S)
+        z = abs(math.log(live / self._prior)) / math.sqrt(se * se + prior_sd * prior_sd)
+        se *= max(1.0, z / 2.0)
+        w_e, w_p = 1.0 / (se * se), 1.0 / (prior_sd * prior_sd)
+        post = math.exp((w_e * math.log(live) + w_p * math.log(self._prior)) / (w_e + w_p))
+        self.conf = w_e / (w_e + w_p)
+        self.accepted = self.conf > 0.5
+        ramp = self._ramp(self.qualified, self.QUALIFY_FROM, self.QUALIFY_S)
+        self.target += (post - self.target) * min(ramp * elapsed / self.TAU_M, 1.0)
         if self.accepted and not self.live:
             self.live = self.known = True
             self.moved = (self._prior, live, live)
@@ -1021,12 +1098,11 @@ class TuneFingerprint:
     @classmethod
     def compare(cls, stored, live):
         """None if the two agree (or share nothing to compare), else why not: 'drivetrain', 'cylinders', 'class', 'tyres' or 'gearing'.
-        Either may lack the radius and gears (a static-only live check); a None field on either side is not compared except the cylinders
-        (None is an electric car's)."""
+        Either may lack the radius and gears (a static-only live check); a field that is None on either side is not compared."""
         if not stored or not live:
             return None
         for key, why in (('drv', 'drivetrain'), ('cyl', 'cylinders'), ('cls', 'class')):
-            if key in stored and key in live and stored[key] != live[key]:
+            if stored.get(key) is not None and live.get(key) is not None and stored[key] != live[key]:
                 return why
         a, b = stored.get('rad'), live.get('rad')
         if a and b and abs(b / a - 1.0) > cls.RADIUS_TOL:
