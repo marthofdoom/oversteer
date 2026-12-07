@@ -2051,3 +2051,66 @@ def test_the_throttle_pull_is_off_by_default_for_rbr():
         s.accel, s.brake, s.throttle, s.drivetrain, s.tyre_load = (3.0, 0.0, 0.0), 0.0, 0.9, 'fwd', (4500.0, 400.0, 3000.0, 3000.0)
         rack.feed(k / 236.0, s, None)
     assert rack.pull_dfx == 0.0
+
+
+def _derived_turn(rate, speed, seconds=0.5, hz=236.0, steer0=0.0):
+    rack = derived_rack()
+    t, steer, rim = 0.0, steer0, 0.0
+    while t < seconds:
+        s = physics_sample(t, ay=0.0, speed=speed, steer=steer)
+        rack.feed(t, s, None)
+        rack.play_t = t
+        rim = rack.rim_torque(s)
+        steer += rate / hz
+        t += 1.0 / hz
+    return rack, rim
+
+
+def test_derived_parking_speed_twist_is_friction_and_the_constant_force_is_jacking_only():
+    left, rim_l = _derived_turn(0.5, 0.0, steer0=0.3)
+    right, rim_r = _derived_turn(-0.5, 0.0, steer0=0.3)
+    held, rim_h = _derived_turn(0.0, 0.0, steer0=0.3)
+    assert left.low_kp < 0.0 and rim_l < 0.0 and left.derived == 0.0            # (the derived torque itself says nothing there)
+    assert left._low.twist > 50.0 and left.twist_hands() > 0.0
+    assert left._low.twist == pytest.approx(held._low.twist) == pytest.approx(right._low.twist)    # (no rate in it)
+    jack = lambda r: r.low_kp / math.sin(r._low.prev)
+    assert jack(left) == pytest.approx(jack(held), rel=1e-6) == pytest.approx(jack(right), rel=1e-6)    # (the constant force is the angle's alone, not the rate's)
+    mid, fast = _derived_turn(0.5, 1.0), _derived_turn(0.5, 2.5)
+    assert fast[0].twist_hands() == 0.0 < mid[0].twist_hands() < left.twist_hands()
+    still, rim_s = _derived_turn(0.0, 0.0)
+    assert still.low_kp == 0.0 and rim_s == pytest.approx(0.0, abs=1e-9) and still.twist_hands() > 0.0   # (no angle, no jacking; the friction coefficient stands)
+
+
+def test_derived_jacking_uses_the_left_right_front_load_difference_for_the_caster_term():
+    even, uneven = derived_rack(), derived_rack()
+    for rack, load in ((even, (3000.0, 3000.0)), (uneven, (2500.0, 3500.0))):
+        for i in range(300):
+            s = physics_sample(i / 236.0, ay=0.0, speed=0.0, steer=0.3)
+            s.tyre_load = load + (3000.0, 3000.0)
+            rack.feed(i / 236.0, s, None)
+    assert uneven.low_kp < even.low_kp < 0.0                                    # (the right front carries more)
+
+
+def test_derived_parking_speed_torque_does_not_step_where_the_derived_torque_comes_in():
+    prev = None
+    for speed in [i * 0.05 for i in range(0, 120)]:
+        _rack, rim = _derived_turn(0.5, speed, seconds=0.5, steer0=0.1)
+        if prev is not None:
+            assert abs(rim - prev) < 0.25, speed
+        prev = rim
+
+
+def test_dyn_play_hands_the_twist_to_the_driver_as_column_friction(tmp_path, monkeypatch):
+    engine, path, drive = spring_engine(tmp_path, monkeypatch)
+    drive.run(14.0)
+    seen = []
+    real = engine._dyn.column
+    engine._dyn.column = lambda *a, **k: (seen.append(k.get('twist_nm', a[6] if len(a) > 6 else None)), real(*a, **k))[1]
+    rack = engine.rbr_rack
+    rack._low.twist, rack._low_speed = 80.0, 0.0
+    engine._dyn_play(drive.t, spring_sample())
+    assert seen and seen[-1] == pytest.approx(rack.twist_hands()) and seen[-1] > 0.0
+    engine._played_mode = 'acr'
+    engine._dyn_play(drive.t, spring_sample())
+    assert seen[-1] == 0.0                                                  # (ACR's own force: no twist)
+    engine.stop()

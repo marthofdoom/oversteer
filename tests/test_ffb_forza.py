@@ -7,7 +7,7 @@ import random
 
 import pytest
 
-from oversteer import ffb_carprops, ffb_engine as fe, ffb_forza as fz, ffb_kick, ffb_texture as ft
+from oversteer import ffb_carprops, ffb_dynamics as fd, ffb_engine as fe, ffb_forza as fz, ffb_kick, ffb_texture as ft
 from oversteer.model import Model
 from oversteer.telemetry_formats import Sample
 from tests.test_ffb_engine import FakeDriver, forces, levels, upload, wheel  # noqa: F401 (the autouse fixture)
@@ -692,19 +692,24 @@ def drive_rack(rack, seconds, raw_of=None, speed=25.0, hz=60.0, start=0.0):
     return t
 
 
-def test_ready_needs_the_car_moving_and_known():
+def test_ready_needs_the_car_known_and_the_wheel_read_not_moving():
+    # (it needed the car moving; the parking-speed torque (ffb_forza.LowSpeedTorque) plays standing still, so the car standing is ready too;
+    # the wheel's angle unknown is what waits)
     rack = fe.ForzaRack()
     assert not rack.ready
     drive_rack(rack, 0.5)
     assert rack.ready and rack.car == CAR
     rack.feed(1.0, fsample(1.0, speed=0.0), None)
-    assert not rack.ready and rack.waiting == 'wait'
-    rack.feed(1.1, fsample(1.1, speed=1.0), None)                       # under the start speed
-    assert not rack.ready
+    assert rack.ready and not rack.moving
+    rack.feed(1.1, fsample(1.1, speed=1.0), None)
+    assert rack.ready and not rack.moving
     rack.feed(1.2, fsample(1.2, speed=2.0), None)
-    assert rack.ready
+    assert rack.ready and rack.moving
     rack.feed(1.3, fsample(1.3, speed=0.5), None)                       # hysteresis: stays above 0.3
-    assert rack.ready
+    assert rack.ready and rack.moving
+    blind = fe.ForzaRack()
+    blind.feed(0.0, fsample(0.0, speed=0.0, steer=None), None)
+    assert not blind.ready and blind.waiting == 'wait'
     unknown = fe.ForzaRack()
     unknown.feed(0.0, fsample(car=None), None)
     assert not unknown.ready
@@ -1336,3 +1341,108 @@ def test_trail_past_the_peak_follows_acr_cells_inside_the_published_spread():
     for x in (0.7, 0.9, 1.15, 1.5):
         ys = [fz.past_at(fz.AXLE_TP_PAST, 0.6 + 0.01 * i, x) for i in range(60)]
         assert all(b <= a + 1e-12 for a, b in zip(ys, ys[1:]))
+
+
+# -- the parking-speed torque (ffb_forza.LowSpeedTorque) --
+
+def _turn(rack, rate, v, seconds=0.5, steer0=0.0, **kw):
+    t, steer = 0.0, steer0
+    for _ in range(int(seconds * 60)):
+        t += 1.0 / 60.0
+        steer += rate / 60.0
+        rack.feed(t, fsample(t, speed=v, steer=steer, **kw), None)
+    return rack, t, steer
+
+
+def _step(t, delta, v=0.0, n=30, hz=60.0, fz_axle=6000.0, **kw):
+    low = fz.LowSpeedTorque()
+    for i in range(n):
+        low.step(i / hz, delta, v, fz_axle, 1.0, **kw)
+    return low
+
+
+def test_twist_is_a_friction_coefficient_not_a_force_of_the_steer_rate():
+    twist = (2.0 / 3.0) * 6000.0 * math.sqrt(3000.0 / (math.pi * fz.SCRUB_PRESSURE))
+    assert _step(0, 0.2).twist == pytest.approx(twist)                              # standing: the whole coefficient, whatever the angle or rate
+    assert _step(0, 0.0).twist == pytest.approx(twist)
+    t = fz.LowSpeedTorque()
+    for i in range(60):
+        t.step(i / 60.0, 0.03 * i, 0.0, 6000.0, 1.0)                                # turning fast or held still: the same, and no force of it
+    assert t.twist == pytest.approx(twist) and t.jack == pytest.approx(-fz.JACK_ARM * 6000.0 * math.sin(t.prev) * 1.0)
+    assert _step(0, 0.2, 1.0).twist < twist and _step(0, 0.2, 2.49).twist < 0.02 * twist and _step(0, 0.2, 2.5).twist == 0.0
+    assert _step(0, 0.2, math.nan).twist == 0.0 and _step(0, 0.2, math.nan).jack == 0.0       # (no speed: none of it)
+
+
+def test_released_wheel_is_not_driven_by_twist_with_the_engine_off():
+    # the wheel let go at an angle, the engine off (unassisted): the constant force is the jacking's, turning the wheel back to the centre,
+    # and the same whether the wheel was turning a moment ago or not; the twist plays only as the driver's friction (twist_hands), which cannot push
+    fe.ffb_carprops.set_power_class('rally')
+    moving, held = fe.ForzaRack(), fe.ForzaRack()
+    for i in range(1, 241):                                                           # 4 s at 60/s: the engine off after 1 s
+        t = i / 60.0
+        steer = min(0.5, 0.8 * t)                                                     # turning at 0.8 /s for the first 0.6 s, then let go
+        moving.feed(t, fsample(t, speed=0.0, steer=steer, rpm=0.0), None)
+        held.feed(t, fsample(t, speed=0.0, steer=0.5, rpm=0.0), None)
+    steer = 0.5
+    released = fsample(t, speed=0.0, steer=steer, rpm=0.0)
+    assert moving._boost == 0.0 and held._boost == 0.0                              # (the engine is off: no assist to take it off)
+    assert moving._low.twist > 5.0 and moving.twist_hands() > 0.0
+    a, b = moving.rim_torque(released), held.rim_torque(released)
+    assert a < 0.0 < steer and a == pytest.approx(b, rel=0.05)                    # (restoring only, not larger for having just turned)
+    assert a == pytest.approx(fe.ffb_carprops.driver_from_column(moving.low_kp / moving.ratio, 0.0, moving.assist * moving.assist_level(), True), rel=1e-6)
+
+
+def test_jacking_fades_in_after_a_start_a_gap_or_a_missing_speed():
+    low = fz.LowSpeedTorque()
+    low.step(0.0, 0.3, 0.0, 6000.0, 1.0)
+    assert low.jack == 0.0                                                            # the first sample: nothing yet
+    for i in range(1, 13):
+        low.step(i / 60.0, 0.3, 0.0, 6000.0, 1.0)
+    mid = low.jack
+    for i in range(13, 40):
+        low.step(i / 60.0, 0.3, 0.0, 6000.0, 1.0)
+    assert 0.0 > low.jack and abs(mid) == pytest.approx(abs(low.jack) * 12 / 60.0 / fz.JACK_FADE_IN, rel=0.02)
+    low.step(1.5, 0.3, 0.0, 6000.0, 1.0)                                              # a gap over 0.2 s
+    assert low.jack == 0.0
+    for i in range(40):
+        low.step(1.5 + (i + 1) / 60.0, 0.3, 0.0, 6000.0, 1.0)
+    low.step(2.5, 0.3, math.nan, 6000.0, 1.0)
+    assert low.jack == 0.0 and low.twist == 0.0
+    low.step(2.52, 0.3, 0.0, 6000.0, 1.0)
+    assert low.jack == 0.0                                                            # (after a missing reading: faded in again)
+
+
+def test_jacking_is_the_kingpin_term_and_the_caster_term_follows_the_load_difference():
+    assert fz.JACK_ARM == pytest.approx(0.08 * math.sin(math.radians(12.0)))
+    even = _step(0, 0.2, n=60)
+    assert even.jack == pytest.approx(-fz.JACK_ARM * 6000.0 * math.sin(0.2))
+    right_heavy = _step(0, 0.2, n=60, dfz=-1000.0)                                    # the right front carries more: it also turns the wheel back
+    assert right_heavy.jack < even.jack < 0.0
+    assert right_heavy.jack - even.jack == pytest.approx(-fz.JACK_CASTER * 1000.0 * math.cos(0.2))
+    assert fz.JACK_CASTER == pytest.approx(0.08 * math.sin(math.radians(5.0)))
+
+
+def test_a_reset_of_the_wheel_angle_is_a_slewed_not_a_stepped_jacking_torque():
+    t = fz.LowSpeedTorque()
+    for i in range(60):
+        t.step(i / 60.0, 0.7, 0.0, 6000.0, 1.0)             # held near the lock
+    held = t.jack
+    t.step(60 / 60.0, 0.0, 0.0, 6000.0, 1.0)                 # the game recentres it in one packet
+    bound = fz.JACK_ARM * 6000.0 * fz.SCRUB_SLEW / 60.0       # the angle follows at SCRUB_SLEW: a 4/60 rad step at most
+    assert held < 0.0 and 0.0 < t.jack - held <= bound * 1.001 and bound < 0.2 * abs(held)
+
+
+def test_a_standing_car_has_no_newton_and_forza_plays_standing_still():
+    rack, t, _ = _turn(fe.ForzaRack(), 0.0, 0.0, seconds=0.1)
+    spike = fsample(t + 0.02, speed=0.0, ay=30.0, yaw=3.0)               # a reset's acceleration at a standstill is not the tyres'
+    rack.feed(t + 0.02, spike, None)
+    assert rack.ready and abs(rack._front(spike, None, 0.0)) == pytest.approx(abs(rack.low_kp))
+    nan = fsample(t + 0.04, speed=math.nan, ay=30.0, yaw=3.0)
+    assert rack._front(nan, None, 0.0) == pytest.approx(rack.low_kp)    # (no speed: w is 0, not 1)
+
+
+def test_twist_reaches_the_driver_as_column_friction():
+    base = fd.column_targets(0.3, 3.5)
+    twist = fd.column_targets(0.3, 3.5, twist_nm=0.2)
+    assert twist[0] == base[0] and abs(twist[1] - base[1] - 0.2 / 3.5 * 1e4) <= 1
+    assert fd.column_targets(0.3, 3.5, twist_nm=0.0) == base
