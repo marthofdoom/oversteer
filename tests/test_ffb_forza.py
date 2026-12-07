@@ -692,19 +692,24 @@ def drive_rack(rack, seconds, raw_of=None, speed=25.0, hz=60.0, start=0.0):
     return t
 
 
-def test_ready_needs_the_car_moving_and_known():
+def test_ready_needs_the_car_known_and_the_wheel_read_not_moving():
+    # (it needed the car moving; the parking-speed torque (ffb_forza.LowSpeedTorque) plays standing still, so the car standing is ready too;
+    # the wheel's angle unknown is what waits)
     rack = fe.ForzaRack()
     assert not rack.ready
     drive_rack(rack, 0.5)
     assert rack.ready and rack.car == CAR
     rack.feed(1.0, fsample(1.0, speed=0.0), None)
-    assert not rack.ready and rack.waiting == 'wait'
-    rack.feed(1.1, fsample(1.1, speed=1.0), None)                       # under the start speed
-    assert not rack.ready
+    assert rack.ready and not rack.moving
+    rack.feed(1.1, fsample(1.1, speed=1.0), None)
+    assert rack.ready and not rack.moving
     rack.feed(1.2, fsample(1.2, speed=2.0), None)
-    assert rack.ready
+    assert rack.ready and rack.moving
     rack.feed(1.3, fsample(1.3, speed=0.5), None)                       # hysteresis: stays above 0.3
-    assert rack.ready
+    assert rack.ready and rack.moving
+    blind = fe.ForzaRack()
+    blind.feed(0.0, fsample(0.0, speed=0.0, steer=None), None)
+    assert not blind.ready and blind.waiting == 'wait'
     unknown = fe.ForzaRack()
     unknown.feed(0.0, fsample(car=None), None)
     assert not unknown.ready
@@ -1320,3 +1325,80 @@ def test_both_pull_flags_are_off_by_default():
     assert rack._front(s, None, rack.pull_scrub()) == pytest.approx(rack._front(s, None, 0.0))
     bp = fz.BrakePull()
     assert bp.step(0.0, (3.0, 0.0, 0.0), 25.0, (4500.0, 400.0, 3000.0, 3000.0), 0.0, throttle=0.9, drive=1.0) == 0.0
+
+
+# -- the parking-speed torque (ffb_forza.LowSpeedTorque) --
+
+def _turn(rack, rate, v, seconds=0.5, steer0=0.0):
+    t, steer = 0.0, steer0
+    for _ in range(int(seconds * 60)):
+        t += 1.0 / 60.0
+        steer += rate / 60.0
+        rack.feed(t, fsample(t, speed=v, steer=steer), None)
+    return rack
+
+
+def test_parking_speed_twist_opposes_the_steer_rate_and_is_gone_by_2_5_ms():
+    left = _turn(fe.ForzaRack(), 0.5, 0.0)
+    right = _turn(fe.ForzaRack(), -0.5, 0.0)
+    assert left.low_kp < 0.0 < right.low_kp                                         # (positive steer is left: the torque turns it back)
+    assert abs(left.low_kp) > 50.0                                                  # Nm at the kingpins: a car's axle of 1400 kg
+    slow, fast = _turn(fe.ForzaRack(), 0.5, 1.0), _turn(fe.ForzaRack(), 0.5, 2.49)
+    assert abs(fast._low.scrub) < abs(slow._low.scrub) < abs(left._low.scrub)
+    assert abs(fast._low.scrub) < 0.02 * abs(left._low.scrub)      # (the jacking stays: it is not the twist)
+
+
+def test_parking_speed_twist_has_no_step_into_nothing_at_2_5_ms():
+    a = fz.LowSpeedTorque()
+    for i in range(30):
+        a.step(i / 60.0, 0.01 * i, 2.49, 6000.0, 1.0)
+    below = a.scrub
+    a.step(31 / 60.0, 0.31, 2.51, 6000.0, 1.0)
+    assert abs(below) < 1.0 and a.scrub == 0.0
+
+
+def test_twist_is_friction_like_standing_and_saturates():
+    t = fz.LowSpeedTorque()
+    for i in range(60):
+        t.step(i / 60.0, 0.01 * i, 0.0, 6000.0, 1.0)         # 0.6 rad/s of road wheel
+    full = t.scrub
+    t2 = fz.LowSpeedTorque()
+    for i in range(60):
+        t2.step(i / 60.0, 0.03 * i, 0.0, 6000.0, 1.0)        # 3x as fast
+    assert full < 0.0 and t2.scrub == pytest.approx(full, rel=0.01)
+    still = fz.LowSpeedTorque()
+    for i in range(60):
+        still.step(i / 60.0, 0.2, 0.0, 6000.0, 1.0)
+    assert still.scrub == 0.0                                  # (held still: no twist; the jacking holds)
+    assert still.jack == pytest.approx(-fz.JACK_ARM * 6000.0 * math.sin(0.2))
+    assert full == pytest.approx(-(2.0 / 3.0) * 6000.0 * math.sqrt(3000.0 / (math.pi * fz.SCRUB_PRESSURE)), rel=0.01)
+
+
+def test_forza_plays_the_twist_through_the_assist_standing_still():
+    rack = _turn(fe.ForzaRack(), 0.5, 0.0)
+    assert rack.ready
+    rim = rack.rim_torque(fsample(1.0, speed=0.0, steer=0.25))
+    assert rim is not None and rim < 0.0
+    still = _turn(fe.ForzaRack(), 0.0, 0.0)
+    assert abs(rim) > abs(still.rim_torque(fsample(1.0, speed=0.0, steer=0.0)))
+
+
+def test_a_reset_of_the_wheel_angle_is_not_a_step_of_the_parking_torque():
+    t = fz.LowSpeedTorque()
+    for i in range(30):
+        t.step(i / 60.0, 0.7, 0.0, 6000.0, 1.0)             # held near the lock
+    held = t.jack
+    t.step(30 / 60.0, 0.0, 0.0, 6000.0, 1.0)                 # the game recentres it in one packet
+    assert abs(t.jack - held) <= fz.JACK_ARM * 6000.0 * fz.SCRUB_SLEW / 60.0 * 1.01 and abs(t.scrub) < 0.3 * 2.0 / 3.0 * 6000.0 * 0.07 + 1.0
+
+
+def test_steer_reading_noise_standing_still_plays_no_twist_and_a_standing_car_has_no_newton():
+    t = fz.LowSpeedTorque()
+    for i in range(120):
+        t.step(i / 236.0, 0.0005 * (i % 2), 0.0, 6000.0, 1.0)      # the wheel held still, the reading flickering by one count
+    assert abs(t.scrub) < 1.0
+    rack = fe.ForzaRack()
+    drive_rack(rack, 0.5)
+    spike = fsample(1.0, speed=0.0, ay=30.0, yaw=3.0)               # a reset's acceleration at a standstill is not the tyres'
+    rack.feed(1.0, spike, None)
+    assert abs(rack._front(spike, None, 0.0)) == pytest.approx(abs(rack.low_kp))

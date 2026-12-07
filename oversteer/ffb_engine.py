@@ -1688,6 +1688,8 @@ class RbrRack(RackForce):
         self._gate = 1.0                 # the fronts' load fade (1: loaded)
         self._gate_at = None
         self._derived_fade = 0.0         # the speed fade
+        self._low = ffb_forza.LowSpeedTorque()
+        self.low_kp = 0.0                # the parking-speed kingpin torque (Nm: twist and jacking, ffb_forza.LowSpeedTorque), added to the derived column
         self._d_ay = self._d_rd = None   # the low-passes of a_y and of the yaw acceleration
         self._brake_pull = ffb_forza.BrakePull()        # Drive pull's Fx_FL - Fx_FR under braking (RBR sends no tyre forces)
         self.pull_dfx = 0.0              # ... its last value (N)
@@ -1830,6 +1832,7 @@ class RbrRack(RackForce):
             self._pull(t, sample)
             if derived:
                 self._derive(t, sample)
+                self._low_step(t, sample)
         if new and not derived:
             self._floor_step(t, sample)
         column = self.derived_raw if derived else self.column
@@ -1938,6 +1941,20 @@ class RbrRack(RackForce):
         else:
             self._d_ay = self._d_rd = None               # (the low-passes start again at the next sample)
         self.derived = self.derived_raw * self._derived_fade * self._gate
+
+    def _low_step(self, t, sample):
+        """The parking-speed kingpin torque (ffb_forza.LowSpeedTorque) from the wheel's angle and rate, the speed, the fronts' load (RBR sends it;
+        the static load m b/L g without) and the grip; it fades out by 2.5 m/s, where the derived torque starts."""
+        steer, speed = getattr(sample, 'steer', None), getattr(sample, 'speed', None)
+        entry = car_data.entry(self.car)
+        mass = (entry.get('mass_kg') if entry else None) or self.FLOOR_MASS
+        load = getattr(sample, 'tyre_load', None)
+        if load is not None and len(load) > 1 and ffb_forza.finite(load[0]) and ffb_forza.finite(load[1]):
+            fz = load[0] + load[1]
+        else:
+            fz = ffb_forza.front_share(getattr(sample, 'drivetrain', None)) * mass * ffb_forza.G
+        delta = steer * self.lock if ffb_forza.finite(steer) else math.nan
+        self.low_kp = self._low.step(t, delta, speed if speed is not None else math.nan, fz, self._mu_work())
 
     def _grip_trail(self, fy, fz, dt, speed, alpha=None, loaded=True):
         """The pneumatic trail at no slip (m), from the grip the fronts have shown, so nothing is told the surface: ffb_forza.trail_tp0(mu)
@@ -2099,7 +2116,7 @@ class RbrRack(RackForce):
         if self.source == 'derived':
             if self.derived is None:
                 return None
-            column = self.derived * self._fresh()
+            column = self.derived * self._fresh() + self.low_kp * self._fresh() / (self.ratio if self.ratio_known else self.DERIVED_RATIO)
         elif self.column is None:
             return None
         speed = getattr(sample, 'speed', None)
@@ -2188,6 +2205,7 @@ class ForzaRack(RackForce):
         self._mass_saved = None
         self._brake_pull, self._wheel_loads, self.pull_dfx = ffb_forza.BrakePull(), ffb_forza.WheelLoads(), 0.0   # (Drive pull's brake side, per car)
         self.moving = False
+        self._low, self.low_kp = ffb_forza.LowSpeedTorque(), 0.0      # (the parking-speed kingpin torque, ffb_forza.LowSpeedTorque)
         super().reset(car)
         self.ratio, self.assist = self._mapped_ratio(), self.ASSIST
         self.ratio_known = True
@@ -2357,7 +2375,11 @@ class ForzaRack(RackForce):
                 torque += math.copysign(scrub * self.PULL_FRACTION * self.mass * bl * ffb_forza.G / 2.0,
                                         1.0 if pud[0] else -1.0)
             torque -= scrub * self.pull_dfx       # the brakes' couple, -scrub (Fx_FL - Fx_FR) at the kingpins (_pull)
-        return torque
+        # (Newton's torque is faded in over the speeds the rack was not played at: a car standing has its a_y and yaw from the game's resets,
+        # not from tyres; the parking-speed torque is added whole)
+        speed = sample.speed
+        w = 1.0 if not ffb_forza.finite(speed) else min(max((speed - self.MOVING_OFF) / (self.MOVING_ON - self.MOVING_OFF), 0.0), 1.0)
+        return w * torque + self.low_kp
 
     def _lead_update(self, t, sample):
         """Newton's Fy_f with the front slip's fast part (ffb_forza.SlipLead), once for this sample; _front plays it."""
@@ -2523,6 +2545,7 @@ class ForzaRack(RackForce):
         self._lead_update(t, sample)
         if self.car is not None and self.moving:
             self._learn_lock(t, sample, dt)
+        self.low_kp = 0.0                      # (the safety check and the spring's fit are Newton's: not the parking-speed term)
         torque = self._front(sample, self.trail, 0.0)
         if raw is not None and torque is not None and speed > MIN_SPEED and dt > 0.0:
             self.moving_time += dt
@@ -2531,11 +2554,16 @@ class ForzaRack(RackForce):
         if torque is not None and alpha is not None and dt > 0.0 and abs(alpha) < self.ALIGN_FIT_ALPHA and speed > MIN_SPEED \
                 and self._imp_mode == ffb_forza.ImpactGate.OK:         # (not from a held reading)
             self._align.add(self._sat(alpha), torque, dt)       # (the spring's stiffness, as RackForce.feed)
+        steer = sample.steer
+        mu = self._limit_grip.mu() or 1.0
+        self.low_kp = self._low.step(t, steer * self.lock if ffb_forza.finite(steer) else math.nan, speed,
+                                     ffb_forza.front_share(sample.drivetrain) * self.mass * ffb_forza.G, mu)
         corr = self._corr
         self.fit = corr.r()
         self.refused = 'mismatch' if (self.moving_time >= self.MIN_TIME and corr.spread() >= self.MIN_SPREAD
                                       and self.fit is not None and self.fit <= self.REVERSED_FIT) else None
-        self.ready = bool(self.moving and self.car is not None and not self.refused)
+        # (ready standing still too, once the wheel's angle is known: the parking-speed torque plays there, Newton's has nothing to say)
+        self.ready = bool(self.car is not None and not self.refused and (self.moving or ffb_forza.finite(steer)))
         self.waiting = None if self.ready else 'mismatch' if self.refused else 'wait'
 
 

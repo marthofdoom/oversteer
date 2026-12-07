@@ -2051,3 +2051,37 @@ def test_the_throttle_pull_is_off_by_default_for_rbr():
         s.accel, s.brake, s.throttle, s.drivetrain, s.tyre_load = (3.0, 0.0, 0.0), 0.0, 0.9, 'fwd', (4500.0, 400.0, 3000.0, 3000.0)
         rack.feed(k / 236.0, s, None)
     assert rack.pull_dfx == 0.0
+
+
+def _derived_turn(rate, speed, seconds=0.5, hz=236.0, steer0=0.0):
+    rack = derived_rack()
+    t, steer, rim = 0.0, steer0, 0.0
+    while t < seconds:
+        s = physics_sample(t, ay=0.0, speed=speed, steer=steer)
+        rack.feed(t, s, None)
+        rack.play_t = t
+        rim = rack.rim_torque(s)
+        steer += rate / hz
+        t += 1.0 / hz
+    return rack, rim
+
+
+def test_derived_parking_speed_twist_opposes_the_steer_rate_standing_and_is_gone_by_2_5_ms():
+    left, rim_l = _derived_turn(0.5, 0.0)
+    right, rim_r = _derived_turn(-0.5, 0.0)
+    assert left.low_kp < 0.0 < right.low_kp and rim_l < 0.0 < rim_r          # the torque turns the wheel back, through the assist
+    assert abs(left.low_kp) > 50.0 and left.derived == 0.0                  # (the derived torque itself says nothing there)
+    mid, _ = _derived_turn(0.5, 1.0)
+    fast, rim_f = _derived_turn(0.5, 2.5)
+    assert abs(fast._low.scrub) == 0.0 < abs(mid._low.scrub) < abs(left._low.scrub)
+    still, rim_s = _derived_turn(0.0, 0.0)
+    assert abs(still._low.scrub) < 1e-6 and still._low.jack == 0.0 and rim_s == pytest.approx(0.0, abs=1e-9)   # (no steer, no rate: nothing)
+
+
+def test_derived_parking_speed_torque_does_not_step_where_the_derived_torque_comes_in():
+    prev = None
+    for speed in [i * 0.05 for i in range(0, 120)]:
+        _rack, rim = _derived_turn(0.5, speed, seconds=0.3, steer0=0.1)
+        if prev is not None:
+            assert abs(rim - prev) < 0.25, speed
+        prev = rim
