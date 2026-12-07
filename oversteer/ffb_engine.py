@@ -2174,7 +2174,7 @@ class ForzaRack(RackForce):
         self._lead_fy = None
         self._sa_lp = self._sa_sample = None             # (the front slip angle through the tyre's relaxation lag: [game time, value], the sample it is for)
         self._impact, self._imp_mode, self._imp_cap = ffb_forza.ImpactGate(ramp=True), ffb_forza.ImpactGate.OK, math.inf
-        self._tyre, self._tyre_fy, self._xf, self._xf_at = ffb_forza.SlipLead(), None, 0.0, None   # (the tyres' own Fy_f for the impacts, its share played)
+        self._tyre, self._tyre_fy, self._xf, self._xf_at, self._pkt = ffb_forza.SlipLead(), None, 0.0, None, 1.0 / 60.0   # (the tyres' own Fy_f for the impacts, its share played)
         self._fy_last = [0.0, 0.0]                      # (the last good Fy_f of _front and of the lead)
         self.rdot = self.rdot_tyre = 0.0
         self._rdot_lp = None                            # (the yaw acceleration through the tyres' relaxation lag: [game time, value])
@@ -2259,26 +2259,29 @@ class ForzaRack(RackForce):
 
     def _tyre_update(self, t, sample):
         """What the front tyres are doing from their own slip, for the samples the impact gate does not pass: the slip through its relaxation
-        lag (_lagged_slip) on the curve (ffb_forza.SlipLead.curve) at the slope learnt against Newton's Fy_f while the gate says OK, within the
-        grip's mu x the static front load. `_xf` is the share of it played, moved over the relaxation time sigma / V: up while the gate holds
-        or clips Newton (a contact force, not a tyre's), down when it passes again, so neither edge is a step."""
+        lag (_lagged_slip) on the curve (ffb_forza.SlipLead.curve) at the slope learnt, while the gate says OK, against the Newton Fy_f that is
+        played (from _fast_ay), within the grip's mu x the static front load. `_xf` is the share of it played: up while the gate holds or
+        clips Newton (a contact force, not a tyre's), down when it passes again, each edge over max(sigma / V, two packets on the game's
+        clock) (the reading resolves no finer than a packet; above about 24 m/s sigma / V is under one packet and would be a switch)."""
         self._tyre_fy = None
         sa, accel = sample.slip_angle, sample.accel
+        g = sample.game_time if ffb_forza.finite(sample.game_time) else t
+        dt = 0.0 if self._xf_at is None or not 0.0 <= g - self._xf_at <= self.YAW_GAP else g - self._xf_at
+        self._xf_at = g
+        if dt > 0.0:
+            self._pkt = self._pkt + 0.1 * (dt - self._pkt)
         if sa is not None and len(sa) > 1 and ffb_forza.finite(sa[0]) and ffb_forza.finite(sa[1]) and self.mass > 0.0:
             slip = self._lagged_slip(sample, 0.5 * (sa[0] + sa[1]))
             bl = ffb_forza.front_share(sample.drivetrain)
             if self._imp_mode == ffb_forza.ImpactGate.OK and accel is not None and len(accel) > 1 and ffb_forza.finite(accel[1]):
-                self._tyre.step(t, ffb_forza.front_lateral(self.mass, bl, accel[1], self.rdot_tyre, di=self.YAW_WEIGHT), slip)
+                self._tyre.step(t, ffb_forza.front_lateral(self.mass, bl, self._fast_ay(sample, accel[1]), self.rdot_tyre, di=self.YAW_WEIGHT), slip)
             if self._tyre.g:
                 cap = (self._limit_grip.mu() or ffb_forza.TP0_MU_RANGE[1]) * self.mass * bl * ffb_forza.G
                 self._tyre_fy = min(max(self._tyre.g * self._tyre.curve(slip), -cap), cap)
-        g = sample.game_time if ffb_forza.finite(sample.game_time) else t
-        dt = 0.0 if self._xf_at is None or not 0.0 <= g - self._xf_at <= self.YAW_GAP else g - self._xf_at
-        self._xf_at = g
         if self._tyre_fy is None:
             self._xf = 0.0
         else:
-            step = dt / ffb_forza.relaxation_s(sample.speed)
+            step = dt / max(ffb_forza.relaxation_s(sample.speed), 2.0 * self._pkt)
             self._xf = min(self._xf + step, 1.0) if self._imp_mode != ffb_forza.ImpactGate.OK else max(self._xf - step, 0.0)
 
     def _bounded(self, fy, slot):
@@ -2357,16 +2360,20 @@ class ForzaRack(RackForce):
         return event[1]
 
     def _tyre_rdot(self, t, sample):
-        """The yaw acceleration as the tyres can have made it: through their relaxation lag sigma / V (ffb_forza.relaxation_s; 13 ms at
-        30 m/s, so that much delay at most at the lowest frequencies). A side force follows the slip with that lag, so what the body's yaw does
-        faster than that is not the tyres' force (the road, the kerbs, the frame clock), and Newton's Fy_f must not read it as one. A first-order
-        lag on the game's clock, exact for the step between packets; restarted after a gap."""
+        """The yaw acceleration band-limited to what the tyres can make: a first-order lag with the relaxation time sigma / V
+        (ffb_forza.relaxation_s; 13 ms at 30 m/s) on the game's clock. A tyre's side force cannot change faster than that, so yaw acceleration
+        faster than it is not the tyres' (the road, kerbs, the packet clock), and Newton's Fy_f must not read it as one. The body's rdot
+        already contains the tyres' own lag, so this adds up to one sigma / V of delay on the yaw term. After a gap it continues from the last
+        lagged value with the step capped at YAW_GAP (a restart from the raw rdot would be a step); a clock that went back restarts. While the
+        impact gate holds or clips the reading it is frozen (the wall's yaw is not the tyres'), and resumes from there."""
         g = sample.game_time if ffb_forza.finite(sample.game_time) else t
         lp = self._rdot_lp
-        if lp is None or not 0.0 <= g - lp[0] <= self.YAW_GAP:
+        if lp is None or g < lp[0]:
             self._rdot_lp = lp = [g, self.rdot]
+        elif self._imp_mode != ffb_forza.ImpactGate.OK:
+            lp[0] = g
         else:
-            a = 1.0 - math.exp(-(g - lp[0]) / ffb_forza.relaxation_s(sample.speed))
+            a = 1.0 - math.exp(-min(g - lp[0], self.YAW_GAP) / ffb_forza.relaxation_s(sample.speed))
             self._rdot_lp = lp = [g, lp[1] + a * (self.rdot - lp[1])]
         return lp[1]
 
@@ -2419,6 +2426,8 @@ class ForzaRack(RackForce):
             return ay
         if self._ay_lp is None or slip != self._ay_slip:
             self._ay_lp, self._fast_lp, self._ay_sample, self._ay_at, self._ay_slip = ay, fast, sample, g, slip
+        elif sample is not self._ay_sample and self._imp_mode != ffb_forza.ImpactGate.OK:
+            self._ay_sample, self._ay_at = sample, g         # (frozen while the gate holds the reading: the wall's a_y is not the tyres', the level and gain resume from here)
         elif sample is not self._ay_sample:
             dt = g - self._ay_at if ffb_forza.finite(g) and ffb_forza.finite(self._ay_at) else 1.0 / 60.0
             dt = min(max(dt, 0.0), 0.1)
@@ -2492,7 +2501,8 @@ class ForzaRack(RackForce):
             self.moving_time += dt
             self._corr.add(torque, raw, dt, abs(raw) < self.RAW_CLIPPED)
         alpha = self._slip(sample)
-        if torque is not None and alpha is not None and dt > 0.0 and abs(alpha) < self.ALIGN_FIT_ALPHA and speed > MIN_SPEED:
+        if torque is not None and alpha is not None and dt > 0.0 and abs(alpha) < self.ALIGN_FIT_ALPHA and speed > MIN_SPEED \
+                and self._imp_mode == ffb_forza.ImpactGate.OK:         # (not from a held reading)
             self._align.add(self._sat(alpha), torque, dt)       # (the spring's stiffness, as RackForce.feed)
         corr = self._corr
         self.fit = corr.r()

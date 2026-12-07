@@ -2,6 +2,7 @@
 is not a tyre force: ffb_forza.ImpactGate holds the last good one over a reading either axle's grip cannot have produced, in RbrRack and
 ForzaRack alike; cornering at the grip limit passes untouched. Cases are those of captures 20261105-162733 (t+420 s: yaw rate +0.092
 rad/s in a sample, then a_y -134.9 m/s^2) and of ACR's tyre data (Fy/Fz over the grip top, 20261120-163519 and others)."""
+import math
 import pytest
 
 from oversteer import ffb_engine as fe, ffb_forza as fz
@@ -182,43 +183,68 @@ def test_forza_yaw_acceleration_follows_the_tyres_lag_not_a_single_sample():
     dt = 1.0 / 60.0
     rack = fe.ForzaRack()
     rack.reset('forza-fh/4259')
-    tau = fz.relaxation_s(fsample(0.0, ay=0.0, yaw=0.0, dt='awd').speed)
+    speed = fsample(0.0, ay=0.0, yaw=0.0, dt='awd').speed
+    a = 1.0 - math.exp(-dt / fz.relaxation_s(speed))                      # the lag's share per packet (0.65 here: sigma / V is under a packet)
     ramp = _yawing(rack, 0.0, dt, 60, lambda i: 0.5 * i * dt)             # a clean ramp, rdot = 0.5 rad/s^2
-    assert ramp[-1] == pytest.approx(0.5, rel=0.02)                       # played undelayed once past a few tau (the lag is on the level, not a ramp's slope)
-    assert tau < 3 * dt                                                    # (the lag at speed is less than three packets)
+    assert ramp[-1] == pytest.approx(0.5, rel=1e-6)                       # played undelayed past a few tau: a first-order lag follows a constant
     rack = fe.ForzaRack()
     rack.reset('forza-fh/4259')
-    still = _yawing(rack, 0.0, dt, 30, lambda i: 0.0)
-    jit = _yawing(rack, 30 * dt, dt, 1, lambda i: 0.02)                   # one sample of yaw rate +0.02 rad/s (rdot raw +-1.2 rad/s^2)
-    assert abs(jit[0]) < abs(rack.rdot) and abs(jit[0]) < 0.8 * 0.02 / dt  # the lagged reading is under the raw one
+    assert _yawing(rack, 0.0, dt, 30, lambda i: 0.0)[-1] == 0.0
+    jit = _yawing(rack, 30 * dt, dt, 1, lambda i: 0.02)[0]                # one sample of yaw rate +0.02 rad/s: raw rdot 0.02 / (2 dt) = 0.6 rad/s^2
+    assert rack.rdot == pytest.approx(0.6)
+    assert jit == pytest.approx(a * 0.6)                                  # one lag step of it, not all of it
     after = _yawing(rack, 31 * dt, dt, 2, lambda i: 0.0)
-    assert max(abs(x) for x in after) < abs(rack.rdot) + 1.0 and still[-1] == 0.0
+    assert after[0] == pytest.approx(jit * (1.0 - a))                    # (raw 0 after it: the lag decays)
+    assert after[1] == pytest.approx(after[0] * (1.0 - a) - a * 0.6)      # (the central difference then reads -0.6: the lag takes a share of that too)
 
 
-def test_forza_a_held_impact_plays_the_tyres_own_force_from_their_slip_without_a_step():
-    import math
+def _slalom(n=600, speed=30.0):
+    """A ForzaRack through a slalom where the front slip and a_y agree (the slip route's slope is learnt); the next time and the sample maker."""
     rack = fe.ForzaRack()
     rack.reset('forza-fh/4259')
-    t, dt = 0.0, 1.0 / 60.0
+    dt = 1.0 / 60.0
 
-    def sample(i, ay=None):
+    def sample(t, i, ay=None):
         slip = 0.4 * math.sin(i / 20.0)
-        return fsample(t, speed=30.0, ay=-12.0 * slip / 0.4 if ay is None else ay, yaw=0.0, dt='awd', slip_angle=(slip,) * 4)
-    for i in range(600):                                   # a slalom: the slip and Newton's force agree, the slope is learnt
-        rack.feed(t, sample(i), None)
-        t += dt
-    assert rack._tyre.g and rack._xf == 0.0
-    last = rack._front(sample(600), None, None)
-    modes, outs = [], []
-    for i in range(600, 606):                              # a wall: a_y -134.9 for six samples
-        s = sample(i, ay=-134.9)
+        return fsample(t, speed=speed, ay=-12.0 * slip / 0.4 if ay is None else ay, yaw=0.0, dt='awd', slip_angle=(slip,) * 4)
+    t = 0.0
+    outs = []
+    for i in range(n):
+        s = sample(t, i)
         rack.feed(t, s, None)
-        modes.append(rack._imp_mode)
         outs.append(rack._front(s, None, None))
         t += dt
-    assert any(m != GATE.OK for m in modes) and rack._xf > 0.0
-    assert all(abs(b - a) < 0.5 * abs(last) + 50.0 for a, b in zip([last] + outs, outs))
-    for i in range(606, 700):                              # and back to Newton: the share played falls to 0
-        rack.feed(t, sample(i), None)
+    return rack, sample, t, dt, outs
+
+
+def test_forza_a_held_impact_hands_back_without_a_sign_flip_or_a_step():
+    rack, sample, t, dt, outs = _slalom()
+    assert rack._tyre.g and rack._xf == 0.0
+    natural = max(abs(b - a) for a, b in zip(outs[-100:], outs[-99:]))     # the slalom's own largest step per packet
+    assert abs(outs[-1]) > 100.0
+    seq, top = [outs[-1]], 0.0
+    for i in range(600, 612):                                              # six wall samples (a_y -134.9), then the slalom again
+        s = sample(t, i, ay=-134.9 if i < 606 else None)
+        rack.feed(t, s, None)
+        if i < 606:
+            assert rack._imp_mode != GATE.OK
+        seq.append(rack._front(s, None, None))
+        top = max(top, rack._xf)
+        t += dt
+    assert top >= 0.99                                                     # (the tyres' own force was fully played in the wall)
+    # (the played force keeps the slalom's sign and never moves more than the slalom's own step per packet (measured at most 0.3 of it; the old hand-back flipped -496 to +616, 15x). The crossfade's share: half the
+    # gap between the held and the tyres' force over its two packets, which in a slalom where they agree is the slalom's step again)
+    for a, b in zip(seq, seq[1:]):
+        assert b * seq[0] > 0.0 or abs(b) < 0.05 * abs(seq[0]), (a, b)
+        assert abs(b - a) <= natural, (a, b, natural)
+    for i in range(612, 640):                                              # and back to Newton: the share played falls to 0
+        rack.feed(t, sample(t, i), None)
         t += dt
     assert rack._xf == 0.0
+
+
+def test_forza_the_crossfade_takes_two_packets_where_sigma_over_v_is_shorter():
+    rack, sample, t, dt, _ = _slalom(speed=60.0)
+    assert fz.relaxation_s(60.0) < 2 * dt
+    rack.feed(t, sample(t, 600, ay=-134.9), None)
+    assert 0.0 < rack._xf <= 0.5 + 1e-9                                    # one packet of two
