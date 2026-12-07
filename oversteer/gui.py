@@ -1038,7 +1038,7 @@ class Gui:
                 leds = None
         if leds is None:
             if not self.telemetry_learn and not self._forward_targets and not self._countersteer_wanted() \
-                    and not self._shaker_wanted():
+                    and self.model.get_seat_shaker() is not True:
                 if self.device is None or not self.model.get_rev_leds():
                     self.ui.set_rev_leds_status('')
                 self.refresh_capture_status()
@@ -1635,10 +1635,10 @@ class Gui:
     def on_quit(self):
         self._forward_stop.set()
         self.ffb_engine.stop()              # the game's force feedback back before anything else
-        self.seat_shaker.stop()
         if getattr(self, '_wheel_retry', None) is not None:
             GLib.source_remove(self._wheel_retry)
             self._wheel_retry = None
+        self.seat_shaker.stop()
         self.cancel_calibration(wait=1.5)       # its finally puts the wheel back (force 0, game force on)
         if self.test is not None:
             try:
