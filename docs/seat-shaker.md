@@ -113,15 +113,19 @@ given 0.5 s, and if it is stuck the guard is stopped so the driver sends silence
 
 ## A chosen controller belongs to the shaker
 
-While a controller is a chosen output its input nodes are held with EVIOCGRAB (the pad's event node; the Switch
+While a controller is ticked by name its input nodes are held with EVIOCGRAB (the pad's event node; the Switch
 controller's buttons and its motion sensors' node): no other program gets its buttons, sticks or motion from
 /dev/input (evdev readers, SDL's evdev backend, joydev's /dev/input/js). Nothing is unbound, removed or re-created, so
 no program sees a device come or go; the hold ends when the output is unticked or the process ends (the kernel releases
-it when the node closes). If another program already holds the grab, the shaker plays on without it.
+it when the node closes). If another program already holds the grab, the shaker plays on without it. The unnamed
+default (`pad:`, the first controller with rumble) is never held: it may be the pad the user drives with; its checkbox
+names the pad it picks and says so. In fallback the Switch controller's motion node is held as well.
 
 What stays visible, and why:
 - The device is still listed (its nodes exist); it is only silent. A program can still send rumble to a held pad
   through its own evdev handle: the grab stops what a device sends, not what it is sent.
+- Any controller with a raw HID node (PlayStation, Switch, Xbox on Bluetooth) is still read there by Steam and SDL's
+  HIDAPI drivers; an Xbox-type pad on USB (xpad) has none.
 - The Switch Pro Controller's raw HID node (/dev/hidrawN) cannot be held: hidraw has no exclusive open, and the one
   revoke call (HIDIOCREVOKE) only revokes the caller's own handle. Steam Input, SDL's HIDAPI driver and Proton read
   the controller there, so they still see its buttons and can still make it rumble. Hiding that node needs root: a

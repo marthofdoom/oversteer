@@ -472,11 +472,13 @@ def test_the_controllers_input_nodes_are_held_while_it_is_open(tmp_path):
     out.close(wait=True)
     assert all(d.closed for d in devs.values())                             # closing releases them
     dev = FakeGuard('/dev/input/event28')
-    pad = sp.PadOutput(dev.path, opener=lambda path: dev)
+    pad = sp.PadOutput(dev.path, opener=lambda path: dev, hold=True)
     assert pad.grabbed and dev.grabs == 1
     pad.close()
     assert dev.closed
-    assert sp.PadOutput('/x', opener=lambda path: FakeGuard(path, grab_fails=True)).grabbed is False
+    assert sp.PadOutput('/x', opener=lambda path: FakeGuard(path, grab_fails=True), hold=True).grabbed is False
+    plain = FakeGuard('/dev/input/event28')
+    assert sp.PadOutput(plain.path, opener=lambda path: plain).grabbed is False and plain.grabs == 0     # not asked: not held
     assert hd.grab(object()) is False                                       # (a device without grab: not held, no error)
 
 
@@ -524,7 +526,8 @@ def _run_child(monkeypatch, steps, **kw):
     import signal as _signal
     monkeypatch.setattr(sp, '_prctl', lambda *a: None)
     monkeypatch.setattr(_signal, 'signal', lambda *a: None)
-    monkeypatch.setattr(sp, 'pad_candidates', lambda devices=None, root=None: [('/dev/input/event28', 'other pad')])
+    found = kw.pop('found', [('/dev/input/event28', 'other pad')])
+    monkeypatch.setattr(sp, 'pad_candidates', lambda devices=None, root=None: found)
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
 
     def feed():
@@ -855,3 +858,26 @@ def test_the_older_device_setter_keeps_the_other_chosen_outputs(tmp_path):
         assert model.get_seat_shaker_outputs() == ('audio',)
     finally:
         Model.shaker_store, Model.shaker_global = old
+
+
+def test_the_default_pad_is_never_grabbed_and_only_named_pads_and_the_pro_are(monkeypatch):
+    opened = {}
+
+    def pad_opener(path):
+        opened[path] = FakeGuard(path)
+        return opened[path]
+    found = [('/dev/input/event28', 'Driving pad'), ('/dev/input/event30', 'GuliKit')]
+    default = ('cfg', True, None, 100, 100, 'controller', None)                      # the older default: 'pad:'
+    _run_child(monkeypatch, [(0.3, default, S)], opener=pad_opener, found=found)
+    assert list(opened) == ['/dev/input/event28'] and opened['/dev/input/event28'].uploads
+    assert opened['/dev/input/event28'].grabs == 0                                   # plays, and stays visible to games
+    opened.clear()
+    both = ('cfg', True, None, 100, 100, 'controller', None, ('pad:', 'pad:GuliKit', 'hd'))
+    fallback = dict(NOT_RAW, others=['/dev/input/event6'])
+    _run_child(monkeypatch, [(0.3, both, S)], opener=pad_opener, hd_finder=lambda device: fallback, found=found)
+    assert opened['/dev/input/event28'].grabs == 0 and opened['/dev/input/event30'].grabs == 1     # only the named one
+    assert opened['/dev/input/event7'].grabs == 1 and opened['/dev/input/event6'].grabs == 1       # the Pro and its motion node
+    assert not opened['/dev/input/event6'].uploads and all(d.closed for d in opened.values())
+    options = sp.output_options(('pad:',), pads=found, hds=[])
+    assert options[-1][0] == 'pad:' and 'Driving pad' in options[-1][1] and 'stays visible to games' in options[-1][2]
+    assert 'raw HID node' in options[1][2]                                           # a named pad: what the hold covers

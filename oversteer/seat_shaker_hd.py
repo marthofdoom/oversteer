@@ -320,8 +320,12 @@ HELD_NOTE = ("While it is chosen its buttons, sticks and motion sensors are held
              "from /dev/input. Steam, SDL's HIDAPI driver and Proton read this controller through its raw HID node "
              "instead, which a program without root cannot hold: they still see it and can still make it rumble. "
              "If a game picks it up, switch the controller off for it in Steam's controller settings.")
-PAD_HELD_NOTE = ("While chosen, a controller is held for the shaker: games and other programs get no buttons or sticks "
-                 "from it (they may still list it, silent).")
+PAD_HELD_NOTE = ("While ticked, this controller's buttons and sticks are held: programs that read /dev/input (most games, "
+                 "joystick tools) get nothing from it, though they may still list it. Programs that read a controller "
+                 "through its raw HID node still see it: Steam and SDL do that for PlayStation and Switch controllers, "
+                 "and for Xbox controllers on Bluetooth. An Xbox-type pad on USB (the xpad driver) has no raw HID node.")
+FIRST_PAD_NOTE = ("Not held: it may be the controller you drive with, so it stays visible to games. Tick a controller "
+                  "by its name to keep it for the shaker alone.")
 
 
 def status_text(candidate):
@@ -337,9 +341,10 @@ def status_text(candidate):
 
 
 def grab(dev):
-    """EVIOCGRAB on an open evdev device: while it is held, no other reader of the node (a game, SDL, Steam, joydev's
-    /dev/input/js) gets its buttons and sticks. Nothing is unbound or re-created; closing the node releases it.
-    Returns whether it holds (False: another program holds the grab, or the node is read-only)."""
+    """EVIOCGRAB on an open evdev device: while it is held, no other reader of the input device (a game or SDL on
+    its event node, joydev's /dev/input/js) gets its buttons and sticks; a raw HID node of the same controller is not
+    covered. Nothing is unbound or re-created; closing the node releases it. It works on a node opened read-only too.
+    Returns whether it holds (False: another program holds the grab)."""
     try:
         dev.grab()
         return True

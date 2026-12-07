@@ -142,21 +142,36 @@ def output_options(selected=(), pads=None, hds=None):
             options.append(('pad:' + name, name, hd.PAD_HELD_NOTE))
     for item in selected:
         if item.startswith('pad:') and item not in [o[0] for o in options]:
-            options.append((item, item[4:] + " (not connected)" if item[4:] else "The first controller with rumble", ''))
+            if item[4:]:
+                options.append((item, item[4:] + " (not connected)", ''))
+            else:                                       # the unnamed default: which pad that is now, and that it is not held
+                first = pick_pad([c for c in pads if c[0] not in taken])
+                name = next((n for path, n in pads if path == first), None)
+                options.append((item, "The first controller with rumble ({})".format(name or "none connected"), hd.FIRST_PAD_NOTE))
     return options
 
 
 class PadOutput:
     """One FF_RUMBLE effect on a real device, updated in place. magnitudes 0..1; set() returns whether it wrote.
-    The node is grabbed while it is open (seat_shaker_hd.grab: no other program reads the pad's buttons and sticks;
-    released when it closes), `grabbed` says whether that holds."""
+    `hold`: the node is grabbed while it is open (seat_shaker_hd.grab: no program reads the pad's buttons and sticks
+    from /dev/input; released when it closes), and so are `others` (its other input nodes), opened only for that;
+    `grabbed` says whether the pad's own grab holds. Only a pad the user ticked by name is held: the unnamed first pad
+    may be the one they drive with, and stays as it is."""
 
-    def __init__(self, path, opener=None):
+    def __init__(self, path, opener=None, hold=False, others=()):
         from evdev import InputDevice
         from .seat_shaker_hd import grab
         self.dev = (opener or InputDevice)(path)
         self.path = path
-        self.grabbed = grab(self.dev)
+        self.grabbed = bool(hold) and grab(self.dev)
+        self.others = []
+        for node in (others or ()) if hold else ():
+            try:
+                dev = (opener or InputDevice)(node)
+            except OSError:
+                continue
+            grab(dev)
+            self.others.append(dev)
         self.effect_id = -1
         self.last = (0, 0)
         self.sent_at = 0.0
@@ -191,10 +206,12 @@ class PadOutput:
                 self.dev.erase_effect(self.effect_id)
         except OSError:
             pass
-        try:
-            self.dev.close()
-        except OSError:
-            pass
+        for dev in [self.dev] + self.others:
+            try:
+                dev.close()
+            except OSError:
+                pass
+        self.others = []
         self.effect_id = -1
 
 
@@ -545,7 +562,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     failed['hd'] = now                 # (a chosen pad plays that controller already)
                 elif candidate['event']:               # no raw access: the same controller as an ordinary rumble pad
                     try:
-                        pads['hd'] = PadOutput(candidate['event'], opener)
+                        pads['hd'] = PadOutput(candidate['event'], opener, hold=True, others=candidate.get('others'))
                         hd_logged = _warn_limited(hd_logged, "{}: no HD rumble, {}; playing its ordinary rumble"
                                                   .format(candidate['name'], candidate['reason']), now)
                     except OSError as e:
@@ -573,7 +590,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     failed[pid] = now
                     continue
                 try:
-                    pads[pid] = PadOutput(path, opener)
+                    pads[pid] = PadOutput(path, opener, hold=bool(pid[4:]))     # (the unnamed first pad is never held)
                     logging.info("Seat shaker: playing on %s", path)
                 except OSError as e:
                     logging.warning("Seat shaker: cannot open %s: %s", path, e)
