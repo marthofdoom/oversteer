@@ -41,6 +41,7 @@ COUNTERSTEER_NUMBERS = {'countersteer_strength': (STRENGTH_MIN, STRENGTH_MAX), '
                         'countersteer_texture': (0, 100),
                         'countersteer_linearity': (0, 100), 'countersteer_lightness': (0, 100)}
 COUNTERSTEER_TOGGLES = ('countersteer_column', 'countersteer_align', 'countersteer_friction_removal')
+SHAKER_NUMBERS = ('seat_shaker_engine', 'seat_shaker_traction')      # 0..100 %; with the switch 'seat_shaker' (needs no wheel)
 COUNTERSTEER_FLAGS = ('countersteer_ffb', 'countersteer_drive_pull', 'countersteer_kick', 'countersteer_gear_guard') + COUNTERSTEER_TOGGLES + ('countersteer_fast_spin_relief',) + tuple('countersteer_texture_' + p for p in Model.TEXTURE_PARTS)
 # Greyed in the GTK window while force feedback is off (GtkUi.set_ffb_enabled)
 NEEDS_FFB = ('ff_gain', 'app_gain', 'inertia_mode') + LEVELS
@@ -270,6 +271,12 @@ class Bridge:
             else:
                 value = _int(value, key, 0, 100)
             return value
+        if key in SHAKER_NUMBERS:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise Rejected(400, "{} must be a whole number".format(key))
+            return min(max(value, 0), 100)
+        if key == 'seat_shaker':
+            return _bool(value, key)
         if key in COUNTERSTEER_NUMBERS:
             self._available(model, key)
             low, high = COUNTERSTEER_NUMBERS[key]
@@ -350,6 +357,8 @@ class Bridge:
                 group = 'countersteer_drive_pull'
             elif key.startswith('countersteer_kick'):
                 group = 'countersteer_kick'
+            elif key.startswith('seat_shaker'):
+                group = 'seat_shaker'
             elif key.startswith('countersteer_gear_guard'):
                 group = 'countersteer_gear_guard'
             elif key == 'countersteer_gear_flip':
@@ -375,6 +384,9 @@ class Bridge:
                                                 {part: data['countersteer_texture_' + part] for part in model.TEXTURE_PARTS})
                 elif group == 'countersteer_drive_pull':
                     ui.set_countersteer_drive_pull(data['countersteer_drive_pull'], data['countersteer_drive_pull_level'])
+                elif group == 'seat_shaker':
+                    ui.set_seat_shaker(model.get_seat_shaker(), model.get_seat_shaker_device(), model.get_seat_shaker_engine(),
+                                       model.get_seat_shaker_traction())
                 elif group == 'countersteer_kick':
                     ui.set_countersteer_kick(data['countersteer_kick'], data['countersteer_kick_level'])
                 elif group == 'countersteer_gear_guard':
@@ -532,6 +544,10 @@ class Bridge:
                     settings['countersteer_gear_guard_level'].update(mark=round(delay['gear']['mark'], 1), mark_label='50 ms')
         for part in model.TEXTURE_PARTS:
             flag('countersteer_texture_' + part, on)
+        shaker_on = model.get_seat_shaker()                     # the seat shaker needs no wheel: always shown
+        settings['seat_shaker'] = {'value': shaker_on, 'enabled': True}
+        for key, getter in (('seat_shaker_engine', model.get_seat_shaker_engine), ('seat_shaker_traction', model.get_seat_shaker_traction)):
+            settings[key] = {'value': getter(), 'min': 0, 'max': 100, 'step': 1, 'enabled': shaker_on}
         combined = bool(data.get('combine_pedals'))
         mask = data.get('invert_pedals')
         for name in PEDALS:

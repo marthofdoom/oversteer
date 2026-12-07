@@ -96,6 +96,10 @@ class Model:
         'countersteer_drive_pull_level': None,
         'countersteer_kick': None,
         'countersteer_kick_level': None,
+        'seat_shaker': None,
+        'seat_shaker_device': None,
+        'seat_shaker_engine': None,
+        'seat_shaker_traction': None,
         'countersteer_gear_guard': None,
         'countersteer_gear_guard_level': None,
         'countersteer_gear_flip': None,
@@ -168,6 +172,10 @@ class Model:
         'countersteer_drive_pull_level': 'integer',
         'countersteer_kick': 'boolean',
         'countersteer_kick_level': 'integer',
+        'seat_shaker': 'boolean',
+        'seat_shaker_device': 'string',
+        'seat_shaker_engine': 'integer',
+        'seat_shaker_traction': 'integer',
         'countersteer_gear_guard': 'boolean',
         'countersteer_gear_guard_level': 'integer',
         'countersteer_gear_flip': 'integer',
@@ -1030,6 +1038,55 @@ class Model:
         value = self.data.get('countersteer_kick_level')
         return OVERALL_KICK_LEVEL if value is None else value
 
+    # The seat shaker (seat_shaker, a controller's rumble motors under the seat): a profile preference, off by default;
+    # it needs no wheel, so unlike the countersteer keys it is not tied to the driver's replace mode
+    SHAKER_LEVEL = 100
+
+    def _set_shaker(self, key, value):
+        """set_if_changed without the wheel: True where the value changed."""
+        if self.data.get(key) == value:
+            return False
+        self.data[key] = value
+        if self.ui is not None:
+            self.update_save_profile_button()
+        return True
+
+    def set_seat_shaker(self, value):
+        if self._set_shaker('seat_shaker', bool(value)) and self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker(self):
+        return bool(self.data.get('seat_shaker'))
+
+    def set_seat_shaker_device(self, value):
+        """The pad's name ('' or None: the first rumble pad that is not a wheel)."""
+        value = str(value or '').strip()
+        if self._set_shaker('seat_shaker_device', value) and self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker_device(self):
+        return str(self.data.get('seat_shaker_device') or '').strip() or None
+
+    def set_seat_shaker_engine(self, value):
+        """The engine vibration's level, 0..100 %."""
+        value = min(max(int(value), 0), 100)
+        if self._set_shaker('seat_shaker_engine', value) and self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker_engine(self):
+        value = self.data.get('seat_shaker_engine')
+        return self.SHAKER_LEVEL if value is None else min(max(int(value), 0), 100)
+
+    def set_seat_shaker_traction(self, value):
+        """The traction vibration's level (wheelspin, lock-up, ABS, sliding), 0..100 %."""
+        value = min(max(int(value), 0), 100)
+        if self._set_shaker('seat_shaker_traction', value) and self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker_traction(self):
+        value = self.data.get('seat_shaker_traction')
+        return self.SHAKER_LEVEL if value is None else min(max(int(value), 0), 100)
+
     def set_countersteer_gear_guard(self, value):
         """Gear guard (ffb_gear) on or off."""
         if self.set_if_changed('countersteer_gear_guard', bool(value)) and self.ui is not None:
@@ -1379,6 +1436,9 @@ class Model:
         self.ui.set_countersteer_car_wheel_mm(data['countersteer_car_wheel_mm'])
         self.ui.set_countersteer_drive_pull(data['countersteer_drive_pull'], data['countersteer_drive_pull_level'])
         self.ui.set_countersteer_kick(data['countersteer_kick'], data['countersteer_kick_level'])
+        self.ui.set_seat_shaker(bool(data.get('seat_shaker')), data.get('seat_shaker_device') or None,
+                                self.SHAKER_LEVEL if data.get('seat_shaker_engine') is None else data['seat_shaker_engine'],
+                                self.SHAKER_LEVEL if data.get('seat_shaker_traction') is None else data['seat_shaker_traction'])
         self.ui.set_countersteer_gear_guard(data['countersteer_gear_guard'], data['countersteer_gear_guard_level'])
         self.ui.set_countersteer_gear_flip(data['countersteer_gear_flip'])
         self.ui.set_countersteer_texture(data['countersteer_texture'],

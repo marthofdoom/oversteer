@@ -441,6 +441,7 @@ class Telemetry:
         self.use_learnt = use_learnt
         self.rbr_car = rbr_car            # a replay: the Richard Burns Rally car the capture's header recorded (never set live)
         self.recorder = None              # a telemetry_capture.Recorder while "Record raw telemetry" is on
+        self.shaker = None                # a seat_shaker_process.ShakerProcess: handed every sample (relayed ones too), never waits
         self.ffb = None                   # an ffb_process.EngineProcess (or FfbEngine): handed every sample of the locked source
         self.live = None                  # the last Sample, for the GUI
         self.using_learnt = None          # the learnt shift point in use, or None
@@ -1120,6 +1121,9 @@ class Telemetry:
                         relay_car(car)
         rpm, max_rpm, shift = sample.rpm, sample.max_rpm, sample.shift
         self.live = sample
+        shaker = self.shaker
+        if shaker is not None:
+            shaker.offer(now, sample)     # O(1), never waits (seat_shaker_process: a process of its own)
         ffb = self.ffb
         if ffb is not None and not relayed:
             ffb.offer(now, sample)        # O(1), never waits: the engine runs in its own process (ffb_process)

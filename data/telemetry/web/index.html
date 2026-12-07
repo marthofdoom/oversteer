@@ -2842,6 +2842,10 @@ function buildCs() {
   tex.appendChild(reg(S("Texture", percent, "Small vibrations on top of the steering force, under 8 % of the wheel's full force at 100 %. 30 % by default.", "countersteer_texture")));
   for (const [part, label] of [["road", "Road"], ["impact", "Landings"], ["lock", "Front lock"], ["engine", "Engine"]])
     tex.appendChild(reg(T("Texture: " + label, null, "countersteer_texture_" + part)));
+  const shk = mkPanel(b, "Seat shaker");
+  shk.appendChild(reg(T("Seat shaker", "Plays the engine and the traction (wheelspin, lock-up, ABS, sliding) as vibration on a game controller's rumble motors on or under the seat. Pick the controller in the window. Off by default.", "seat_shaker")));
+  shk.appendChild(reg(S("Engine level", percent, "The engine's vibration, 0 to 100 %.", "seat_shaker_engine")));
+  shk.appendChild(reg(S("Traction level", percent, "The traction vibration, 0 to 100 %.", "seat_shaker_traction")));
   const game = mkPanel(b, "Game-specific");
   const corr = mkPanel(b, "Wheel correction");
   corr.appendChild(reg(mkCsCalibration()));

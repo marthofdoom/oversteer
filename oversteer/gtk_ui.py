@@ -1257,6 +1257,12 @@ class GtkUi:
                                  "it. On by default. Saved with the profile.")
     COUNTERSTEER_KICK_LEVEL_TOOLTIP = ("How strong the kickback's tug is, 0 to 100 % of its amplitude. 100 % is the "
                                        "physically correct value and the default. Saved with the profile.")
+    SEAT_SHAKER_TOOLTIP = ("Plays the engine and the tyres' traction (wheelspin, lock-up, ABS, sliding) as vibration on a game "
+                           "controller's rumble motors, with the controller on or under the seat. Needs the game's telemetry. "
+                           "Off by default. Saved with the profile.")
+    SEAT_SHAKER_DEVICE_TOOLTIP = ("The controller that vibrates: automatic is the first one with rumble that is not a wheel.")
+    SEAT_SHAKER_ENGINE_TOOLTIP = ("The engine's vibration (its firing frequency, load, gear changes, the rev limiter), 0 to 100 %.")
+    SEAT_SHAKER_TRACTION_TOOLTIP = ("The traction vibration (wheelspin, lock-up, ABS, sliding, rough road), 0 to 100 %.")
     COUNTERSTEER_GEAR_GUARD_TOOLTIP = ("Keeps the gears loaded on one side so small force reversals don't rattle the backlash. "
                                        "Fast detail stays; a real change of direction passes the gears slowly and then catches up.")
     COUNTERSTEER_GEAR_GUARD_LEVEL_TOOLTIP = ("How gently a real change of direction crosses the gears. Stronger is quieter but "
@@ -1516,6 +1522,27 @@ class GtkUi:
                                                       tuple(boxes)))
         texture.add(self._dependent_rows[-1])
 
+        shaker = self._page_list(page, _("Seat shaker"), _("A game controller's rumble motors under the seat; needs no wheel"))
+        row, self.seat_shaker = self._switch_row(
+            _("Seat shaker"), _(self.SEAT_SHAKER_TOOLTIP), lambda state: self.controller.model.set_seat_shaker(state))
+        shaker.add(row)
+        self.seat_shaker_device = Gtk.ComboBoxText()
+        self.seat_shaker_device.set_size_request(220, -1)
+        self._fill_seat_shaker_devices(None)
+        self.seat_shaker_device.connect('changed', lambda w: self._on_seat_shaker_device())
+        self.seat_shaker_device.connect('notify::popup-shown', lambda w, p: w.get_property('popup-shown')
+                                        and self._fill_seat_shaker_devices(self.seat_shaker_device.get_active_id() or None))
+        shaker.add(self._setting_row(_("Controller"), None, _(self.SEAT_SHAKER_DEVICE_TOOLTIP), (self.seat_shaker_device,)))
+        for attr, title, tooltip, setter in (
+                ('seat_shaker_engine', _("Engine level"), self.SEAT_SHAKER_ENGINE_TOOLTIP, 'set_seat_shaker_engine'),
+                ('seat_shaker_traction', _("Traction level"), self.SEAT_SHAKER_TRACTION_TOOLTIP, 'set_seat_shaker_traction')):
+            scale = self._response_scale(0, 100, 5)
+            scale.set_size_request(160, -1)
+            scale.set_value(100)
+            scale.connect('value-changed', lambda w, setter=setter: getattr(self.controller.model, setter)(int(w.get_value())))
+            setattr(self, attr, scale)
+            shaker.add(self._setting_row(title, None, _(tooltip), (self._response_row(scale),)))
+
         game = self._page_list(page, _("Game-specific"), _("Each setting below works in its own game only"))
         light = self._response_scale(0, 100, 10)
         light.set_size_request(160, -1)
@@ -1670,6 +1697,44 @@ class GtkUi:
             self.countersteer_kick.set_active(bool(value))
         if level is not None and int(self.countersteer_kick_level.get_value()) != int(level):
             self.countersteer_kick_level.set_value(int(level))
+
+    def _fill_seat_shaker_devices(self, keep):
+        """The device list: automatic, then every controller with rumble that is not a wheel (and `keep`, a name that is
+        not plugged in now)."""
+        from .seat_shaker_process import pad_candidates
+        combo = self.seat_shaker_device
+        self._seat_shaker_filling = True
+        try:
+            combo.remove_all()
+            combo.append('', _("Automatic"))
+            names = []
+            try:
+                names = sorted({name for _path, name in pad_candidates()})
+            except Exception:
+                logging.exception("seat shaker: listing the controllers")
+            if keep and keep not in names:
+                names.append(keep)
+            for name in names:
+                combo.append(name, name)
+            combo.set_active_id(keep or '')
+        finally:
+            self._seat_shaker_filling = False
+
+    def _on_seat_shaker_device(self):
+        if not getattr(self, '_seat_shaker_filling', False):
+            self.controller.model.set_seat_shaker_device(self.seat_shaker_device.get_active_id() or '')
+
+    def set_seat_shaker(self, value, device, engine, traction):
+        """The seat shaker's switch, controller (None: automatic) and levels, 0..100."""
+        if not hasattr(self, 'seat_shaker'):
+            return
+        if self.seat_shaker.get_active() != bool(value):
+            self.seat_shaker.set_active(bool(value))
+        if (self.seat_shaker_device.get_active_id() or None) != device:
+            self._fill_seat_shaker_devices(device)
+        for scale, level in ((self.seat_shaker_engine, engine), (self.seat_shaker_traction, traction)):
+            if level is not None and int(scale.get_value()) != int(level):
+                scale.set_value(int(level))
 
     def set_countersteer_gear_guard(self, value, level):
         """The gear guard switch and its level, 0..100 (None where the driver has no replace mode)."""
