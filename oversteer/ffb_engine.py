@@ -2139,6 +2139,7 @@ class ForzaRack(RackForce):
         self._ay_lp = self._fast_lp = self._ay_sample = self._ay_at = None
         self._ay_slip, self._gain_xy, self._gain_xx = False, 0.0, 0.0
         self._lead_fy = None
+        self._sa_lp = self._sa_sample = None             # (the front slip angle through the tyre's relaxation lag: [game time, value], the sample it is for)
         self._impact, self._imp_mode, self._imp_cap = ffb_forza.ImpactGate(ramp=True), ffb_forza.ImpactGate.OK, math.inf
         self._fy_last = [0.0, 0.0]                      # (the last good Fy_f of _front and of the lead)
         self.rdot = 0.0
@@ -2303,6 +2304,22 @@ class ForzaRack(RackForce):
         else:
             self.rdot = 0.0
 
+    def _lagged_slip(self, sample, slip):
+        """The mean front slip angle as the tyre sees it: through its relaxation lag sigma / V (ffb_forza.relaxation_s), once per sample. A slip
+        step shorter than the lag is the car's kinematics, not a tyre force (4.4 m/s: 91 ms; +0.11 rad in one 17 ms packet), and the slip lead
+        would play it as one."""
+        if sample is self._sa_sample:
+            return self._sa_value
+        g = sample.game_time
+        lp = self._sa_lp
+        if lp is None or not ffb_forza.finite(g) or not 0.0 <= g - lp[0] <= 0.1:
+            self._sa_lp = lp = [g, slip]
+        else:
+            a = min((g - lp[0]) / ffb_forza.relaxation_s(sample.speed), 1.0)
+            self._sa_lp = lp = [g, lp[1] + a * (slip - lp[1])]
+        self._sa_sample, self._sa_value = sample, lp[1]
+        return lp[1]
+
     def _fast_ay(self, sample, ay):
         """The lateral acceleration on time. A scan of every value in FH6's packet against its own force: a_y is 170 ms behind, the
         yaw rate 110, the front slip angle 17, the earliest with a real correlation. So a_y keeps the level and the front slip gives
@@ -2311,7 +2328,7 @@ class ForzaRack(RackForce):
         sa, r, v, g = sample.slip_angle, sample.yaw_rate, sample.speed, sample.game_time
         slip = sa is not None and len(sa) > 1 and ffb_forza.finite(sa[0]) and ffb_forza.finite(sa[1])
         if slip:
-            fast, gain = math.tanh(0.5 * (sa[0] + sa[1]) / self.SLIP_SCALE), None
+            fast, gain = math.tanh(self._lagged_slip(sample, 0.5 * (sa[0] + sa[1])) / self.SLIP_SCALE), None
         elif ffb_forza.finite(r) and ffb_forza.finite(v):
             fast, gain = v * r, self.VR_GAIN
         else:

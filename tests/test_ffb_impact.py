@@ -151,3 +151,18 @@ def test_the_assist_is_unchanged_at_full_boost_and_continuous_when_the_engine_st
         rack._boost = boost
         out.append(rack.rim_torque(s))
     assert abs(out[1] - out[0]) < 0.1 * abs(out[0]) and abs(out[2] - out[1]) < 0.1 * abs(out[0])
+
+
+def test_a_one_packet_slip_step_at_low_speed_is_not_a_tyre_force():
+    rack = fe.ForzaRack()
+    rack.reset('forza-fh/4259')
+    t, dt, out = 0.0, 1.0 / 60.0, []
+    for i in range(60):
+        sa = (-0.02, -0.01, -0.1, -0.1) if i < 40 else (0.09, 0.09, -0.1, -0.1)       # FH6 20261105-204107 t+3306.69: +0.11 rad on both fronts in one packet, 4.4 m/s
+        s = fsample(t, speed=4.4, ay=0.5, yaw=0.0, dt='awd', slip_angle=sa)
+        rack.feed(t, s, None)
+        rack._gain_xx, rack._gain_xy = 0.5, -4.5              # (the lead alive, the car's learnt gain -9 m/s^2 per unit, as the capture's)
+        out.append(rack._fast_ay(s, 0.5))
+        t += dt
+    jump = abs(out[40] - out[39])
+    assert jump < 0.5                                         # (unlagged the lead moves a_y by gain x the tanh step, about 1.4 m/s^2 here; through the lag about a fifth of it in the first packet)

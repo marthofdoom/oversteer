@@ -262,11 +262,11 @@ class ImpactGate:
     played (HOLD) for the tyre's relaxation time sigma / V (relaxation_s: a tyre's force cannot follow a contact shorter than that, and a
     real reversal is slower); one that goes on longer is grip the estimate has not reached yet and is played bounded at the cap (CLIP).
     `ramp` (a packet with no tyre loads: the static load ignores downforce, and a car with aero really corners over the cap): over the cap is
-    an impact only when an axle's force changed from the last good one faster than the tyre can follow, cap x V / sigma
-    (cap x dt / tau over the time since); real cornering gets over it by a ramp and is never held."""
+    an impact only when an axle's force changed from the last good one faster than the tyre can follow, 2 mu Fz V / sigma = (2 / MARGIN) cap / tau
+    (a full reversal under a first-order lag); real cornering gets over it by a ramp and is never held."""
     OK, HOLD, CLIP = 0, 1, 2
     MARGIN = 1.4
-    RESOLVE = 0.25
+    PACKET_S = 1.0 / 236.0               # s: the fastest telemetry (RBR's): packets can be 0.1 ms apart in a capture, but the Newton reading is a difference over packets
 
     def __init__(self, ramp=False):
         self.since, self.ramp, self.good = None, ramp, None
@@ -284,7 +284,7 @@ class ImpactGate:
             self.since, self.good = None, (fy_f, t, fy_r)
             return self.OK
         if self.ramp and self.since is None and self.good is not None:
-            room = max(t - self.good[1], self.RESOLVE * tau) / tau       # (the reading resolves no finer than a quarter of the lag: packets can be 0.1 ms apart)
+            room = 2.0 / self.MARGIN * max(t - self.good[1], self.PACKET_S) / tau       # (the reading resolves no finer than a packet, a full reversal under a first-order lag changes at 2 mu Fz / tau = 2 cap / MARGIN / tau)
             if abs(fy_f - self.good[0]) <= cap_f * room and abs(fy_r - self.good[2]) <= cap_r * room:
                 self.good = (fy_f, t, fy_r)
                 return self.OK
