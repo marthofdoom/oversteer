@@ -2311,12 +2311,12 @@ class ForzaRack(RackForce):
     def _pull(self, t, sample):
         """Fx_FL - Fx_FR (N) of the brakes for Drive pull (ffb_forza.BrakePull) from loads Forza does not send: ffb_forza.WheelLoads estimates
         them from the learnt mass, b/L, the acceleration and the front travel difference (the spring rate learnt on the cornering), at
-        WHEEL_PULL_GAIN (ACR held r2 0.13 against RBR's 0.48 on true loads). No throttle side: the same estimate gives r2 about 0 for it on
+        WHEEL_PULL_GAIN (ACR held r2 0.13 against RBR's 0.48 on true loads). OFF (ffb_forza.FH6_BRAKE_PULL). No throttle side: the same estimate gives r2 about 0 for it on
         ACR (scripts/ffb-pull-fit.py --route throttle). The learners stand while the impact gate is not OK; 0 where a channel is missing."""
         accel, su, ok = sample.accel, sample.susp, self._imp_mode == ffb_forza.ImpactGate.OK
         ds = su[0] - su[1] if su is not None and len(su) > 1 and ffb_forza.finite(su[0]) and ffb_forza.finite(su[1]) else math.nan
         self.pull_dfx = 0.0
-        if accel is None or len(accel) < 2 or not (ffb_forza.finite(accel[0]) and ffb_forza.finite(accel[1])) or not ffb_forza.finite(sample.speed):
+        if not ffb_forza.FH6_BRAKE_PULL or accel is None or len(accel) < 2 or not (ffb_forza.finite(accel[0]) and ffb_forza.finite(accel[1])) or not ffb_forza.finite(sample.speed):
             return
         if ok:
             self._wheel_loads.learn(t, accel, ds, self.mass, sample.speed)

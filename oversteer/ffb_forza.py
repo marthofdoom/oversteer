@@ -262,6 +262,12 @@ BRAKE_PULL_MU_N = 100                    # samples (of the ones kept, 20 Hz) bef
 # Throttle side (torque steer from uneven drive force, FRONT-driven cars only): the front share of the drive force m (a_x + drag), shared by the
 # same command and caps. NOT included: the half-shafts' angle (unequal lengths, joint angles: car geometry no game sends). Drag is the air's
 # 1/2 rho CdA v^2 (CdA 0.65 m^2, an average road car) and the rolling resistance 0.012 m g, so the drive force is a_x alone plus them.
+THROTTLE_PULL = False                    # OFF for every game, the code kept. An open differential gives both wheels the same torque, so the same drive
+                                         # force and no pull: brake_split's "the heavier wheel drives more" holds only for a limited-slip or locked one,
+                                         # and no game here sends the diff type (RBR's single wheels_speed cannot reveal it). Drive torque steer acts
+                                         # through the kingpin offset at hub height, not the ground scrub the pull is played through, so a fitted gain
+                                         # would hide the wrong lever; the half-shafts' angle part is impossible (no geometry). The gain below and
+                                         # WHEEL_ROLL are left unfitted: the fit was ill-posed (a threshold where a cap binds).
 THROTTLE_PULL_GAIN = 1.1                 # amplitude-matched on ACR's three all-wheel-drive cars at their true front share (0.71-1.66, scripts/ffb-pull-fit.py
                                          # --route throttle; true loads, r2 0.31-0.35 over all throttle samples, 0.09-0.49 near-straight): no front-driven car in ACR's captures
 THROTTLE_PULL_MIN = 0.2                  # the throttle (0..1) over which the drive force counts
@@ -318,7 +324,7 @@ class BrakePull:
             self.mass = total / G if self.mass is None else self.mass + k * (total / G - self.mass)
         if speed < GripScale.V_MIN:
             return 0.0
-        if pedal < BRAKE_PULL_MIN and drive > 0.0 and finite(throttle) and throttle > THROTTLE_PULL_MIN and accel[0] > THROTTLE_PULL_AX:
+        if THROTTLE_PULL and pedal < BRAKE_PULL_MIN and drive > 0.0 and finite(throttle) and throttle > THROTTLE_PULL_MIN and accel[0] > THROTTLE_PULL_AX:
             force = drive * (self.mass * accel[0] + DRAG_CDA * speed * speed + ROLLING * total)
             f_l, f_r = brake_split(force, self.mu() * max(load[0], 0.0), self.mu() * max(load[1], 0.0))
             return tgain * (f_l - f_r)        # the drive force is forward: Fx_FL - Fx_FR = f_l - f_r
@@ -340,6 +346,8 @@ class BrakePull:
 # fitted to the transfer a_y would make with the middle car (WHEEL_ROLL), over the cornering samples: the travel carries the car's own split
 # and the bumps, the roll constant only its scale. Rear loads are the rest of the weight, evenly (the pull reads the axle share and the total only).
 WHEEL_HL = 0.12                          # h / L, the front axle's load moving with a_x (m a_x h / L per m/s^2)
+FH6_BRAKE_PULL = False                   # OFF, the code kept: held-out r2 0.13 on ACR (RBR's true loads 0.48) and a rim p99 of 0.006 Nm on the FH6 drive, below
+                                         # what a G29 can resolve
 WHEEL_PULL_GAIN = 0.6                    # FH6's brake pull: the least-squares scale of the estimated-load prediction on ACR (mean 0.58, 0.28-0.88). NOT the
                                          # amplitude match (1.6): at held r2 0.13 the match would play more noise than force
 WHEEL_ROLL = 0.24                        # front transfer per kg and m/s^2 of a_y, the middle of ACR's cars (0.13-0.32; one 0.02, one 0.05 off it)
@@ -359,8 +367,8 @@ class WheelLoads:
 
     def rate(self):
         """N per m of travel difference, None until the fit has enough."""
-        if self.sw < WHEEL_K_MIN or self.sxx <= 0.0 or self.sxy == 0.0:
-            return None
+        if self.sw < WHEEL_K_MIN or self.sxx <= 0.0 or self.sxy <= 0.0:
+            return None                  # (a spring rate is positive: a fit of the other sign is noise)
         return self.sxy / self.sxx
 
     def learn(self, t, accel, ds, mass, speed):
