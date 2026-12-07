@@ -1155,3 +1155,37 @@ def test_the_peak_slip_ignores_a_thin_tail_bin_and_an_unsupported_one_over_a_fla
     assert flat == pytest.approx(fz.envelope_peak(cen[:-1], top[:-1], secs=[5.0] * 9)) and flat < 0.15
     top[-1] = 0.946                                           # no more than the plateau: the same peak
     assert fz.envelope_peak(cen, top, secs=[5.0] * 10) == pytest.approx(flat, abs=0.05)
+
+
+# -- Drive pull's brake difference (BrakePull: RBR) --
+
+def test_brake_split_shares_one_command_and_water_fills_a_capped_wheel():
+    assert fz.brake_split(1000.0, 900.0, 900.0) == (500.0, 500.0)
+    assert fz.brake_split(1000.0, 300.0, 2000.0) == (300.0, 700.0)
+    assert fz.brake_split(1000.0, 2000.0, 300.0) == (700.0, 300.0)
+    assert fz.brake_split(1000.0, 100.0, 100.0) == (100.0, 100.0)
+
+
+def _braking(loads, ax=-8.0, pedal=0.6, seconds=3.0, speed=25.0, hz=100.0):
+    bp, t, out = fz.BrakePull(), 0.0, 0.0
+    while t < seconds:
+        out = bp.step(t, (ax, 0.0, 0.0), speed, loads, pedal)
+        t += 1.0 / hz
+    return out
+
+
+def test_brake_pull_is_zero_off_the_brakes_and_on_equal_unsaturated_loads():
+    even = (3000.0,) * 4
+    assert _braking(even) == pytest.approx(0.0, abs=1e-6)
+    assert _braking((4500.0, 1500.0, 3000.0, 3000.0), pedal=0.0) == 0.0
+    assert _braking((4500.0, 1500.0, 3000.0, 3000.0), ax=-0.5) == 0.0
+    assert _braking(even, speed=3.0) == 0.0
+
+
+def test_brake_pull_follows_the_lighter_wheel_saturating_and_its_sign():
+    # the right front carries little: it saturates first, so Fx_FL - Fx_FR (braking forces are negative) is the left's larger share: negative
+    right_light = _braking((4500.0, 700.0, 3000.0, 3000.0), ax=-9.0)
+    left_light = _braking((700.0, 4500.0, 3000.0, 3000.0), ax=-9.0)
+    assert right_light < 0.0 < left_light
+    assert left_light == pytest.approx(-right_light)
+    assert _braking(None) is None
