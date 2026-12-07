@@ -2924,7 +2924,9 @@ function applyState(state) {
 }
 function render() {
   const state = CTL.state, can = canWrite();
-  $("ctl-grid-controls").hidden = $("ctl-grid-ffb").hidden = $("ctl-grid-cs").hidden = !(state && state.device);
+  $("ctl-grid-controls").hidden = $("ctl-grid-ffb").hidden = !(state && state.device);
+  // the seat shaker needs no wheel: its group shows while its settings are there (rows without a setting hide themselves)
+  $("ctl-grid-cs").hidden = !(state && (state.device || (state.settings && state.settings.seat_shaker)));
   for (const row of CTL.rows) {
     const spec = row.key && state ? state.settings[row.key] : null;
     row.update(row.key ? spec : null, can, state);
