@@ -60,6 +60,11 @@ STRONG_HZ = (RESONANCE[0] / 2 ** 0.5, RESONANCE[0] * 2 ** 0.5)     # the octave 
 BELIEVABLE = 20.0                            # Hz: a texture frequency under this (hardly any sliding speed) is not used
 STRONG = 0.3                                 # traction amplitude from which an event takes both bands and mutes the engine
 ENGINE_BOOST = 0.0                           # 0..1: the engine also at the high band's resonance, this share of its amplitude
+# Where each actuator first FEELS a sine of that frequency on the seat (amplitude 0..1), at a few frequencies across the
+# bands; between them it is interpolated over log frequency, outside held. NOT MEASURED YET: 0.5 everywhere is a
+# conservative default until scripts/hd-feel-ladder.py has been run on the chair with the user's Switch Pro (it prints
+# the steps; the first step felt per frequency / 10 is the value). The same kind of table as the G29's force LUT.
+FEEL_FLOOR = ((40.0, 0.5), (80.0, 0.5), (160.0, 0.5), (320.0, 0.5))
 
 # amplitude x 1000 of each step 0..100 (the kernel's joycon_rumble_amplitudes)
 AMPLITUDES = (0, 10, 12, 14, 17, 20, 24, 28, 33, 40, 47, 56, 67, 80, 95, 112, 117, 123, 128, 134, 140, 146, 152, 159, 166,
@@ -103,6 +108,35 @@ def amp_step(amplitude):
         else:
             hi = mid
     return lo - 1 if lo > 1 and a - AMPLITUDES[lo - 1] < AMPLITUDES[lo] - a else lo
+
+
+def feel_floor(hz, table=None):
+    """The amplitude at which a sine of `hz` is first felt (FEEL_FLOOR, linear in log frequency between its points)."""
+    table = FEEL_FLOOR if table is None else table
+    if hz <= table[0][0]:
+        return table[0][1]
+    for (f0, a0), (f1, a1) in zip(table, table[1:]):
+        if hz <= f1:
+            return a0 + (a1 - a0) * math.log(hz / f0) / math.log(f1 / f0)
+    return table[-1][1]
+
+
+def feel(hz, amplitude, table=None):
+    """A requested amplitude to the one that is felt: 0 stays 0 (silence stays silence), a > 0 maps to
+    floor(hz) + (1 - floor(hz)) x a, so the smallest sound the synth asks for is just above the feel threshold and
+    full stays full. Frequencies and the amplitudes' order are unchanged."""
+    if not amplitude > 0.0:
+        return 0.0
+    floor = feel_floor(hz, table)
+    return floor + (1.0 - floor) * min(amplitude, 1.0)
+
+
+def compensate_side(side, table=None):
+    """One actuator's (low Hz, low amp, high Hz, high amp) with each amplitude through feel(); None stays None."""
+    if side is None:
+        return None
+    low_hz, low, high_hz, high = side
+    return low_hz, feel(low_hz, low, table), high_hz, feel(high_hz, high, table)
 
 
 def encode_side(low_hz, low_amp, high_hz, high_amp):
@@ -365,8 +399,9 @@ class HdOutput:
 
     JOIN = 0.5                                         # s close(wait=True) gives the thread to finish
 
-    def __init__(self, hidraw, event, opener=None, raw_opener=None, sleep=None, others=(), writer=None):
+    def __init__(self, hidraw, event, opener=None, raw_opener=None, sleep=None, others=(), writer=None, compensate=True):
         self.path = hidraw
+        self.compensate = compensate                   # amplitudes through feel() (the ladder script plays them as asked)
         self.counter = 0
         self.sent_at = -1e9
         self.zeros = 0                                 # neutral packets still to send
@@ -434,6 +469,8 @@ class HdOutput:
         self.guard_id = -1
 
     def _write(self, left, right):
+        if self.compensate:
+            left, right = compensate_side(left), compensate_side(right)
         data = packet(self.counter, left, right)
         self.counter = (self.counter + 1) & 0x0F
         if self._write_raw(self.fd, data) != len(data):

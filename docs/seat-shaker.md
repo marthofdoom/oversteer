@@ -125,6 +125,15 @@ says why.
   and it holds an endless zero FF_RUMBLE effect on the controller's event node, which the kernel stops when the process
   ends in any way (kill -9 too), making the driver send silence itself. Without that node the raw path is not used.
 
+Device response compensation: after the mapper and before the packet, `HdOutput` maps every requested amplitude a > 0 on
+a band at frequency f to floor(f) + (1 - floor(f)) x a (`feel`, `FEEL_FLOOR`: the amplitude where the actuator is first
+felt on the seat, a few points across 40 to 320 Hz, interpolated over log frequency), so what the data says is happening
+is above the feel threshold; 0 stays 0 (no hum), and the frequencies, timing and relative sizes are the synth's. (The ERM
+pads' equivalent is `ERM_START`.) The table is **not measured yet**: 0.5 at every point is a conservative default. To
+measure it, with no game or shaker playing, run `python3 scripts/hd-feel-ladder.py /dev/hidrawN` (the Switch Pro's node:
+`grep -l 057E /sys/class/hidraw/*/device/uevent`): it plays 40, 80, 160 and 320 Hz at amplitudes 0.1 to 1.0 (uncompensated),
+announcing each step, log `~/.cache/hd-feel-ladder/latest.log`; the first step felt at each frequency / 10 is its floor.
+
 Traction frequencies (`HdMapper`; the speeds are `Synth.motion`, from the same telemetry channels as the amplitudes).
 A carrier is physical only where one frequency is believable, and that is a tyre that rolls: its tread blocks enter the
 contact patch at wheel surface speed / tread pitch (the tread-pattern frequency of tyre noise).

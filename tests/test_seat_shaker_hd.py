@@ -332,7 +332,7 @@ def _output(tmp_path, **kw):
     target.write_bytes(b'')
     slept = []
     out = hd.HdOutput('/dev/hidraw3', '/dev/input/event7', opener=opener,
-                      raw_opener=lambda path: os.open(str(target), os.O_WRONLY | os.O_APPEND), sleep=slept.append, **kw)
+                      raw_opener=lambda path: os.open(str(target), os.O_WRONLY | os.O_APPEND), sleep=slept.append, **dict(compensate=False, **kw))
 
     def packets():
         data = target.read_bytes()
@@ -881,3 +881,35 @@ def test_the_default_pad_is_never_grabbed_and_only_named_pads_and_the_pro_are(mo
     options = sp.output_options(('pad:',), pads=found, hds=[])
     assert options[-1][0] == 'pad:' and 'Driving pad' in options[-1][1] and 'stays visible to games' in options[-1][2]
     assert 'raw HID node' in options[1][2]                                           # a named pad: what the hold covers
+
+
+def test_feel_maps_silence_to_silence_and_onset_to_the_floor_monotonically():
+    table = ((40.0, 0.3), (80.0, 0.4), (160.0, 0.6), (320.0, 0.5))
+    for hz in (30.0, 40.0, 100.0, 160.0, 250.0, 320.0, 500.0):
+        assert hd.feel(hz, 0.0, table) == 0.0 and hd.feel(hz, -1.0, table) == 0.0
+        assert hd.feel(hz, 1.0, table) == pytest.approx(1.0) and hd.feel(hz, 2.0, table) == pytest.approx(1.0)
+        floor = hd.feel_floor(hz, table)
+        assert hd.feel(hz, 0.001, table) == pytest.approx(floor, abs=0.001) and hd.feel(hz, 0.001, table) > floor
+        values = [hd.feel(hz, a / 20.0, table) for a in range(0, 21)]
+        assert all(b > a for a, b in zip(values[1:], values[2:])) and min(values[1:]) >= floor
+    assert hd.feel_floor(160.0, table) == 0.6 and hd.feel_floor(10.0, table) == 0.3 and hd.feel_floor(900.0, table) == 0.5
+    assert 0.4 < hd.feel_floor(113.0, table) < 0.6                              # (between points: interpolated)
+    assert all(a == 0.5 for _f, a in hd.FEEL_FLOOR)                              # the conservative default, not measured
+
+
+def test_the_output_compensates_amplitudes_only_and_the_ladder_does_not():
+    side = (100.0, 0.05, 200.0, 0.0)
+    sent = {}
+    for compensate in (True, False):
+        sent[compensate] = []
+        out = hd.HdOutput('/dev/hidrawX', '/dev/input/eventX', opener=FakeGuard, raw_opener=lambda p: 3,
+                          writer=lambda fd, data, box=sent[compensate]: box.append(bytes(data)) or len(data), compensate=compensate)
+        out.set(side, side, 1.0)
+        assert out.flush()
+        out.close(wait=True)
+    comp = hd.compensate_side(side)
+    assert comp[0] == side[0] and comp[2] == side[2] and comp[3] == 0.0           # frequencies unchanged, silence stays
+    assert comp[1] >= hd.feel_floor(100.0)
+    assert sent[True][0][2:6] == hd.encode_side(*comp) and sent[False][0][2:6] == hd.encode_side(*side)
+    assert sent[True][0][2:6] != sent[False][0][2:6]
+    assert hd.compensate_side(None) is None
