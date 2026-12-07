@@ -3255,7 +3255,7 @@ function dvChart(d) {
   const pts = d.trend;
   $("dv-chart-note").textContent = pts.length < 2 ? "The trend appears from two finished runs." : pts.length + " finished runs · quicker higher up · gold line: the PB as it improved, grey: every time, dashes: sum of best";
   if (pts.length < 2) return;
-  const W = 400, H = 120, pad = 6;
+  const W = 400, H = 120, pad = 12;
   const ts = pts.map((p) => p.time);
   const lo = Math.min(...ts, d.sob != null ? d.sob : Infinity), hi = Math.max(...ts);
   const y = (t) => pad + (hi === lo ? 0.5 : (t - lo) / (hi - lo)) * (H - 2 * pad);
@@ -3265,7 +3265,7 @@ function dvChart(d) {
   svg.setAttribute("viewBox", "0 0 " + W + " " + H); svg.setAttribute("preserveAspectRatio", "none");
   svg.setAttribute("role", "img"); svg.setAttribute("aria-label", "The times of " + pts.length + " finished runs, quicker higher up");
   const mk = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); svg.appendChild(e); return e; };
-  if (d.sob != null) mk("line", {x1: 0, x2: W, y1: y(d.sob), y2: y(d.sob), stroke: "var(--faint)", "stroke-dasharray": "3 3", "stroke-width": 1, "vector-effect": "non-scaling-stroke"});
+  if (d.sob != null) mk("line", {x1: 0, x2: W, y1: y(d.sob), y2: y(d.sob), stroke: "var(--ref)", "stroke-dasharray": "5 4", "stroke-width": 1.5, "vector-effect": "non-scaling-stroke"});
   mk("polyline", {points: pts.map((p, i) => x(i) + "," + y(p.time)).join(" "), fill: "none", stroke: "var(--dim)", "stroke-width": 1.5, "vector-effect": "non-scaling-stroke"});
   let best = Infinity; const steps = [];
   pts.forEach((p, i) => { if (p.pb) { best = p.time; steps.push([x(i), y(best)]); } });
