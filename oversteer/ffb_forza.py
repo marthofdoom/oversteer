@@ -45,22 +45,26 @@ TP0_FIT = (0.01817, 0.01721)            # m, m per unit of mu
 TP_S_HALF = 0.7                          # normalised combined slip at which it has halved
 TP_N = 4.0
 # The pneumatic trail fades with the front AXLE's grip in use u = r / mu (r = Fy_f / Fz of the axle, mu its grip top) well before the slip
-# peak, and past it with slip over the peak slip x alone, as the two front tyres' summed Mz over their summed Fy does on ACR's tyres (the
-# only game that sends them; scripts/ffb_laws.json 'axle' 'form': per 60 s stretch, the median over the stretches of 7 drives of the game's
-# update of 2026-11-19, each car weighing the same; the pre-update law is scripts/ffb_laws_pre_20261119.json, never pooled with it), over
-# the no-slip line TP0_FIT. Past the peak the fade does depend on u (the cells at x 1-1.3 by u: .28 at u .65-.8, .26 .8-.9, .17 .9-1, .13 over) but the law keeps one
-# absolute curve of x, the median over u (rms against the (u, x) cells .057), so the
-# law is USE(u) below AXLE_X_BLEND[0] and the absolute AXLE_TP_PAST(x) above AXLE_X_BLEND[1], a smoothstep weight between them (no step, no
-# kink); never above USE(u). One function, axle_fade, for ForzaRack, RbrRack's trail and its aligning spring (tables read as (x, y), held at the ends).
+# peak, and past it with the slip over the peak slip x and, less, with u, as the two front tyres' summed Mz over their summed Fy does on ACR's
+# tyres (the only game that sends them; scripts/ffb_laws.json 'axle' 'form' 'ux': per 60 s stretch, the median over the stretches of 7 drives
+# of the game's update of 2026-11-19, each car weighing the same; the pre-update law is scripts/ffb_laws_pre_20261119.json, never pooled with
+# it), over the no-slip line TP0_FIT. Before the peak the law is USE(u), past it AXLE_TP_PAST(u, x) (bilinear, held at the ends), a smoothstep
+# weight of x over AXLE_X_BLEND between them (no step, no kink); never above USE(u). One function, axle_fade, for ForzaRack, RbrRack's trail
+# and its aligning spring (the 1-D tables read as (x, y), held at the ends).
 AXLE_TP_USE = ((0.0, 1.0), (0.25, 1.0), (0.575, 0.829), (0.725, 0.718), (0.85, 0.592), (0.95, 0.474))
 AXLE_X_BLEND = (0.5, 0.7)
-# PAST the peak the curve is PHYSICS, not ACR's fit (scripts/ffb-new-game.py --refit only prints ACR's cells): ACR's cells kept 0.31 / 0.225 of the
-# no-slip trail at x 0.925 / 1.075 (its 97 %-of-top point), where published tyres keep 0.07-0.17 at that grip use (Magic Formula passenger tyre,
-# MathWorks combinedslipwheelsti default 235/45R18: the trail reaches 0 at 7-8 deg, before the force's 8.7-9.1 deg peak; Pacejka, Tyre and Vehicle
-# Dynamics ch. 3-4; Milliken RCVD: about 0 at the peak force) and the brush model 0.06. Moved to the middle of the measured spread, so the wheel
-# lightens before the grip runs out as a real tyre does; held at 0 past 1.4, never negative (only one fitted curve shows negative trail).
-# (ACR's own cells: 0.610 0.485 0.310 0.225 0.108 0.041 0.0; past 1.6: 0.03, -0.05, -0.06.) Before the peak (x <= 0.775) the fit is inside the spread.
-AXLE_TP_PAST = ((0.6, 0.610), (0.775, 0.450), (0.925, 0.200), (1.075, 0.120), (1.225, 0.040), (1.4, 0.0), (1.6, 0.0))
+# Past the peak: rows (u, ((x, trail over the no-slip trail), ...)), ACR's (u, x) cells at their bin centres (u .65-.8 / .8-.9 / .9-1 / over 1;
+# x .6-.8 / .8-1 / 1-1.3 / 1.3-1.7), a negative cell (ACR's: -0.06 at u .8-.9, x 1.3-1.7; -0.04..-0.09 past x 1.7) taken as 0 (only one published
+# fit shows negative trail; no trail is resolved from zero), 0 from x 1.6. The cells over u 1 at x under 1 are not measured (the grip in use
+# there is the over-1 tail of a slide): they repeat the u .9-1 row. Checked against published tyres: at the peak's grip use ACR's high-u cells
+# keep 0.17 (u .9-1) and 0.13 (over 1) at x 1-1.3, inside the 0.07-0.17 of a Magic Formula passenger tyre (MathWorks combinedslipwheelsti default
+# 235/45R18: trail 0 at 7-8 deg, before the force's 8.7-9.1 deg peak; Pacejka, Tyre and Vehicle Dynamics ch. 3-4) and approaching Milliken's
+# ~0 at the peak force (RCVD; Wikipedia "Pneumatic trail"); the lower-u cells (0.26-0.28: a slide met with grip to spare, gravel, transients) are
+# ACR's own and above it. The pooled single curve of x (median over u, 0.225 at x 1.075) sat at the top of the high-u cells and below the low ones.
+AXLE_TP_PAST = ((0.725, ((0.7, 0.602), (0.9, 0.441), (1.15, 0.283), (1.5, 0.049), (1.6, 0.0))),
+                (0.85, ((0.7, 0.516), (0.9, 0.351), (1.15, 0.260), (1.5, 0.0), (1.6, 0.0))),
+                (0.95, ((0.7, 0.390), (0.9, 0.263), (1.15, 0.174), (1.5, 0.0), (1.6, 0.0))),
+                (1.05, ((0.7, 0.390), (0.9, 0.263), (1.15, 0.128), (1.5, 0.0), (1.6, 0.0))))
 # the grip in use at the slip over the peak slip (the same stretches' median u by x): what the aligning spring's shape takes for u
 AXLE_U_OF_X = ((0.0, 0.0), (0.1, 0.177), (0.3, 0.458), (0.5, 0.673), (0.7, 0.797), (0.9, 0.881), (1.15, 0.913), (1.65, 0.953))
 
@@ -454,9 +458,19 @@ class ImpactGate:
         return self.HOLD if t - self.since <= tau else self.CLIP
 
 
+def past_at(table, use, x):
+    """AXLE_TP_PAST at (u, x): bilinear, held at the ends; a 1-D ((x, y), ...) table (a fit's candidate) is read at x alone. `use` not
+    finite (no grip yet): the table's second row."""
+    if not isinstance(table[0][1], tuple):
+        return interp(table, x)
+    if not finite(use):
+        use = table[min(1, len(table) - 1)][0]
+    return interp(tuple((u, interp(row, x)) for u, row in table), use)
+
+
 def axle_fade(use, x, use_table=None, past=None, blend=None, weight=1.0):
-    """The pneumatic trail's factor over its no-slip value: USE(u) (AXLE_TP_USE; 1.0 for `use` None: no fade yet) before the peak, the absolute
-    AXLE_TP_PAST(x) past it, a smoothstep of x over AXLE_X_BLEND between them, and never above USE(u). Tables other than the shipped ones
+    """The pneumatic trail's factor over its no-slip value: USE(u) (AXLE_TP_USE; 1.0 for `use` None: no fade yet) before the peak,
+    AXLE_TP_PAST(u, x) past it, a smoothstep of x over AXLE_X_BLEND between them, and never above USE(u). Tables other than the shipped ones
     (the fit's candidates) by argument. `weight`: how far the grip in use counts, 0..1 (a first grip reading fades in: the fade by u is
     1 + weight (USE(u) - 1))."""
     use_table, past, blend = use_table or AXLE_TP_USE, past or AXLE_TP_PAST, blend or AXLE_X_BLEND
@@ -465,7 +479,7 @@ def axle_fade(use, x, use_table=None, past=None, blend=None, weight=1.0):
     w = smoothstep((x - blend[0]) / (blend[1] - blend[0]))
     if w <= 0.0:
         return f_use
-    return min((1.0 - w) * f_use + w * interp(past, x), f_use)
+    return min((1.0 - w) * f_use + w * past_at(past, use, x), f_use)
 
 
 def axle_fade_at(use_table, past, blend, u, x):

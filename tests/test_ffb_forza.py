@@ -96,23 +96,23 @@ def test_the_axle_fade_is_the_use_table_before_the_peak_the_past_table_beyond_an
     lo, hi = fz.AXLE_X_BLEND
     for u in (0.7, 0.85, 0.95):
         assert fz.axle_fade(u, 0.5 * lo) == pytest.approx(fz.interp(fz.AXLE_TP_USE, u))          # well before the peak: the use table alone
-        # past the blend the fade does not depend on u (the post-update ACR's cells at x 1-1.3 by u: .29 .31 .08 .11)
+        # past the blend the fade is the (u, x) past table (ACR's cells at x 1-1.3 by u: .28 .26 .17 .13)
         for x in (hi, 1.0, 1.3, 2.0):
-            assert fz.axle_fade(u, x) == pytest.approx(min(fz.interp(fz.AXLE_TP_PAST, x), fz.interp(fz.AXLE_TP_USE, u)))
-        for x in (1.0, 1.3, 2.0):                                  # at the peak and beyond it nothing depends on u any more
-            assert fz.axle_fade(u, x) == pytest.approx(fz.interp(fz.AXLE_TP_PAST, x))
+            assert fz.axle_fade(u, x) == pytest.approx(min(fz.past_at(fz.AXLE_TP_PAST, u, x), fz.interp(fz.AXLE_TP_USE, u)))
+        for x in (1.0, 1.3, 2.0):
+            assert fz.axle_fade(u, x) == pytest.approx(fz.past_at(fz.AXLE_TP_PAST, u, x))
         # continuous: no step over 0.02 per 0.01 of x anywhere, and never above the use table
         xs = [0.01 * k for k in range(0, 300)]
         fade = [fz.axle_fade(u, x) for x in xs]
         assert max(abs(b - a) for a, b in zip(fade, fade[1:])) < 0.02
         assert all(f <= fz.interp(fz.AXLE_TP_USE, u) + 1e-12 and f >= 0.0 for f in fade)
-    assert fz.axle_fade(None, 1.5) == pytest.approx(fz.interp(fz.AXLE_TP_PAST, 1.5))       # no grip yet: past the peak the past table alone
+    assert fz.axle_fade(None, 1.1) == pytest.approx(fz.past_at(fz.AXLE_TP_PAST, None, 1.1))       # no grip yet: past the peak the past table's second row
     assert fz.axle_trail(1.0, 0.5, -1.5) == fz.axle_trail(1.0, 0.5, 1.5)
     # a weight below one fades the use fade in: none at 0, all at 1
     assert fz.axle_fade(1.0, 0.0, weight=0.0) == 1.0 and fz.axle_fade(1.0, 0.0, weight=1.0) == pytest.approx(fz.interp(fz.AXLE_TP_USE, 1.0))
     assert fz.axle_trail(1.0, 1.0, 0.0, weight=0.0) == fz.TP0
     # the kingpin: s over FORZA_SLIP_PEAK, u over mu
-    assert fz.kingpin(1000.0, 1.5 * fz.FORZA_SLIP_PEAK, mu=1.0, use=0.25) == pytest.approx(-(fz.CASTER + fz.interp(fz.AXLE_TP_PAST, 1.5) * tp0) * 1000.0)
+    assert fz.kingpin(1000.0, 1.5 * fz.FORZA_SLIP_PEAK, mu=1.0, use=0.25) == pytest.approx(-(fz.CASTER + fz.past_at(fz.AXLE_TP_PAST, 0.25, 1.5) * tp0) * 1000.0)
     assert fz.kingpin(1000.0, 0.1, tp_scale=0.5, mu=1.0, use=1.2, peak=1.0) == pytest.approx(-(fz.CASTER + 0.5 * fz.AXLE_TP_USE[-1][1] * tp0) * 1000.0)
     rack = fe.ForzaRack()
     rack.reset(CAR)
@@ -1322,11 +1322,17 @@ def test_both_pull_flags_are_off_by_default():
     assert bp.step(0.0, (3.0, 0.0, 0.0), 25.0, (4500.0, 400.0, 3000.0, 3000.0), 0.0, throttle=0.9, drive=1.0) == 0.0
 
 
-def test_trail_past_the_peak_follows_published_tyres():
-    """Near and past the peak the trail sits in the measured spread (Magic Formula passenger tyre 0.07-0.17 of the no-slip trail at the
-    peak's grip use; about 0 at the peak force per Milliken), not ACR's 0.225, and never goes negative."""
-    assert 0.07 <= fz.interp(fz.AXLE_TP_PAST, 1.075) <= 0.17
-    assert fz.interp(fz.AXLE_TP_PAST, 1.4) == 0.0 and fz.interp(fz.AXLE_TP_PAST, 3.0) == 0.0
-    xs = [0.6 + 0.01 * i for i in range(120)]
-    ys = [fz.interp(fz.AXLE_TP_PAST, x) for x in xs]
-    assert all(b <= a for a, b in zip(ys, ys[1:])) and min(ys) >= 0.0
+def test_trail_past_the_peak_follows_acr_cells_inside_the_published_spread():
+    """Past the peak the trail is ACR's (u, x) cells: at x 1-1.3 .28 / .26 / .17 / .13 by u (.65-.8 / .8-.9 / .9-1 / over), the high-u cells
+    inside the Magic Formula passenger tyre's 0.07-0.17; it falls with u and with x, never goes negative and is 0 from x 1.6."""
+    cells = {0.725: 0.283, 0.85: 0.260, 0.95: 0.174, 1.05: 0.128}
+    for u, v in cells.items():
+        assert fz.past_at(fz.AXLE_TP_PAST, u, 1.15) == pytest.approx(v)
+    assert 0.07 <= fz.past_at(fz.AXLE_TP_PAST, 1.05, 1.15) <= 0.17 and 0.07 <= fz.past_at(fz.AXLE_TP_PAST, 0.95, 1.15) <= 0.18
+    for u in (0.5, 0.725, 0.9, 1.05, 2.0):
+        assert fz.past_at(fz.AXLE_TP_PAST, u, 1.6) == pytest.approx(0.0, abs=1e-9) and fz.past_at(fz.AXLE_TP_PAST, u, 3.0) == pytest.approx(0.0, abs=1e-9)
+        ys = [fz.past_at(fz.AXLE_TP_PAST, u, 0.6 + 0.01 * i) for i in range(120)]
+        assert all(b <= a + 1e-12 for a, b in zip(ys, ys[1:])) and min(ys) >= 0.0
+    for x in (0.7, 0.9, 1.15, 1.5):
+        ys = [fz.past_at(fz.AXLE_TP_PAST, 0.6 + 0.01 * i, x) for i in range(60)]
+        assert all(b <= a + 1e-12 for a, b in zip(ys, ys[1:]))
