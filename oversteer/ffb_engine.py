@@ -2254,24 +2254,30 @@ class ForzaRack(RackForce):
             fy_r = self.mass * accel[1] - fy_f
             k = self._impact.MARGIN * (self._limit_grip.mu() or ffb_forza.TP0_MU_RANGE[1]) * self.mass * ffb_forza.G
             cap_f = k * bl
-            mode = self._impact.check(t, fy_f, fy_r, cap_f, k * (1.0 - bl), ffb_forza.relaxation_s(sample.speed))
+            mode = self._impact.check(t, fy_f, fy_r, cap_f, k * (1.0 - bl), ffb_forza.relaxation_s(sample.speed), self._slip_fy(sample, bl))
         self._imp_mode, self._imp_cap = mode, cap_f
+
+    def _slip_fy(self, sample, bl):
+        """The front tyres' force from their relaxed slip at the learnt slope, within mu x the static front load; None without a slip or a slope."""
+        sa = sample.slip_angle
+        if sa is None or len(sa) < 2 or not ffb_forza.finite(sa[0]) or not ffb_forza.finite(sa[1]) or self.mass <= 0.0 or not self._tyre.g:
+            return None
+        slip = self._lagged_slip(sample, 0.5 * (sa[0] + sa[1]))
+        cap = (self._limit_grip.mu() or ffb_forza.TP0_MU_RANGE[1]) * self.mass * bl * ffb_forza.G
+        return min(max(self._tyre.g * self._tyre.curve(slip), -cap), cap)
 
     def _tyre_update(self, t, sample):
         """What the front tyres are doing from their own slip, for the samples the impact gate does not pass: the slip through its relaxation
         lag (_lagged_slip) on the curve (ffb_forza.SlipLead.curve) at the slope learnt against Newton's Fy_f while the gate says OK, within the
         grip's mu x the static front load. `_xf` is the share of it played, moved over the relaxation time sigma / V: up while the gate holds
         or clips Newton (a contact force, not a tyre's), down when it passes again, so neither edge is a step."""
-        self._tyre_fy = None
         sa, accel = sample.slip_angle, sample.accel
-        if sa is not None and len(sa) > 1 and ffb_forza.finite(sa[0]) and ffb_forza.finite(sa[1]) and self.mass > 0.0:
-            slip = self._lagged_slip(sample, 0.5 * (sa[0] + sa[1]))
-            bl = ffb_forza.front_share(sample.drivetrain)
-            if self._imp_mode == ffb_forza.ImpactGate.OK and accel is not None and len(accel) > 1 and ffb_forza.finite(accel[1]):
-                self._tyre.step(t, ffb_forza.front_lateral(self.mass, bl, accel[1], self.rdot_tyre, di=self.YAW_WEIGHT), slip)
-            if self._tyre.g:
-                cap = (self._limit_grip.mu() or ffb_forza.TP0_MU_RANGE[1]) * self.mass * bl * ffb_forza.G
-                self._tyre_fy = min(max(self._tyre.g * self._tyre.curve(slip), -cap), cap)
+        bl = ffb_forza.front_share(sample.drivetrain)
+        if self._imp_mode == ffb_forza.ImpactGate.OK and self.mass > 0.0 and accel is not None and len(accel) > 1 and ffb_forza.finite(accel[1]) \
+                and sa is not None and len(sa) > 1 and ffb_forza.finite(sa[0]) and ffb_forza.finite(sa[1]):
+            self._tyre.step(t, ffb_forza.front_lateral(self.mass, bl, accel[1], self.rdot_tyre, di=self.YAW_WEIGHT),
+                            self._lagged_slip(sample, 0.5 * (sa[0] + sa[1])))
+        self._tyre_fy = self._slip_fy(sample, bl)
         g = sample.game_time if ffb_forza.finite(sample.game_time) else t
         dt = 0.0 if self._xf_at is None or not 0.0 <= g - self._xf_at <= self.YAW_GAP else g - self._xf_at
         self._xf_at = g

@@ -2,6 +2,7 @@
 is not a tyre force: ffb_forza.ImpactGate holds the last good one over a reading either axle's grip cannot have produced, in RbrRack and
 ForzaRack alike; cornering at the grip limit passes untouched. Cases are those of captures 20261105-162733 (t+420 s: yaw rate +0.092
 rad/s in a sample, then a_y -134.9 m/s^2) and of ACR's tyre data (Fy/Fz over the grip top, 20261120-163519 and others)."""
+import math
 import pytest
 
 from oversteer import ffb_engine as fe, ffb_forza as fz
@@ -222,3 +223,34 @@ def test_forza_a_held_impact_plays_the_tyres_own_force_from_their_slip_without_a
         rack.feed(t, sample(i), None)
         t += dt
     assert rack._xf == 0.0
+
+
+def _slalom_rack():
+    import math
+    rack = fe.ForzaRack()
+    rack.reset('forza-fh/4259')
+    t, dt = 0.0, 1.0 / 60.0
+
+    def sample(t, slip, ay):
+        return fsample(t, speed=30.0, ay=ay, yaw=0.0, dt='awd', slip_angle=(slip,) * 4)
+    for i in range(600):                                   # the slip and Newton's force agree: the slope is learnt
+        slip = 0.4 * math.sin(i / 20.0)
+        rack.feed(t, sample(t, slip, -12.0 * slip / 0.4), None)
+        t += dt
+    assert rack._tyre.g
+    return rack, sample, t, dt
+
+
+def test_forza_newton_far_from_the_slip_route_is_not_a_tyre_force_but_a_reversal_of_both_is():
+    rack, sample, t, dt = _slalom_rack()
+    rack.feed(t, sample(t, 0.4, -12.0), None)               # steady slip, a_y agrees
+    assert rack._imp_mode == GATE.OK
+    t += dt
+    rack.feed(t, sample(t, 0.4, 12.0), None)                # a_y flips against the same slip, Newton itself under the grip cap: a contact, not a tyre
+    assert rack._imp_mode != GATE.OK
+    rack, sample, t, dt = _slalom_rack()
+    for i in range(200):                                   # a real reversal: slip and a_y flip together
+        slip = 0.35 if i % 40 < 20 else -0.35
+        rack.feed(t, sample(t, slip, -12.0 * slip / 0.4), None)
+        assert rack._imp_mode == GATE.OK or i % 20 < 2, (i, rack._imp_mode)
+        t += dt
