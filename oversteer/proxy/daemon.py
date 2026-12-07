@@ -12,8 +12,26 @@ import signal
 import sys
 import time
 
-from .calibration import CALIBRATION_DIR
-from .manager import ProxyManager, BUILTIN_DIR, SYSTEM_DIR, STATUS_FILE
+from .calibration import CALIBRATION_DIR, UID_FILE, allowed_uids
+from .manager import ProxyManager, BUILTIN_DIR, SYSTEM_DIR, STATUS_FILE, shaker_sources
+from .shaker_broker import ShakerBroker
+
+
+def start_shaker_broker(manager, uid_file=UID_FILE, **kw):
+    """The hidden seat-shaker controllers' channel (shaker_broker.py), for the user who installed the service: the
+    socket is theirs alone. Started before the proxies so the controllers' lights go out first; a failure here
+    never keeps the proxies down."""
+    uids = allowed_uids(uid_file)
+    owner = next((uid for uid in sorted(uids) if uid != 0), None)
+    broker = ShakerBroker(lambda: shaker_sources(manager.specs), uids=uids, owner=owner,
+                          on_change=manager.write_status, **kw)
+    try:
+        broker.start()
+    except OSError as e:
+        logging.warning("seat shaker channel: %s", e)
+        return None
+    manager.shaker = broker
+    return broker
 
 
 def main():
@@ -24,6 +42,8 @@ def main():
         os.chmod(CALIBRATION_DIR, 0o1733)
     except OSError as e:
         logging.warning("calibration directory: %s", e)
+    manager.load()
+    start_shaker_broker(manager)
     manager.start()
     stop = {'now': False}
 

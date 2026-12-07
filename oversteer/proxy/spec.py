@@ -73,6 +73,23 @@ def _pattern(value, what):
     return value
 
 
+UNIQ_RE = re.compile(r'^[0-9A-Za-z:._-]{6,64}$')
+
+
+def usable_uniq(value):
+    """Whether a device's uniq tells it from another of its model and can stand in a udev rule: plain characters
+    only, and not a filler (a Switch Pro's USB serial is 000000000001 on every one)."""
+    return isinstance(value, str) and bool(UNIQ_RE.match(value)) and len(set(re.sub(r'[^0-9A-Za-z]', '', value))) >= 4
+
+
+def _uniq(value):
+    if value is None:
+        return None
+    if not usable_uniq(value):
+        raise SpecError("source.match.uniq: not a usable device address: {!r}".format(value))
+    return value
+
+
 def code_from_name(name, ev_type=None):
     """Resolve "ABS_Z" / "BTN_TRIGGER" / 300 / "0x12c" / "ABS:11" to (ev_type, code).
 
@@ -157,6 +174,24 @@ class Identity:
         return data
 
 
+SHAKER_HD_ID = (0x057e, 0x2009)        # the Switch Pro Controller (seat_shaker_hd's 'hd' output)
+
+
+def shaker_held(outputs, vendor, product, name):
+    """Whether a device is chosen as a seat-shaker output ('hd': the Switch Pro, 'pad:NAME': that pad by name; the
+    caller resolves a bare 'pad:' to the pad the shaker would pick, see Controller._shaker_outputs). Such a device is
+    never combined into a virtual device; one chosen by name (and the Switch Pro) is hidden through a spec of kind
+    'shaker' instead (KIND_SHAKER). `name` is the evdev name, or a source's name pattern (a combined spec's
+    '^name$'); both are compared literally."""
+    for out in outputs or ():
+        if out == 'hd' and (vendor, product) == SHAKER_HD_ID:
+            return True
+        pad = out[4:] if out.startswith('pad:') else ''
+        if pad and name in (pad, '^' + re.escape(pad) + '$'):
+            return True
+    return False
+
+
 @dataclass
 class SourceSpec:
     """A physical device the proxy reads from."""
@@ -165,6 +200,7 @@ class SourceSpec:
     product: int = None
     name: str = None          # regular expression matched against the evdev name
     phys: str = None          # regular expression matched against phys
+    uniq: str = None          # the device's own address (evdev uniq), compared literally: that unit, not its model
     grab: bool = True         # take exclusive access so games don't see the events
     hide: bool = True         # make the real device root-only (udev rule) so games can't open it
     required: bool = True     # proxy stays down until this source is present
@@ -184,6 +220,7 @@ class SourceSpec:
             product=_hex(match.get('product'), 'source.match.product'),
             name=_pattern(match.get('name'), 'source.match.name'),
             phys=_pattern(match.get('phys'), 'source.match.phys'),
+            uniq=_uniq(match.get('uniq')),
             grab=bool(data.get('grab', True)),
             hide=bool(data.get('hide', True)),
             required=bool(data.get('required', True)),
@@ -202,6 +239,8 @@ class SourceSpec:
             match['name'] = self.name
         if self.phys is not None:
             match['phys'] = self.phys
+        if self.uniq is not None:
+            match['uniq'] = self.uniq
         return {'match': match, 'grab': self.grab, 'hide': self.hide, 'required': self.required}
 
     def matches(self, device):
@@ -220,6 +259,8 @@ class SourceSpec:
         if self.name is not None and not re.search(self.name, device.name or ''):
             return False
         if self.phys is not None and not re.search(self.phys, device.phys or ''):
+            return False
+        if self.uniq is not None and (getattr(device, 'uniq', None) or '') != self.uniq:
             return False
         return True
 
@@ -378,6 +419,12 @@ class Mapping:
         return data
 
 
+KIND_PROXY = 'proxy'            # a virtual device built from its sources (the default)
+KIND_SHAKER = 'shaker'          # seat-shaker outputs: hidden like a proxy's sources (the same udev rules), never combined,
+                                # never presented as a virtual device; the daemon alone opens them, for the shaker process
+                                # (shaker_broker.py). Only 'sources' matter, each with vendor and product.
+
+
 @dataclass
 class ProxySpec:
     id: str
@@ -393,6 +440,7 @@ class ProxySpec:
     enabled: bool = False
     builtin: bool = False
     path: str = None
+    kind: str = KIND_PROXY
 
     @classmethod
     def from_dict(cls, data, builtin=False, path=None):
@@ -410,6 +458,11 @@ class ProxySpec:
         pid = data.get('id')
         if not isinstance(pid, str) or not ID_RE.match(pid) or len(pid) > 64:
             raise SpecError("id must be lowercase letters, digits, '.', '_' or '-'")
+        kind = data.get('kind', KIND_PROXY)
+        if kind not in (KIND_PROXY, KIND_SHAKER):
+            raise SpecError("kind must be 'proxy' or 'shaker'")
+        if kind == KIND_SHAKER:
+            return cls._shaker_from_dict(data, pid, builtin, path)
         if not isinstance(data.get('identity'), dict):
             raise SpecError("identity is required")
         _text(data.get('name', pid), 'name')
@@ -456,7 +509,28 @@ class ProxySpec:
             path=path,
         )
 
+    @classmethod
+    def _shaker_from_dict(cls, data, pid, builtin, path):
+        """A 'shaker' spec is a list of devices and nothing else: anything that would make a virtual device of them
+        is refused, and each source names a vendor and product (the hide rules are written from those)."""
+        for key in ('identity', 'mappings', 'passthrough', 'ff', 'capabilities'):
+            if data.get(key):
+                raise SpecError("a shaker spec has no {!r}".format(key))
+        _text(data.get('name', pid), 'name')
+        if not isinstance(data.get('sources'), dict) or not data['sources']:
+            raise SpecError("at least one source is required")
+        sources = {key: SourceSpec.from_dict(key, value) for key, value in data['sources'].items()}
+        for source in sources.values():
+            if source.vendor is None or source.product is None:
+                raise SpecError("shaker source {!r}: match needs a vendor and a product".format(source.key))
+            source.grab, source.hide, source.required = False, True, False
+        return cls(id=pid, name=data.get('name', pid), identity=None, sources=sources,
+                   enabled=bool(data.get('enabled', False)), builtin=builtin, path=path, kind=KIND_SHAKER)
+
     def to_dict(self):
+        if self.kind == KIND_SHAKER:
+            return {'id': self.id, 'name': self.name, 'kind': KIND_SHAKER, 'enabled': self.enabled,
+                    'sources': {k: v.to_dict() for k, v in self.sources.items()}}
         data = {
             'id': self.id,
             'name': self.name,

@@ -266,7 +266,7 @@ def test_the_pro_controller_is_found_in_sysfs_without_opening_a_node(tmp_path, m
     assert [c['hidraw'] for c in found] == ['/dev/hidraw3', '/dev/hidraw5', '/dev/hidraw6']
     usb, bt, generic = found
     assert usb == {'name': 'Nintendo Co., Ltd. Pro Controller', 'hidraw': '/dev/hidraw3', 'event': '/dev/input/event7',
-                   'raw': True, 'reason': '', 'others': ['/dev/input/event6']}      # (the motion sensors' node)
+                   'raw': True, 'reason': '', 'others': ['/dev/input/event6'], 'hidden': False}      # (the motion sensors' node)
     assert not bt['raw'] and 'Bluetooth' in bt['reason'] and bt['event'] == '/dev/input/event7'
     assert not generic['raw'] and generic['event'] is None and 'driver' in generic['reason']
     assert set(asked) == {('/dev/hidraw3', os.W_OK), ('/dev/input/event7', os.R_OK | os.W_OK)}     # evdev opens read-write
@@ -872,7 +872,7 @@ def test_the_default_pad_is_never_grabbed_and_only_named_pads_and_the_pro_are(mo
     default = ('cfg', True, None, 100, 100, 'controller', None)                      # the older default: 'pad:'
     _run_child(monkeypatch, [(0.3, default, S)], opener=pad_opener, found=found)
     assert list(opened) == ['/dev/input/event28'] and opened['/dev/input/event28'].uploads
-    assert opened['/dev/input/event28'].grabs == 0                                   # plays, and stays visible to games
+    assert opened['/dev/input/event28'].grabs == 0                                   # plays unnamed (the app names it: gui.name_first_pad)
     opened.clear()
     both = ('cfg', True, None, 100, 100, 'controller', None, ('pad:', 'pad:GuliKit', 'hd'))
     fallback = dict(NOT_RAW, others=['/dev/input/event6'])
@@ -881,7 +881,7 @@ def test_the_default_pad_is_never_grabbed_and_only_named_pads_and_the_pro_are(mo
     assert opened['/dev/input/event7'].grabs == 1 and opened['/dev/input/event6'].grabs == 1       # the Pro and its motion node
     assert not opened['/dev/input/event6'].uploads and all(d.closed for d in opened.values())
     options = sp.output_options(('pad:',), pads=found, hds=[])
-    assert options[-1][0] == 'pad:' and 'Driving pad' in options[-1][1] and 'stays visible to games' in options[-1][2]
+    assert options[-1][0] == 'pad:' and 'Driving pad' in options[-1][1] and 'nothing is hidden' in options[-1][2]
     assert 'raw HID node' in options[1][2]                                           # a named pad: what the hold covers
 
 

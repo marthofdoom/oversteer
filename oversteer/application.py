@@ -253,6 +253,9 @@ class Application:
 
         if args.proxy_daemon:
             manager = ProxyManager(dirs=[BUILTIN_DIR, SYSTEM_DIR], status_file=STATUS_FILE)
+            manager.load()
+            from oversteer.proxy.daemon import start_shaker_broker
+            start_shaker_broker(manager)            # the hidden seat-shaker controllers' channel, as the service has it
             manager.start()
         else:
             manager = ProxyManager()

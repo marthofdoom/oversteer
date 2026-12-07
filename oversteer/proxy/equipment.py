@@ -7,10 +7,11 @@ works for devices the hide rules have made root-only.
 import ctypes
 import os
 import pyudev
+import logging
 import re
 from evdev import ecodes
 
-from .spec import ProxySpec, code_name
+from .spec import ProxySpec, SpecError, code_name, shaker_held, KIND_SHAKER
 from .. import wheel_ids as wid
 
 KIND_WHEEL = 'wheel'
@@ -63,6 +64,87 @@ SPARE_AXES = [ecodes.ABS_THROTTLE, ecodes.ABS_RUDDER, ecodes.ABS_WHEEL, ecodes.A
               ecodes.ABS_DISTANCE, ecodes.ABS_TILT_X, ecodes.ABS_TILT_Y, ecodes.ABS_MISC]
 
 _KNOWN_WHEELS = {v for k, v in vars(wid).items() if k.isupper() and isinstance(v, str)}
+
+
+def drop_shaker_sources(spec, outputs):
+    """Take the sources the seat shaker uses out of a stored spec (with their mappings), whichever the file says."""
+    gone = [k for k, src in spec.sources.items()
+            if k not in (spec.passthrough, spec.ff_source) and shaker_held(outputs, src.vendor, src.product, src.name)]
+    for key in gone:
+        logging.warning("combined spec: %s dropped, it is used as a seat shaker", key)
+        del spec.sources[key]
+    if gone:
+        spec.mappings = [m for m in spec.mappings if m.source not in gone]
+    return spec
+
+
+SHAKER_SPEC_ID = 'seat-shaker'
+
+
+def hidden_shaker_outputs(outputs):
+    """The seat-shaker outputs whose controller is hidden from games: the Switch Pro ('hd') and a pad ticked by name.
+    Ticked is enough, whether or not the shaker is on: a controller strapped to the chair is no game's controller.
+    The unnamed 'pad:' is not one of them only because it names no controller: the app turns it into the pad it
+    picks as soon as there is one (gui.name_first_pad), and until then there is nothing to hide."""
+    return tuple(o for o in outputs or () if o == 'hd' or (o.startswith('pad:') and o[4:]))
+
+
+def build_shaker_spec(outputs, pads, previous=None, hd=None):
+    """The 'shaker' spec for the outputs to hide (hidden_shaker_outputs), or None where there is nothing to hide.
+    `pads`: {name: (vendor, product, uniq)} of the rumble pads here that can be hidden (seat_shaker_process.pad_ids);
+    `hd`: the same three for the Switch Pro that is here, or None. A controller that is not plugged in keeps the
+    source it had in `previous` (the installed spec), so unplugging it changes nothing, and one never seen is left
+    out until it is here. `uniq` (None where the unit has none worth the name) narrows the hide to that unit."""
+    sources = {}
+    carried = {src.key if src.key == 'hd' else src.name: src for src in previous.sources.values()} if previous is not None else {}
+
+    def entry(vendor, product, uniq, pattern=None):
+        match = {'vendor': '{:04x}'.format(vendor), 'product': '{:04x}'.format(product)}
+        if pattern:
+            match['name'] = pattern
+        if uniq:
+            match['uniq'] = uniq
+        return {'match': match}
+    for index, out in enumerate(hidden_shaker_outputs(outputs)):
+        if out == 'hd':
+            if hd is not None:
+                sources['hd'] = entry(*hd)
+            elif 'hd' in carried:
+                sources['hd'] = entry(carried['hd'].vendor, carried['hd'].product, carried['hd'].uniq)
+            continue
+        name, pattern = out[4:], '^' + re.escape(out[4:]) + '$'
+        if name in pads:
+            sources['pad{}'.format(index)] = entry(*pads[name], pattern=pattern)
+        elif pattern in carried:
+            sources['pad{}'.format(index)] = entry(carried[pattern].vendor, carried[pattern].product, carried[pattern].uniq, pattern)
+    if not sources:
+        return None
+    data = {'id': SHAKER_SPEC_ID, 'name': 'Seat shaker controllers', 'kind': KIND_SHAKER, 'enabled': True, 'sources': sources}
+    try:
+        return ProxySpec.from_dict(data)
+    except SpecError:               # a pad's name the rules cannot carry (not printable ASCII): by vendor and product alone
+        for source in sources.values():
+            source['match'].pop('name', None)
+        return ProxySpec.from_dict(data)
+
+
+def shaker_hides_model(spec, vendor, product):
+    """What an installed 'shaker' spec does to every controller of a model, beyond the one chosen: 'all' (no unit
+    is named: each one is hidden entirely), 'raw' (units are named: the others keep their buttons and sticks and
+    lose only their raw HID node, which a rule cannot tell apart) or None (the model is not in it)."""
+    if spec is None or not spec.enabled:
+        return None
+    mine = [src for src in spec.sources.values() if (src.vendor, src.product) == (vendor, product)]
+    if not mine:
+        return None
+    return 'raw' if all(src.uniq for src in mine) else 'all'
+
+
+def shaker_signature(spec):
+    """What a 'shaker' spec hides, to compare the wanted one with the installed one: {(vendor, product, name, uniq)}."""
+    if spec is None or not spec.enabled:
+        return frozenset()
+    return frozenset((src.vendor, src.product, src.name, src.uniq) for src in spec.sources.values())
 
 
 class Equipment:
@@ -244,14 +326,15 @@ def carry_calibration(new_specs, old_specs):
     return new_specs
 
 
-def build_combined_specs(wheel, others, spec_id='combined-wheel'):
+def build_combined_specs(wheel, others, spec_id='combined-wheel', shaker=()):
     """Strict layout: a caps-identical virtual copy of `wheel` carrying the
     button-only devices, plus one virtual device per axis device (a
     handbrake becomes a Fanatec ClubSport Handbrake). Returns the specs in
     the order they must be created so the wheel enumerates first."""
+    others = [d for d in others if not shaker_held(shaker, d.vendor, d.product, d.name)]
     folded = [d for d in others if d.kind in (KIND_SHIFTER, KIND_BUTTONBOX)]
     separate = [d for d in others if d.kind not in (KIND_SHIFTER, KIND_BUTTONBOX)]
-    specs = [build_combined_spec(wheel, folded, spec_id=spec_id, strict=True)]
+    specs = [build_combined_spec(wheel, folded, spec_id=spec_id, strict=True, shaker=shaker)]
     for index, dev in enumerate(separate):
         if dev.kind == KIND_HANDBRAKE and dev.axes:
             specs.append(ProxySpec.from_dict({
@@ -269,13 +352,14 @@ def build_combined_specs(wheel, others, spec_id='combined-wheel'):
     return specs
 
 
-def build_combined_spec(wheel, others, spec_id='combined-wheel', name=None, strict=False, identity='wheel'):
+def build_combined_spec(wheel, others, spec_id='combined-wheel', name=None, strict=False, identity='wheel', shaker=()):
     """A ProxySpec presenting `wheel` (passthrough + force feedback) with the
     other devices' controls folded in. With strict=True nothing is added to
     the wheel's own layout: overflow goes to the wheel's spare buttons
     (one gear onto the PS button) or is dropped."""
     if wheel.kind != KIND_WHEEL:
         raise ValueError("the combined device must be built around a wheel")
+    others = [d for d in others if not shaker_held(shaker, d.vendor, d.product, d.name)]
     # identity 'wheel' (default): the combined device keeps the wheel's real
     # identity so games apply their built-in profile. 'generic': present as
     # "Oversteer Combined Wheel" — needed for Forza Horizon 6 under Proton,

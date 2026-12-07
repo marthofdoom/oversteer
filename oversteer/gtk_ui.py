@@ -612,20 +612,23 @@ class GtkUi:
     def set_driver_status(self, text):
         self.driver_status.set_markup(text)
 
-    def set_equipment(self, rows):
-        """rows: (include, kind, name, usb_id, status, sys_path)"""
+    def set_equipment(self, rows, held=()):
+        """rows: (include, kind, name, usb_id, status, sys_path); held: the sys_paths that can't be ticked."""
+        self.equipment_held = set(held)
         self.equipment_store.clear()
         for row in rows:
             self.equipment_store.append(list(row))
 
     def get_included_equipment(self):
-        return [row[5] for row in self.equipment_store if row[0]]
+        return [row[5] for row in self.equipment_store if row[0] and row[5] not in getattr(self, 'equipment_held', ())]
 
     def get_equipment_includes(self):
         """{sys_path: include} as currently shown."""
         return {row[5]: bool(row[0]) for row in self.equipment_store}
 
     def toggle_equipment(self, path):
+        if self.equipment_store[path][5] in getattr(self, 'equipment_held', ()):
+            return
         self.equipment_store[path][0] = not self.equipment_store[path][0]
 
     def set_combine(self, enabled, status='', generic=None):
@@ -1264,10 +1267,10 @@ class GtkUi:
                                   "a sound output for a tactile transducer (bass shaker) on an amplifier, which plays the "
                                   "engine's real frequency, and a Nintendo Switch Pro Controller's HD rumble, which plays "
                                   "the engine's frequency too (on its USB cable; no setup). One that is unplugged does "
-                                  "not stop the others. A controller ticked by name is held for the shaker: programs "
-                                  "reading /dev/input get no buttons or sticks from it (Steam and SDL may still read "
-                                  "it through its raw HID node; each checkbox's tooltip says). The automatic first "
-                                  "controller is not held. Mounting: clamp each controller firmly to the chair's frame "
+                                  "not stop the others. A ticked controller is the shaker's alone: with the proxy service it is "
+                                  "hidden from games, Steam and the desktop, on its cable or over Bluetooth; without it, programs reading /dev/input "
+                                  "get no buttons or sticks from it (each checkbox's tooltip says which). The first "
+                                  "controller with rumble is taken by name once the shaker is on. Mounting: clamp each controller firmly to the chair's frame "
                                   "tube with a layer of rubber or cloth between, so nothing rattles or buzzes loose.")
     SEAT_SHAKER_AUDIO_TOOLTIP = ("The sound output the shaker plays on (automatic: the system's default). Nothing plays "
                                  "unless the shaker is on and Audio is chosen.")
