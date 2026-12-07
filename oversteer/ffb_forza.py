@@ -531,7 +531,8 @@ SCRUB_SLEW = 4.0                         # rad/s of road wheel: the angle the ja
 SCRUB_GAP = 0.2                          # s: samples further apart than this restart the jacking's fade-in
 JACK_FADE_IN = 0.2                       # s: the jacking fades in over this after the first sample, a gap or a missing reading
 JACK_ARM = 0.08 * math.sin(math.radians(12.0))          # m: d sin(sigma), 0.017 (ASSUMED d, sigma)
-JACK_CASTER = 0.08 * math.sin(math.radians(5.0))        # m: d sin(caster), 0.007 (ASSUMED d, caster)
+JACK_CASTER = 0.0                        # m: the caster term's lever, off: two derivations disagree on its sign (Gillespie's +(FzL-FzR) d sin(caster) cos(delta), a virtual-work check
+                                         # -(FzL-FzR)(r_s sin(nu) + t sin(lambda)) cos(delta)); ACR's fitted levers -0.003..-0.008 (Fabia), ~0 (S4), +0.007 (Abarth). Unresolved
 JACK_FADE = (2.5, 5.0)                   # m/s: the jacking torque fades out over this speed (the derived torque comes in over it)
 
 

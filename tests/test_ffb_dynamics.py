@@ -51,21 +51,38 @@ def test_a_result_without_the_figures_gives_none(bad):
     assert fd.wheel_values(bad) is None
 
 
+def test_added_friction_is_the_real_column_scaled_minus_the_wheels_own_and_never_below_0():
+    own = (470, 670, 640, 1370, 5000)                        # the G29's stored 0.064 FS
+    rho = 0.797
+    d, f = fd.column_targets(0.3, 3.5, own, friction_scale=rho)
+    assert f == round(0.75 * rho / 3.5 * 1e4) and f - own[2] == 1708 - 640        # 0.598 Nm played in all, 0.374 Nm added over the wheel's 0.224
+    # the wheel's own covers it: nothing is added (the driver renders total - own = 0)
+    d, f = fd.column_targets(0.3, 3.5, own, friction_scale=0.2)                     # 0.15 Nm under the wheel's 0.224
+    assert f == own[2]
+    d, f = fd.column_targets(0.1, 3.5, own, friction_scale=0.1)
+    assert f == own[2]
+    # the twist goes through the same subtraction: on top of the scaled column, as a total
+    d, f = fd.column_targets(0.3, 3.5, own, friction_scale=rho, twist_nm=0.05)
+    assert f == round((0.75 * rho + 0.05) / 3.5 * 1e4)
+    d, f = fd.column_targets(0.1, 3.5, own, friction_scale=0.05, twist_nm=0.1)      # a small column and twist under the wheel's own: 0 added
+    assert f == own[2]
+
+
 def test_column_targets_scale_with_s_and_the_peak_and_never_go_under_the_wheels_own():
     d, f = fd.column_targets(0.4, 3.5, (470, 670, 500, 1250, 5000))
-    assert d == round(0.17 * math.pi / 180 * 0.4 / 3.5 * 1e6) and f == round(0.75 * 0.4 * fd.COLUMN_FRICTION_GAIN / 3.5 * 1e4)
+    assert d == round(0.17 * math.pi / 180 * 0.4 / 3.5 * 1e6) and f == round(0.75 * 0.4 / 3.5 * 1e4)
     # a light scale: friction held at the wheel's own unless removal is asked for; damping is the car's (the driver
     # renders target - own and limits what it removes)
     d, f = fd.column_targets(0.1, 3.5, (470, 670, 500, 1250, 5000))
     assert d == round(0.17 * math.pi / 180 * 0.1 / 3.5 * 1e6) < 470 and f == 500
     d, f = fd.column_targets(0.1, 3.5, (470, 670, 500, 1250, 5000), removal=True)
-    assert f == round(0.75 * 0.1 * fd.COLUMN_FRICTION_GAIN / 3.5 * 1e4) < 500
+    assert f == round(0.75 * 0.1 / 3.5 * 1e4) < 500
     # an unknown wheel counts as the G29's 3.08 Nm; the figures stay in the driver's range
     assert fd.column_targets(0.4, None) == fd.column_targets(0.4, 3.08)
     assert fd.column_targets(50.0, 3.5) == (fd.COLUMN_DAMPING_MAX, fd.COLUMN_FRICTION_MAX)
     # the damping's own scale (1:1 with the torque under the knee): the friction keeps the impedance scale
     d, f = fd.column_targets(0.3, 3.5, (470, 670, 500, 1250, 5000), damping_scale=1.0)   # 1:1 (100 %)
-    assert d == round(0.17 * math.pi / 180 / 3.5 * 1e6) > 470 and f == round(0.75 * 0.3 * fd.COLUMN_FRICTION_GAIN / 3.5 * 1e4)
+    assert d == round(0.17 * math.pi / 180 / 3.5 * 1e6) > 470 and f == round(0.75 * 0.3 / 3.5 * 1e4)
 
 
 def test_the_alignment_target_is_in_wheel_position_units_with_abs_xs_sign():
@@ -409,6 +426,20 @@ def test_the_classic_mapping_stays_a_total():
     assert fd.column_targets(0.1, 3.5, own, damping_scale=0.1)[0] == round(0.1 * 848)
 
 
+def test_friction_scale_is_rho_in_the_knee_mapping_and_the_impedance_in_the_classic(tmp_path):
+    path = dyn_wheel(tmp_path)
+    engine, t = playing_engine(path)
+    seen = []
+    real = engine._dyn.column
+    engine._dyn.column = lambda *a, **k: (seen.append((a, k)), real(*a, **k))[1]
+    for mapping, want in (('knee', engine.model.rho()), ('classic', None)):
+        engine.model.mapping = mapping
+        seen.clear()
+        t = feed(engine, t, 0.5)
+        assert seen and all((a[-1] if len(a) > 7 else k.get('friction_scale')) == want for a, k in seen)
+    engine.stop()
+
+
 def test_the_slider_reaches_the_driver_on_top_of_the_calibrated_own(tmp_path):
     path = dyn_wheel(tmp_path)
     engine, t = playing_engine(path)
@@ -422,7 +453,8 @@ def test_the_slider_reaches_the_driver_on_top_of_the_calibrated_own(tmp_path):
 def test_playing_writes_the_column_and_the_stage_is_zero_again_when_it_stops(tmp_path):
     path = dyn_wheel(tmp_path)
     engine, t = playing_engine(path)
-    want = fd.column_targets(engine.model.impedance(), engine.model.wheel_peak, engine._dyn.own, damping_scale=engine.model.damping_scale(), additive=True)
+    want = fd.column_targets(engine.model.impedance(), engine.model.wheel_peak, engine._dyn.own, damping_scale=engine.model.damping_scale(), additive=True,
+                           friction_scale=engine.model.rho())
     assert (int(open(path + '/ffb_dyn_damping').readline()), int(open(path + '/ffb_dyn_friction').readline())) == want
     assert want[1] >= 500
     engine.set_enabled(False)

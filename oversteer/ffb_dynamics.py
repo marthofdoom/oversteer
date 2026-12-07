@@ -39,7 +39,6 @@ ALIGN_TARGET_MAX = 32767
 # impedance scale s and the wheel's peak torque like the rest of the steering
 COLUMN_DAMPING_NMS_RAD = 0.17
 COLUMN_COULOMB_NM = 0.75
-COLUMN_FRICTION_GAIN = 5.0 / 3.0         # friction on top of the impedance scale: 0.375 N m at the rim on a G29 (scale 0.3), the value it played before the G29's peak was corrected to 3.5 N m, in the range drivers prefer on what the wheel can carry
 
 K_LIMIT_EVERY = 1.0                      # s between reads of ffb_align's k_limit and the wheel's range
 COLUMN_MIN_STEP = 0.02                   # share a column target must change by before it is written again
@@ -83,7 +82,7 @@ def wheel_text(values):
     return ' '.join('%d' % v for v in values)
 
 
-def column_targets(scale, peak_nm, own=DEFAULT_WHEEL, removal=False, damping_scale=None, additive=False, preload_nm=0.0, twist_nm=0.0):
+def column_targets(scale, peak_nm, own=DEFAULT_WHEEL, removal=False, damping_scale=None, additive=False, preload_nm=0.0, twist_nm=0.0, friction_scale=None):
     """(ffb_dyn_damping, ffb_dyn_friction) for a car on a wheel: the car's column values at the rim times the
     impedance scale s (the damping times `damping_scale` where given: 1 plays it 1:1 like the torque), as shares of the wheel's peak torque (None: the 3.5 Nm class), in the driver's units. They are
     the column's TOTAL, the wheel's own included. The driver renders target - own: below the wheel's own it takes friction out (the
@@ -92,16 +91,19 @@ def column_targets(scale, peak_nm, own=DEFAULT_WHEEL, removal=False, damping_sca
     `additive` (the knee mapping, damping_scale from the "Column damping" slider): the column's damping goes on top of the
     wheel's own, 0 is off and leaves the wheel alone, so the slider never takes damping out and rises from 0 % to 100 %.
     `twist_nm`: the tyres' twist torque at parking speed as Coulomb friction in hand force (RackForce.twist_hands), on top of the column's: the
-    driver renders friction against the wheel's measured velocity, so it opposes the hands and cannot drive a released wheel."""
+    driver renders friction against the wheel's measured velocity, so it opposes the hands and cannot drive a released wheel.
+    The friction is the real column's (COLUMN_COULOMB_NM) times `friction_scale` (the output scale like the torque's: the engine passes rho; None: `scale`)
+    plus the twist (already in hand force), as a total like the torque: the driver renders total - the wheel's own friction, so only what the wheel
+    lacks is added and nothing below 0 (the twist goes through the same subtraction)."""
     peak = peak_nm or wheel_torque.DEFAULT_PEAK_NM
     damping = COLUMN_DAMPING_NMS_RAD * math.pi / 180.0 * (scale if damping_scale is None else damping_scale) / peak * 1e6
-    friction = COLUMN_COULOMB_NM * min(scale * COLUMN_FRICTION_GAIN, 1.0) / peak * 1e4
+    friction = COLUMN_COULOMB_NM * (scale if friction_scale is None else friction_scale) / peak * 1e4
     if preload_nm > 0.0:                 # a hydraulic rack's rotating torque, as the hand feels it at this rim
         friction = preload_nm / peak * 1e4
-    if not removal:
-        friction = max(friction, own[2])
     if twist_nm > 0.0:
         friction += twist_nm / peak * 1e4
+    if not removal:
+        friction = max(friction, own[2])
     if additive and damping > 0.0:
         damping += own[0]
     return (int(_clamp(round(damping), 0, COLUMN_DAMPING_MAX)), int(_clamp(round(friction), 0, COLUMN_FRICTION_MAX)))
@@ -465,12 +467,12 @@ class DynStage:
         if self.record is not None and self.dyn.has('ffb_align'):
             self.record(t, 'ffb_align_read', (self.k_limit or 0.0) * 1e6, self.range or 0.0)
 
-    def column(self, t, scale, peak_nm, damping_scale=None, additive=False, preload_nm=0.0, twist_nm=0.0):
+    def column(self, t, scale, peak_nm, damping_scale=None, additive=False, preload_nm=0.0, twist_nm=0.0, friction_scale=None):
         """Column damping and friction for the car (impedance scale `scale`), written when they change; 0 with the
         feel off."""
         if not (self.dyn.has('ffb_dyn_damping') or self.dyn.has('ffb_dyn_friction')):
             return
-        want = column_targets(scale, peak_nm, self.own, self.removal, damping_scale, additive, preload_nm, twist_nm) if self.column_on else (0, 0)
+        want = column_targets(scale, peak_nm, self.own, self.removal, damping_scale, additive, preload_nm, twist_nm, friction_scale) if self.column_on else (0, 0)
         last = self._column
         if last is not None and all(abs(w - l) <= COLUMN_MIN_STEP * max(l, 1) and (w == 0) == (l == 0)
                                     for w, l in zip(want, last)):

@@ -1412,14 +1412,18 @@ def test_jacking_fades_in_after_a_start_a_gap_or_a_missing_speed():
     assert low.jack == 0.0                                                            # (after a missing reading: faded in again)
 
 
-def test_jacking_is_the_kingpin_term_and_the_caster_term_follows_the_load_difference():
+def test_jacking_fades_out_over_2_5_to_5_ms_and_the_caster_term_is_off():
+    assert _step(0, 0.2, 2.0, n=60).jack == pytest.approx(-fz.JACK_ARM * 6000.0 * math.sin(0.2))
+    for v in (5.0, 20.0, 40.0):
+        assert _step(0, 0.2, v, n=60).jack == 0.0
+    assert fz.JACK_CASTER == 0.0
+    assert _step(0, 0.2, 0.0, n=60, dfz=3000.0).jack == _step(0, 0.2, 0.0, n=60).jack
+
+
+def test_jacking_is_the_kingpin_term_only():
     assert fz.JACK_ARM == pytest.approx(0.08 * math.sin(math.radians(12.0)))
     even = _step(0, 0.2, n=60)
     assert even.jack == pytest.approx(-fz.JACK_ARM * 6000.0 * math.sin(0.2))
-    right_heavy = _step(0, 0.2, n=60, dfz=-1000.0)                                    # the right front carries more: it also turns the wheel back
-    assert right_heavy.jack < even.jack < 0.0
-    assert right_heavy.jack - even.jack == pytest.approx(-fz.JACK_CASTER * 1000.0 * math.cos(0.2))
-    assert fz.JACK_CASTER == pytest.approx(0.08 * math.sin(math.radians(5.0)))
 
 
 def test_a_reset_of_the_wheel_angle_is_a_slewed_not_a_stepped_jacking_torque():
