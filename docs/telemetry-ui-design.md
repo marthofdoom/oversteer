@@ -890,6 +890,8 @@ each view. It is CSS grid over the same components, not a separate page.
 
 ---
 
+Telemetry > Data (the stored runs, the PB rule and its API): `docs/telemetry-data.md`.
+
 ## 11. Open questions for the owner
 
 1. **Split granularity.** Splits today are the coach's sections (runs of linked
