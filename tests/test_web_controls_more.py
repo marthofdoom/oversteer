@@ -222,3 +222,29 @@ def test_the_countersteer_page_builds_and_follows_the_toggles():
     assert ('align', True) in sets
     GtkUi.set_countersteer_toggles(ui, None, None, None)           # a driver without replace mode: untouched
     assert ui.countersteer_toggles['align'].get_active()
+
+
+def test_the_seat_shaker_switch_and_levels_work_from_the_web(rig):  # noqa: F811
+    settings = rig.state()['settings']
+    assert settings['seat_shaker']['value'] is False and settings['seat_shaker_engine']['enabled'] is False
+    assert set_(rig, seat_shaker=True, seat_shaker_engine=40, seat_shaker_traction=250)[0] == 200
+    assert rig.model.get_seat_shaker() is True and rig.model.get_seat_shaker_engine() == 40
+    assert rig.model.get_seat_shaker_traction() == 100                       # clamped
+    settings = rig.state()['settings']
+    assert settings['seat_shaker']['value'] is True and settings['seat_shaker_engine'] == dict(
+        value=40, min=0, max=100, step=1, enabled=True)
+    assert set_(rig, seat_shaker='yes')[0] == 400
+    assert settings['seat_shaker_output'] == dict(value='controller', options=['controller', 'audio'], enabled=True)
+    assert set_(rig, seat_shaker_output='audio')[0] == 200 and rig.model.get_seat_shaker_output() == 'audio'
+    assert rig.state()['settings']['seat_shaker_output']['value'] == 'audio'
+    assert set_(rig, seat_shaker_output='speakers')[0] == 400 and rig.model.get_seat_shaker_output() == 'audio'
+
+
+def test_the_seat_shaker_works_from_the_web_with_no_wheel(rig):  # noqa: F811
+    rig.device.is_ready = lambda: False
+    rig.bridge.refresh()
+    assert not rig.bridge.caps
+    assert rig.state()['settings']['seat_shaker']['value'] is False
+    assert set_(rig, seat_shaker=True)[0] == 200
+    assert rig.model.get_seat_shaker() is True
+    assert set_(rig, sensitivity=60)[0] == 409                 # the wheel's settings still need the wheel

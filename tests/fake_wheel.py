@@ -151,6 +151,10 @@ class FakeController:
     apply_countersteer_power_class = Gui.apply_countersteer_power_class
     apply_countersteer_drive_pull = Gui.apply_countersteer_drive_pull
     apply_countersteer_kick = Gui.apply_countersteer_kick
+
+    def apply_seat_shaker(self):
+        self.shaker_applied = getattr(self, 'shaker_applied', 0) + 1
+
     apply_countersteer_gear_guard = Gui.apply_countersteer_gear_guard
     apply_countersteer_linearity = Gui.apply_countersteer_linearity
     apply_countersteer_lightness = Gui.apply_countersteer_lightness

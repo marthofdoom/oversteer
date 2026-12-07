@@ -1,0 +1,921 @@
+"""The seat shaker: the synth's physics (seat_shaker), the pad mapping, device choice and the process boundary
+(seat_shaker_process) with fakes only: no device is opened for real and no virtual device is made."""
+import math
+import os
+import pickle
+import socket
+import time
+
+import pytest
+from evdev import ecodes
+
+from oversteer import seat_shaker as ss
+from oversteer import seat_shaker_process as sp
+from oversteer.telemetry_formats import Sample
+
+
+def frame(**kw):
+    s = Sample(rpm=kw.pop('rpm', 3000.0))
+    for k, v in kw.items():
+        setattr(s, k, v)
+    return s
+
+
+def run(synth, s, seconds, mapper=None):
+    synth.update(s)
+    out = synth.render(int(seconds * synth.rate))
+    return out
+
+
+def rms(x):
+    return math.sqrt(sum(v * v for v in x) / len(x)) if x else 0.0
+
+
+def dominant(x, rate, lo=5, hi=300):
+    best, bf = 0.0, 0
+    for f in range(lo, hi):
+        c = sum(v * math.cos(2 * math.pi * f * i / rate) for i, v in enumerate(x))
+        d = sum(v * math.sin(2 * math.pi * f * i / rate) for i, v in enumerate(x))
+        m = c * c + d * d
+        if m > best:
+            best, bf = m, f
+    return bf
+
+
+def test_firing_frequency_is_rpm_over_60_times_cylinders_over_2():
+    synth = ss.Synth()
+    s = frame(rpm=3000.0, throttle=0.5, max_rpm=7000.0, cylinders=6)
+    synth.update(s)
+    assert synth.engine_hz == pytest.approx(150.0)
+    s = frame(rpm=3000.0, throttle=0.5, max_rpm=7000.0)         # no cylinders: 4
+    synth.update(s)
+    assert synth.engine_hz == pytest.approx(100.0)
+    wave = run(synth, s, 1.0)[500:]
+    assert dominant(wave, synth.rate) == 100
+
+
+def test_engine_amplitude_grows_with_load_and_stops_when_off():
+    a = ss.Synth()
+    low = rms(run(a, frame(rpm=3000.0, throttle=0.05, max_rpm=7000.0), 1.0)[500:])
+    b = ss.Synth()
+    high = rms(run(b, frame(rpm=3000.0, throttle=1.0, max_rpm=7000.0), 1.0)[500:])
+    assert high > 2.0 * low > 0
+    assert rms(run(a, frame(rpm=2.0), 0.5)[300:]) == pytest.approx(0.0, abs=1e-3)      # engine off (ACR's standstill rpm)
+    assert rms(run(a, None, 0.5)[300:]) < 1e-3                                      # nothing arriving
+
+
+def test_levels_scale_each_group():
+    s = frame(rpm=3000.0, throttle=1.0, max_rpm=7000.0)
+    full, half, none = ss.Synth(), ss.Synth(), ss.Synth()
+    half.set_levels(0.5, 1.0)
+    none.set_levels(0.0, 1.0)
+    f, h, n = (rms(run(x, s, 1.0)[500:]) for x in (full, half, none))
+    assert h == pytest.approx(0.5 * f, rel=0.02)
+    assert n == 0.0
+
+
+def test_gear_change_thump_decays():
+    synth = ss.Synth()
+    s = frame(rpm=3000.0, throttle=0.0, gear=2, max_rpm=7000.0)
+    run(synth, s, 0.5)
+    quiet = rms(run(synth, s, 0.3))
+    s.gear = 3
+    thump = rms(run(synth, s, 0.1))
+    later = rms(run(synth, s, 0.5)[300:])
+    assert thump > 2.0 * quiet and later < 0.5 * thump
+
+
+def test_rev_limiter_gates_the_engine_at_the_cut_cadence():
+    synth = ss.Synth()
+    s = frame(rpm=7000.0, throttle=1.0, max_rpm=7000.0)
+    wave = run(synth, s, 1.0)[200:]
+    env = [rms(wave[i:i + 40]) for i in range(0, len(wave) - 40, 20)]
+    assert max(env) > 3.0 * min(env)
+    s.throttle = 0.0                                             # off the throttle: no cut
+    wave = run(synth, s, 1.0)[200:]
+    env = [rms(wave[i:i + 40]) for i in range(0, len(wave) - 40, 20)]
+    assert max(env) < 2.0 * min(env)
+
+
+def test_idle_lope_modulates_only_near_idle():
+    synth = ss.Synth()
+    wave = run(synth, frame(rpm=850.0, throttle=0.0, idle_rpm=850.0, max_rpm=7000.0), 2.0)[200:]
+    env = [rms(wave[i:i + 100]) for i in range(0, len(wave) - 100, 50)]
+    assert max(env) / min(env) > 1.15
+    synth = ss.Synth()
+    wave = run(synth, frame(rpm=4000.0, throttle=0.0, idle_rpm=850.0, max_rpm=7000.0), 2.0)[500:]
+    env = [rms(wave[i:i + 100]) for i in range(0, len(wave) - 100, 50)]
+    assert max(env) / min(env) < 1.25
+
+
+def test_wheelspin_and_lockup_from_each_games_channels():
+    # RBR: wheels_speed against speed
+    synth = ss.Synth()
+    synth.update(frame(rpm=6000.0, throttle=1.0, speed=5.0, wheels_speed=15.0, drivetrain=None))
+    assert synth.target['spin'] > 0.3
+    synth.update(frame(rpm=6000.0, throttle=1.0, speed=30.0, wheels_speed=30.5))
+    assert synth.target['spin'] == 0.0
+    synth.update(frame(rpm=3000.0, throttle=0.0, brake=1.0, speed=30.0, wheels_speed=10.0))
+    assert synth.target['lock'] > 0.3
+    # Forza: normalised ratio, 1 = the peak, per wheel; a front-wheel-drive car's rear wheels are not driven
+    s = frame(rpm=6000.0, throttle=1.0, speed=10.0, drivetrain='fwd', slip_kind='normalised',
+              slip_ratio=(0.2, 0.2, 3.0, 3.0), slip_angle=(0.1,) * 4)
+    synth.update(s)
+    assert synth.target['spin'] == 0.0
+    s.drivetrain = 'rwd'
+    synth.update(s)
+    assert synth.target['spin'] > 0.3
+    # ACR: the radius is learnt from free rolling, none is guessed before
+    s = frame(rpm=3000.0, throttle=0.0, brake=0.0, speed=30.0, wheel_rot=(30 / 0.27,) * 4)
+    synth = ss.Synth()
+    synth.update(frame(rpm=3000.0, throttle=1.0, speed=5.0, wheel_rot=(60.0,) * 4))
+    assert synth.target['spin'] == 0.0
+    for _ in range(300):
+        synth.update(s)
+    synth.update(frame(rpm=6000.0, throttle=1.0, speed=5.0, wheel_rot=(40.0,) * 4))
+    assert synth.target['spin'] > 0.3
+    # ABS flag and sliding (slip angle past the peak, at speed; quiet in the grip)
+    synth.update(frame(rpm=3000.0, brake=1.0, speed=30.0, abs_active=True))
+    assert synth.target['abs'] > 0
+    synth.update(frame(rpm=3000.0, speed=30.0, tyre_slip_angle=(0.02, 0.03, 0.02, 0.02)))
+    assert synth.target['slide'] == 0.0
+    synth.update(frame(rpm=3000.0, speed=30.0, tyre_slip_angle=(0.3, 0.3, 0.1, 0.1)))
+    assert synth.target['slide'] > 0.2
+    synth.update(frame(rpm=3000.0, speed=0.5, tyre_slip_angle=(0.3, 0.3, 0.1, 0.1)))
+    assert synth.target['slide'] == 0.0
+
+
+def test_a_channel_a_game_lacks_is_skipped():
+    synth = ss.Synth()
+    synth.update(Sample(rpm=3000.0))                  # nothing but rpm
+    assert synth.target['spin'] == synth.target['lock'] == synth.target['slide'] == 0.0
+    assert len(synth.render(10)) == 10
+
+
+def test_frame_round_trips_a_sample():
+    s = frame(rpm=1234.0, gear=3, wheel_rot=(1.0, 2.0, 3.0, 4.0))
+    f = ss.Frame(pickle.loads(pickle.dumps(ss.frame_of(s))))
+    assert f.rpm == 1234.0 and f.gear == 3 and f.wheel_rot == (1.0, 2.0, 3.0, 4.0) and f.torque is None
+
+
+def _bands(hz, amp=0.5):
+    mapper = ss.ErmMapper()
+    return mapper.feed([amp * math.sin(2 * math.pi * hz * i / ss.RATE) for i in range(2000)])
+
+
+def test_band_split_is_complementary_at_80_hz():
+    strong, weak = _bands(17.0)
+    assert strong == pytest.approx(0.5, abs=0.06) and weak < 0.02
+    strong, weak = _bands(40.0)
+    assert strong > 0.45 and weak < 0.08                       # (the old split sent 50 % of 30 Hz to the weak motor)
+    strong, weak = _bands(80.0)
+    assert strong == pytest.approx(weak, rel=0.15) and strong == pytest.approx(0.25, abs=0.03)   # -6 dB each
+    strong, weak = _bands(160.0)
+    assert weak > 0.45 and strong < 0.08
+    strong, weak = _bands(30.0)
+    assert strong > 0.48 and weak < 0.03
+
+
+def test_erm_hysteresis_keeps_a_motor_from_chattering():
+    mapper = ss.ErmMapper()
+    just_over, just_under = ss.ERM_FLOOR * 1.02, ss.ERM_FLOOR * 0.9
+    assert mapper.magnitudes(just_over, 0.0)[0] > 0
+    assert mapper.magnitudes(just_under, 0.0)[0] > 0           # on: stays on down to 70 % of the floor
+    assert mapper.magnitudes(ss.ERM_FLOOR * 0.6, 0.0)[0] == 0
+    assert mapper.magnitudes(just_under, 0.0)[0] == 0          # off: needs the floor to start again
+
+
+def test_erm_threshold_lifts_small_values_and_cuts_noise():
+    m = ss.ErmMapper.magnitude
+    assert m(0.0) == 0.0 and m(ss.ERM_FLOOR * 0.9) == 0.0
+    assert m(ss.ERM_FLOOR * 1.01) >= ss.ERM_START - 1.0 / ss.ErmMapper.STEPS
+    assert m(1.0) == 1.0 and m(0.5) > m(0.2)
+
+
+class FakeDev:
+    def __init__(self, path, name, ff):
+        self.path, self.name, self._ff = path, name, ff
+        self.uploads, self.writes, self.erased, self.closed = [], [], [], False
+
+    def capabilities(self):
+        return {ecodes.EV_FF: list(self._ff)}
+
+    def upload_effect(self, effect):
+        self.uploads.append((effect.id, effect.u.ff_rumble_effect.strong_magnitude, effect.u.ff_rumble_effect.weak_magnitude))
+        return 3
+
+    def write(self, etype, code, value):
+        self.writes.append((etype, code, value))
+
+    def erase_effect(self, i):
+        self.erased.append(i)
+
+    def close(self):
+        self.closed = True
+
+
+def _sysfs(tmp_path, nodes):
+    for node, name, ff in nodes:
+        base = tmp_path / node / 'device'
+        (base / 'capabilities').mkdir(parents=True)
+        (base / 'name').write_text(name + '\n')
+        (base / 'capabilities' / 'ff').write_text(ff + '\n')
+    return str(tmp_path)
+
+
+def test_pad_candidates_come_from_sysfs_without_opening_a_device(tmp_path, monkeypatch):
+    import evdev
+    monkeypatch.setattr(evdev, 'InputDevice', lambda *a: pytest.fail("a device was opened"))
+    def word(codes):                      # sysfs: words of 64 bits, the highest first
+        value = sum(1 << c for c in codes)
+        return ' '.join('%x' % (value >> (64 * i) & (1 << 64) - 1) for i in range(value.bit_length() // 64, -1, -1))
+    root = _sysfs(tmp_path, [
+        ('event28', 'Microsoft X-Box 360 pad', word([ecodes.FF_RUMBLE, ecodes.FF_PERIODIC])),
+        ('event5', 'Logitech G29', word([ecodes.FF_RUMBLE, ecodes.FF_CONSTANT, ecodes.FF_SPRING])),
+        ('event2', 'Mouse', '0')])
+    assert sp.pad_candidates(root=root) == [('/dev/input/event28', 'Microsoft X-Box 360 pad')]
+    assert sp._ff_codes('107030000 0') >= {ecodes.FF_RUMBLE}
+
+
+def test_pad_choice_skips_wheels_and_honours_a_name():
+    wheel = FakeDev('/dev/input/event5', 'Logitech G29', (ecodes.FF_CONSTANT, ecodes.FF_SPRING, ecodes.FF_RUMBLE))
+    pad = FakeDev('/dev/input/event28', 'Microsoft X-Box 360 pad', (ecodes.FF_RUMBLE, ecodes.FF_PERIODIC))
+    pad2 = FakeDev('/dev/input/event30', 'Other pad', (ecodes.FF_RUMBLE,))
+    mouse = FakeDev('/dev/input/event2', 'Mouse', ())
+    found = sp.pad_candidates([wheel, pad, pad2, mouse])
+    assert [p for p, _ in found] == ['/dev/input/event28', '/dev/input/event30']
+    assert sp.pick_pad(found) == '/dev/input/event28'
+    assert sp.pick_pad(found, 'Other pad') == '/dev/input/event30'
+    assert sp.pick_pad(found, 'Gone pad') is None
+    assert sp.pick_pad([]) is None
+
+
+def test_pad_output_writes_only_on_change_and_stops_cleanly():
+    dev = FakeDev('/dev/input/event28', 'pad', (ecodes.FF_RUMBLE,))
+    out = sp.PadOutput(dev.path, opener=lambda path: dev)
+    assert out.set(0.5, 0.25, now=100.0)
+    assert not out.set(0.5, 0.25, now=100.5)                       # unchanged: nothing sent
+    assert out.set(0.6, 0.25, now=100.6)
+    assert (ecodes.EV_FF, 3, 1) in dev.writes
+    assert dev.uploads[0][1:] == (round(0.5 * 0xFFFF), round(0.25 * 0xFFFF))
+    assert dev.uploads[1][0] == 3                                   # the same effect updated in place
+    assert out.set(0.6, 0.25, now=100.6 + sp.KEEPALIVE + 1)         # about to run out: sent again
+    out.close()
+    assert dev.erased == [3] and dev.closed and dev.writes[-1] == (ecodes.EV_FF, 3, 0)
+
+
+def test_child_loop_plays_samples_and_stops_at_eof(monkeypatch):
+    dev = FakeDev('/dev/input/event28', 'pad', (ecodes.FF_RUMBLE,))
+    monkeypatch.setattr(sp, 'pad_candidates', lambda devices=None, root=None: [(dev.path, dev.name)])
+    monkeypatch.setattr(sp, '_prctl', lambda *a: None)
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    s = frame(rpm=900.0, throttle=0.0, idle_rpm=900.0, max_rpm=7000.0)
+
+    def feed():
+        parent.send(pickle.dumps(('cfg', True, None, 100, 100)))
+        end = time.monotonic() + 0.4
+        while time.monotonic() < end:
+            parent.send(pickle.dumps(('s', ss.frame_of(s))))
+            time.sleep(0.01)
+        parent.close()
+    import threading
+    t = threading.Thread(target=feed)
+    t.start()
+    import signal as _signal
+    monkeypatch.setattr(_signal, 'signal', lambda *a: None)
+    sp._child_main(child, 0, opener=lambda path: dev)
+    t.join()
+    assert dev.uploads and any(w > 0 or s_ > 0 for _id, s_, w in dev.uploads)
+    assert dev.erased == [3] and dev.closed
+
+
+def test_offer_never_blocks_and_is_silent_when_off():
+    shaker = sp.ShakerProcess()
+    t0 = time.monotonic()
+    for _ in range(1000):
+        shaker.offer(0.0, frame(rpm=3000.0))                          # off, no child: returns at once
+    assert time.monotonic() - t0 < 0.5
+    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    a.setblocking(False)
+    shaker._sock = a
+    shaker._cfg = (True, None, 100, 100)
+    t0 = time.monotonic()
+    for _ in range(20000):                                            # nobody reads: the buffer fills, offers are dropped
+        shaker.offer(0.0, frame(rpm=3000.0))
+    assert time.monotonic() - t0 < 5.0
+    assert shaker.dropped > 0
+    a.close()
+    b.close()
+
+
+def test_a_real_child_starts_with_the_pad_off_and_ends_with_the_gui_side():
+    # enabled False: the child never looks for a pad (no device is touched); only its lifecycle is checked
+    shaker = sp.ShakerProcess()
+    shaker._spawn()
+    proc = shaker._proc
+    time.sleep(0.5)
+    assert proc.poll() is None
+    shaker._cfg = (True, None, 100, 100)
+    shaker.offer(0.0, frame(rpm=3000.0))                              # it takes the sample without a pad (cfg still off there)
+    shaker._cfg = (False, None, 100, 100)
+    shaker.stop()
+    assert proc.poll() is not None and proc.returncode in (0, -15)
+
+
+def test_acr_wheelspin_follows_the_games_own_slip_ratio_not_the_radius_guess():
+    synth = ss.Synth()
+    # the game says the rears slip 0.3 raw (2 peaks): spin, whatever the wheel speeds say
+    s = frame(rpm=6000.0, throttle=1.0, speed=20.0, wheel_rot=(60.0,) * 4, tyre_slip_ratio=(0.0, 0.0, 0.3, 0.3))
+    synth.update(s)
+    assert synth.traction['spin'] == pytest.approx(2.0)
+    s.tyre_slip_ratio = (0.0, 0.0, 0.02, 0.02)                 # grip: nothing, though wheel_rot x 0.33 is far over the speed
+    synth.update(s)
+    assert synth.target['spin'] == 0.0
+    s.throttle, s.brake, s.tyre_slip_ratio = 0.0, 1.0, (-0.4, -0.4, -0.1, -0.1)
+    synth.update(s)
+    assert synth.target['lock'] > 0.3
+
+
+def test_forza_slip_sign_spin_positive_lock_negative():
+    synth = ss.Synth()
+    s = frame(rpm=6000.0, throttle=1.0, speed=8.0, slip_kind='normalised', slip_ratio=(0.1, 0.1, 6.0, 6.0))
+    synth.update(s)
+    assert synth.target['spin'] > 0.5 and synth.target['lock'] == 0.0
+    s.throttle, s.brake, s.speed, s.slip_ratio = 0.0, 1.0, 30.0, (-2.0, -2.0, -1.5, -1.5)
+    synth.update(s)
+    assert synth.target['lock'] > 0.3 and synth.target['spin'] == 0.0
+
+
+def test_rbr_lock_needs_the_brake_and_a_straight_line():
+    synth = ss.Synth()
+    s = frame(rpm=3000.0, throttle=0.0, brake=1.0, speed=30.0, wheels_speed=10.0, yaw_rate=0.05)
+    synth.update(s)
+    assert synth.target['lock'] > 0.3
+    s.yaw_rate = 0.8                                           # a gravel slide: the body is turning
+    synth.update(s)
+    assert synth.target['lock'] == 0.0
+    s.yaw_rate, s.brake = 0.0, 0.0                             # no brake: the wheels are slower for another reason
+    synth.update(s)
+    assert synth.target['lock'] == 0.0
+
+
+def test_rbr_limiter_is_learnt_from_repeated_cuts_not_each_new_top():
+    synth = ss.Synth()
+    gear = 3
+
+    def climb(top):
+        for r in range(4000, int(top), 50):
+            synth.update(frame(rpm=float(r), throttle=1.0, gear=gear, car='rbr/1'))
+            synth.render(5)
+        synth.update(frame(rpm=top * 0.96, throttle=1.0, gear=gear, car='rbr/1'))
+        synth.render(5)
+    for top in (6000.0, 6500.0, 7000.0):                       # each a new highest rpm: no limiter
+        climb(top)
+        assert not synth.limiter
+    for _ in range(3):                                         # the same rpm cut three times
+        climb(8000.0)
+    synth.update(frame(rpm=7990.0, throttle=1.0, gear=gear, car='rbr/1'))
+    assert synth.limiter
+    synth.update(frame(rpm=5000.0, throttle=1.0, gear=gear, car='rbr/1'))
+    assert not synth.limiter
+
+
+def test_a_new_car_forgets_what_the_last_one_taught():
+    synth = ss.Synth()
+    synth.update(frame(rpm=9000.0, throttle=0.5, car='a'))
+    synth._torque_max = 400.0
+    assert synth._rpm_max == 9000.0
+    synth.update(frame(rpm=2000.0, throttle=0.5, car='b'))
+    assert synth._rpm_max == 2000.0 and synth._torque_max == 0.0 and synth._limit is None
+
+
+def test_shaker_settings_need_no_wheel_and_survive_a_restart(tmp_path):
+    from oversteer.model import Model
+    store = str(tmp_path / 'seat_shaker.ini')
+    old = Model.shaker_store, Model.shaker_global
+    try:
+        Model.load_shaker_store(store)
+        model = Model.__new__(Model)
+        model.data, model.ui = {}, None                        # no wheel, no profile
+        model.set_seat_shaker(True)
+        model.set_seat_shaker_engine(40)
+        model.set_seat_shaker_device('Pad')
+        Model.load_shaker_store(store)                         # a new start
+        other = Model.__new__(Model)
+        other.data, other.ui = {'seat_shaker': None}, None     # a profile that does not carry the keys
+        assert other.get_seat_shaker() is True and other.get_seat_shaker_engine() == 40
+        assert other.get_seat_shaker_traction() == 100 and other.get_seat_shaker_device() == 'Pad'
+        other.data['seat_shaker'] = False                      # a profile that does: it wins
+        assert other.get_seat_shaker() is False
+    finally:
+        Model.shaker_store, Model.shaker_global = old
+
+
+def test_a_profile_load_and_a_start_with_no_wheel_apply_the_shaker(tmp_path):
+    from unittest import mock
+    from oversteer.gui import Gui
+    (tmp_path / 'p.ini').write_text('[DEFAULT]\nseat_shaker = 1\n')
+    gui = mock.MagicMock()
+    gui.app.profile_path = str(tmp_path)
+    Gui.load_profile(gui, 'p')
+    gui.apply_seat_shaker.assert_called()
+    gui = mock.MagicMock()
+    gui.calibration = None
+    gui.device_manager.get_device.return_value = None
+    gui.device = None
+    Gui.change_device(gui, 'none')
+    gui.apply_seat_shaker.assert_called()
+
+
+def test_toggling_the_switch_clears_a_failed_state():
+    shaker = sp.ShakerProcess()
+    shaker._failures, shaker.status = 9, 'failed'
+    shaker.set_config(True)
+    assert shaker._failures == 0 and shaker.status == 'on'
+
+
+# -- audio output (fakes only: no sound device is opened, nothing plays) --
+
+def _spectrum(x, rate):
+    import numpy as np
+    x = np.asarray(x, dtype=float)
+    mag = np.abs(np.fft.rfft(x * np.hanning(len(x))))
+    return np.fft.rfftfreq(len(x), 1.0 / rate), mag
+
+
+def _engine_renderer(rpm, **kw):
+    from oversteer import seat_shaker_audio as sa
+    r = sa.AudioRenderer()
+    r.synth.set_levels(1.0, 1.0)
+    r.update(frame(rpm=rpm, throttle=1.0, max_rpm=9000.0, idle_rpm=900.0, cylinders=4, **kw))
+    r.samples(sa.AUDIO_RATE // 2)                             # let the smoothing settle
+    return r
+
+
+def test_audio_waveform_at_48k_has_the_engines_firing_frequency():
+    from oversteer import seat_shaker_audio as sa
+    r = _engine_renderer(3000.0)                              # 4 cylinders: 3000 / 60 x 2 = 100 Hz
+    x = r.samples(sa.AUDIO_RATE)
+    assert len(x) == 48000 and max(abs(v) for v in x) <= 1.0 and rms(x) > 0.05
+    freq, mag = _spectrum(x, sa.AUDIO_RATE)
+    assert abs(freq[mag.argmax()] - 100.0) < 2.0
+    harmonic = mag[(freq > 195) & (freq < 205)].max()          # the 2nd harmonic is in the band too
+    assert 0.03 < harmonic / mag.max() < 0.6
+
+
+def test_audio_waveform_is_limited_to_the_transducers_band():
+    from oversteer import seat_shaker_audio as sa
+    low, high = _engine_renderer(3000.0), _engine_renderer(24000.0)       # 100 Hz and 800 Hz fundamentals
+    # the synth alone is as loud at both; the band limit takes the high one away, the low one passes
+    assert rms(low.samples(sa.AUDIO_RATE)) > 20 * rms(high.samples(sa.AUDIO_RATE))
+    for hz, lo, hi in ((50.0, 0.9, 1.1), (200.0, 0.45, 0.55), (1000.0, 0.0, 0.01)):    # gain at a few Hz: -6 dB at the corner
+        r2 = sa.AudioRenderer()
+        sine = [math.sin(2 * math.pi * hz * i / sa.AUDIO_RATE) for i in range(sa.AUDIO_RATE // 2)]
+        out = [r2.lp[1](r2.lp[0](v)) for v in sine]
+        gain = rms(out[len(out) // 2:]) / rms(sine[len(sine) // 2:])
+        assert lo <= gain <= hi, (hz, gain)
+
+
+def test_audio_frames_are_s16_stereo_and_idle_after_silence():
+    from oversteer import seat_shaker_audio as sa
+    r = _engine_renderer(3000.0)
+    data = r.render(480)
+    assert len(data) == 480 * 2 * 2 and not r.idle
+    import array
+    pcm = array.array('h', data)
+    assert pcm[0::2] == pcm[1::2] and max(map(abs, pcm)) > 100
+    r.update(None)
+    for _ in range(300):                                       # the synth fades, then a second of nothing
+        r.render(480)
+    assert r.idle
+    assert r.render(480) == bytes(480 * 4)                     # zeros, without rendering
+    r.update(frame(rpm=3000.0, throttle=1.0, max_rpm=7000.0))
+    assert not r.idle                                          # a sound again: rendered
+
+
+def test_audio_never_reaches_full_scale_and_has_no_dc():
+    from oversteer import seat_shaker_audio as sa
+    r = sa.AudioRenderer()
+    r.synth.set_levels(1.0, 1.0)
+    # every source at once at full tilt: engine on the limiter, spin, lock, abs, slide, road
+    r.update(frame(rpm=7900.0, throttle=1.0, max_rpm=8000.0, brake=1.0, speed=30.0, drivetrain='awd',
+                   tyre_slip_ratio=(-0.9, -0.9, 0.9, 0.9), tyre_slip_angle=(0.5,) * 4, abs_active=True,
+                   surface_rumble=(1.0,) * 4, cylinders=4))
+    x = r.samples(sa.AUDIO_RATE)
+    assert max(abs(v) for v in x) < 0.9
+    assert abs(sum(x[sa.AUDIO_RATE // 2:]) / (sa.AUDIO_RATE // 2)) < 0.02
+    assert sa.soft_limit(0.3) == 0.3 and sa.soft_limit(5.0) <= sa.CEILING and sa.soft_limit(-5.0) == -sa.soft_limit(5.0)
+    g = sa.AudioRenderer()                                    # the infrasonic end: 5 Hz is taken out
+    sine = [math.sin(2 * math.pi * 5.0 * i / sa.AUDIO_RATE) for i in range(sa.AUDIO_RATE)]
+    out = [g.lp[1](g.lp[0](g.hp[1](g.hp[0](v)))) for v in sine]
+    assert rms(out[sa.AUDIO_RATE // 2:]) < 0.2 * rms(sine)
+
+
+def test_audio_starts_with_a_fade_in_and_ends_with_a_fade_to_zero():
+    from oversteer import seat_shaker_audio as sa
+    r = sa.AudioRenderer()
+    r.synth.set_levels(1.0, 1.0)
+    r.update(frame(rpm=3000.0, throttle=1.0, max_rpm=7000.0, cylinders=4))
+    first = r.samples(int(sa.FADE_S * sa.AUDIO_RATE))
+    assert abs(first[0]) < 0.01 and r.gain == pytest.approx(1.0)
+    r.samples(sa.AUDIO_RATE // 5)
+    import array
+    tail = array.array('h', r.fade_out())
+    n = len(tail) // 2
+    assert n == int(sa.FADE_S * sa.AUDIO_RATE)
+    assert max(abs(v) for v in tail[:200]) > 500                # it starts where the waveform was
+    assert max(abs(v) for v in tail[-20:]) < 200 and abs(tail[-2]) < 40       # and ends at zero
+    r.fade_in()
+    assert r.gain == 0.0 and r.gain_target == 1.0
+
+
+class FakeSrc:
+    def __init__(self, gst=None):
+        self.props, self.buffers, self.gst, self.level = {}, [], gst, 0
+
+    def set_property(self, key, value):
+        self.props[key] = value
+
+    def get_property(self, key):
+        assert key == 'current-level-bytes'
+        return self.level
+
+    def emit(self, name, buf=None):
+        if name == 'end-of-stream':
+            self.gst.events.append('eos')
+            return 'ok'
+        assert name == 'push-buffer'
+        self.buffers.append(buf)
+        return self.gst.flow
+
+
+class FakeBuf(bytes):
+    pass
+
+
+class FakeGst:
+    SECOND = 10 ** 9
+
+    class State:
+        PLAYING, NULL = 'playing', 'null'
+
+    class StateChangeReturn:
+        FAILURE, ASYNC = 'failure', 'async'
+
+    class FlowReturn:
+        OK, FLUSHING, ERROR = 'ok', 'flushing', 'error'
+
+    class MessageType:
+        ERROR, EOS = 1, 2
+
+    class Buffer:
+        @staticmethod
+        def new_wrapped(data):
+            class B:
+                pass
+            b = B()
+            b.data = bytes(data)
+            return b
+
+    def __init__(self):
+        self.desc = None
+        self.states = []
+        self.events = []
+        self.flow = 'ok'
+        self.state_result = 'async'
+        self.bus_error = None
+        self.src, self.sink = FakeSrc(self), FakeSrc(self)
+        gst = self
+
+        class Msg:
+            def parse_error(self):
+                return type('E', (), {'message': gst.bus_error})(), None
+
+        class Bus:
+            def timed_pop_filtered(self, timeout, types):
+                if types == 1 and gst.bus_error:
+                    return Msg()
+                if types == 3:
+                    gst.events.append('wait-eos')
+                return None
+
+        class Pipeline:
+            def get_by_name(self, name):
+                return gst.src if name == 'src' else gst.sink
+
+            def set_state(self, state):
+                gst.states.append(state)
+                return gst.state_result
+
+            def get_bus(self):
+                return Bus()
+        self.pipeline = Pipeline()
+
+    def parse_launch(self, desc):
+        self.desc = desc
+        return self.pipeline
+
+
+def test_audio_output_builds_a_small_buffer_pulse_pipeline_and_closes_with_a_fade():
+    from oversteer import seat_shaker_audio as sa
+    gst = FakeGst()
+    out = sa.AudioOutput('alsa_output.usb-card', gst=gst)
+    assert gst.desc.startswith('appsrc') and 'audioconvert' in gst.desc and 'pulsesink' in gst.desc
+    assert 'rate=48000' in gst.desc and 'buffer-time=12000' in gst.desc and 'latency-time=4000' in gst.desc
+    assert 'do-timestamp=false' in gst.desc
+    assert gst.sink.props == {'device': 'alsa_output.usb-card', 'sync': False} and gst.states == ['playing']
+    assert gst.src.props['leaky-type'] == 2
+    assert out.configured_latency_ms() < 30.0
+    assert out.wanted_frames() == int(sa.TARGET_QUEUE_MS / 1000.0 * 48000)       # an empty queue: topped up
+    gst.src.level = 4 * 48000 * 4 // 100
+    assert out.wanted_frames() == 0                                              # full enough: nothing
+    assert out.push(b'\x00\x01' * 480) and out.push(b'\x00\x01' * 480)
+    assert [b.pts for b in gst.src.buffers] == [0, 240 * 10 ** 9 // 48000 * 1]    # from the sample count, not a clock
+    out.close(b'\x00\x01' * 100)
+    out.close()
+    last = gst.src.buffers[-1].data
+    assert last[:200] == b'\x00\x01' * 100 and not any(last[200:]) and len(last) == 200 + int(0.06 * 48000) * 4   # the fade, then silence
+    assert gst.events == ['eos', 'wait-eos'] and len(gst.src.buffers) == 3       # the tail, then end of stream, then down
+    assert gst.states == ['playing', 'null'] and not out.push(b'\x00\x01')
+    default = sa.AudioOutput(None, gst=FakeGst())              # no device: the system default is left alone
+    assert 'device' not in default.sink.props
+
+
+def test_a_dead_audio_output_is_noticed_from_the_bus_the_push_and_the_start():
+    from oversteer import seat_shaker_audio as sa
+    gst = FakeGst()
+    out = sa.AudioOutput(None, gst=gst)
+    assert out.failed() is None
+    gst.bus_error = 'Connection terminated'
+    assert out.failed() == 'Connection terminated'
+    out.close(b'\x00\x01' * 10)                                # dead: no fade, no wait for the end of stream
+    assert gst.events == [] and gst.states[-1] == 'null'
+    gst = FakeGst()
+    out = sa.AudioOutput(None, gst=gst)
+    gst.flow = 'error'
+    assert not out.push(b'\x00\x01' * 10) and out.failed()
+    bad = FakeGst()
+    bad.state_result = 'failure'
+    with pytest.raises(RuntimeError):
+        sa.AudioOutput(None, gst=bad)
+    assert bad.states[-1] == 'null'
+
+
+def test_the_real_pipeline_description_parses_in_gstreamer_with_a_fakesink():
+    gi = pytest.importorskip('gi')
+    from oversteer import seat_shaker_audio as sa
+    try:
+        Gst = sa._gst()
+    except (ImportError, ValueError):
+        pytest.skip("no GStreamer")
+    pipe = Gst.parse_launch(sa.pipeline_description(sink='fakesink name=sink'))     # parsed, never set playing
+    src = pipe.get_by_name('src')
+    assert src.get_property('max-bytes') == int(48000 * 4 * sa.MAX_QUEUE_MS / 1000) and not src.get_property('do-timestamp')
+    assert src.get_property('current-level-bytes') == 0
+    assert 'rate=(int)48000' in src.get_property('caps').to_string()
+    real = Gst.parse_launch(sa.pipeline_description())
+    assert real.get_by_name('sink').get_property('buffer-time') == sa.BUFFER_US
+    assert real.get_by_name('sink').get_property('latency-time') == sa.LATENCY_US
+
+
+def test_sound_outputs_are_listed_by_the_device_monitor_without_opening_one():
+    from oversteer import seat_shaker_audio as sa
+
+    class Props:
+        def __init__(self, d):
+            self.d = d
+
+        def get_string(self, key):
+            return self.d.get(key)
+
+    class Dev:
+        def __init__(self, name, props, internal=None):
+            self.name, self.props, self.internal = name, props, internal
+
+        def get_display_name(self):
+            return self.name
+
+        def get_properties(self):
+            return Props(self.props)
+
+        def get_property(self, key):
+            assert key == 'internal-name'
+            return self.internal
+
+    class Monitor:
+        started = stopped = False
+        filters = []
+
+        def add_filter(self, klass, caps):
+            self.filters.append(klass)
+
+        def start(self):
+            Monitor.started = True
+
+        def stop(self):
+            Monitor.stopped = True
+
+        def get_devices(self):
+            return [Dev('USB card', {'node.name': 'node.usb', 'device.name': 'alsa_card.usb'}, 'alsa_output.usb'),
+                    Dev('Built-in', {'node.name': 'alsa_output.pci', 'device.name': 'alsa_card.pci'}),
+                    Dev('No name', {'device.name': 'alsa_card.x'})]      # (a card's name is not a sink)
+
+    class Gst:
+        class DeviceMonitor:
+            @staticmethod
+            def new():
+                return Monitor()
+    assert sa.list_sinks(Gst) == [('alsa_output.pci', 'Built-in'), ('alsa_output.usb', 'USB card')]
+    assert Monitor.filters == ['Audio/Sink'] and Monitor.started and Monitor.stopped
+    assert sa.list_sinks(object()) == []                       # no GStreamer: an empty list, not an error
+
+
+class FakeAudio:
+    def __init__(self, device):
+        self.device, self.pushed, self.closed, self.tail, self.error = device, [], False, None, None
+
+    def wanted_frames(self):
+        return 480
+
+    def failed(self):
+        return self.error
+
+    def push(self, data):
+        self.pushed.append(len(data))
+        return True
+
+    def close(self, tail=None):
+        self.closed, self.tail = True, tail
+
+
+def _run_child(monkeypatch, messages, seconds, **kw):
+    import threading
+    import signal as _signal
+    monkeypatch.setattr(sp, '_prctl', lambda *a: None)
+    monkeypatch.setattr(_signal, 'signal', lambda *a: None)
+    monkeypatch.setattr(sp, 'pad_candidates', lambda devices=None, root=None: [('/dev/input/event28', 'pad')])
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+
+    def feed():
+        for m in messages[:1]:
+            parent.send(pickle.dumps(m))
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            for m in messages[1:]:
+                parent.send(pickle.dumps(m))
+            time.sleep(0.01)
+        parent.close()
+    t = threading.Thread(target=feed)
+    t.start()
+    sp._child_main(child, 0, **kw)
+    t.join()
+
+
+def test_child_plays_audio_only_when_on_and_audio_is_chosen_and_closes_at_eof(monkeypatch):
+    opened = []
+    pads = []
+
+    def audio_opener(device):
+        opened.append(FakeAudio(device))
+        return opened[-1]
+    s = ('s', ss.frame_of(frame(rpm=3000.0, throttle=1.0, max_rpm=7000.0)))
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', 'sink.a'), s], 0.4,
+               opener=lambda path: pads.append(path), audio_opener=audio_opener)
+    assert len(opened) == 1 and opened[0].device == 'sink.a' and opened[0].closed
+    assert opened[0].tail and len(opened[0].tail) == int(0.04 * 48000) * 4       # at EOF: a fade to zero, then stop
+    assert opened[0].pushed and sum(opened[0].pushed) > 0 and not pads    # audio, and the pad never touched
+    opened.clear()
+    _run_child(monkeypatch, [('cfg', False, None, 100, 100, 'audio', None), s], 0.2, audio_opener=audio_opener)
+    assert not opened                                                     # off: nothing is opened
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'controller', None), s], 0.2,
+               opener=lambda path: FakeDev(path, 'pad', (ecodes.FF_RUMBLE,)), audio_opener=audio_opener)
+    assert not opened                                                     # controller output: no audio
+
+
+def test_switching_the_output_closes_the_audio_output(monkeypatch):
+    opened = []
+
+    def audio_opener(device):
+        opened.append(FakeAudio(device))
+        return opened[-1]
+    import threading
+    import signal as _signal
+    monkeypatch.setattr(sp, '_prctl', lambda *a: None)
+    monkeypatch.setattr(_signal, 'signal', lambda *a: None)
+    monkeypatch.setattr(sp, 'pad_candidates', lambda devices=None, root=None: [])
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+
+    def feed():
+        parent.send(pickle.dumps(('cfg', True, None, 100, 100, 'audio', None)))
+        time.sleep(0.3)
+        parent.send(pickle.dumps(('cfg', True, None, 100, 100, 'controller', None)))
+        time.sleep(0.2)
+        assert opened and opened[0].closed                          # closed by the switch, before EOF
+        parent.close()
+    t = threading.Thread(target=feed)
+    t.start()
+    sp._child_main(child, 0, audio_opener=audio_opener)
+    t.join()
+
+
+def test_a_failing_audio_output_does_not_stop_the_child(monkeypatch):
+    def broken(device):
+        raise RuntimeError("no sound server")
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', None)], 0.2, audio_opener=broken)
+
+
+def test_set_config_carries_the_output_and_sink():
+    shaker = sp.ShakerProcess()
+    shaker.set_config(True, 'Pad', 50, 60, 'audio', 'sink.a')
+    assert shaker._cfg == (True, 'Pad', 50, 60, 'audio', 'sink.a')
+    shaker.set_config(True, None, 100, 100, 'bogus')
+    assert shaker._cfg[4:] == ('controller', None)
+
+
+def test_output_settings_round_trip_and_fall_back_app_wide(tmp_path):
+    from oversteer.model import Model
+    store = str(tmp_path / 'seat_shaker.ini')
+    old = Model.shaker_store, Model.shaker_global
+    try:
+        Model.load_shaker_store(store)
+        model = Model.__new__(Model)
+        model.data, model.ui = {'seat_shaker': None}, None
+        assert model.get_seat_shaker_output() == 'controller' and model.get_seat_shaker_audio_device() is None
+        model.set_seat_shaker_output('audio')
+        model.set_seat_shaker_audio_device('alsa_output.usb')
+        model.set_seat_shaker_output('nonsense')                   # not an output: the default
+        assert model.get_seat_shaker_output() == 'controller'
+        model.set_seat_shaker_output('audio')
+        Model.load_shaker_store(store)                             # a new start
+        other = Model.__new__(Model)
+        other.data, other.ui = {'seat_shaker': None}, None
+        assert other.get_seat_shaker_output() == 'audio' and other.get_seat_shaker_audio_device() == 'alsa_output.usb'
+        other.data['seat_shaker_output'] = 'controller'            # a profile that carries it wins
+        assert other.get_seat_shaker_output() == 'controller'
+        assert 'seat_shaker_output' in Model.SHAKER_KEYS and 'seat_shaker_audio_device' in Model.SHAKER_KEYS
+    finally:
+        Model.shaker_store, Model.shaker_global = old
+
+
+def test_the_advice_row_shows_only_with_a_controller_output():
+    gi = __import__('gi')
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import Gtk
+    from oversteer.gtk_ui import GtkUi
+    ui = GtkUi.__new__(GtkUi)
+    ui.seat_shaker_device_row, ui.seat_shaker_audio_row, ui.seat_shaker_advice_row = (Gtk.ListBoxRow() for _ in range(3))
+    for row in (ui.seat_shaker_device_row, ui.seat_shaker_audio_row, ui.seat_shaker_advice_row):
+        row.add(Gtk.Label(label='x'))
+    GtkUi._show_seat_shaker_output(ui, 'controller')
+    assert ui.seat_shaker_advice_row.get_visible() and ui.seat_shaker_device_row.get_visible()
+    assert not ui.seat_shaker_audio_row.get_visible()
+    GtkUi._show_seat_shaker_output(ui, 'audio')
+    assert not ui.seat_shaker_advice_row.get_visible() and not ui.seat_shaker_device_row.get_visible()
+    assert ui.seat_shaker_audio_row.get_visible()
+    assert 'driver' in GtkUi.SEAT_SHAKER_ADVICE and 'bass shaker' in GtkUi.SEAT_SHAKER_ADVICE
+
+
+def test_a_dead_audio_output_is_reopened_with_a_backoff_and_logged_once(monkeypatch, capfd):
+    opened = []
+    now = [100.0]
+
+    def audio_opener(device):
+        opened.append(FakeAudio(device))
+        return opened[-1]
+    import threading
+    import signal as _signal
+    monkeypatch.setattr(sp, '_prctl', lambda *a: None)
+    monkeypatch.setattr(_signal, 'signal', lambda *a: None)
+    monkeypatch.setattr(sp, 'pad_candidates', lambda devices=None, root=None: [])
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+
+    def tick():
+        now[0] += 0.5
+        return now[0]
+
+    def feed():
+        parent.send(pickle.dumps(('cfg', True, None, 100, 100, 'audio', None)))
+        time.sleep(0.3)
+        opened[0].error = 'Connection terminated'                   # the sound server died
+        time.sleep(0.5)
+        parent.close()
+    t = threading.Thread(target=feed)
+    t.start()
+    sp._child_main(child, 0, audio_opener=audio_opener, clock=tick)
+    t.join()
+    assert opened[0].closed and opened[0].tail is None               # dead: closed without a fade
+    assert len(opened) >= 2                                          # and reopened, after the delay
+    stopped = [ln for ln in capfd.readouterr().err.splitlines() if 'stopped' in ln]     # (the child logs to stderr)
+    assert len(stopped) == 1 and 'Connection terminated' in stopped[0]
+
+
+def test_no_gstreamer_is_logged_once_and_not_retried(monkeypatch, capfd):
+    calls = []
+
+    def missing(device):
+        calls.append(1)
+        raise ImportError("No module named 'gi'")
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', None)], 0.3, audio_opener=missing)
+    assert len(calls) == 1 and capfd.readouterr().err.count('unavailable') == 1
+    assert sp._warn_limited(('a', 0.0), 'a', 10.0) == ('a', 0.0)      # the same warning inside a minute: not repeated
+    assert sp._warn_limited(('a', 0.0), 'a', 100.0) == ('a', 100.0) and sp._warn_limited(('a', 0.0), 'b', 1.0)[0] == 'b'

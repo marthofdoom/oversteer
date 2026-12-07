@@ -12,6 +12,8 @@ finish-args:
   # X11 fallback support
   - --socket=fallback-x11
   - --share=ipc
+  # Seat shaker audio output (a tactile transducer on a sound output): PipeWire's pulse server
+  - --socket=pulseaudio
   - --filesystem=/run/udev
   # Access RPM leds
   - --filesystem=/sys/class/leds

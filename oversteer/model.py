@@ -96,6 +96,12 @@ class Model:
         'countersteer_drive_pull_level': None,
         'countersteer_kick': None,
         'countersteer_kick_level': None,
+        'seat_shaker': None,
+        'seat_shaker_device': None,
+        'seat_shaker_output': None,
+        'seat_shaker_audio_device': None,
+        'seat_shaker_engine': None,
+        'seat_shaker_traction': None,
         'countersteer_gear_guard': None,
         'countersteer_gear_guard_level': None,
         'countersteer_gear_flip': None,
@@ -168,6 +174,12 @@ class Model:
         'countersteer_drive_pull_level': 'integer',
         'countersteer_kick': 'boolean',
         'countersteer_kick_level': 'integer',
+        'seat_shaker': 'boolean',
+        'seat_shaker_device': 'string',
+        'seat_shaker_output': 'string',
+        'seat_shaker_audio_device': 'string',
+        'seat_shaker_engine': 'integer',
+        'seat_shaker_traction': 'integer',
         'countersteer_gear_guard': 'boolean',
         'countersteer_gear_guard_level': 'integer',
         'countersteer_gear_flip': 'integer',
@@ -1030,6 +1042,115 @@ class Model:
         value = self.data.get('countersteer_kick_level')
         return OVERALL_KICK_LEVEL if value is None else value
 
+    # The seat shaker (seat_shaker, a controller's rumble motors under the seat): a profile preference, off by default;
+    # it needs no wheel, so unlike the countersteer keys it is not tied to the driver's replace mode
+    SHAKER_LEVEL = 100
+    SHAKER_KEYS = ('seat_shaker', 'seat_shaker_device', 'seat_shaker_engine', 'seat_shaker_traction', 'seat_shaker_output',
+                   'seat_shaker_audio_device')
+    SHAKER_OUTPUTS = ('controller', 'audio')
+    shaker_store = None             # the app-wide copy's file (set by the Gui): a profile that does not carry the keys
+    shaker_global = {}              # (or no wheel and so no profile at all) keeps the last choice
+
+    @classmethod
+    def load_shaker_store(cls, path):
+        """Read the app-wide seat shaker choice from `path` (and write there from now on)."""
+        cls.shaker_store, cls.shaker_global = path, {}
+        try:
+            config = configparser.ConfigParser()
+            config.read(path)
+            section = config['DEFAULT']
+            cls.shaker_global = {'seat_shaker': bool(int(section.get('seat_shaker', 0))),
+                                 'seat_shaker_device': section.get('seat_shaker_device', ''),
+                                 'seat_shaker_engine': int(section.get('seat_shaker_engine', cls.SHAKER_LEVEL)),
+                                 'seat_shaker_traction': int(section.get('seat_shaker_traction', cls.SHAKER_LEVEL)),
+                                 'seat_shaker_output': section.get('seat_shaker_output', 'controller'),
+                                 'seat_shaker_audio_device': section.get('seat_shaker_audio_device', '')}
+        except (OSError, ValueError, configparser.Error) as e:
+            logging.debug("seat shaker store: %s", e)
+
+    def _shaker_value(self, key):
+        value = self.data.get(key)
+        return self.shaker_global.get(key) if value is None else value
+
+    def _set_shaker(self, key, value):
+        """A seat shaker setting (no wheel needed): the profile's value and the app-wide copy, which is saved at once.
+        True where the value changed."""
+        changed = self._shaker_value(key) != value or self.data.get(key) != value
+        self.data[key] = value
+        if self.shaker_global.get(key) != value:
+            type(self).shaker_global = dict(self.shaker_global, **{key: value})
+            self._save_shaker_store()
+        if changed and self.ui is not None:
+            self.update_save_profile_button()
+        return changed
+
+    def _save_shaker_store(self):
+        if self.shaker_store is None:
+            return
+        try:
+            config = configparser.ConfigParser()
+            config['DEFAULT'] = {k: str(int(v) if isinstance(v, bool) else v) for k, v in self.shaker_global.items()}
+            with open(self.shaker_store, 'w') as f:
+                config.write(f)
+        except OSError as e:
+            logging.warning("seat shaker store: %s", e)
+
+    def set_seat_shaker(self, value):
+        if self._set_shaker('seat_shaker', bool(value)) and self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker(self):
+        return bool(self._shaker_value('seat_shaker'))
+
+    def set_seat_shaker_device(self, value):
+        """The pad's name ('' or None: the first rumble pad that is not a wheel)."""
+        value = str(value or '').strip()
+        if self._set_shaker('seat_shaker_device', value) and self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker_device(self):
+        return str(self._shaker_value('seat_shaker_device') or '').strip() or None
+
+    def set_seat_shaker_output(self, value):
+        """Where the vibration goes: 'controller' (a pad's rumble motors, the default) or 'audio' (a sound output, for a
+        tactile transducer on an amplifier)."""
+        value = value if value in self.SHAKER_OUTPUTS else 'controller'
+        if self._set_shaker('seat_shaker_output', value) and self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker_output(self):
+        value = self._shaker_value('seat_shaker_output')
+        return value if value in self.SHAKER_OUTPUTS else 'controller'
+
+    def set_seat_shaker_audio_device(self, value):
+        """The sound output's sink name ('' or None: the system default)."""
+        value = str(value or '').strip()
+        if self._set_shaker('seat_shaker_audio_device', value) and self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker_audio_device(self):
+        return str(self._shaker_value('seat_shaker_audio_device') or '').strip() or None
+
+    def set_seat_shaker_engine(self, value):
+        """The engine vibration's level, 0..100 %."""
+        value = min(max(int(value), 0), 100)
+        if self._set_shaker('seat_shaker_engine', value) and self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker_engine(self):
+        value = self._shaker_value('seat_shaker_engine')
+        return self.SHAKER_LEVEL if value is None else min(max(int(value), 0), 100)
+
+    def set_seat_shaker_traction(self, value):
+        """The traction vibration's level (wheelspin, lock-up, ABS, sliding), 0..100 %."""
+        value = min(max(int(value), 0), 100)
+        if self._set_shaker('seat_shaker_traction', value) and self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker_traction(self):
+        value = self._shaker_value('seat_shaker_traction')
+        return self.SHAKER_LEVEL if value is None else min(max(int(value), 0), 100)
+
     def set_countersteer_gear_guard(self, value):
         """Gear guard (ffb_gear) on or off."""
         if self.set_if_changed('countersteer_gear_guard', bool(value)) and self.ui is not None:
@@ -1379,6 +1500,9 @@ class Model:
         self.ui.set_countersteer_car_wheel_mm(data['countersteer_car_wheel_mm'])
         self.ui.set_countersteer_drive_pull(data['countersteer_drive_pull'], data['countersteer_drive_pull_level'])
         self.ui.set_countersteer_kick(data['countersteer_kick'], data['countersteer_kick_level'])
+        self.ui.set_seat_shaker(self.get_seat_shaker(), self.get_seat_shaker_device(), self.get_seat_shaker_engine(),
+                                self.get_seat_shaker_traction(), self.get_seat_shaker_output(),
+                                self.get_seat_shaker_audio_device())
         self.ui.set_countersteer_gear_guard(data['countersteer_gear_guard'], data['countersteer_gear_guard_level'])
         self.ui.set_countersteer_gear_flip(data['countersteer_gear_flip'])
         self.ui.set_countersteer_texture(data['countersteer_texture'],

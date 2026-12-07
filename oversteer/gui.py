@@ -91,6 +91,10 @@ class Gui:
         from .ffb_process import EngineProcess
         self.ffb_engine = EngineProcess()
         self.ffb_engine.start()
+        # The seat shaker (a controller's rumble motors under the seat): a process of its own, off until switched on
+        from .seat_shaker_process import ShakerProcess
+        self.seat_shaker = ShakerProcess()
+        self.seat_shaker.start()
         # Pedals as pressed fractions for the rev lights' launch mode; the
         # input thread writes, the telemetry thread reads (plain floats).
         # shift_press: (monotonic time, 'gear'/'sequential'/'paddle') of the
@@ -152,6 +156,7 @@ class Gui:
             GLib.unix_signal_add(GLib.PRIORITY_HIGH, signum, self._quit_on_signal, signum)
 
         self.config_path = save_config_path('oversteer')
+        self.model.load_shaker_store(os.path.join(self.config_path, 'seat_shaker.ini'))     # (the seat shaker needs no wheel or profile)
 
         self.load_preferences()
 
@@ -571,6 +576,10 @@ class Gui:
             self.combine_timer = GLib.timeout_add_seconds(5, self.refresh_combine_status)
         self.populate_devices()
         self.populate_profiles()
+        m = self.model
+        self.ui.set_seat_shaker(m.get_seat_shaker(), m.get_seat_shaker_device(), m.get_seat_shaker_engine(), m.get_seat_shaker_traction(),
+                                m.get_seat_shaker_output(), m.get_seat_shaker_audio_device())
+        self.apply_seat_shaker()
 
     def change_device(self, device_id):
         if self.calibration is not None:
@@ -598,6 +607,7 @@ class Gui:
             self.pedal_axes = {}
             self.ui.set_handbrake_visible(False)
             self.refresh_wheel_correction()
+            self.apply_seat_shaker()        # (no wheel: the seat shaker goes on all the same)
             return
 
         self.recover_wheel()                # an earlier run that died: put the wheel back before it is read
@@ -659,8 +669,9 @@ class Gui:
         if wanted and telemetry is None:
             self.apply_rev_leds()
         elif not wanted and telemetry is not None and isinstance(telemetry.leds, NoLeds) \
-                and not self.telemetry_learn and not self._forward_targets:
+                and not self.telemetry_learn and not self._forward_targets and not self._shaker_wanted():
             self.apply_rev_leds()           # it ran for the switch alone
+        self.apply_seat_shaker()
 
     def apply_countersteer_texture(self):
         """The texture's level and parts (FFB tab, under the Countersteer switch) to the engine."""
@@ -775,6 +786,25 @@ class Gui:
     def apply_countersteer_kick(self):
         """Kickback's switch and level (FFB tab, under the Countersteer switch) to the engine."""
         self.ffb_engine.set_kick(self.model.get_countersteer_kick(), self.model.get_countersteer_kick_level())
+
+    def _shaker_wanted(self):
+        return bool(self.model is not None and self.model.get_seat_shaker())
+
+    def apply_seat_shaker(self):
+        """The seat shaker's switch, pad and levels (FFB tab) to its process; the listener started or stopped where
+        only the shaker needs it."""
+        from .telemetry import NoLeds
+        model = self.model
+        wanted = self._shaker_wanted()
+        self.seat_shaker.set_config(wanted, model.get_seat_shaker_device(), model.get_seat_shaker_engine(),
+                                    model.get_seat_shaker_traction(), model.get_seat_shaker_output(),
+                                    model.get_seat_shaker_audio_device())
+        telemetry = self.telemetry
+        if wanted and telemetry is None:
+            self.apply_rev_leds()
+        elif not wanted and telemetry is not None and isinstance(telemetry.leds, NoLeds) and not self.telemetry_learn \
+                and not self._forward_targets and not self._countersteer_wanted():
+            self.apply_rev_leds()           # it ran for the shaker alone
 
     def apply_countersteer_gear_guard(self):
         """Gear guard's switch, level and flip point (FFB tab, under the Countersteer switch) and the wheel's drive type to the engine."""
@@ -1007,7 +1037,8 @@ class Gui:
                 self.ui.set_rev_leds_status(_("no LEDs"))
                 leds = None
         if leds is None:
-            if not self.telemetry_learn and not self._forward_targets and not self._countersteer_wanted():
+            if not self.telemetry_learn and not self._forward_targets and not self._countersteer_wanted() \
+                    and not self._shaker_wanted():
                 if self.device is None or not self.model.get_rev_leds():
                     self.ui.set_rev_leds_status('')
                 self.refresh_capture_status()
@@ -1068,6 +1099,7 @@ class Gui:
                                    **self._shift_kwargs())
         self.telemetry.recorder = self.telemetry_recorder
         self.telemetry.ffb = self.ffb_engine
+        self.telemetry.shaker = self.seat_shaker
         if self.telemetry_recorder is not None and not self.telemetry.auto:
             self.telemetry_recorder.port = self.telemetry.port   # Auto: each packet brings its port
         self.telemetry_status = show
@@ -1603,6 +1635,7 @@ class Gui:
     def on_quit(self):
         self._forward_stop.set()
         self.ffb_engine.stop()              # the game's force feedback back before anything else
+        self.seat_shaker.stop()
         if getattr(self, '_wheel_retry', None) is not None:
             GLib.source_remove(self._wheel_retry)
             self._wheel_retry = None
@@ -2218,6 +2251,7 @@ class Gui:
         self.apply_countersteer_texture()
         self.ffb_engine.set_enabled(self._countersteer_wanted())
         self.apply_rev_leds()
+        self.apply_seat_shaker()            # (the profile's switch, pad and levels: flush_ui finds them set already)
         self._remember_profile(profile_name)
 
     # Settings given on the command line: a start with any of them keeps
