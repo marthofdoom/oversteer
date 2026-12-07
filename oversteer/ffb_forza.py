@@ -239,6 +239,75 @@ def front_lateral(mass, bl, ay, rdot, wheelbase=WHEELBASE, di=DI):
     return mass * bl * (ay + di * wheelbase * (1.0 - bl) * rdot)
 
 
+# The front tyres' left-right longitudinal force difference under braking (Drive pull for a game that sends no tyre forces: RBR). Both fronts
+# get the same brake command, so their forces differ only where the load saturates one: Fx_i = -min(c, mu Fz_i), the command c set so that
+# the pair carries the front share of the braking force m |a_x| (water-filling). The front share is the front's share of the loads sent (the
+# car's brake bias is not sent; a balanced brake lands on it at the limit: ACR's true front share 0.51-0.74 against this 0.54-0.71). The grip mu is
+# the braking grip the car has shown: BRAKE_PULL_MU_SHARE of the p90 of its braking deceleration over g (the lateral grip the rack knows
+# overshoots the tyre's longitudinal one by 10-50 % and cost the fit all of its r2). BRAKE_PULL_GAIN is the pooled best scale of the prediction
+# on ACR's true Fx_FL - Fx_FR over braking (scripts/ffb-pull-fit.py; per car 0.40-0.93, mean 0.61).
+BRAKE_PULL_GAIN = 0.6
+BRAKE_PULL_MIN = 0.05                    # the pedal (0..1) over which the car is braking
+BRAKE_PULL_AX = -1.0                     # m/s^2: and it is decelerating this much
+BRAKE_PULL_MU0 = 0.9                     # the grip before enough braking has been seen
+BRAKE_PULL_MU_SHARE = 0.9
+BRAKE_PULL_MU_PCT = 90.0
+BRAKE_PULL_MU_S = 120.0                  # s of braking decelerations the grip is read over
+BRAKE_PULL_MU_N = 100                    # samples (of the ones kept, 20 Hz) before it counts
+BRAKE_PULL_MASS_TAU = 5.0                # s: the moving mass (sum of the loads / g), smoothed
+
+
+def brake_split(total, cap_l, cap_r):
+    """(f_l, f_r), the braking forces (N, positive) of two wheels with the same command and the caps `cap_l`, `cap_r`, carrying `total` together."""
+    half = total / 2.0
+    if cap_l < half:
+        return cap_l, min(total - cap_l, cap_r)
+    if cap_r < half:
+        return min(total - cap_r, cap_l), cap_r
+    return half, half
+
+
+class BrakePull:
+    """Fx_FL - Fx_FR (N) under braking from the pedal, the loads and the body's acceleration (the channels RBR sends); 0 off the brakes."""
+
+    def __init__(self):
+        self.brk = collections.deque()   # (t, deceleration / g) of braking samples, 20 Hz
+        self._mu, self._mu_at = BRAKE_PULL_MU0, None
+        self.mass = None                 # kg: sum of the loads / g, slowly smoothed
+        self._at = None
+
+    def mu(self):
+        return self._mu
+
+    def _learn(self, t, decel):
+        if not self.brk or t - self.brk[-1][0] >= 0.05:
+            self.brk.append((t, decel))
+        while self.brk and t - self.brk[0][0] > BRAKE_PULL_MU_S:
+            self.brk.popleft()
+        if (self._mu_at is None or t - self._mu_at >= 1.0 or t < self._mu_at) and len(self.brk) >= BRAKE_PULL_MU_N:
+            self._mu_at = t
+            self._mu = BRAKE_PULL_MU_SHARE * _percentile_sorted(sorted(d for _t, d in self.brk), BRAKE_PULL_MU_PCT)
+
+    def step(self, t, accel, speed, load, pedal, gain=BRAKE_PULL_GAIN):
+        """The difference for one sample (None where an input is missing)."""
+        if accel is None or len(accel) < 2 or load is None or len(load) < 4 or not all(finite(v) for v in (accel[0], accel[1], speed, pedal, *load[:4])):
+            return None
+        total = sum(load[:4])
+        if total <= 0.0:
+            return None
+        dt = 0.0 if self._at is None else min(max(t - self._at, 0.0), 0.5)
+        self._at = t
+        k = 1.0 if self.mass is None else min(dt / BRAKE_PULL_MASS_TAU, 1.0)
+        self.mass = total / G if self.mass is None else self.mass + k * (total / G - self.mass)
+        if pedal < BRAKE_PULL_MIN or accel[0] > BRAKE_PULL_AX or speed < GripScale.V_MIN:
+            return 0.0
+        self._learn(t, -accel[0] / G)
+        share = (load[0] + load[1]) / total
+        mu = self.mu()
+        f_l, f_r = brake_split(share * self.mass * -accel[0], mu * max(load[0], 0.0), mu * max(load[1], 0.0))
+        return gain * (f_r - f_l)             # Fx = -f, so Fx_FL - Fx_FR = f_r - f_l
+
+
 def axle_fade(use, x, use_table=None, past=None, blend=None, weight=1.0):
     """The pneumatic trail's factor over its no-slip value: USE(u) (AXLE_TP_USE; 1.0 for `use` None: no fade yet) before the peak, the absolute
     AXLE_TP_PAST(x) past it, a smoothstep of x over AXLE_X_BLEND between them, and never above USE(u). Tables other than the shipped ones

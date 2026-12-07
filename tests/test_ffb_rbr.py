@@ -640,7 +640,7 @@ def test_ready_is_the_gates_and_the_sign_latch_alone_no_fit_to_the_tyres(tmp_pat
     assert rack.moving_time == 0.0 and rack.learner is None
 
 
-def test_drive_pull_and_kickback_are_forced_off_for_rbr(tmp_path):
+def test_drive_pull_reaches_rbr_and_kickback_is_forced_off(tmp_path):
     engine, path = engine_on(tmp_path)
     engine.set_drive_pull(True, 100.0)
     engine.set_kick(True, 100.0)
@@ -649,7 +649,7 @@ def test_drive_pull_and_kickback_are_forced_off_for_rbr(tmp_path):
     engine.step(0.0)
     assert engine.model.pull_on and engine.model.kick_on                 # ACR has them
     rack = engine.rbr_rack
-    assert not rack.pull_on and not rack.kick_on and rack.pull_scrub() == 0.0
+    assert rack.pull_on and rack.pull_level == 1.0 and not rack.kick_on and rack.pull_scrub() == fe.PULL_SCRUB
     assert rack.knee == engine.model.knee and rack.damping_pct == 30.0   # the rest of the settings are shared
 
 
@@ -1924,3 +1924,25 @@ def test_slip_peak_tracks_each_surface_when_two_alternate():
                 pass
             if visit:
                 assert r.slip_peak == pytest.approx(peak, rel=0.1), (visit, peak, r.slip_peak)
+
+
+def test_drive_pull_plays_the_brakes_couple_through_the_column():
+    def run(pull_on, loads):
+        rack = derived_rack()
+        rack.pull_on, rack.pull_level = pull_on, 1.0
+        t, s = 0.0, None
+        while t < 3.0:
+            s = physics_sample(t, ay=0.0)
+            s.accel, s.brake, s.tyre_load = (-9.0, 0.0, 0.0), 0.8, loads
+            rack.feed(t, s, None)
+            t += 1 / 236.0
+        rack.play_t = t
+        return rack, rack.rim_torque(s)
+    loads = (4500.0, 700.0, 3000.0, 3000.0)
+    off, base = run(False, loads)
+    on, played = run(True, loads)
+    assert off.pull_dfx == 0.0 and on.pull_dfx < 0.0 and played is not None
+    even, flat = run(True, (3000.0,) * 4)
+    assert abs(even.pull_dfx) < 1.0
+    # the column torque moves by -scrub dFx / ratio, which the boost curve then carries to the rim: the same sign
+    assert (played - base) * (-on.pull_dfx) > 0.0

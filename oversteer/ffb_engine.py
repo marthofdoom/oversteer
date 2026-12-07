@@ -1460,8 +1460,9 @@ class RbrRack(RackForce):
     100 with a note when it is not known.
 
     Not used here: the fit to the game's force (ready is the sign latch alone, the upload rate being the
-    classifier's), the trail and scrub learner, the assist detector, Drive pull and Kickback (off
-    for RBR: no tyre forces). The aligning spring (RackForce.align, played through the driver as ACR's) works from a
+    classifier's), the trail and scrub learner, the assist detector and Kickback (off for RBR: no tyre forces). Drive pull plays the
+    brakes' couple, PULL_SCRUB x Fx_FL - Fx_FR, the difference estimated from the pedal, the loads and the deceleration (`_pull`, ffb_forza.BrakePull,
+    validated on ACR by scripts/ffb-pull-fit.py; PULL_SCRUB stands for the car's scrub, which RBR's data cannot teach); no throttle side. The aligning spring (RackForce.align, played through the driver as ACR's) works from a
     kinematic front slip angle (`_slip`: the telemetry has no tyre slip angles), from the car table's ratio and lock.
 
     The sign latch is BeamNG's centring latch: on samples with little lateral acceleration
@@ -1472,6 +1473,7 @@ class RbrRack(RackForce):
     cut_hz = float(OVERALL_RBR_CUT)      # the column torque's low-pass corner (Hz); None: off (RBR_CUT_OFF and above)
     K_COLUMN = 0.062862                  # Nm per unit of u * S: 1 / (100 * -ln 0.975 * 2 pi)
     S_DEFAULT = 100.0                    # S when the car is not in the table (WRC 2017-21)
+    PEDAL_FULL = 6.4e6                   # Pa: the foot brake's pressure at full pedal
     SIGN_AY = 1.5                        # m/s^2: lateral acceleration under which the latch looks
     SIGN_SPEED = 5.0                     # m/s
     SIGN_TIME = 2.0                      # s of such samples
@@ -1538,14 +1540,6 @@ class RbrRack(RackForce):
     DERIVED_ALIGN_K0 = 4800.0            # Nm/rad: the derived kingpin torque per _sat shape until learnt
     DERIVED_SPRING_PAST = 0.2            # rad of front slip past which the spring's slope floor falls away
     DERIVED_SLOPE_MIN = 0.01              # the spring's k keeps this share of the small-signal slope past the derived shape's peak
-
-    @property
-    def pull_on(self):
-        return False
-
-    @pull_on.setter
-    def pull_on(self, value):
-        pass                             # (no Drive pull for RBR: no tyre forces)
 
     @property
     def kick_on(self):
@@ -1668,6 +1662,8 @@ class RbrRack(RackForce):
         self._gate_at = None
         self._derived_fade = 0.0         # the speed fade
         self._d_ay = self._d_rd = None   # the low-passes of a_y and of the yaw acceleration
+        self._brake_pull = ffb_forza.BrakePull()        # Drive pull's Fx_FL - Fx_FR under braking (RBR sends no tyre forces)
+        self.pull_dfx = 0.0              # ... its last value (N)
 
     def _restart_floor(self):
         """The caster floor's state starts again (a new stream, a new car, no level): no lift."""
@@ -1762,6 +1758,7 @@ class RbrRack(RackForce):
         if sample is not None:
             self._now = self._fed_at = t
             self._engine(t, sample)
+            self._pull(t, sample)
             if derived:
                 self._derive(t, sample)
         if new and not derived:
@@ -1800,6 +1797,15 @@ class RbrRack(RackForce):
             self.direction, self.ready, self.waiting, self.refused = 'inverse', False, None, 'inverse'
             logging.warning("Countersteer FFB: RBR: the game's force follows the steering the wrong way round (r %.2f): "
                             "its DIRECTION is inverted; set it normal", r)
+
+    def _pull(self, t, sample):
+        """Fx_FL - Fx_FR (N) of the brakes for Drive pull (ffb_forza.BrakePull: the pedal, the loads and the body's deceleration; the throttle side
+        is left out, the driven fronts' share of the torque not being sent); 0 where a channel is missing."""
+        pedal = getattr(sample, 'pedal_pressure', None)
+        pedal = pedal[0] / self.PEDAL_FULL if pedal else getattr(sample, 'brake', None)
+        dfx = self._brake_pull.step(t, getattr(sample, 'accel', None), getattr(sample, 'speed', None), getattr(sample, 'tyre_load', None),
+                                    pedal if pedal is not None else math.nan) if self.pull_on else None
+        self.pull_dfx = dfx or 0.0
 
     def _filtered(self, which, t, x):
         """x through the derived path's low-pass `which` ('ay' or 'rdot'), built from the class constants when first used."""
@@ -2022,6 +2028,8 @@ class RbrRack(RackForce):
         hyd = not self.classic()
         if self.source != 'derived':
             column = self.column + self.floor_lift       # (grip: the lift is exactly 0.0)
+        # Drive pull: the scrub couple of the fronts' brake forces, -scrub (Fx_FL - Fx_FR) at the kingpins, over the ratio (front_torque's term)
+        column -= self.pull_scrub() * self.pull_dfx / (self.ratio if self.ratio_known else self.DERIVED_RATIO)
         if self.power_steering() == 'off':
             return ffb_carprops.driver_from_column(column, speed, 0.0, hyd)
         return ffb_carprops.driver_from_column(column, speed, self.ASSIST * self.assist_level(), hyd)
@@ -3362,7 +3370,7 @@ class FfbEngine:
             for rack in (self.model, self.rbr_rack, self.forza_rack):
                 rack.mapping = self._mapping_req
         if self._pull_req is not None:
-            for rack in (self.model, self.forza_rack):
+            for rack in (self.model, self.rbr_rack, self.forza_rack):
                 rack.pull_on, rack.pull_level = self._pull_req[0], self._pull_req[1] / 100.0
         if self._kick_req is not None:
             for rack in (self.model, self.forza_rack):
