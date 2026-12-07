@@ -1,0 +1,377 @@
+"""Seat shaker in a process of its own (the vibration synth, seat_shaker, to a game controller's rumble motors), so it
+keeps going when the GUI is busy and nothing it does can hold up the listener or the FFB engine.
+
+    GUI process                                       shaker process ('countersteer-shaker')
+    telemetry listener --offer()--> ShakerProcess     _child_main: select on the socket, a pass every TICK
+        a small tuple of the Sample's fields,         the newest samples applied, the synth rendered, the two
+        one non-blocking send on a SEQPACKET pair     bands measured, the pad's one FF_RUMBLE effect updated
+        (dropped when full: the child is behind)      only when a magnitude changed (ERM pads: ~8 ms USB)
+    settings (cfg) -------------------------------->  device, engine and traction level
+    supervisor thread: spawns, stops, restarts
+
+- Nothing in the GUI process waits on the child: offer() is one dict-free tuple and a non-blocking send; the
+  supervisor thread (the only one that spawns or reaps) polls once a second. Off, there is no child.
+- The child dies with the GUI: PR_SET_PDEATHSIG (SIGTERM), and EOF on the socket. Its exit (any way) stops the
+  effect and closes the pad; if it is killed outright the kernel stops the effects when the device closes.
+- Silence when no sample arrived for STALE s (the game closed, the GUI hung) or the game says it is not running.
+- A real device only: the pad is opened by its event node; no virtual device is ever created. Wheels (they have
+  FF_CONSTANT or FF_SPRING) are never chosen."""
+import ctypes
+import logging
+import os
+import pickle
+import select
+import signal
+import socket
+import sys
+import threading
+import time
+
+from . import seat_shaker as ss
+
+TICK = 0.010                    # s between passes (and between pad updates at most: the pad's USB ~8 ms)
+STALE = 0.5                     # s without a sample: silence
+KEEPALIVE = 20.0                # s: the effect's length is 65 s; sent again before it runs out
+EFFECT_MS = 0xFFFF
+MAX_MESSAGE = 1 << 16
+RESTART_DELAYS = (1.0, 5.0, 30.0)
+HEALTHY = 60.0                  # s a child lives before the restart count starts again
+PR_SET_PDEATHSIG = 1
+PR_SET_NAME = 15
+
+CHILD_CODE = ("import sys, pickle, base64; sys.path[:] = pickle.loads(base64.b64decode(sys.argv[1])); "
+              "from oversteer.seat_shaker_process import _child_entry; _child_entry(int(sys.argv[2]), int(sys.argv[3]))")
+
+
+# -- the pad --
+
+def pad_candidates(devices=None):
+    """[(path, name)] of every device that can rumble and is not a wheel (FF_RUMBLE and neither FF_CONSTANT nor
+    FF_SPRING). `devices`: InputDevice-like objects (path, name, capabilities()); default: the machine's."""
+    from evdev import ecodes
+    close = devices is None
+    if devices is None:
+        import evdev
+        devices = []
+        for path in evdev.list_devices():
+            try:
+                devices.append(evdev.InputDevice(path))
+            except OSError:
+                continue
+    found = []
+    for dev in devices:
+        try:
+            ff_codes = set(dev.capabilities().get(ecodes.EV_FF, ()))
+        except OSError:
+            continue
+        if ecodes.FF_RUMBLE in ff_codes and not ff_codes & {ecodes.FF_CONSTANT, ecodes.FF_SPRING}:
+            found.append((dev.path, dev.name))
+        if close:
+            try:
+                dev.close()
+            except OSError:
+                pass
+    return sorted(found)
+
+
+def pick_pad(candidates, name=None):
+    """The path of the pad named `name` (exact name, else the path), else the first one; None where there is none."""
+    for path, dev_name in candidates:
+        if name and name in (dev_name, path):
+            return path
+    return None if name or not candidates else candidates[0][0]
+
+
+class PadOutput:
+    """One FF_RUMBLE effect on a real device, updated in place. magnitudes 0..1; set() returns whether it wrote."""
+
+    def __init__(self, path, opener=None):
+        from evdev import InputDevice
+        self.dev = (opener or InputDevice)(path)
+        self.path = path
+        self.effect_id = -1
+        self.last = (0, 0)
+        self.sent_at = 0.0
+
+    def _effect(self, strong, weak):
+        from evdev import ecodes, ff
+        effect = ff.Effect(ecodes.FF_RUMBLE, self.effect_id, 0, ff.Trigger(0, 0), ff.Replay(EFFECT_MS, 0),
+                           ff.EffectType(ff_rumble_effect=ff.Rumble(strong_magnitude=strong, weak_magnitude=weak)))
+        return effect
+
+    def set(self, strong, weak, now=None):
+        """Magnitudes 0..1 to the motors; written when they changed (or the effect is about to run out)."""
+        from evdev import ecodes
+        now = time.monotonic() if now is None else now
+        value = (int(round(min(max(strong, 0.0), 1.0) * 0xFFFF)), int(round(min(max(weak, 0.0), 1.0) * 0xFFFF)))
+        if value == self.last and now - self.sent_at < KEEPALIVE:
+            return False
+        self.effect_id = self.dev.upload_effect(self._effect(*value))
+        if value != (0, 0) and (self.last == (0, 0) or now - self.sent_at >= KEEPALIVE):
+            self.dev.write(ecodes.EV_FF, self.effect_id, 1)             # (re)start: a playing effect updates in place
+        elif value == (0, 0):
+            self.dev.write(ecodes.EV_FF, self.effect_id, 0)
+        self.last, self.sent_at = value, now
+        return True
+
+    def close(self):
+        """Stop the motors and give the effect back."""
+        try:
+            if self.effect_id >= 0:
+                from evdev import ecodes
+                self.dev.write(ecodes.EV_FF, self.effect_id, 0)
+                self.dev.erase_effect(self.effect_id)
+        except OSError:
+            pass
+        try:
+            self.dev.close()
+        except OSError:
+            pass
+        self.effect_id = -1
+
+
+# -- the GUI's side --
+
+class ShakerProcess:
+    """What the GUI holds: settings in, samples in (offer), nothing out. A child exists only while enabled."""
+
+    def __init__(self, executable=None):
+        self._lock = threading.Lock()
+        self._cfg = (False, None, 100, 100)             # enabled, device name, engine %, traction %
+        self._sock = None
+        self._proc = None
+        self._executable = executable or sys.executable
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread = None
+        self._failures = 0
+        self._started_at = 0.0
+        self.dropped = 0
+        self.status = 'off'
+
+    @property
+    def enabled(self):
+        return self._cfg[0]
+
+    def set_config(self, enabled, device=None, engine=100, traction=100):
+        cfg = (bool(enabled), device or None, int(engine), int(traction))
+        with self._lock:
+            self._cfg = cfg
+            self._send(('cfg',) + cfg)
+        self._wake.set()
+
+    def offer(self, now, sample):
+        """The listener thread: the sample's fields to the child, or dropped. Never waits."""
+        sock = self._sock
+        if sock is None or not self._cfg[0]:
+            return
+        try:
+            sock.send(pickle.dumps(('s', ss.frame_of(sample)), pickle.HIGHEST_PROTOCOL), socket.MSG_DONTWAIT)
+        except (BlockingIOError, InterruptedError):
+            self.dropped += 1
+        except (OSError, pickle.PicklingError, TypeError):
+            pass
+
+    def _send(self, message):
+        sock = self._sock
+        if sock is None:
+            return
+        try:
+            sock.send(pickle.dumps(message, pickle.HIGHEST_PROTOCOL), socket.MSG_DONTWAIT)
+        except OSError:
+            pass
+
+    def start(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._supervise, name='seat-shaker', daemon=True)
+            self._thread.start()
+
+    def stop(self, timeout=1.5):
+        self._stop.set()
+        self._wake.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+        self._reap(timeout)
+
+    def _supervise(self):
+        try:
+            while not self._stop.is_set():
+                wanted = self._cfg[0]
+                proc = self._proc
+                if proc is not None and proc.poll() is not None:
+                    self._died()
+                    proc = None
+                if wanted and proc is None:
+                    delay = RESTART_DELAYS[min(self._failures, len(RESTART_DELAYS)) - 1] if self._failures else 0.0
+                    if self._failures > len(RESTART_DELAYS):
+                        self.status = 'failed'
+                    elif time.monotonic() - self._started_at >= delay:
+                        self._spawn()
+                elif not wanted and proc is not None:
+                    self._reap(1.5)
+                    self.status = 'off'
+                self._wake.wait(1.0)
+                self._wake.clear()
+        except Exception:
+            logging.exception("Seat shaker: the supervisor")
+        finally:
+            self._reap(1.5)
+
+    def _spawn(self):
+        import base64
+        import subprocess
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        argv = [self._executable, '-c', CHILD_CODE, base64.b64encode(pickle.dumps(list(sys.path))).decode(),
+                str(child.fileno()), str(os.getpid())]
+        try:
+            proc = subprocess.Popen(argv, pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL, close_fds=True)
+        except OSError:
+            logging.exception("Seat shaker: could not start the process")
+            parent.close()
+            self._failures += 1
+            self._started_at = time.monotonic()
+            return
+        finally:
+            child.close()
+        parent.setblocking(False)
+        try:
+            parent.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 18)
+        except OSError:
+            pass
+        self._started_at = time.monotonic()
+        with self._lock:
+            self._proc, self._sock = proc, parent
+            self._send(('cfg',) + self._cfg)
+        self.status = 'on'
+        logging.info("Seat shaker: process %d started", proc.pid)
+
+    def _died(self):
+        proc = self._proc
+        lived = time.monotonic() - self._started_at
+        self._failures = 1 if lived >= HEALTHY else self._failures + 1
+        logging.warning("Seat shaker: the process %s ended (code %s)", getattr(proc, 'pid', '?'), getattr(proc, 'returncode', '?'))
+        self._close_sock()
+        self._proc = None
+        self.status = 'restart'
+
+    def _close_sock(self):
+        with self._lock:
+            sock, self._sock = self._sock, None
+        if sock is not None:
+            try:
+                sock.close()                           # EOF: the child stops the motors and exits
+            except OSError:
+                pass
+
+    def _reap(self, timeout):
+        proc = self._proc
+        self._close_sock()
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            proc.wait(timeout)
+        except Exception:
+            proc.kill()
+            try:
+                proc.wait(1.0)
+            except Exception:
+                pass
+
+
+# -- the child --
+
+def _prctl(option, arg):
+    try:
+        ctypes.CDLL(None, use_errno=True).prctl(option, arg, 0, 0, 0)
+    except (OSError, AttributeError):
+        pass
+
+
+def _child_entry(fd, parent):
+    sock = socket.socket(fileno=fd)
+    _child_main(sock, parent)
+
+
+def _child_main(sock, parent, opener=None, clock=time.monotonic):
+    """The child's loop until EOF, SIGTERM or the GUI's death; the motors are stopped on the way out."""
+    _prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+    _prctl(PR_SET_NAME, b'countersteer-shaker')
+    if parent and os.getppid() != parent:
+        return
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(0)))
+    logging.root.handlers[:] = []
+    logging.basicConfig(level=logging.INFO, format='%(message)s')
+    synth, mapper = ss.Synth(), ss.ErmMapper()
+    pad, pad_name, pad_for, pad_failed_at = None, None, None, 0.0
+    enabled, device = False, None
+    last_sample = 0.0
+    last_pass = clock()
+    try:
+        while True:
+            try:
+                select.select([sock], [], [], TICK)
+            except InterruptedError:
+                continue
+            eof = False
+            while True:
+                try:
+                    blob = sock.recv(MAX_MESSAGE, socket.MSG_DONTWAIT)
+                except (BlockingIOError, InterruptedError):
+                    break
+                except OSError:
+                    eof = True
+                    break
+                if not blob:
+                    eof = True
+                    break
+                try:
+                    message = pickle.loads(blob)
+                except Exception:
+                    continue
+                if message[0] == 's':
+                    synth.update(ss.Frame(message[1]))
+                    last_sample = clock()
+                elif message[0] == 'cfg':
+                    _, enabled, device, engine, traction = message
+                    synth.set_levels(engine / 100.0, traction / 100.0)
+            if eof:
+                return
+            now = clock()
+            n = min(int(round((now - last_pass) * ss.RATE)), 100)
+            if n < 1:
+                continue
+            last_pass += n / ss.RATE
+            if now - last_sample > STALE:
+                synth.update(None)
+                last_sample = now - STALE            # (once per stale spell is enough, but it is cheap)
+            strong, weak = mapper.feed(synth.render(n))
+            if not enabled:
+                strong = weak = 0.0
+            if enabled and pad is None and now - pad_failed_at > 2.0:
+                path = pick_pad(pad_candidates(), device)
+                if path is not None:
+                    try:
+                        pad = PadOutput(path, opener)
+                        pad_name, pad_for = path, device
+                        logging.info("Seat shaker: playing on %s", path)
+                    except OSError as e:
+                        logging.warning("Seat shaker: cannot open %s: %s", path, e)
+                        pad_failed_at = now
+                else:
+                    pad_failed_at = now
+            if pad is not None and (not enabled or device != pad_for):      # another pad chosen, or off: let this one go
+                pad.close()
+                pad = None
+            if pad is not None:
+                try:
+                    pad.set(ss.ErmMapper.magnitude(strong), ss.ErmMapper.magnitude(weak), now)
+                except OSError as e:                  # unplugged
+                    logging.warning("Seat shaker: %s lost: %s", pad_name, e)
+                    pad.close()
+                    pad, pad_failed_at = None, now
+    except (SystemExit, KeyboardInterrupt):
+        pass
+    finally:
+        if pad is not None:
+            pad.close()
