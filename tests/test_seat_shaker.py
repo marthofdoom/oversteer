@@ -1449,8 +1449,6 @@ def test_the_reporter_sends_only_a_change():
     assert r.message(True, ('audio', 'pad:'), set(), {'pad:': 'no'}) == ('out', {'audio': (False, ''), 'pad:': (False, 'no')})
     assert r.message(True, ('audio', 'pad:'), set(), {'pad:': 'no'}) is None
     assert r.message(True, ('audio', 'pad:'), {'pad:'}, {'pad:': 'no'}) == ('out', {'audio': (False, ''), 'pad:': (True, '')})
-    r.resend()                                                                # (the socket was full)
-    assert r.message(True, ('audio', 'pad:'), {'pad:'}, {}) is not None
     assert r.message(False, ('audio', 'pad:'), {'pad:'}, {}) == ('out', {})   # off: nothing is open
 
 
@@ -1481,3 +1479,68 @@ def test_the_parent_keeps_the_last_report_and_drops_it_with_the_child():
     assert proc.output_states() == {}
     parent.close()
     child.close()
+
+
+def test_a_row_stays_listed_through_a_flap_and_goes_after_the_hold():
+    keeper = sp.RowKeeper()
+    audio, hd, pad = ('audio', "Sound", ''), ('hd', "Switch HD rumble", 'n'), ('pad:A', "A", '')
+    assert keeper.merge([audio, pad], 0.0) == [audio, pad]
+    assert keeper.merge([audio, hd, pad], 1.0) == [audio, pad, hd] and keeper.merge([audio, pad], 4.0) == [audio, pad, hd]
+    assert keeper.merge([audio, hd, pad], 7.0) == [audio, pad, hd]            # back after 3 s: same rows, same order
+    assert keeper.merge([audio, pad], 8.0) == [audio, pad, hd]
+    assert keeper.merge([audio, pad], 17.5) == [audio, pad]                   # gone for more than the hold
+    options, lights = sp.output_scan((), True, {}, pads=[('/dev/input/e1', 'A')], hds=[], keeper=sp.RowKeeper(),
+                                     sound_root='/nonexistent')
+    assert [o[0] for o in options] == ['audio', 'pad:A'] and lights['pad:A'][0] == 'amber'
+    k = sp.RowKeeper()
+    k.merge([audio, hd], 0.0)
+    options, lights = sp.output_scan((), True, {}, pads=[], hds=[], sound_root='/nonexistent', keeper=k, now=2.0)
+    assert [o[0] for o in options] == ['audio', 'hd'] and lights['hd'] == ('grey', "Not connected.")   # the flap: grey only
+
+
+def test_reports_nobody_reads_are_coalesced_and_not_retried_every_tick(monkeypatch):
+    import signal as _signal
+    monkeypatch.setattr(sp, '_prctl', lambda *a: None)
+    monkeypatch.setattr(_signal, 'signal', lambda *a: None)
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    child.setblocking(False)
+    while True:                                           # the child's side is full: nobody reads
+        try:
+            child.send(b'x' * 4096)
+        except BlockingIOError:
+            break
+    sends = []
+
+    class Counting:
+        def __init__(self, sock):
+            self._s = sock
+
+        def send(self, data, flags=0):
+            sends.append(data)
+            return self._s.send(data, flags)
+
+        def __getattr__(self, name):
+            return getattr(self._s, name)
+
+    def feed():
+        for i in range(10):                               # flaps: audio chosen, then not, ...
+            parent.send(pickle.dumps(('cfg', True, None, 100, 100, 'audio', None, ('audio',) if i % 2 else ())))
+            time.sleep(0.05)
+        parent.send(pickle.dumps(('cfg', True, None, 100, 100, 'audio', None, ('audio',))))
+        time.sleep(0.3)
+        while True:                                        # then the reader wakes: the backlog, then the newest state
+            try:
+                parent.recv(1 << 16, socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                break
+        time.sleep(0.8)
+        parent.close()
+    t = _feeder(feed)
+    t.start()
+    try:
+        sp._child_main(Counting(child), 0, audio_opener=lambda d: FakeAudio(d))
+    finally:
+        child.close()
+        t.join(5)
+    assert len(sends) <= 6                                 # a retry about every REPORT_RETRY, not every tick
+    assert len({bytes(b) for b in sends}) <= 3

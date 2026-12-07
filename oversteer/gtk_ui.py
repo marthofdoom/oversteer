@@ -1799,13 +1799,14 @@ class GtkUi:
         """The ids of the ticked outputs, in the list's order."""
         return tuple(i for i, check in getattr(self, '_seat_shaker_checks', ()) if check.get_active())
 
-    def _fill_seat_shaker_outputs(self, chosen):
+    def _fill_seat_shaker_outputs(self, chosen, options=None):
         """One checkbox per output found now (and per chosen one that is not connected), `chosen` ticked. Read from
         sysfs when the list is shown or set; nothing is opened."""
         from .seat_shaker_process import output_options
         chosen = tuple(chosen or ())
         try:
-            options = output_options(chosen)
+            if options is None:
+                options = output_options(chosen)
         except Exception:
             logging.exception("seat shaker: listing the outputs")
             options = [(i, i, '') for i in chosen]
@@ -1843,8 +1844,12 @@ class GtkUi:
         light (sysfs reads and the process's reports; no device is opened)."""
         if self.seat_shaker_outputs_box.get_mapped():
             chosen = self._seat_shaker_chosen()
-            self._fill_seat_shaker_outputs(chosen)
-            lights = self.controller.seat_shaker_lights(chosen)
+            if getattr(self, '_seat_shaker_keeper', None) is None:
+                from .seat_shaker_process import RowKeeper
+                self._seat_shaker_keeper = RowKeeper()         # (a flapping device changes its light, not the list)
+            options, lights = self.controller.seat_shaker_scan(chosen, self._seat_shaker_keeper)
+            if options:
+                self._fill_seat_shaker_outputs(chosen, options)
             for ident, lamp in getattr(self, '_seat_shaker_lamps', {}).items():
                 colour, why = lights.get(ident, ('grey', ''))
                 lamp.set_markup('<span foreground="{}">\u25cf</span>'.format(self.SEAT_SHAKER_LIGHTS[colour]))

@@ -171,6 +171,7 @@ def output_options(selected=(), pads=None, hds=None):
 
 
 SYSFS_SOUND = '/sys/class/sound'
+REPORT_RETRY = 0.5              # s between tries to send a report the socket would not take
 LIGHT_POLL_MS = 1500            # the window's poll of the lights (sysfs reads only)
 
 
@@ -192,19 +193,46 @@ def output_light(detected, is_open, why=''):
     return 'amber', why or "Connected, not open."
 
 
-def output_lights(selected, enabled, states, pads=None, hds=None, sound_root=SYSFS_SOUND):
-    """{id: (colour, tooltip)} for every output output_options lists. `states`: what the process reported, {id: (open, why)}
-    (empty where it is not running). Detection is sysfs only: a rumble pad (capabilities/ff), the Switch controller
-    (hidraw uevent), a sound card; a reported open output is detected whatever sysfs says."""
+ROW_HOLD_S = 10.0               # s a row stays listed after its device disappears (a flapping cable changes the light only)
+
+
+class RowKeeper:
+    """The window's list of outputs through a flapping device: a row that was listed stays for ROW_HOLD_S after it
+    disappears (its light grey), and rows keep their first-seen order, so a flap rebuilds nothing."""
+
+    def __init__(self, hold=ROW_HOLD_S):
+        self.hold = hold
+        self._seen = {}                                  # id -> (option, last time listed)
+        self._order = []
+
+    def merge(self, options, now):
+        for option in options:
+            self._seen[option[0]] = (option, now)
+            if option[0] not in self._order:
+                self._order.append(option[0])
+        for ident in [i for i, (_o, t) in self._seen.items() if now - t > self.hold]:
+            del self._seen[ident]
+            self._order.remove(ident)
+        return [self._seen[i][0] for i in self._order]
+
+
+def output_scan(selected, enabled, states, pads=None, hds=None, sound_root=SYSFS_SOUND, keeper=None, now=0.0):
+    """(options, lights) from one sysfs scan: output_options' entries (through `keeper`, a RowKeeper, if given) and
+    {id: (colour, tooltip)} for each. `states`: what the process reported, {id: (open, why)} (empty where it is not
+    running). Detection is sysfs only: a rumble pad (capabilities/ff), the Switch controller (hidraw uevent), a sound
+    card; a reported open output is detected whatever sysfs says."""
     from . import seat_shaker_hd as hd
     hds = hd.hd_candidates() if hds is None else hds
     pads = pad_candidates() if pads is None else pads
     taken = {c['event'] for c in hds}
     names = {name for path, name in pads if path not in taken}
     selected = tuple(selected)
+    options = output_options(selected, pads, hds)
+    if keeper is not None:
+        options = keeper.merge(options, now)
     sound = None
     out = {}
-    for ident, _label, _note in output_options(selected, pads, hds):
+    for ident, _label, _note in options:
         if ident == 'audio':
             if sound is None:
                 sound = sound_present(sound_root)
@@ -218,17 +246,18 @@ def output_lights(selected, enabled, states, pads=None, hds=None, sound_root=SYS
             why = ("Not ticked." if ident not in selected else "The shaker is off." if not enabled
                    else "Opening (tried every 2 s).")
         out[ident] = output_light(detected or is_open, is_open, why)
-    return out
+    return options, out
+
+
+def output_lights(selected, enabled, states, pads=None, hds=None, sound_root=SYSFS_SOUND):
+    """{id: (colour, tooltip)} for every output output_options lists (output_scan's second part)."""
+    return output_scan(selected, enabled, states, pads, hds, sound_root)[1]
 
 
 class OutputReporter:
     """The child's side of the lights: each output's open state, sent to the parent only when it changed."""
 
     def __init__(self):
-        self._last = None
-
-    def resend(self):
-        """The last message did not go: the next call sends the state again."""
         self._last = None
 
     def message(self, enabled, outputs, open_ids, why):
@@ -360,6 +389,7 @@ class ShakerProcess:
         its audio output is open). Waits for the answer outside the lock."""
         if channel not in (0, 1) or not self._cfg[0] or 'audio' not in self._cfg[6]:
             return False, 'off'
+        self.output_states()                                  # (reports waiting first: a Test answer never queues behind a backlog)
         with self._test_lock:                                 # one Test at a time (the window's and the web page's)
             with self._lock:
                 sock = self._sock
@@ -604,6 +634,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     engine = traction = 100
     reasons = {}                                    # output id -> why it is not open (the lights' tooltip)
     reporter = OutputReporter()
+    pending, report_retry_at = None, 0.0               # the latest report not sent yet (only the newest is kept)
     last_sample = 0.0
     last_pass = clock()
     try:
@@ -663,11 +694,16 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             now = clock()
             report = reporter.message(enabled, outputs, set(pads) | ({'hd'} if hd is not None else set())
                                       | ({'audio'} if audio is not None else set()), reasons)
-            if report is not None:                         # (only on a change; a full socket drops it, the next change resends)
+            if report is not None:                         # (only on a change; a newer state replaces one not yet sent)
+                pending = pickle.dumps(report, pickle.HIGHEST_PROTOCOL)
+            if pending is not None and now >= report_retry_at:
                 try:
-                    sock.send(pickle.dumps(report, pickle.HIGHEST_PROTOCOL), socket.MSG_DONTWAIT)
+                    sock.send(pending, socket.MSG_DONTWAIT)
+                    pending = None
+                except (BlockingIOError, InterruptedError):
+                    report_retry_at = now + REPORT_RETRY        # nobody reads: look again in a while, nothing re-pickled
                 except OSError:
-                    reporter.resend()
+                    pending = None
             wanted = set(outputs) if enabled else set()
             use_audio, use_hd = 'audio' in wanted, 'hd' in wanted
             pad_ids = [i for i in outputs if i.startswith('pad:')] if enabled else []

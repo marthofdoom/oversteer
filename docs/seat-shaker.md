@@ -21,9 +21,9 @@ failed open: the tooltip says why, e.g. permission denied or busy), **grey** whe
 is sysfs only and runs whether or not the shaker is on: a rumble pad by `capabilities/ff`, the Switch controller by its
 hidraw uevent (057e:2009), the audio output by a sound card in /sys/class/sound (a per-sink check would need the sound
 server; an open output is detected by definition). Open state comes from the shaker process: it reports each chosen output's
-`(open, why)` over the existing socket (`OutputReporter`, non-blocking, only when the state changes); the parent keeps the last
+`(open, why)` over the existing socket (`OutputReporter`, non-blocking, only when the state changes); only the newest unsent state is kept, retried every 0.5 s where nobody reads, and a Test answer is never queued behind them; the parent keeps the last
 report (`ShakerProcess.output_states`, read without waiting). The window polls every 1.5 s on the GLib main loop (it also
-refills the list when an output appears or goes), the web page reads the same lights from its 2 s refresh (`lights` in the
+refills the list when an output appears or goes, keeping a vanished row listed 10 s with a grey light so a flapping cable does not rebuild it; one sysfs scan serves the list and the lights), the web page reads the same lights from its 2 s refresh (`lights` in the
 `seat_shaker_outputs` setting). No device node is opened for it.
 
 Older single output: `seat_shaker_output` is `controller` (default), `audio` or `hd`; `seat_shaker_audio_device` is a sound sink name (empty: the

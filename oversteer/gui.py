@@ -796,17 +796,23 @@ class Gui:
         (False, reason): the shaker is off, the sound output is not chosen or not open (a key of TEST_REASONS)."""
         return self.seat_shaker.test_channel(channel)
 
-    def seat_shaker_lights(self, chosen=None):
-        """{output id: (colour, tooltip)}: each output's light (green open, amber detected but not open, grey not
-        connected) from sysfs and the process's reports; nothing is opened. {} on an error."""
-        from .seat_shaker_process import output_lights
+    def seat_shaker_scan(self, chosen=None, keeper=None):
+        """(options, lights) from one sysfs scan: the outputs to list and {output id: (colour, tooltip)}, each light
+        green (open), amber (detected but not open) or grey (not connected), from sysfs and the process's reports;
+        nothing is opened. ([], {}) on an error."""
+        from .seat_shaker_process import output_scan
         try:
             model = self.model
             chosen = tuple(model.get_seat_shaker_outputs()) if chosen is None else tuple(chosen)
-            return output_lights(chosen, bool(model.get_seat_shaker()), self.seat_shaker.output_states())
+            return output_scan(chosen, bool(model.get_seat_shaker()), self.seat_shaker.output_states(),
+                               keeper=keeper, now=time.monotonic())
         except Exception:
             logging.exception("seat shaker: reading the output lights")
-            return {}
+            return [], {}
+
+    def seat_shaker_lights(self, chosen=None):
+        """{output id: (colour, tooltip)} (seat_shaker_scan's lights)."""
+        return self.seat_shaker_scan(chosen)[1]
 
     def apply_seat_shaker(self):
         """The seat shaker's switch, pad and levels (FFB tab) to its process; the listener started or stopped where
