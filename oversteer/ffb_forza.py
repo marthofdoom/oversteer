@@ -767,6 +767,11 @@ class MassLearner:
         self._clock = None
         self.reset()
 
+    def drop_prior(self):
+        """The stored mass is not this car (its fingerprint changed): back to PRIOR unless the live estimate has already taken over."""
+        if not self.live:
+            self.target, self._prior, self.known = self.PRIOR, self.PRIOR, False
+
     def reset(self):
         """The window starts again (a gap, a new car's samples); the mass stays."""
         self._boxes = (_Box(self.SMOOTH), _Box(self.SMOOTH), _Box(self.SMOOTH))     # dv/dt, dh/dt, P / v
@@ -958,6 +963,79 @@ class ForzaLock:
             return None
         lock = WHEELBASE / self.b
         return lock if self.RANGE[0] <= lock <= self.RANGE[1] else None
+
+
+class TuneFingerprint:
+    """What identifies a car's tune in the packets, beside its ordinal and PI: the class, drivetrain and cylinders (every packet), the
+    tyre's rolling radius (speed over the wheels' mean speed, free-rolling) and each gear's engine-to-road ratio (rpm over speed). A swap or
+    a tune moves them (a drivetrain or cylinder change at once; the radius and the ratios once seen): a stored mass or lock is then not
+    this car's. The live values are medians over the last ~30 s of gated samples taken every SAMPLE_S."""
+
+    SAMPLE_S = 0.1
+    KEEP = 300                           # samples kept per quantity
+    MIN_N = 50                           # samples (5 s) before the radius is compared / stored
+    MIN_GEAR_N = 30                      # samples (3 s) before a gear's ratio is
+    RADIUS_TOL = 0.05                    # the DB's tyre radius spread 0.3 % across sessions of a tune; a compound or size change is 3 % and over
+    GEAR_TOL = 0.05                      # (shift_learner's RATIO_TOLERANCE is 4 % for a sample; a median is tighter)
+    V_MIN = 8.0
+
+    def __init__(self):
+        self.radius = collections.deque(maxlen=self.KEEP)
+        self.gears = {}
+        self._at = None
+
+    @staticmethod
+    def static(sample):
+        m = re.search(r'\bclass:(\d+)', sample.car_class or '')
+        return {'cls': int(m.group(1)) if m else None, 'drv': sample.drivetrain, 'cyl': sample.cylinders}
+
+    def add(self, t, sample):
+        if self._at is not None and t - self._at < self.SAMPLE_S:
+            return
+        v, rot, ratios = sample.speed, sample.wheel_rot, sample.slip_ratio
+        if not finite(v) or v < self.V_MIN or sample.brake > 0.05 or sample.clutch > 0.05 or rot is None or ratios is None \
+                or len(rot) < 4 or len(ratios) < 4 or max(abs(x) for x in ratios[:4]) > 0.1:
+            return
+        omega = sum(abs(x) for x in rot[:4]) / 4.0
+        if not omega > 1.0:
+            return
+        self._at = t
+        self.radius.append(v / omega)
+        if sample.gear and finite(sample.rpm) and sample.rpm > 500.0 and (sample.throttle or 0.0) > 0.5:
+            self.gears.setdefault(sample.gear, collections.deque(maxlen=self.KEEP)).append(sample.rpm * math.pi / 30.0 / v)
+
+    @staticmethod
+    def _median(values):
+        v = sorted(values)
+        return v[len(v) // 2]
+
+    def snapshot(self, sample):
+        """{cls, drv, cyl, rad, gears: {gear: rpm-rad/s per m/s}} of what has been seen, None until the radius has MIN_N samples."""
+        if len(self.radius) < self.MIN_N:
+            return None
+        snap = self.static(sample)
+        snap['rad'] = round(self._median(self.radius), 4)
+        snap['gears'] = {str(g): round(self._median(d), 2) for g, d in sorted(self.gears.items()) if len(d) >= self.MIN_GEAR_N}
+        return snap
+
+    @classmethod
+    def compare(cls, stored, live):
+        """None if the two agree (or share nothing to compare), else why not: 'drivetrain', 'cylinders', 'class', 'tyres' or 'gearing'.
+        Either may lack the radius and gears (a static-only live check); a None field on either side is not compared except the cylinders
+        (None is an electric car's)."""
+        if not stored or not live:
+            return None
+        for key, why in (('drv', 'drivetrain'), ('cyl', 'cylinders'), ('cls', 'class')):
+            if key in stored and key in live and stored[key] != live[key]:
+                return why
+        a, b = stored.get('rad'), live.get('rad')
+        if a and b and abs(b / a - 1.0) > cls.RADIUS_TOL:
+            return 'tyres'
+        for g, x in (stored.get('gears') or {}).items():
+            y = (live.get('gears') or {}).get(g)
+            if y and x and abs(y / x - 1.0) > cls.GEAR_TOL:
+                return 'gearing'
+        return None
 
 
 class SlipLead:

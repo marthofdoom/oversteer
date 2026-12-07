@@ -2272,7 +2272,7 @@ class ForzaRack(RackForce):
     - Torque (`_front`): m (b/L) (a_y + DI a rdot) through -(0.027 + tp), tp the axle law (ffb_forza.axle_trail): the no-slip
       value from the grip measured at the slip limit (ffb_forza.LimitGrip, trail_tp0; TP0 until it has a sample) times the fade
       with the grip in use r / mu (r = Fy_f over m b/L g) and with the slip over FORZA_SLIP_PEAK, m the car's mass (MassLearner: live all the time, slewed to the estimate; the stored value
-      of the car and tune (ffb_carprops.STORE) or 1400 kg until it has one), rdot the yaw rate's central difference over the game's clock (known one
+      of the car and tune (ffb_carprops.STORE) or 1400 kg until it has one; a changed TuneFingerprint drops the stored one), rdot the yaw rate's central difference over the game's clock (known one
       packet late: the difference is centred on the packet before the newest). A puddle under both fronts halves tp; one
       under a single front adds Drive pull's couple, scrub x PULL_FRACTION m_f g / 2 (only while Drive pull is on, as the
       scrub passed in is 0 otherwise).
@@ -2300,6 +2300,8 @@ class ForzaRack(RackForce):
     TRIGGER_HOLD = 0.1                   # s: an event not taken by Kickback in this long is dropped
     _pi = None                           # the tune's PI (the mass is kept per car and PI)
     MASS_SAVE_EVERY = 1.0                # s between hands of the learnt mass to the store
+    FP_CHECK_EVERY = 1.0                 # s between looks at the live fingerprint against the stored one
+    FP_WAIT = 60.0                       # s of looking after which a stored fingerprint that has not been contradicted is taken as this tune's
     PUDDLE_TP = 0.5                      # the pneumatic trail's share with a puddle under both fronts
     LOCK_SLEW = 0.02                     # rad/s: the road wheels' lock moves to the learnt one at this rate
     LOCK_DISAGREE = 0.10                 # a stored lock this far from the live one is logged (the live one plays either way)
@@ -2321,8 +2323,8 @@ class ForzaRack(RackForce):
     def reset(self, car=None):
         stored = ffb_carprops.STORE.get_mass(car, self._pi) if car is not None else None
         self.mass_l = ffb_forza.MassLearner(stored)
+        self._fp_reset(car)
         self._lock_l = ffb_forza.ForzaLock()
-        self._lock_since = 0.0
         self._yaw = collections.deque(maxlen=3)         # (game time, yaw rate)
         self._lead = ffb_forza.SlipLead()
         self._ay_lp = self._fast_lp = self._ay_sample = self._ay_at = None
@@ -2371,8 +2373,55 @@ class ForzaRack(RackForce):
                         logging.info("Countersteer FFB: %s lock %.2f rad (stored %.2f): the live one plays", self.car, learnt, self.lock_prior)
                 self.lock_target = learnt
                 ffb_carprops.STORE.set_lock(self.car, learnt)
+            elif self._fp_state == 'changed' and not self.lock_live:
+                self.lock_target = self.ALIGN_LOCK        # (the stored lock is another tune's)
         self.lock += min(max(self.lock_target - self.lock, -self.LOCK_SLEW * dt), self.LOCK_SLEW * dt)
         self.ratio = self._mapped_ratio()          # the wheel's range can arrive or change after the reset
+
+    def _fp_reset(self, car):
+        self._fp = ffb_forza.TuneFingerprint()
+        self._fp_stored = ffb_carprops.STORE.get_fp(car, self._pi) if car is not None else None
+        self._fp_state = None                      # None: not checked; 'ok'; 'changed': the stored mass and lock are not this tune's
+        self._fp_at = None
+        self._fp_snap = None
+        self._fp_first = None
+        self._lock_since = 0.0
+
+    def _fp_changed(self, why, sample):
+        self._fp_state = 'changed'
+        self.mass_l.drop_prior()
+        if not self.lock_live:
+            self.lock_prior, self.lock_target = None, self.ALIGN_LOCK
+        logging.info("Countersteer FFB: %s (PI %s) %s changed since its mass and lock were learnt: they restart from the priors", self.car, self._pi, why)
+
+    def _fingerprint(self, t, sample):
+        """The tune's fingerprint against the stored one: the static fields at once, the tyre radius and gear ratios once seen; a change
+        drops the stored mass and lock to the priors (the live estimates carry on). Saved with the mass."""
+        if self.car is None:
+            return
+        self._fp.add(t, sample)
+        if self._fp_state is None and self._fp_stored is not None and self._fp_at is None:
+            why = ffb_forza.TuneFingerprint.compare(self._fp_stored, self._fp.static(sample))
+            if why:
+                self._fp_changed(why, sample)
+        if self._fp_at is not None and t - self._fp_at < self.FP_CHECK_EVERY:
+            return
+        self._fp_at = t
+        snap = self._fp.snapshot(sample)
+        self._fp_snap = snap
+        if snap is not None and self._fp_state is None:
+            if self._fp_stored is None:
+                self._fp_state = 'ok'              # nothing stored to check (an old entry, or a new car): this is the tune's fingerprint now
+            else:
+                why = ffb_forza.TuneFingerprint.compare(self._fp_stored, snap)
+                if why:
+                    self._fp_changed(why, sample)
+                else:
+                    if self._fp_first is None:
+                        self._fp_first = t
+                    # (verified once the gears seen cover the stored ones, or FP_WAIT s of looking: a gear not driven yet can still differ)
+                    if len(snap['gears']) >= 2 and (set(self._fp_stored.get('gears') or ()) <= set(snap['gears']) or t - self._fp_first >= self.FP_WAIT):
+                        self._fp_state = 'ok'
 
     def _restart(self):
         super()._restart()
@@ -2663,6 +2712,7 @@ class ForzaRack(RackForce):
             self.mass_l = ffb_forza.MassLearner(stored or (self.mass_l.target if self.mass_l.known else None))
             self.mass_l.mass, self.mass_l.known = played, bool(stored) or self.mass_l.known
             self._mass_saved = None
+            self._fp_reset(self.car)
         dt = 0.0 if self._last is None else min(max(t - self._last, 0.0), 1.0)
         self._last = self._now = t
         self._engine(t, sample)
@@ -2676,9 +2726,12 @@ class ForzaRack(RackForce):
         moved, self.mass_l.moved = self.mass_l.moved, None
         if moved is not None and self.car is not None:
             logging.info("Countersteer FFB: %s (PI %s) mass %.0f -> %.0f kg (estimate %.0f)", self.car, self._pi, *moved)
+        self._fingerprint(t, sample)
         if self.car is not None and self.mass_l.live and (self._mass_saved is None or t - self._mass_saved >= self.MASS_SAVE_EVERY):
             self._mass_saved = t
             ffb_carprops.STORE.set_mass(self.car, self.mass_l.target, self._pi)
+            if self._fp_snap is not None:
+                ffb_carprops.STORE.set_fp(self.car, self._pi, self._fp_snap)
         self._pull(t, sample)
         self._events(t, sample, ffb_forza.front_share(sample.drivetrain))
         self.rdot_tyre = self._tyre_rdot(t, sample)

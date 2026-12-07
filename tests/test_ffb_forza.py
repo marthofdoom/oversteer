@@ -318,7 +318,7 @@ def test_the_mass_is_kept_per_tune_with_the_car_as_the_fallback(tmp_path):
         ffb_carprops.ASYNC = old
 
 
-# -- the live lock --
+# -- the tune's fingerprint, the live lock --
 
 def lock_stream(rack_or_lock, lock=0.8, a=-0.3, seconds=80.0, hz=60.0, noise=0.0, t0=0.0, seed=1):
     """A drive whose steer follows the kinematics: steer = a (n_f - n_r) + b yaw / v, b = WHEELBASE / lock."""
@@ -360,6 +360,77 @@ def test_the_rack_plays_the_live_lock_slewed_and_the_ratio_follows_it():
     assert rack.lock_live and rack.lock == pytest.approx(0.9, rel=0.04)
     assert rack.ratio == pytest.approx(math.radians(450.0) / rack.lock)
     assert rack.lock_learnt_at is not None
+
+
+def fp_sample(t, drivetrain='rwd', cylinders=4, radius=0.32, gear_ratio=(30.0, 20.0, 14.0), cls=5):
+    """A clean drive in the gear that matches its speed: the wheels at v / radius, rpm = ratio x v."""
+    v = 12.0 + 12.0 * ((t // 6) % 3) / 2.0
+    gear = 1 + int((t // 6) % 3)
+    s = fsample(t, speed=v, dt=drivetrain, gear=gear, rpm=gear_ratio[gear - 1] * v * 30.0 / math.pi, throttle=0.8)
+    s.car_class, s.cylinders = 'class:%d pi:600 group:32' % cls, cylinders
+    s.wheel_rot = (v / radius,) * 4
+    return s
+
+
+def fp_drive(rack, seconds=40.0, t0=0.0, **kw):
+    for i in range(int(seconds * 60)):
+        t = t0 + i / 60.0
+        rack.feed(t, fp_sample(t, **kw), None)
+
+
+def test_a_fingerprint_that_matches_keeps_the_stored_mass_and_one_that_changed_drops_it(tmp_path):
+    ffb_carprops.STORE.use(str(tmp_path / 'props.json'))
+    old = ffb_carprops.ASYNC
+    ffb_carprops.ASYNC = False
+    try:
+        snap = fz.TuneFingerprint()
+        for i in range(600):
+            snap.add(i / 60.0 * 10.0, fp_sample(i / 6.0))
+        stored = snap.snapshot(fp_sample(0.0))
+        assert stored['rad'] == pytest.approx(0.32, rel=0.01) and set(stored['gears']) == {'1', '2', '3'}
+        assert stored['drv'] == 'rwd' and stored['cyl'] == 4 and stored['cls'] == 5
+        cases = {'same': ({}, None), 'drivetrain': ({'drivetrain': 'awd'}, 'drivetrain'), 'cylinders': ({'cylinders': 6}, 'cylinders'),
+                 'tyres': ({'radius': 0.36}, 'tyres'), 'gearing': ({'gear_ratio': (30.0, 20.0, 12.0)}, 'gearing')}
+        for name, (kw, why) in cases.items():
+            ffb_carprops.STORE.use(str(tmp_path / ('%s.json' % name)))
+            ffb_carprops.STORE.set_mass(CAR, 900.0, 600)
+            ffb_carprops.STORE.set_lock(CAR, 0.6)
+            ffb_carprops.STORE.set_fp(CAR, 600, stored)
+            rack = fe.ForzaRack()
+            rack._pi = 600
+            rack.reset(CAR)
+            assert rack.mass_l.target == 900.0 and rack.lock == 0.6               # the stored ones start it
+            fp_drive(rack, **kw)
+            if why is None:
+                assert rack.mass_l.target == 900.0 and rack.lock_prior == 0.6 and rack._fp_state == 'ok', name
+            else:
+                assert rack._fp_state == 'changed', name
+                assert rack.mass_l.target == fz.MassLearner.PRIOR and rack.lock_target == rack.ALIGN_LOCK and rack.lock_prior is None, name
+    finally:
+        ffb_carprops.ASYNC = old
+
+
+def test_an_entry_from_before_fingerprints_is_a_prior_and_gets_one(tmp_path):
+    path = tmp_path / 'props.json'
+    path.write_text('{"%s": {"trail": 0.03, "scrub": 0.02, "mass": 1100.0, "lock": 0.85}}' % CAR)
+    ffb_carprops.STORE.use(str(path))
+    old = ffb_carprops.ASYNC
+    ffb_carprops.ASYNC = False
+    try:
+        assert ffb_carprops.STORE.get_fp(CAR, 600) is None and ffb_carprops.STORE.get_lock(CAR) == 0.85
+        rack = fe.ForzaRack()
+        rack.feed(0.0, fp_sample(0.0), None)
+        assert rack.mass_l.target == 1100.0 and rack.lock == 0.85            # loads as a prior, nothing to check against
+        fp_drive(rack, seconds=30.0)
+        assert rack._fp_state == 'ok' and rack.mass_l.target == 1100.0
+        rack.mass_l.live = True                                              # (learnt: the mass save runs, with the fingerprint)
+        fp_drive(rack, seconds=2.0, t0=31.0)
+        ffb_carprops.STORE.set_fp(CAR, 600, rack._fp_snap)
+        ffb_carprops.STORE.put(CAR, 0.03, 0.02, force=True)
+        ffb_carprops.STORE.use(str(path))
+        assert ffb_carprops.STORE.get_fp(CAR, 600)['drv'] == 'rwd' and ffb_carprops.STORE.get_mass(CAR) == 1100.0
+    finally:
+        ffb_carprops.ASYNC = old
 
 
 # -- the output filter --
