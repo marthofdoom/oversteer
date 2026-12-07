@@ -451,9 +451,15 @@ def front_torque(sample, trail=CASTER_TRAIL, scrub=SCRUB, clamp=False):
         if math.isfinite(side):
             if clamp:
                 # the bounds -TP_MAX * Fy .. -TP_MIN * Fy, written as a centre and a half-width in |Fy| so that under TP_FY_MIN the half-width stays
-                # that of TP_FY_MIN and the bounds change with Fy by the centre only: they are continuous through 500 N and through Fy = 0
-                centre, half = 0.5 * (TP_MAX + TP_MIN) * side, 0.5 * (TP_MAX - TP_MIN) * max(abs(side), TP_FY_MIN)
-                mz = min(max(mz, -centre - half), -centre + half)
+                # that of TP_FY_MIN and the bounds change with Fy by the centre only: they are continuous through 500 N and through Fy = 0.
+                # At parking speed the game's Mz is the only carrier of the tyres' twist: the floor widens as the speed falls over
+                # ffb_forza.JACK_FADE (the parking model's fade) and the bound is off under it, continuous in speed too
+                speed = getattr(sample, 'speed', None)
+                keep = 1.0 if speed is None else ffb_forza._ramp(speed, *ffb_forza.JACK_FADE)
+                if keep > 0.0:
+                    centre = 0.5 * (TP_MAX + TP_MIN) * side
+                    half = 0.5 * (TP_MAX - TP_MIN) * max(abs(side), TP_FY_MIN / keep)
+                    mz = min(max(mz, -centre - half), -centre + half)
             mz -= trail * side
     if fx is not None:
         couple = fx[0] - fx[1]

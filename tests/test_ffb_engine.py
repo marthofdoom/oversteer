@@ -1375,6 +1375,18 @@ def test_the_trail_clamp_has_no_step_where_fy_crosses_its_floor():
     assert fe.front_torque(tyre_sample(-8.0, 200.0), 0.0, 0.0, clamp=True) == pytest.approx(-8.0)
 
 
+def test_the_low_fy_bound_fades_out_at_parking_speed():
+    # a crawl: Mz 25 Nm over no lateral force is the tyres' twist, not garbage; at speed it is bounded
+    assert fe.front_torque(tyre_sample(25.0, 0.0, speed=1.5), 0.0, 0.0, clamp=True) == pytest.approx(25.0)
+    assert fe.front_torque(tyre_sample(25.0, 0.0, speed=10.0), 0.0, 0.0, clamp=True) < 18.0
+    assert fe.front_torque(tyre_sample(-647.0, 27.0, speed=10.8), 0.0, 0.0, clamp=True) > -30.0
+    last = None
+    for i in range(0, 61):                                   # no step across the fade
+        v = fe.front_torque(tyre_sample(25.0, 0.0, speed=2.0 + 0.1 * i), 0.0, 0.0, clamp=True)
+        assert last is None or abs(v - last) < 2.0
+        last = v
+
+
 def test_rim_torque_uses_the_clamped_mz():
     model = fe.RackForce()
     spike = tyre_sample(949.0, -8627.0)
