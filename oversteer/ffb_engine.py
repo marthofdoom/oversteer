@@ -3851,7 +3851,7 @@ class FfbEngine:
         relief = self._fast_spin_relief and self._gear_drive == 'gear' and not model.classic()
         stage.column(t, model.impedance(), model.wheel_peak, model.rho() ** 2 if relief else model.damping_scale(),
                      not model.classic() and not relief, ffb_carprops.rack_preload() * model.rho(),
-                     model.twist_hands() if rbr or fz else 0.0)
+                     model.twist_hands() if rbr or fz else 0.0, model.rho())
 
     def _align_write(self, theta_a_deg, k_fs, tau_fs):
         """RackForce's spring to the driver (its k already carries the overall steering strength, like the rest of the

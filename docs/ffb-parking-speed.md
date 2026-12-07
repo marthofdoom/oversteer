@@ -11,7 +11,7 @@ Both games send nothing under about 5 m/s that Newton's lateral force can use, s
   wheel's peak, 0.6 Nm on a G29-class wheel), so on a G29 it is a firm resistance, not the 20-35 Nm of a stalled column.
 - **Jacking.** The kingpin inclination's restoring torque Fz_axle d sin(sigma) sin(delta), d sin(sigma) = 0.017 m, plus (RBR only: it sends the
   loads) the caster's (Fz_L - Fz_R) R sin(tau) sin(delta), 0.026 m. A force from the wheel's angle (delta from the steer channel, slew-limited
-  at 4 rad/s, faded in over 0.2 s after a start, a gap or a missing speed), fading out over 2.5-5 m/s.
+  at 4 rad/s, faded in over 0.2 s after a start, a gap or a missing speed), played at every speed (it is geometry; the derived torque has no term of it).
 
 ACR's tyre model has no twist torque (tyre_mz at v < 2.5 m/s, 23 captures, 7 cars: r2 of the law -0.05 .. 0.19, median 0), so the law is the real
 tyre's. ASSUMED, not measured: p = 220 kPa, d = 0.08 m, sigma = 12 deg, R = 0.3 m, tau = 5 deg. FH6 has the kingpin term only (no wheel loads).

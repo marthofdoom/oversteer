@@ -1412,6 +1412,14 @@ def test_jacking_fades_in_after_a_start_a_gap_or_a_missing_speed():
     assert low.jack == 0.0                                                            # (after a missing reading: faded in again)
 
 
+def test_jacking_is_geometry_and_stays_at_every_speed():
+    for v in (0.0, 3.0, 20.0, 40.0):
+        low = _step(0, 0.2, v, n=60)
+        assert low.jack == pytest.approx(-fz.JACK_ARM * 6000.0 * math.sin(0.2))        # the same torque at 20 m/s as standing
+    assert _step(0, 0.2, 20.0, n=60).jack < 0.0 and _step(0, 0.2, 20.0, n=5).jack > _step(0, 0.2, 20.0, n=60).jack   # (still faded in after a start)
+    assert _step(0, 0.2, 20.0).twist == 0.0                                           # (twist keeps its speed fade)
+
+
 def test_jacking_is_the_kingpin_term_and_the_caster_term_follows_the_load_difference():
     assert fz.JACK_ARM == pytest.approx(0.08 * math.sin(math.radians(12.0)))
     even = _step(0, 0.2, n=60)
