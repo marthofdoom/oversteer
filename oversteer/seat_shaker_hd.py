@@ -301,9 +301,15 @@ class HdMapper:
             return (feel(hz, level, band=band) if comp else level) * (minor_fade(fade) if fade < 0.5 else 1.0)
 
         def engine_level(hz, factor, band):
-            """The engine part's amplitude: each component (firing, clunk, surge) split linearly by its own high share,
-            felt, and faded where this output carries the smaller share of it; then summed."""
-            return min(sum(felt(hz, a * factor * h, band, h) for a, h in parts_in), 1.0)
+            """The engine part's amplitude: each component (firing, clunk, surge) split linearly by its own high share, the
+            levels summed and felt ONCE (the floor is per device, not per component), then faded by the contribution-
+            weighted fade of the components this output carries the smaller share of."""
+            levels = [(a * factor * h, minor_fade(h) if h < 0.5 else 1.0) for a, h in parts_in]
+            total = sum(level for level, _f in levels)
+            if not total > 0.0:
+                return 0.0
+            fade = sum(level * f for level, f in levels) / total
+            return (feel(hz, min(total, 1.0), band=band) if comp else min(total, 1.0)) * fade
         low_hz, low = (engine, engine_level(engine, 1.0, 'low')) if engine is not None else (RESONANCE[0], 0.0)
         high_hz = RESONANCE[1]
         high = engine_level(high_hz, self.boost, 'high') if engine is not None else 0.0

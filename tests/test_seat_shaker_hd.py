@@ -1294,3 +1294,21 @@ def test_each_part_is_faded_by_its_own_share_not_the_mixs():
     assert weak > 0.5                                                             # and the spin on the other device
     hd_side = hd.HdMapper(compensate=True).bands({'hz': 30.0, 'engine': 0.15, 'thump': 0.0}, 0.0, 'high')[0]
     assert hd_side is None                                                        # (the Switch controller: not its content)
+
+
+def test_a_single_output_with_compensation_is_unchanged_by_the_per_component_split():
+    """What 097f761 played: the engine's amplitude min(engine + thump, 1) x strength through feel() once."""
+    cases = [(40.0, 0.3, 0.2, 0.0), (120.0, 0.05, 0.05, 0.0), (200.0, 0.8, 0.0, 0.0), (90.0, 0.3, 0.4, 0.2), (300.0, 0.02, 0.0, 0.0)]
+    for scale in (1.0, 0.5):
+        for hz, engine, thump, surge in cases:
+            parts = {'hz': hz, 'engine': engine, 'thump': thump, 'surge': surge, 'surge_hz': 4.5}
+            side = hd.HdMapper(compensate=True).bands(parts, 0.0, 'full', 80.0, scale)[0]
+            played = max(hz, 41.0)
+            while played > hd.ENGINE_HZ[1]:
+                played *= 0.5
+            want = hd.feel(played, min(engine + thump, 1.0) * scale)
+            assert side[1] == pytest.approx(want, abs=1e-12), (hz, engine, thump, scale)
+    mixed = {'hz': 100.0, 'engine': 0.3, 'thump': 0.0, 'spin': 0.6}
+    m = hd.HdMapper(compensate=True)
+    m._rand = lambda: 0.0
+    assert m.bands(mixed, 1.0)[0][1] == pytest.approx(hd.feel(160.0, 0.6))          # a traction event over the engine: as before
