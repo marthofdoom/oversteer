@@ -1,4 +1,5 @@
 import configparser
+import json
 import logging
 
 from . import ffb_carprops
@@ -99,6 +100,7 @@ class Model:
         'seat_shaker': None,
         'seat_shaker_device': None,
         'seat_shaker_output': None,
+        'seat_shaker_outputs': None,
         'seat_shaker_audio_device': None,
         'seat_shaker_engine': None,
         'seat_shaker_traction': None,
@@ -177,6 +179,7 @@ class Model:
         'seat_shaker': 'boolean',
         'seat_shaker_device': 'string',
         'seat_shaker_output': 'string',
+        'seat_shaker_outputs': 'string',
         'seat_shaker_audio_device': 'string',
         'seat_shaker_engine': 'integer',
         'seat_shaker_traction': 'integer',
@@ -1046,7 +1049,7 @@ class Model:
     # it needs no wheel, so unlike the countersteer keys it is not tied to the driver's replace mode
     SHAKER_LEVEL = 100
     SHAKER_KEYS = ('seat_shaker', 'seat_shaker_device', 'seat_shaker_engine', 'seat_shaker_traction', 'seat_shaker_output',
-                   'seat_shaker_audio_device')
+                   'seat_shaker_audio_device', 'seat_shaker_outputs')
     SHAKER_OUTPUTS = ('controller', 'audio', 'hd')
     shaker_store = None             # the app-wide copy's file (set by the Gui): a profile that does not carry the keys
     shaker_global = {}              # (or no wheel and so no profile at all) keeps the last choice
@@ -1065,6 +1068,8 @@ class Model:
                                  'seat_shaker_traction': int(section.get('seat_shaker_traction', cls.SHAKER_LEVEL)),
                                  'seat_shaker_output': section.get('seat_shaker_output', 'controller'),
                                  'seat_shaker_audio_device': section.get('seat_shaker_audio_device', '')}
+            if 'seat_shaker_outputs' in section:
+                cls.shaker_global['seat_shaker_outputs'] = section['seat_shaker_outputs']
         except (OSError, ValueError, configparser.Error) as e:
             logging.debug("seat shaker store: %s", e)
 
@@ -1089,7 +1094,8 @@ class Model:
             return
         try:
             config = configparser.ConfigParser()
-            config['DEFAULT'] = {k: str(int(v) if isinstance(v, bool) else v) for k, v in self.shaker_global.items()}
+            config['DEFAULT'] = {k: str(int(v) if isinstance(v, bool) else v).replace('%', '%%')
+                                 for k, v in self.shaker_global.items() if v is not None}
             with open(self.shaker_store, 'w') as f:
                 config.write(f)
         except OSError as e:
@@ -1105,7 +1111,12 @@ class Model:
     def set_seat_shaker_device(self, value):
         """The pad's name ('' or None: the first rumble pad that is not a wheel)."""
         value = str(value or '').strip()
-        if self._set_shaker('seat_shaker_device', value) and self.ui is not None:
+        outputs = self.get_seat_shaker_outputs()
+        changed = self._set_shaker('seat_shaker_device', value)
+        if any(o.startswith('pad:') for o in outputs):          # (the one pad of the older single choice)
+            outputs = tuple(o for o in outputs if not o.startswith('pad:')) + ('pad:' + value,)
+            changed = self._set_shaker('seat_shaker_outputs', json.dumps(outputs)) or changed
+        if changed and self.ui is not None:
             self.ui.controller.apply_seat_shaker()
 
     def get_seat_shaker_device(self):
@@ -1114,9 +1125,43 @@ class Model:
     def set_seat_shaker_output(self, value):
         """Where the vibration goes: 'controller' (a pad's rumble motors, the default), 'audio' (a sound output, for a
         tactile transducer on an amplifier) or 'hd' (a Switch Pro Controller's HD rumble, seat_shaker_hd)."""
+        from .seat_shaker_process import legacy_outputs
         value = value if value in self.SHAKER_OUTPUTS else 'controller'
-        if self._set_shaker('seat_shaker_output', value) and self.ui is not None:
+        changed = self._set_shaker('seat_shaker_output', value)
+        changed = self._set_shaker('seat_shaker_outputs', json.dumps(legacy_outputs(value, self.get_seat_shaker_device()))) or changed
+        if changed and self.ui is not None:
             self.ui.controller.apply_seat_shaker()
+
+    def set_seat_shaker_outputs(self, outputs):
+        """The set of outputs that play (seat_shaker_process: 'pad:NAME', 'pad:', 'audio', 'hd'), any number of them.
+        Kept as a JSON list in 'seat_shaker_outputs'; the older single keys follow the first one, for an older version."""
+        from .seat_shaker_process import clean_outputs
+        outputs = clean_outputs(outputs)
+        changed = self._set_shaker('seat_shaker_outputs', json.dumps(outputs))
+        if outputs:
+            first = outputs[0]
+            changed = self._set_shaker('seat_shaker_output', first if first in ('audio', 'hd') else 'controller') or changed
+            pad = next((o[4:] for o in outputs if o.startswith('pad:')), None)
+            if pad is not None:
+                changed = self._set_shaker('seat_shaker_device', pad) or changed
+        if changed and self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker_outputs(self):
+        """The output ids that play. A profile or app-wide store from before the set (only the single output and the
+        pad's name) reads as that one output; a profile's own keys win over the app-wide ones."""
+        from .seat_shaker_process import clean_outputs, legacy_outputs
+        for source in (self.data, self.shaker_global):
+            text = source.get('seat_shaker_outputs')
+            if text is not None:
+                try:
+                    return clean_outputs(json.loads(text))
+                except (ValueError, TypeError):
+                    pass
+            if source.get('seat_shaker_output') is not None:
+                output = source['seat_shaker_output']
+                return legacy_outputs(output if output in self.SHAKER_OUTPUTS else 'controller', self.get_seat_shaker_device())
+        return legacy_outputs('controller', self.get_seat_shaker_device())
 
     def get_seat_shaker_output(self):
         value = self._shaker_value('seat_shaker_output')
@@ -1502,7 +1547,7 @@ class Model:
         self.ui.set_countersteer_kick(data['countersteer_kick'], data['countersteer_kick_level'])
         self.ui.set_seat_shaker(self.get_seat_shaker(), self.get_seat_shaker_device(), self.get_seat_shaker_engine(),
                                 self.get_seat_shaker_traction(), self.get_seat_shaker_output(),
-                                self.get_seat_shaker_audio_device())
+                                self.get_seat_shaker_audio_device(), self.get_seat_shaker_outputs())
         self.ui.set_countersteer_gear_guard(data['countersteer_gear_guard'], data['countersteer_gear_guard_level'])
         self.ui.set_countersteer_gear_flip(data['countersteer_gear_flip'])
         self.ui.set_countersteer_texture(data['countersteer_texture'],

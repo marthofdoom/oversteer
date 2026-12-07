@@ -13,7 +13,10 @@ keeps going when the GUI is busy and nothing it does can hold up the listener or
   supervisor thread (the only one that spawns or reaps) polls once a second. Off, there is no child.
 - The child dies with the GUI: PR_SET_PDEATHSIG (SIGTERM), and EOF on the socket. Its exit (any way) stops the
   effect and closes the pad; if it is killed outright the kernel stops the effects when the device closes.
-- Output 'audio' plays the synth's 48 kHz waveform on a sound output instead (seat_shaker_audio, GStreamer); never both.
+- The outputs are a set (ids: 'pad:NAME' a rumble pad by name, 'pad:' the first one, 'audio', 'hd'): every chosen one
+  gets the same synth through its own mapping, and each is opened, retried and lost on its own (one unplugged does not
+  stop the others). No device node is opened by two outputs: a pad another output already plays is skipped.
+- Output 'audio' plays the synth's 48 kHz waveform on a sound output instead (seat_shaker_audio, GStreamer).
 - Output 'hd' plays the engine's frequency on a Switch Pro Controller's actuators (seat_shaker_hd: raw rumble reports
   beside the kernel driver, silence guaranteed by a kernel-side effect); where the raw path cannot be used the same
   controller plays through the FF_RUMBLE path above. Only that controller is ever opened for it.
@@ -34,6 +37,7 @@ import time
 from . import seat_shaker as ss
 
 TICK = 0.010                    # s between passes (and between pad updates at most: the pad's USB ~8 ms)
+TICK_HD = 0.005                 # s between passes while the Switch controller's raw output is open (seat_shaker_hd.PERIOD)
 STALE = 0.5                     # s without a sample: silence
 KEEPALIVE = 20.0                # s: the effect's length is 65 s; sent again before it runs out
 EFFECT_MS = 0xFFFF
@@ -106,6 +110,42 @@ def pick_pad(candidates, name=None):
     return None if name or not candidates else candidates[0][0]
 
 
+def legacy_outputs(output, device):
+    """The output set of the older single choice (`output` 'controller', 'audio' or 'hd', `device` the pad's name)."""
+    return ('audio',) if output == 'audio' else ('hd',) if output == 'hd' else ('pad:' + (device or ''),)
+
+
+def clean_outputs(outputs):
+    """A tuple of valid output ids, in order, each once."""
+    out = []
+    for item in outputs or ():
+        if isinstance(item, str) and (item in ('audio', 'hd') or item.startswith('pad:')) and item not in out:
+            out.append(item)
+    return tuple(out)
+
+
+def output_options(selected=(), pads=None, hds=None):
+    """[(id, label, note)] for the window and the web page: one entry per output found here (sysfs only, nothing is
+    opened) and per chosen one that is not here now. The Switch Pro Controller is listed once, as its HD rumble."""
+    from . import seat_shaker_hd as hd
+    hds = hd.hd_candidates() if hds is None else hds
+    pads = pad_candidates() if pads is None else pads
+    taken = {c['event'] for c in hds}
+    options = [('audio', "Sound output (tactile transducer)", '')]
+    if hds or 'hd' in selected:
+        chosen = hd.pick_hd(hds)
+        options.append(('hd', "Switch HD rumble", hd.status_text(chosen)))
+    names = []
+    for path, name in pads:
+        if path not in taken and name not in names:
+            names.append(name)
+            options.append(('pad:' + name, name, ''))
+    for item in selected:
+        if item.startswith('pad:') and item not in [o[0] for o in options]:
+            options.append((item, item[4:] + " (not connected)" if item[4:] else "The first controller with rumble", ''))
+    return options
+
+
 class PadOutput:
     """One FF_RUMBLE effect on a real device, updated in place. magnitudes 0..1; set() returns whether it wrote."""
 
@@ -161,7 +201,8 @@ class ShakerProcess:
 
     def __init__(self, executable=None):
         self._lock = threading.Lock()
-        self._cfg = (False, None, 100, 100, 'controller', None)   # enabled, pad name, engine %, traction %, output, sink
+        # enabled, pad name, engine %, traction %, output (the older single choice), sink, the output set
+        self._cfg = (False, None, 100, 100, 'controller', None, ('pad:',))
         self._sock = None
         self._proc = None
         self._executable = executable or sys.executable
@@ -177,9 +218,12 @@ class ShakerProcess:
     def enabled(self):
         return self._cfg[0]
 
-    def set_config(self, enabled, device=None, engine=100, traction=100, output='controller', audio_device=None):
-        cfg = (bool(enabled), device or None, int(engine), int(traction), output if output in ('audio', 'hd') else 'controller',
-               audio_device or None)
+    def set_config(self, enabled, device=None, engine=100, traction=100, output='controller', audio_device=None,
+                   outputs=None):
+        """`outputs`: the set of output ids to play on; None: the single `output` (and `device`) of older callers."""
+        output = output if output in ('audio', 'hd') else 'controller'
+        cfg = (bool(enabled), device or None, int(engine), int(traction), output, audio_device or None,
+               legacy_outputs(output, device) if outputs is None else clean_outputs(outputs))
         if cfg[0] != self._cfg[0]:
             self._failures = 0                          # a switch toggled starts afresh after 'failed'
             self._started_at = 0.0
@@ -374,18 +418,18 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     logging.basicConfig(level=logging.INFO, format='%(message)s')
     synth, mapper = ss.Synth(), ss.ErmMapper()
     renderer = None                                   # the audio output's synth (48 kHz), made when audio is first used
-    pad, pad_name, pad_for, pad_failed_at = None, None, None, 0.0
-    hd, hd_mapper, hd_for, hd_logged = None, None, None, ('', 0.0)     # the Switch Pro Controller's raw output
+    pads, failed = {}, {}                              # output id -> PadOutput ('hd': its fallback); -> when it failed
+    hd, hd_mapper, hd_event, hd_logged = None, None, None, ('', 0.0)     # the Switch Pro Controller's raw output
     audio, audio_for, audio_failed_at, audio_opened_at = None, None, 0.0, 0.0
     audio_delay, audio_unavailable, audio_logged = AUDIO_RETRY[0], False, ('', 0.0)
-    enabled, device, output, audio_device = False, None, 'controller', None
+    enabled, device, output, audio_device, outputs = False, None, 'controller', None, ('pad:',)
     engine = traction = 100
     last_sample = 0.0
     last_pass = clock()
     try:
         while True:
             try:
-                select.select([sock], [], [], TICK)
+                select.select([sock], [], [], TICK if hd is None else TICK_HD)
             except InterruptedError:
                 continue
             eof = False
@@ -412,7 +456,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     last_sample = clock()
                 elif message[0] == 'cfg':
                     _, enabled, device, engine, traction, *more = message
-                    output, audio_device = (more + ['controller', None])[:2]
+                    output, audio_device, outputs = (more + ['controller', None, None][len(more):])[:3]
+                    outputs = legacy_outputs(output, device) if outputs is None else clean_outputs(outputs)
                     audio_unavailable = False             # (a new choice is tried at once)
                     synth.set_levels(engine / 100.0, traction / 100.0)
                     if renderer is not None:
@@ -420,9 +465,9 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             if eof:
                 return
             now = clock()
-            use_audio = enabled and output == 'audio'
-            use_hd = enabled and output == 'hd'
-            use_pad = enabled and not use_audio and not use_hd      # (with 'hd' a pad is opened only as its fallback)
+            wanted = set(outputs) if enabled else set()
+            use_audio, use_hd = 'audio' in wanted, 'hd' in wanted
+            pad_ids = [i for i in outputs if i.startswith('pad:')] if enabled else []
             if use_audio and renderer is None:
                 from .seat_shaker_audio import AudioRenderer
                 renderer = AudioRenderer()
@@ -462,73 +507,76 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             if n < 1:
                 continue
             last_pass += n / ss.RATE
-            if use_pad or use_hd:
-                strong, weak = mapper.feed(synth.render(n))
-            else:
-                strong = weak = 0.0
-            if use_hd and hd is None and pad is None and now - pad_failed_at > 2.0:
-                candidate = (hd_finder or _hd_candidate)(device)
+            if not pad_ids and not use_hd and not pads and hd is None:
+                continue
+            magnitudes = mapper.magnitudes(*mapper.feed(synth.render(n)))
+            if use_hd and hd is None and 'hd' not in pads and now - failed.get('hd', -1e9) > 2.0:
+                candidate = (hd_finder or _hd_candidate)(None)
                 try:
                     if candidate is None:
                         hd_logged = _warn_limited(hd_logged, "no Switch Pro Controller found", now)
-                        pad_failed_at = now
+                        failed['hd'] = now
                     elif candidate['raw']:
+                        for pid in [i for i, p in pads.items() if p.path == candidate['event']]:
+                            pads.pop(pid).close()          # (its ordinary rumble would play over the raw packets)
                         hd = (hd_opener or _open_hd)(candidate, opener)
                         if hd_mapper is None:
                             from .seat_shaker_hd import HdMapper
                             hd_mapper = HdMapper()
-                        pad_name, hd_for = candidate['hidraw'], device
+                        hd_event = candidate['event']
                         logging.info("Seat shaker: HD rumble on %s (%s)", candidate['name'], candidate['hidraw'])
+                    elif candidate['event'] and candidate['event'] in [p.path for p in pads.values()]:
+                        failed['hd'] = now                 # (a chosen pad plays that controller already)
                     elif candidate['event']:               # no raw access: the same controller as an ordinary rumble pad
-                        pad = PadOutput(candidate['event'], opener)
-                        pad_name, pad_for = candidate['event'], ('hd', device)
+                        pads['hd'] = PadOutput(candidate['event'], opener)
                         hd_logged = _warn_limited(hd_logged, "{}: no HD rumble, {}; playing its ordinary rumble"
                                                   .format(candidate['name'], candidate['reason']), now)
                     else:
                         hd_logged = _warn_limited(hd_logged, "{}: {}".format(candidate['name'], candidate['reason']), now)
-                        pad_failed_at = now
+                        failed['hd'] = now
                 except OSError as e:
                     hd_logged = _warn_limited(hd_logged, "cannot open the Switch Pro Controller: {}".format(e), now)
-                    pad_failed_at = now
-            if hd is not None and (not use_hd or device != hd_for):         # off, another output or controller
+                    failed['hd'] = now
+            if hd is not None and not use_hd:               # off or no longer chosen
                 hd.close()
                 hd = None
             if hd is not None:
                 try:
-                    hd.set(*hd_mapper.bands(synth.parts), now)
-                except OSError as e:                  # unplugged
-                    logging.warning("Seat shaker: %s lost: %s", pad_name, e)
+                    hd.set(*hd_mapper.bands(synth.parts, now), now)
+                except OSError as e:                  # unplugged: the other outputs play on
+                    logging.warning("Seat shaker: the Switch Pro Controller is lost: %s", e)
                     hd.close()
-                    hd, pad_failed_at = None, now
-            if use_pad and pad is None and now - pad_failed_at > 2.0:
-                path = pick_pad(pad_candidates(), device)
-                if path is not None:
-                    try:
-                        pad = PadOutput(path, opener)
-                        pad_name, pad_for = path, device
-                        logging.info("Seat shaker: playing on %s", path)
-                    except OSError as e:
-                        logging.warning("Seat shaker: cannot open %s: %s", path, e)
-                        pad_failed_at = now
-                else:
-                    pad_failed_at = now
-            if pad is not None and ((use_pad, use_hd, pad_for) not in ((True, False, device), (False, True, ('hd', device)))):
-                # another pad or output chosen, or off: let this one go
-                pad.close()
-                pad = None
-            if pad is not None:
+                    hd, failed['hd'] = None, now
+            for pid in pad_ids:
+                if pid in pads or now - failed.get(pid, -1e9) <= 2.0:
+                    continue
+                busy = {p.path for p in pads.values()} | ({hd_event} if hd is not None else set())
+                path = pick_pad([c for c in pad_candidates() if c[0] not in busy], pid[4:] or None)
+                if path is None:
+                    failed[pid] = now
+                    continue
                 try:
-                    pad.set(*mapper.magnitudes(strong, weak), now)
-                except OSError as e:                  # unplugged
-                    logging.warning("Seat shaker: %s lost: %s", pad_name, e)
+                    pads[pid] = PadOutput(path, opener)
+                    logging.info("Seat shaker: playing on %s", path)
+                except OSError as e:
+                    logging.warning("Seat shaker: cannot open %s: %s", path, e)
+                    failed[pid] = now
+            for pid in [i for i in pads if i not in wanted]:        # no longer chosen, or off: let it go
+                pads.pop(pid).close()
+            for pid, pad in list(pads.items()):
+                try:
+                    pad.set(magnitudes[0], magnitudes[1], now)
+                except OSError as e:                  # unplugged: the other outputs play on
+                    logging.warning("Seat shaker: %s lost: %s", pad.path, e)
                     pad.close()
-                    pad, pad_failed_at = None, now
+                    del pads[pid]
+                    failed[pid] = now
     except (SystemExit, KeyboardInterrupt):
         pass
     finally:
         if hd is not None:
             hd.close()
-        if pad is not None:
+        for pad in pads.values():
             pad.close()
         if audio is not None:
             _close_audio(audio, renderer)               # (SIGTERM too: the cone is not cut mid-cycle)

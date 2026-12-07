@@ -104,6 +104,9 @@ class Synth:
         # firing frequency (Hz), the block's mean engine amplitude (lope and limiter cut included), the gear thump's
         # and each traction part's amplitude, all with their levels applied
         self.parts = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'spin': 0.0, 'lock': 0.0, 'abs': 0.0, 'slide': 0.0, 'road': 0.0}
+        # The speeds behind the traction parts (m/s; the last update's): the ground's under the car, the driven tyres'
+        # slip speed, the sideways sliding speed, and the lock-and-release cycle's rate (Hz; None: none measured)
+        self.motion = {'ground': 0.0, 'spin': 0.0, 'slide': 0.0, 'lock_rate': None}
 
     def _reset_car(self):
         """What was learnt about the last car (its radius, torque, rpm range, limiter) does not carry to another."""
@@ -116,6 +119,7 @@ class Synth:
         self._peak = 0.0
         self._gear_at = -1e9
         self._clock = 0.0
+        self._locked, self._lock_at, self._lock_rate = False, None, None
 
     def set_levels(self, engine, traction):
         """Each 0..1 (the settings' % / 100)."""
@@ -132,6 +136,7 @@ class Synth:
                 t[k] = 0.0
             self.engine_hz = 0.0
             self.traction = dict.fromkeys(self.traction, 0.0)
+            self.motion = {'ground': 0.0, 'spin': 0.0, 'slide': 0.0, 'lock_rate': None}
             self.limiter = False
             self._gear = None
             return
@@ -216,6 +221,9 @@ class Synth:
         if angle is not None and v is not None:
             slide = angle * _sat((v - 2.0) / 6.0)                # no scrub standing still
         self.traction = {'spin': spin, 'lock': lock, 'slide': slide}
+        ground = max(v or 0.0, 0.0)
+        self.motion = {'ground': ground, 'spin': max(spin, 0.0) * PEAK_RATIO * max(ground, V_FLOOR),
+                       'slide': (angle or 0.0) * PEAK_ANGLE * ground, 'lock_rate': self._lock_cycle(lock)}
         t['spin'] = _sat((spin - 1.0) / 1.5) * TRACTION_PEAK
         t['lock'] = _sat((lock - 1.0) / 1.5) * TRACTION_PEAK * 0.8
         t['slide'] = _sat((slide - 1.0) / 1.5) * TRACTION_PEAK * 0.7
@@ -223,6 +231,19 @@ class Synth:
         rumble = _worst(getattr(s, 'surface_rumble', None)) if isinstance(getattr(s, 'surface_rumble', None), (tuple, list)) \
             else _num(getattr(s, 'surface_rumble', None))
         t['road'] = _sat(abs(rumble or 0.0)) * 0.35 * _sat(((v or 0.0) - 1.0) / 5.0)
+
+    def _lock_cycle(self, lock):
+        """The rate (Hz) at which a braked wheel locks and is released again (ABS, or the driver's own pumping), from
+        the times it passes its peak: the last full cycle, where it is 4 to 25 Hz and not older than 0.3 s; else None."""
+        locked = lock > 1.0
+        if locked and not self._locked:
+            period = self._clock - self._lock_at if self._lock_at is not None else 0.0
+            self._lock_rate = 1.0 / period if 0.04 <= period <= 0.25 else None
+            self._lock_at = self._clock
+        self._locked = locked
+        if self._lock_at is None or self._clock - self._lock_at > 0.3:
+            self._lock_rate = None
+        return self._lock_rate
 
     def _slip_units(self, s, v, throttle, brake):
         """Per wheel FL, FR, RL, RR (or one for all): slip ratio in units of the peak, + wheelspin, - lock; None where
@@ -332,7 +353,9 @@ class Synth:
             self.parts = {'hz': now['hz'], 'engine': amp_sum / n * el,
                           'thump': self._thump * ENGINE_PEAK * el if self._thump > 0.01 else 0.0,
                           'spin': now['spin'] * tl, 'lock': now['lock'] * tl, 'abs': now['abs'] * tl,
-                          'slide': now['slide'] * tl, 'road': now['road'] * tl}
+                          'slide': now['slide'] * tl, 'road': now['road'] * tl,
+                          'v_ground': self.motion['ground'], 'v_spin': self.motion['spin'],
+                          'v_slide': self.motion['slide'], 'lock_rate': self.motion['lock_rate']}
         return out
 
 

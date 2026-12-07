@@ -827,9 +827,9 @@ def test_a_failing_audio_output_does_not_stop_the_child(monkeypatch):
 def test_set_config_carries_the_output_and_sink():
     shaker = sp.ShakerProcess()
     shaker.set_config(True, 'Pad', 50, 60, 'audio', 'sink.a')
-    assert shaker._cfg == (True, 'Pad', 50, 60, 'audio', 'sink.a')
+    assert shaker._cfg == (True, 'Pad', 50, 60, 'audio', 'sink.a', ('audio',))
     shaker.set_config(True, None, 100, 100, 'bogus')
-    assert shaker._cfg[4:] == ('controller', None)
+    assert shaker._cfg[4:] == ('controller', None, ('pad:',))
 
 
 def test_output_settings_round_trip_and_fall_back_app_wide(tmp_path):
@@ -863,15 +863,13 @@ def test_the_advice_row_shows_only_with_a_controller_output():
     from gi.repository import Gtk
     from oversteer.gtk_ui import GtkUi
     ui = GtkUi.__new__(GtkUi)
-    ui.seat_shaker_device_row, ui.seat_shaker_audio_row, ui.seat_shaker_advice_row = (Gtk.ListBoxRow() for _ in range(3))
-    for row in (ui.seat_shaker_device_row, ui.seat_shaker_audio_row, ui.seat_shaker_advice_row):
+    ui.seat_shaker_audio_row, ui.seat_shaker_advice_row = (Gtk.ListBoxRow() for _ in range(2))
+    for row in (ui.seat_shaker_audio_row, ui.seat_shaker_advice_row):
         row.add(Gtk.Label(label='x'))
-    GtkUi._show_seat_shaker_output(ui, 'controller')
-    assert ui.seat_shaker_advice_row.get_visible() and ui.seat_shaker_device_row.get_visible()
-    assert not ui.seat_shaker_audio_row.get_visible()
-    GtkUi._show_seat_shaker_output(ui, 'audio')
-    assert not ui.seat_shaker_advice_row.get_visible() and not ui.seat_shaker_device_row.get_visible()
-    assert ui.seat_shaker_audio_row.get_visible()
+    GtkUi._show_seat_shaker_outputs(ui, ('pad:',))
+    assert ui.seat_shaker_advice_row.get_visible() and not ui.seat_shaker_audio_row.get_visible()
+    GtkUi._show_seat_shaker_outputs(ui, ('audio', 'pad:Pad'))
+    assert not ui.seat_shaker_advice_row.get_visible() and ui.seat_shaker_audio_row.get_visible()
     assert 'driver' in GtkUi.SEAT_SHAKER_ADVICE and 'bass shaker' in GtkUi.SEAT_SHAKER_ADVICE
 
 

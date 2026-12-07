@@ -6,17 +6,20 @@ its own amplitude. So the engine's firing frequency is played as a frequency, no
 
 The device (kernel 7.0 drivers/hid/hid-nintendo.c, the driver that stays bound; nothing is unbound, no root):
 - The driver's own FF_RUMBLE plays fixed frequencies (JC_RUMBLE_DFLT_LOW_FREQ 160, _HIGH_FREQ 320) and one amplitude
-  for both bands (joycon_set_rumble), so frequencies need the raw report: output report 0x10, ten bytes, written to
-  the controller's hidraw node. hidraw and the driver send through the same call (hid_hw_output_report: hidraw.c
-  hidraw_send_report, hid-nintendo.c __joycon_hid_send), the report is the driver's own struct joycon_rumble_output.
+  for both bands (joycon_set_rumble), so frequencies need the raw report: output report 0x10, written to the
+  controller's hidraw node. hidraw and the driver send through the same call (hid_hw_output_report: hidraw.c
+  hidraw_send_report, hid-nintendo.c __joycon_hid_send); the report is the driver's own struct joycon_rumble_output
+  (ten bytes), padded with zeros to 49 as SDL sends it and as the trial on the real controller (2026-12-06) did.
 - The driver sends rumble only for an FF effect (joycon_handle_rumble_report: while its queue is not empty or for
   JC_RUMBLE_ZERO_AMP_PKT_CNT = 5 packets after one), and it has enabled vibration at probe (joycon_enable_rumble).
   With no effect playing it sends nothing, so nothing overrides these packets. A subcommand (a player LED written)
-  carries the driver's last rumble data, silence: one packet of ours is replaced then, 30 ms.
-- Rate: one packet every PERIOD = 30 ms. SDL's driver for the same controller (SDL_hidapi_switch.c) writes at most
-  every 30 ms ("the motors can miss the command in USB mode") and refreshes a held rumble every 50 ms to keep it
-  running; the kernel driver spaces its own sends 20 ms on USB (JC_SUBCMD_RATE_LIMITER_USB_MS). So a level is sent
-  again every 30 ms while it plays (which is also the refresh), and silence three times, then nothing.
+  carries the driver's last rumble data, silence: one packet of ours is replaced then, until the next.
+- Rate: one packet every PERIOD = 12.5 ms (the process passes every 5 ms while this output is open: 12.5 to 15 ms),
+  the cadence of the controller's own input reports (the driver's JC_INPUT_REPORT_MIN/MAX_DELTA, 8 to 17 ms) and what
+  the trial on the real controller played cleanly over USB. SDL's driver (SDL_hidapi_switch.c) is more careful, 30 ms
+  ("the motors can miss the command in USB mode"), and refreshes a held rumble every 50 ms to keep it running: a missed
+  packet is replaced by the next one here, a level is sent again every period while it plays (the refresh), and
+  silence is sent three times, then nothing; on closing twice, 30 ms apart.
 - The packet number (byte 1) counts 0..15 with every packet (the driver's subcmd_num does the same for its own).
 - Silence however the process ends: this output also holds one FF_RUMBLE effect of zero strength playing on the
   controller's event node (endless: replay length 0). When its file closes (exit, crash, kill -9) the kernel stops
@@ -40,14 +43,22 @@ VENDOR, PRODUCT = 0x057E, 0x2009            # the Switch Pro Controller (Joy-Con
 BUS_USB = 0x0003
 FF_RUMBLE = 0x50
 REPORT_RUMBLE = 0x10
-PERIOD = 0.030                               # s between packets (see above)
+PERIOD = 0.0125                              # s between packets (see above)
+CLOSE_GAP = 0.030                            # s between the two silences on closing
+PACKET_LEN = 49
 ZERO_PACKETS = 3                             # silence is sent this many times, then nothing
 LOW_HZ = (41.0, 626.0)
 HIGH_HZ = (82.0, 1253.0)
 NEUTRAL = bytes((0x00, 0x01, 0x40, 0x40))
 FLOOR = 0.02                                 # amplitude below which a part is not played
-CARRIER = 160.0                              # Hz: where the actuators are strong (the driver's own low frequency)
-BEATS = {'spin': 38.0, 'lock': 17.0, 'abs': 14.0}        # Hz: the synth's traction frequencies, all under the low band
+ENGINE_HZ = (41.0, 300.0)                    # the low band's range for the engine; above it the half order is played
+RESONANCE = (160.0, 320.0)                   # Hz, low and high band: where the actuators are far stronger (see HdMapper)
+CHATTER_RATE = {'lock': 17.0, 'abs': 14.0}   # Hz (the synth's): lock-up and ABS pulse at the part's own rate
+TREAD = 0.030                                # m: a road tyre's tread block spacing (25 to 40 mm), the texture the rubber slides over
+STRONG_HZ = (RESONANCE[0] / 2 ** 0.5, RESONANCE[0] * 2 ** 0.5)     # the octave around the low resonance (113 to 226 Hz)
+BELIEVABLE = 20.0                            # Hz: a texture frequency under this (hardly any sliding speed) is not used
+STRONG = 0.3                                 # traction amplitude from which an event takes both bands and mutes the engine
+ENGINE_BOOST = 0.0                           # 0..1: the engine also at the high band's resonance, this share of its amplitude
 
 # amplitude x 1000 of each step 0..100 (the kernel's joycon_rumble_amplitudes)
 AMPLITUDES = (0, 10, 12, 14, 17, 20, 24, 28, 33, 40, 47, 56, 67, 80, 95, 112, 117, 123, 128, 134, 140, 146, 152, 159, 166,
@@ -103,37 +114,54 @@ def encode_side(low_hz, low_amp, high_hz, high_amp):
 
 
 def packet(counter, left=None, right=None):
-    """Output report 0x10: the id, the packet number (0..15), the left actuator's bytes, the right's. A side is
-    (low Hz, low amplitude, high Hz, high amplitude); None: neutral."""
+    """Output report 0x10: the id, the packet number (0..15), the left actuator's bytes, the right's, zeros up to
+    PACKET_LEN. A side is (low Hz, low amplitude, high Hz, high amplitude); None: neutral."""
     return (bytes((REPORT_RUMBLE, counter & 0x0F)) + (encode_side(*left) if left else NEUTRAL)
-            + (encode_side(*right) if right else NEUTRAL))
-
-
-def beat_pair(beat, centre=CARRIER):
-    """(low Hz, high Hz) of the table whose difference is nearest `beat`, around `centre`: two sines of one actuator
-    that far apart swell and fade `beat` times a second, which is how a frequency under the bands is played."""
-    best = None
-    for lo in range(freq_code(centre) - 12, freq_code(centre) + 1):
-        for hi in range(lo + 1, lo + 24):
-            f_lo, f_hi = code_hz(lo), code_hz(hi)
-            cost = abs(f_hi - f_lo - beat) + 0.02 * abs(0.5 * (f_lo + f_hi) - centre)
-            if best is None or cost < best[0]:
-                best = (cost, f_lo, f_hi)
-    return best[1], best[2]
+            + (encode_side(*right) if right else NEUTRAL)).ljust(PACKET_LEN, b'\0')
 
 
 class HdMapper:
-    """Synth.parts to the two actuators' bands.
+    """Synth.parts to the two bands, the same on both actuators (on a seat left and right cannot be told apart).
 
-    Left: the engine. Low band: the firing frequency (an octave up while it is under the band, clamped at its top), the
-    engine's amplitude and the gear thump; high band: its 2nd harmonic, in the synth's proportion (0.4 to 1).
-    Right: the same while the tyres grip. With traction it plays that instead: wheelspin, lock-up and ABS (38, 17 and
-    14 Hz, under both bands) as the beat of two sines that far apart around CARRIER, half the amplitude each so the swell
-    peaks at the part's amplitude; sliding and the road (noise) as two bands hopping in frequency with every packet."""
+    The actuators' response: no measured curve was found in the sources read for this (the kernel driver, SDL, the
+    protocol notes), so none is assumed. What is known: they are resonant, strongest near RESONANCE (the frequencies
+    the kernel driver itself plays, JC_RUMBLE_DFLT_LOW_FREQ 160 and _HIGH_FREQ 320), and on the real controller on a
+    seat (2026-12-06) a 100 Hz high-band carrier at 0.85 could not be felt. So what must be felt is played at resonance,
+    and only the engine's pitch is played away from it.
 
-    def __init__(self):
-        self.pairs = {kind: beat_pair(hz) for kind, hz in BEATS.items()}
+    The engine, low band: its firing frequency, held inside ENGINE_HZ (41 Hz at the bottom; above the top the half
+    order, an octave down, until it fits), at the engine's amplitude (load, the idle lope and the limiter's cuts are in
+    the block's mean) plus the gear change's thump. `boost` (ENGINE_BOOST) adds the high band at its resonance at that
+    share of the amplitude, for more force at the cost of a fixed tone over the pitch.
+    Traction: pulses, silent between them, on a carrier from the event's physics. Rubber sliding over a texture of
+    spacing TREAD at speed v is excited at v / TREAD (the tread-pattern frequency of tyre noise: speed over pitch
+    length), with v the ground speed for lock-up and ABS (the texture passing under the braked wheel), the driven
+    tyres' slip speed for wheelspin and the sideways sliding speed for a slide (Synth.motion). The carrier is that
+    frequency moved by octaves into STRONG_HZ on the low band, and an octave above it on the high band, so both sit
+    around the resonances; under BELIEVABLE Hz, or with no speed known, it is the resonance itself.
+    Lock-up and ABS switch on and off at the wheel's own lock-and-release rate where the telemetry shows the cycle
+    (Synth: 4 to 25 Hz), else at the synth's rate for the part; wheelspin is irregular (each packet on or off at
+    random, its strength following the slip); sliding and the road are the same, softer. The strongest of the three
+    plays. From STRONG up it takes both bands and the engine is muted so that the event reads; a weaker one plays on
+    the high band alone over the engine."""
+
+    def __init__(self, boost=None):
+        self.boost = ENGINE_BOOST if boost is None else min(max(float(boost), 0.0), 1.0)
         self._noise = 0x1F123BB5
+        self._chatter, self._last = 0.0, None        # the pulse's phase (cycles) and when it was last moved on
+
+    @staticmethod
+    def carrier(speed):
+        """The low band's carrier (Hz) for rubber sliding at `speed` m/s: speed / TREAD by octaves into STRONG_HZ;
+        the resonance where that is not believable."""
+        hz = (speed or 0.0) / TREAD
+        if not hz >= BELIEVABLE:
+            return RESONANCE[0]
+        while hz >= STRONG_HZ[1]:
+            hz *= 0.5
+        while hz < STRONG_HZ[0]:
+            hz *= 2.0
+        return hz
 
     def _rand(self):
         x = self._noise
@@ -145,33 +173,45 @@ class HdMapper:
 
     @staticmethod
     def engine(parts):
-        """The engine's side (low Hz, amp, high Hz, amp); None where it is silent."""
-        hz, amp = parts.get('hz') or 0.0, (parts.get('engine') or 0.0)
-        thump = parts.get('thump') or 0.0
-        if hz < 1.0 or amp + thump < FLOOR:
+        """The low band (Hz, amplitude); None where the engine is silent."""
+        hz, amp = parts.get('hz') or 0.0, (parts.get('engine') or 0.0) + (parts.get('thump') or 0.0)
+        if hz < 1.0 or amp < FLOOR:
             return None
-        while hz < LOW_HZ[0]:
-            hz *= 2.0
-        hz = min(hz, LOW_HZ[1])
-        return (hz, min(amp / 1.2 + thump, 1.0), min(2.0 * hz, HIGH_HZ[1]), min(0.4 * amp / 1.2, 1.0))
+        while hz > ENGINE_HZ[1]:
+            hz *= 0.5
+        return max(hz, ENGINE_HZ[0]), min(amp, 1.0)
 
-    def traction(self, parts):
-        """The traction's side; None where the tyres grip."""
-        kind = max(BEATS, key=lambda k: parts.get(k) or 0.0)
-        tone = parts.get(kind) or 0.0
-        noise = math.hypot(parts.get('slide') or 0.0, parts.get('road') or 0.0)
-        total = min(math.hypot(tone, noise), 1.0)
-        if total < FLOOR:
+    def traction(self, parts, now):
+        """(the pulse's amplitude now, the event's strength, the low band's carrier Hz); None where the tyres grip."""
+        spin = parts.get('spin') or 0.0
+        kind = max(CHATTER_RATE, key=lambda k: parts.get(k) or 0.0)
+        chatter = parts.get(kind) or 0.0
+        slide = math.hypot(parts.get('slide') or 0.0, parts.get('road') or 0.0)
+        strength = min(max(spin, chatter, slide), 1.0)
+        dt, self._last = (0.0 if self._last is None else min(max(now - self._last, 0.0), 0.1)), now
+        if strength < FLOOR:
             return None
-        if tone >= noise:
-            low, high = self.pairs[kind]
-            return (low, 0.5 * total, high, 0.5 * total)
-        return (90.0 + 110.0 * self._rand(), 0.7 * total, 200.0 + 200.0 * self._rand(), 0.7 * total)
+        if chatter >= spin and chatter >= slide:
+            self._chatter = (self._chatter + dt * (parts.get('lock_rate') or CHATTER_RATE[kind])) % 1.0
+            return (strength if self._chatter < 0.5 else 0.0), strength, self.carrier(parts.get('v_ground'))
+        if spin >= slide:
+            return (strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spin'))
+        return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_slide'))
 
-    def bands(self, parts):
-        """(left, right), each (low Hz, low amplitude, high Hz, high amplitude) or None for silence."""
-        engine = self.engine(parts)
-        return engine, self.traction(parts) or engine
+    def bands(self, parts, now=0.0):
+        """(left, right), each (low Hz, low amplitude, high Hz, high amplitude), the two the same; None for silence."""
+        engine, traction = self.engine(parts), self.traction(parts, now)
+        if engine is None and traction is None:
+            return None, None
+        low_hz, low = engine or (RESONANCE[0], 0.0)
+        high_hz, high = RESONANCE[1], low * self.boost
+        if traction is not None:
+            pulse, strength, carrier = traction
+            high_hz, high = 2.0 * carrier, pulse
+            if strength >= STRONG:                      # both bands around resonance, nothing between the pulses
+                low_hz, low = carrier, pulse
+        side = (low_hz, low, high_hz, high)
+        return side, side
 
 
 # -- the device --
@@ -330,7 +370,7 @@ class HdOutput:
         whether it wrote. OSError: the controller is gone."""
         if now - self.sent_at < PERIOD:
             return False
-        silent = packet(0, left, right)[2:] == NEUTRAL + NEUTRAL
+        silent = packet(0, left, right)[2:10] == NEUTRAL + NEUTRAL
         if silent:
             if self.zeros <= 0:
                 return False
@@ -343,11 +383,11 @@ class HdOutput:
         return True
 
     def close(self):
-        """Silence (twice, PERIOD apart: a packet can be missed), then the guard's own, then the nodes closed."""
+        """Silence (twice, CLOSE_GAP apart: a packet can be missed), then the guard's own, then the nodes closed."""
         try:
             if self.fd is not None:
                 self._write(None, None)
-                (self._sleep or time.sleep)(PERIOD)
+                (self._sleep or time.sleep)(CLOSE_GAP)
                 self._write(None, None)
         except OSError:
             pass

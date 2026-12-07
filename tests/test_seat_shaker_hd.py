@@ -69,17 +69,10 @@ def test_neutral_and_each_bands_own_amplitude():
 
 def test_packet_is_the_drivers_rumble_report_with_a_wrapping_counter():
     p = hd.packet(3, (160.0, 0.46, 320.0, 0.46), None)
-    assert len(p) == 10 and p[0] == 0x10 and p[1] == 3
-    assert p[2:6] == kernel_encode(160, 320, 460) and p[6:] == hd.NEUTRAL       # left first, then right
-    assert hd.packet(16)[1] == 0 and hd.packet(31)[1] == 15 and hd.packet(0)[2:] == hd.NEUTRAL * 2
-
-
-def test_beat_pairs_are_table_frequencies_the_traction_frequency_apart():
-    mapper = hd.HdMapper()
-    for kind, beat in hd.BEATS.items():
-        low, high = mapper.pairs[kind]
-        assert abs((high - low) - beat) < 1.5 and 120.0 < low < high < 200.0
-        assert hd.code_hz(hd.freq_code(low)) == low and hd.LOW_HZ[0] <= low and high >= hd.HIGH_HZ[0]
+    assert len(p) == hd.PACKET_LEN == 49 and p[0] == 0x10 and p[1] == 3
+    assert p[2:6] == kernel_encode(160, 320, 460) and p[6:10] == hd.NEUTRAL     # left first, then right
+    assert p[10:] == bytes(39)                                                  # zeros up to the length
+    assert hd.packet(16)[1] == 0 and hd.packet(31)[1] == 15 and hd.packet(0)[2:10] == hd.NEUTRAL * 2
 
 
 def sample(**kw):
@@ -111,36 +104,102 @@ def test_synth_reports_what_the_block_was_made_of():
     assert synth.parts['spin'] == 0.0 and abs(synth.parts['engine'] - 0.5 * parts['engine']) < 0.02    # the levels
 
 
-def test_engine_plays_its_firing_frequency_and_harmonic_on_both_actuators():
+def test_low_band_is_the_engines_firing_frequency_the_same_on_both_actuators():
     mapper = hd.HdMapper()
-    left, right = mapper.bands(parts_of(sample(rpm=6000.0, throttle=1.0, max_rpm=8000.0, cylinders=4)))
-    assert left == right and abs(left[0] - 200.0) < 1.0 and abs(left[2] - 400.0) < 2.0
-    assert left[1] > 0.25 and abs(left[3] - 0.4 * left[1]) < 1e-6          # the synth's 1 : 0.4
-    idle = mapper.engine({'hz': 30.0, 'engine': 0.2})                      # 900 rpm, 4 cylinders: under the band
-    assert idle[0] == 60.0 and idle[2] == 120.0                            # an octave up
-    top = mapper.engine({'hz': 900.0, 'engine': 0.2})
-    assert top[0] == hd.LOW_HZ[1] and top[2] == 2 * hd.LOW_HZ[1]
-    assert mapper.engine({'hz': 2000.0, 'engine': 0.2, 'thump': 5.0})[1] == 1.0     # never over full
+    parts = parts_of(sample(rpm=6000.0, throttle=1.0, max_rpm=8000.0, cylinders=4))
+    left, right = mapper.bands(parts)
+    assert left == right and abs(left[0] - 200.0) < 1.0 and abs(left[1] - parts['engine']) < 1e-9
+    assert left[2:] == (320.0, 0.0)
+    assert mapper.engine({'hz': 30.0, 'engine': 0.2}) == (41.0, 0.2)       # 900 rpm, 4 cylinders: the band's bottom
+    assert mapper.engine({'hz': 400.0, 'engine': 0.2})[0] == 200.0         # over the top: the half order
+    assert mapper.engine({'hz': 900.0, 'engine': 0.2})[0] == 225.0         # (twice, a V12 at 9000 rpm)
+    assert mapper.engine({'hz': 300.0, 'engine': 0.2})[0] == 300.0
+    assert mapper.engine({'hz': 200.0, 'engine': 0.3, 'thump': 0.4}) == (200.0, 0.7)     # the gear change's thump
+    assert mapper.engine({'hz': 200.0, 'engine': 0.9, 'thump': 5.0})[1] == 1.0           # never over full
     assert mapper.bands({'hz': 0.0, 'engine': 0.0}) == (None, None)
     assert mapper.bands({'hz': 100.0, 'engine': 0.001}) == (None, None)
+    cut = ss.Synth()                                                       # the limiter's cuts reach the amplitude
+    cut.update(sample(rpm=7950.0, throttle=1.0, max_rpm=8000.0))
+    cut.render(300)
+    levels = []
+    for _ in range(40):
+        cut.render(12)
+        levels.append(mapper.bands(cut.parts)[0][1])
+    assert min(levels) < 0.35 * max(levels)
 
 
-def test_traction_plays_on_the_right_actuator_as_a_beat_or_as_hopping_noise():
+def test_traction_pulses_at_resonance_and_a_strong_event_mutes_the_engine():
     mapper = hd.HdMapper()
     engine = {'hz': 200.0, 'engine': 0.4}
-    left, right = mapper.bands(dict(engine, spin=0.6))
-    assert left == mapper.engine(engine)                                   # the engine stays on the left
-    assert (right[0], right[2]) == mapper.pairs['spin'] and right[1] == right[3] == 0.3     # peaks at the part's 0.6
-    assert (mapper.bands(dict(engine, lock=0.5, spin=0.2))[1][0::2]) == mapper.pairs['lock']    # the larger part
-    assert (mapper.bands(dict(engine, abs=0.5))[1][0::2]) == mapper.pairs['abs']
-    seen = set()
-    for _ in range(20):
-        low, a_low, high, a_high = mapper.bands(dict(engine, slide=0.5))[1]
-        assert 90.0 <= low <= 200.0 <= high <= 400.0 and abs(a_low - 0.35) < 1e-9 and a_low == a_high
-        seen.add(round(low))
-    assert len(seen) > 10                                                  # a new frequency with every packet
-    assert mapper.bands({'hz': 0.0, 'engine': 0.0, 'spin': 0.6})[0] is None      # traction without an engine
-    assert mapper.bands(dict(engine, spin=2.0, slide=2.0))[1][1] <= 0.5
+    for kind, rate in (('abs', 14.0), ('lock', 17.0)):                     # on and off at the part's own rate
+        sides = [mapper.bands(dict(engine, **{kind: 0.5}), n * 0.001)[0] for n in range(1000)]
+        assert {(s[0], s[2]) for s in sides} == {hd.RESONANCE}             # both bands at resonance: the engine is muted
+        assert {(s[1], s[3]) for s in sides} == {(0.5, 0.5), (0.0, 0.0)}   # full depth: silent between the pulses
+        edges = sum(1 for a, b in zip(sides, sides[1:]) if a[3] == 0.0 and b[3] > 0.0)
+        assert abs(edges - rate) <= 1
+    spin = [mapper.bands(dict(engine, spin=0.6), n * 0.0125) for n in range(200)]
+    assert all(left == right for left, right in spin)
+    assert {s[0] for s in spin} == {(160.0, 0.6, 320.0, 0.6), (160.0, 0.0, 320.0, 0.0)}      # irregular pulses
+    on = [s[0][3] > 0.0 for s in spin]
+    assert 0.45 < sum(on) / len(on) < 0.75 and on != sorted(on) and on[:20] != on[20:40]
+    slide = {mapper.bands(dict(engine, slide=0.5), 0.0)[0] for _ in range(50)}
+    assert slide == {(160.0, 0.3, 320.0, 0.3), (160.0, 0.0, 320.0, 0.0)}   # softer
+    weak = {mapper.bands(dict(engine, spin=0.1), 0.0)[0] for _ in range(50)}
+    assert weak == {(200.0, 0.4, 320.0, 0.1), (200.0, 0.4, 320.0, 0.0)}    # a weak one: over the engine, high band only
+    assert hd.HdMapper().bands(dict(engine, lock=0.5, spin=0.2), 0.0)[0] == (160.0, 0.5, 320.0, 0.5)     # the strongest plays
+    alone = hd.HdMapper().bands({'hz': 0.0, 'engine': 0.0, 'abs': 0.5}, 0.0)[0]   # traction without an engine
+    assert alone == (160.0, 0.5, 320.0, 0.5)
+    assert hd.HdMapper().bands(dict(engine, lock=2.0, slide=2.0), 0.0)[0][3] == 1.0
+
+
+def test_traction_carriers_come_from_the_sliding_speed_over_the_tread():
+    mapper = hd.HdMapper()
+    assert mapper.carrier(4.5) == 150.0                                    # 4.5 m/s over 30 mm: 150 Hz, in the band
+    assert mapper.carrier(20.0) == pytest.approx(20.0 / 0.03 / 4)          # 667 Hz: two octaves down
+    assert mapper.carrier(1.5) == pytest.approx(200.0)                     # 50 Hz: two octaves up
+    assert mapper.carrier(0.3) == mapper.carrier(None) == mapper.carrier(0.0) == 160.0     # not believable: resonance
+    for speed in (0.7, 3.0, 9.0, 31.0, 80.0):
+        assert hd.STRONG_HZ[0] <= mapper.carrier(speed) < hd.STRONG_HZ[1]
+    engine = {'hz': 200.0, 'engine': 0.4}
+    lock = mapper.bands(dict(engine, lock=0.6, v_ground=20.0, v_spin=0.0, v_slide=9.0), 0.0)[0]
+    assert lock[0] == pytest.approx(166.67, abs=0.01) and lock[2] == pytest.approx(2 * lock[0])    # the ground speed's
+    spins = {mapper.bands(dict(engine, spin=0.6, v_ground=20.0, v_spin=4.5, v_slide=9.0), 0.0)[0][::2] for _ in range(10)}
+    assert spins == {(150.0, 300.0)}                                       # the slip speed's
+    slides = {mapper.bands(dict(engine, slide=0.6, v_ground=20.0, v_spin=4.5, v_slide=3.0), 0.0)[0][::2] for _ in range(10)}
+    assert slides == {(200.0, 400.0)}                                      # the sliding speed's
+    weak = mapper.bands(dict(engine, spin=0.1, v_spin=4.5), 0.0)[0]
+    assert weak[0] == 200.0 and weak[2] == 300.0                           # a weak one: the engine keeps the low band
+    measured = hd.HdMapper()                                               # the pulse at the measured lock cycle
+    sides = [measured.bands(dict(engine, lock=0.5, lock_rate=8.0), n * 0.001)[0] for n in range(1001)]
+    assert sum(1 for a, b in zip(sides, sides[1:]) if a[3] == 0.0 and b[3] > 0.0) == 8
+
+
+def test_synth_reports_the_speeds_and_the_lock_cycle():
+    synth = ss.Synth()
+    synth.update(sample(rpm=5000.0, throttle=1.0, speed=20.0, drivetrain='rwd', tyre_slip_ratio=(0.0, 0.0, 0.3, 0.3),
+                        tyre_slip_angle=(0.0, 0.0, 0.2, 0.2)))
+    synth.render(10)
+    assert synth.parts['v_ground'] == 20.0 and synth.parts['v_spin'] == pytest.approx(0.3 * 20.0)
+    assert synth.parts['v_slide'] == pytest.approx(0.2 * 20.0) and synth.parts['lock_rate'] is None
+    for n in range(60):                                                    # a wheel locking and released 10 times a second
+        slip = -0.4 if n % 6 < 3 else -0.02
+        synth.update(sample(rpm=3000.0, throttle=0.0, brake=1.0, speed=30.0, tyre_slip_ratio=(slip, slip, 0.0, 0.0)))
+        synth.render(17 if n % 3 else 16)
+    assert synth.parts['lock_rate'] == pytest.approx(10.0, abs=0.3)
+    synth.update(sample(rpm=3000.0, throttle=0.0, brake=1.0, speed=30.0, tyre_slip_ratio=(-0.4,) * 4))
+    synth.render(400)                                                      # held locked: no cycle any more
+    synth.update(sample(rpm=3000.0, throttle=0.0, brake=1.0, speed=30.0, tyre_slip_ratio=(-0.4,) * 4))
+    assert synth.motion['lock_rate'] is None
+    synth.update(None)
+    assert synth.motion == {'ground': 0.0, 'spin': 0.0, 'slide': 0.0, 'lock_rate': None}
+
+
+def test_the_engines_resonance_boost_is_an_option_and_off_by_default():
+    engine = {'hz': 90.0, 'engine': 0.4}
+    assert hd.ENGINE_BOOST == 0.0 and hd.HdMapper().bands(engine)[0] == (90.0, 0.4, 320.0, 0.0)
+    assert hd.HdMapper(boost=0.5).bands(engine)[0] == (90.0, 0.4, 320.0, 0.2)       # the pitch stays on the low band
+    assert hd.HdMapper(boost=5.0).boost == 1.0
+    assert hd.HdMapper(boost=0.5).bands(dict(engine, abs=0.5), 0.0)[0] == (160.0, 0.5, 320.0, 0.5)   # an event wins
 
 
 # -- detection --
@@ -234,8 +293,8 @@ def _output(tmp_path, **kw):
 
     def packets():
         data = target.read_bytes()
-        assert len(data) % 10 == 0
-        return [data[i:i + 10] for i in range(0, len(data), 10)]
+        assert len(data) % hd.PACKET_LEN == 0
+        return [data[i:i + hd.PACKET_LEN] for i in range(0, len(data), hd.PACKET_LEN)]
     return out, guard, packets, slept
 
 
@@ -274,7 +333,7 @@ def test_close_sends_silence_twice_then_stops_the_guard_and_closes(tmp_path):
     out, guard, packets, slept = _output(tmp_path)
     out.set((200.0, 0.5, 400.0, 0.2), None, 1.0)
     out.close()
-    assert [p[2:] for p in packets()[-2:]] == [hd.NEUTRAL * 2] * 2 and slept == [hd.PERIOD]
+    assert [p[2:10] for p in packets()[-2:]] == [hd.NEUTRAL * 2] * 2 and slept == [hd.CLOSE_GAP]
     assert guard.writes[-1] == (ecodes.EV_FF, 5, 0) and guard.erased == [5] and guard.closed and out.fd is None
     out.close()                                                             # again: nothing
     assert len(packets()) == 3
@@ -451,7 +510,7 @@ def test_changing_the_output_closes_the_hd_output_and_the_fallback_pad(monkeypat
 def test_set_config_and_the_model_carry_the_hd_output(tmp_path):
     shaker = sp.ShakerProcess()
     shaker.set_config(True, None, 50, 60, 'hd', None)
-    assert shaker._cfg == (True, None, 50, 60, 'hd', None)
+    assert shaker._cfg == (True, None, 50, 60, 'hd', None, ('hd',))
     shaker.set_config(False, None, 50, 60, 'nonsense', None)
     assert shaker._cfg[4] == 'controller'
     from oversteer.model import Model
@@ -480,15 +539,149 @@ def test_the_window_shows_the_controllers_line_only_with_the_hd_output(monkeypat
     from oversteer.gtk_ui import GtkUi
     monkeypatch.setattr(hd, 'hd_candidates', lambda *a, **kw: [NOT_RAW])
     ui = GtkUi.__new__(GtkUi)
-    rows = [Gtk.ListBoxRow() for _ in range(4)]
-    ui.seat_shaker_device_row, ui.seat_shaker_audio_row, ui.seat_shaker_advice_row, ui.seat_shaker_hd_row = rows
+    rows = [Gtk.ListBoxRow() for _ in range(3)]
+    ui.seat_shaker_audio_row, ui.seat_shaker_advice_row, ui.seat_shaker_hd_row = rows
     for row in rows:
         row.add(Gtk.Label(label='x'))
     ui.seat_shaker_hd_status = Gtk.Label()
-    GtkUi._show_seat_shaker_output(ui, 'controller')
-    assert [r.get_visible() for r in rows] == [True, False, True, False] and ui.seat_shaker_hd_status.get_text() == ''
-    GtkUi._show_seat_shaker_output(ui, 'hd')
-    assert [r.get_visible() for r in rows] == [False, False, False, True]
+    GtkUi._show_seat_shaker_outputs(ui, ('pad:Pad',))
+    assert [r.get_visible() for r in rows] == [False, True, False] and ui.seat_shaker_hd_status.get_text() == ''
+    GtkUi._show_seat_shaker_outputs(ui, ('hd', 'pad:Pad'))
+    assert [r.get_visible() for r in rows] == [False, True, True]
     assert 'no write access to /dev/hidraw3' in ui.seat_shaker_hd_status.get_text()
-    GtkUi._show_seat_shaker_output(ui, 'audio')
-    assert [r.get_visible() for r in rows] == [False, True, False, False]
+    GtkUi._show_seat_shaker_outputs(ui, ('audio', 'hd'))
+    assert [r.get_visible() for r in rows] == [True, False, True]
+    GtkUi._show_seat_shaker_outputs(ui, ())
+    assert [r.get_visible() for r in rows] == [False, False, False]
+
+
+# -- more than one output at once --
+
+def test_every_chosen_output_plays_and_each_is_lost_on_its_own(monkeypatch):
+    """The Switch controller's HD rumble and two pads at once; one pad unplugged: the others play on."""
+    opened, pads = [], []
+
+    def hd_opener(candidate, opener):
+        opened.append(FakeHd(candidate))
+        return opened[-1]
+
+    class Unplugged(FakePad):
+        def upload_effect(self, effect):
+            if len(self.uploads) >= 2:
+                raise OSError(19, 'No such device')
+            return super().upload_effect(effect)
+
+    def pad_opener(path):
+        pads.append((Unplugged if path == '/dev/input/event30' and not any(p.path == path for p in pads) else FakePad)(path))
+        return pads[-1]
+    found = [('/dev/input/event28', 'GuliKit'), ('/dev/input/event30', 'Other pad'), ('/dev/input/event7', 'Pro Controller')]
+    cfg = ('cfg', True, None, 100, 100, 'controller', None, ('hd', 'pad:GuliKit', 'pad:Other pad'))
+    import signal as _signal
+    monkeypatch.setattr(sp, '_prctl', lambda *a: None)
+    monkeypatch.setattr(_signal, 'signal', lambda *a: None)
+    monkeypatch.setattr(sp, 'pad_candidates', lambda devices=None, root=None: found)
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    vary = [('s', ss.frame_of(sample(rpm=rpm, throttle=1.0, max_rpm=8000.0, cylinders=4))) for rpm in (2000.0, 7000.0)]
+
+    def feed():
+        parent.send(pickle.dumps(cfg))
+        end = time.monotonic() + 2.8
+        while time.monotonic() < end:
+            parent.send(pickle.dumps(vary[int(time.monotonic() * 4) % 2]))     # a changing level: the pads keep being written
+            time.sleep(0.01)
+        parent.close()
+    t = threading.Thread(target=feed)
+    t.start()
+    sp._child_main(child, 0, opener=pad_opener, hd_opener=hd_opener, hd_finder=lambda device: RAW)
+    t.join()
+    assert len(opened) == 1 and opened[0].closed and len(opened[0].sets) > 40           # HD played all the way
+    paths = [p.path for p in pads]
+    assert paths.count('/dev/input/event28') == 1 and '/dev/input/event7' not in paths  # never the HD controller's node
+    gulikit = next(p for p in pads if p.path == '/dev/input/event28')
+    assert len(gulikit.uploads) > 10 and gulikit.closed
+    lost = [p for p in pads if p.path == '/dev/input/event30']
+    assert len(lost) == 2 and lost[0].closed and len(lost[0].uploads) == 2 and lost[1].uploads   # reopened after 2 s
+
+
+def test_two_pads_never_share_a_node_and_an_unticked_one_is_closed(monkeypatch):
+    pads = []
+
+    def pad_opener(path):
+        pads.append(FakePad(path))
+        return pads[-1]
+    both = ('cfg', True, None, 100, 100, 'controller', None, ('pad:', 'pad:other pad'))
+    one = ('cfg', True, None, 100, 100, 'controller', None, ('pad:',))
+    none = ('cfg', True, None, 100, 100, 'controller', None, ())
+    _run_child(monkeypatch, [(0.3, both, S), (0.3, one, S), (0.3, none, S)], opener=pad_opener)
+    assert [p.path for p in pads] == ['/dev/input/event28']                 # the first pad is the named one: opened once
+    assert pads[0].closed and pads[0].writes[-1] == (ecodes.EV_FF, 3, 0)    # nothing ticked: stopped and let go
+
+
+def test_output_ids_options_and_the_older_single_choice(monkeypatch):
+    assert sp.legacy_outputs('controller', None) == ('pad:',) and sp.legacy_outputs('controller', 'Pad') == ('pad:Pad',)
+    assert sp.legacy_outputs('audio', 'Pad') == ('audio',) and sp.legacy_outputs('hd', None) == ('hd',)
+    assert sp.clean_outputs(['hd', 'pad:A', 'hd', 'speakers', 3, 'audio']) == ('hd', 'pad:A', 'audio')
+    pads = [('/dev/input/event28', 'GuliKit'), ('/dev/input/event7', 'Nintendo Co., Ltd. Pro Controller')]
+    options = sp.output_options(('pad:Gone', 'pad:'), pads=pads, hds=[RAW])
+    assert [o[0] for o in options] == ['audio', 'hd', 'pad:GuliKit', 'pad:Gone', 'pad:']     # the Pro Controller once, as HD
+    assert 'HD rumble' in options[1][2] and options[3][1] == 'Gone (not connected)'
+    assert [o[0] for o in sp.output_options((), pads=pads[:1], hds=[])] == ['audio', 'pad:GuliKit']
+    assert 'No Switch Pro Controller' in sp.output_options(('hd',), pads=[], hds=[])[1][2]
+
+
+def test_the_output_set_is_saved_and_older_settings_still_load(tmp_path):
+    from oversteer.model import Model
+    store = str(tmp_path / 'seat_shaker.ini')
+    old = Model.shaker_store, Model.shaker_global
+    try:
+        with open(store, 'w') as f:                                    # written by the version before the set
+            f.write("[DEFAULT]\nseat_shaker = 1\nseat_shaker_device = GuliKit\nseat_shaker_output = controller\n")
+        Model.load_shaker_store(store)
+        model = Model.__new__(Model)
+        model.data, model.ui = {'seat_shaker': None}, None
+        assert model.get_seat_shaker_outputs() == ('pad:GuliKit',) and model.get_seat_shaker() is True
+        model.data = {'seat_shaker_output': 'audio', 'seat_shaker_device': None}       # an older profile's keys win
+        assert model.get_seat_shaker_outputs() == ('audio',)
+        model.data = {'seat_shaker': None}
+        model.set_seat_shaker_outputs(['hd', 'pad:GuliKit', 'pad:100% pad, "B"', 'nonsense'])
+        assert model.get_seat_shaker_outputs() == ('hd', 'pad:GuliKit', 'pad:100% pad, "B"')
+        assert model.get_seat_shaker_output() == 'hd' and model.get_seat_shaker_device() == 'GuliKit'     # the older keys follow
+        Model.load_shaker_store(store)                                 # a new start, a profile without the keys
+        other = Model.__new__(Model)
+        other.data, other.ui = {'seat_shaker': None}, None
+        assert other.get_seat_shaker_outputs() == ('hd', 'pad:GuliKit', 'pad:100% pad, "B"')
+        other.set_seat_shaker_outputs([])
+        assert other.get_seat_shaker_outputs() == ()                   # nothing ticked is a choice too
+        other.set_seat_shaker_output('audio')                          # the older setter still works
+        assert other.get_seat_shaker_outputs() == ('audio',)
+        assert 'seat_shaker_outputs' in Model.SHAKER_KEYS
+    finally:
+        Model.shaker_store, Model.shaker_global = old
+
+
+def test_the_window_lists_one_checkbox_per_output_and_ticking_sets_the_set(monkeypatch):
+    gi = __import__('gi')
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import Gtk
+    from oversteer.gtk_ui import GtkUi
+    monkeypatch.setattr(sp, 'output_options', lambda chosen=(), pads=None, hds=None: [
+        ('audio', 'Sound output', ''), ('hd', 'Switch HD rumble', 'Pro: plays'), ('pad:GuliKit', 'GuliKit', '')])
+    sets = []
+
+    class Model:
+        def set_seat_shaker_outputs(self, outputs):
+            sets.append(tuple(outputs))
+    ui = GtkUi.__new__(GtkUi)
+    ui.controller = type('C', (), {'model': Model()})()
+    ui.seat_shaker_outputs_box = Gtk.Box()
+    ui.seat_shaker_audio_row, ui.seat_shaker_advice_row = Gtk.ListBoxRow(), Gtk.ListBoxRow()
+    GtkUi._fill_seat_shaker_outputs(ui, ('hd',))
+    checks = dict(ui._seat_shaker_checks)
+    assert list(checks) == ['audio', 'hd', 'pad:GuliKit'] and [c.get_active() for c in checks.values()] == [False, True, False]
+    assert checks['hd'].get_tooltip_text() == 'Pro: plays' and not sets            # filling is not a choice
+    checks['pad:GuliKit'].set_active(True)
+    assert sets == [('hd', 'pad:GuliKit')] and GtkUi._seat_shaker_chosen(ui) == ('hd', 'pad:GuliKit')
+    GtkUi._fill_seat_shaker_outputs(ui, ('hd', 'pad:GuliKit'))
+    assert dict(ui._seat_shaker_checks)['hd'] is checks['hd']                      # unchanged: not rebuilt
+    GtkUi._fill_seat_shaker_outputs(ui, ('audio',))
+    assert GtkUi._seat_shaker_chosen(ui) == ('audio',) and len(sets) == 1

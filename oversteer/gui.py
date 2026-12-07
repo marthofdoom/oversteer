@@ -578,7 +578,7 @@ class Gui:
         self.populate_profiles()
         m = self.model
         self.ui.set_seat_shaker(m.get_seat_shaker(), m.get_seat_shaker_device(), m.get_seat_shaker_engine(), m.get_seat_shaker_traction(),
-                                m.get_seat_shaker_output(), m.get_seat_shaker_audio_device())
+                                m.get_seat_shaker_output(), m.get_seat_shaker_audio_device(), m.get_seat_shaker_outputs())
         self.apply_seat_shaker()
 
     def change_device(self, device_id):
@@ -798,7 +798,7 @@ class Gui:
         wanted = self._shaker_wanted()
         self.seat_shaker.set_config(wanted, model.get_seat_shaker_device(), model.get_seat_shaker_engine(),
                                     model.get_seat_shaker_traction(), model.get_seat_shaker_output(),
-                                    model.get_seat_shaker_audio_device())
+                                    model.get_seat_shaker_audio_device(), model.get_seat_shaker_outputs())
         telemetry = self.telemetry
         if wanted and telemetry is None:
             self.apply_rev_leds()
