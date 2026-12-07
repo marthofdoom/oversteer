@@ -235,7 +235,7 @@ def stats(reader, profile):
 
 def car_stats(reader, profile, ids):
     """`data/stats/car?car=<ids>`: one car's (its ids') driving in numbers, or None where none is the profile's.
-    {name, game, shifts: [{gear, rpm (median), n}] (the flat-out changes up, the ones the shift coaching counts),
+    {name, game, shifts: [{gear, rpm (median), n}] (the flat-out changes up one gear, the launch's first change left out),
     launch: {n, best, median} (seconds to 50 km/h from the release, the launch events of the runs that began standing:
     the runs' traces begin at 3 m/s, so no 0-100 km/h or 0-60 mph can be read; None without one)}."""
     cars = {c['id']: c for c in reader.car_list(profile)}
@@ -246,7 +246,8 @@ def car_stats(reader, profile, ids):
     by_gear = {}
     for gear, rpm in reader._rows(
             'SELECT h.gear, h.rpm FROM shifts h JOIN sessions s ON h.session = s.id WHERE s.car IN ({}) '
-            "AND h.direction = 'up' AND h.flat_out = 1 AND h.rpm > 0 AND h.gear > 0".format(marks), tuple(ids)):
+            "AND h.direction = 'up' AND h.flat_out = 1 AND h.rpm > 0 AND h.gear > 0 AND h.gear_to = h.gear + 1 "
+            "AND (h.flags IS NULL OR h.flags NOT LIKE '%launch%')".format(marks), tuple(ids)):
         by_gear.setdefault(gear, []).append(rpm)
     times = [t for (t,) in reader._rows(
         'SELECT e.value FROM events e JOIN runs r ON e.run = r.id JOIN sessions s ON r.session = s.id '

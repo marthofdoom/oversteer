@@ -176,6 +176,9 @@ def twins(tmp_path):
         for gear, rpm in ((1, 6000.0), (1, 6400.0), (1, 7000.0), (2, 6500.0)):
             store.add_shift(s, run, {'at': 1.0, 'gear': gear, 'gear_to': gear + 1, 'direction': 'up', 'rpm': rpm,
                                      'flat_out': 1})
+        store.add_shift(s, run, {'at': 1.5, 'gear': 1, 'gear_to': 2, 'direction': 'up', 'rpm': 3000.0, 'flat_out': 1,
+                                 'flags': 'launch'})                                   # the launch's own change
+        store.add_shift(s, run, {'at': 1.6, 'gear': 2, 'gear_to': 4, 'direction': 'up', 'rpm': 3000.0, 'flat_out': 1})  # a skip
         store.add_shift(s, run, {'at': 2.0, 'gear': 3, 'gear_to': 4, 'direction': 'up', 'rpm': 5000.0, 'flat_out': 0})
         store.add_events(run, [{'kind': 'launch', 'class': 'driver', 'value': 2.0 + n}])
     store.commit()

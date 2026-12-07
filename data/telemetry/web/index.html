@@ -919,7 +919,7 @@ async function live() {
     if (!document.hidden) {
       try { body = await get("/api/v1/live?since=" + lr.since); s = body.dash || null; } catch (e) { body = null; failed = true; }
       if (typeof RP !== "undefined" && RP.on) {
-        if (s || (body && body.state === "live")) rpStop();                 // a game is sending: back to the real data
+        if (s || (body && body.state === "live")) { rpStop(); polling = false; clearTimeout(liveTimer); liveTimer = setTimeout(live, 0); return; }   // a game is sending: back to the real data, from the start of its buffer (this body was asked for after the replay's seq)
         else { polling = false; clearTimeout(liveTimer); liveTimer = setTimeout(live, 1000); return; }
       }
       conn.failed = failed;

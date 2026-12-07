@@ -1020,7 +1020,7 @@ async function get(path) {
   const [p, qs] = path.split("?"), q = new URLSearchParams(qs || "");
   if (p === "/api/v1/data") return DD.index;
   if (p === "/api/v1/data/runs") {
-    let rows = DD.runs.filter((r) => (!q.get("game") || r.game === q.get("game")) && (!q.get("car") || r.car === Number(q.get("car"))) &&
+    let rows = DD.runs.filter((r) => (!q.get("game") || r.game === q.get("game")) && (!q.get("car") || q.get("car").split(",").includes(String(r.car))) &&
       (!q.get("stage") || r.stage === q.get("stage")) && (!q.get("session") || r.session === Number(q.get("session"))) &&
       (!q.get("class") || (r.run_class || "unclassified") === q.get("class")) && (!q.get("surface") || r.surface === q.get("surface")) &&
       (!q.get("discipline") || r.discipline === q.get("discipline")) && (!q.get("from") || r.started >= Number(q.get("from"))) &&
@@ -1052,7 +1052,7 @@ async function dvEnsure() {
 function dvFilterOptions() {
   const x = DV.index, game = dvSel("game").value;
   dvOptions(dvSel("game"), x.games.map((g) => [g, SHORT[g] || GAMES[g] || g]), "All games");
-  dvOptions(dvSel("car"), x.cars.filter((c) => !game || c.game === game).map((c) => [c.id, c.name]), "All cars");
+  dvOptions(dvSel("car"), x.cars.filter((c) => !game || c.game === game).map((c) => [(c.ids || [c.id]).join(","), c.name]), "All cars");
   dvOptions(dvSel("stage-sel"), x.stages.filter((st) => !game || st.game === game).map((st) => [st.key, (st.name || st.key) + " · " + st.runs]), "All stages");
   dvOptions(dvSel("class"), x.classes.map((c) => [c, c]), "All classes");
   dvOptions(dvSel("surface"), x.surfaces.map((c) => [c, c]), "Any surface");
