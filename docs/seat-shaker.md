@@ -22,7 +22,7 @@ fallback. Nothing plays unless the switch is on and Audio is chosen.
 Layers (the boundary is Synth -> waveform, so an audio shaker or the Switch Pro's HD rumble can be added as outputs):
 1. `oversteer/seat_shaker.py`, pure: `Synth.update(sample)`, `Synth.render(n)` (1 kHz; any rate). Engine at
    rpm / 60 x cylinders / 2 (cylinders from the game, else 4) with its 2nd harmonic, amplitude from the torque (sent or
-   throttle on a torque curve), idle lope, rev-limiter cut, gear-change thump. Traction in units of each tyre's peak:
+   throttle on a torque curve), idle lope, rev-limiter cut, gear-change clunk and surge (below). Traction in units of each tyre's peak:
    wheelspin (driven wheels: the game's own tyre_slip_ratio (ACR; wheel_rot x a radius learnt from free rolling only where it is not sent), Forza slip_ratio,
    RBR wheels_speed against speed), lock-up, ABS flag pulses, sliding (slip angle), Forza's surface rumble.
    `ErmMapper`: a Linkwitz-Riley split at 80 Hz, low -> the strong motor, high -> the weak, with hysteresis at the floor; ERM_START lifts values over the motor's stall.
@@ -31,8 +31,36 @@ Layers (the boundary is Synth -> waveform, so an audio shaker or the Switch Pro'
    place at most every 10 ms and only when a magnitude changed; silence after 0.5 s without a sample.
 
 `scripts/seat-shaker-check.py CAPTURE ...` runs the synth over recordings (no device): the engine's frequency range, how
-much of the time each motor is on, and where traction fires (launch, braking, cruise). Log
+much of the time each motor is on, and where traction fires (launch, braking, cruise), then the shifts (the gears' learnt
+ratios, the class counts, the amplitudes, how many shifts rang; `--shifts` lists each). Log
 `~/.cache/seat-shaker-check/latest.log`.
+
+## Gear changes and throttle reversals
+
+Only what the telemetry shows happened is played (`docs/seat-shaker-physics.md` has the inventory and each part's evidence).
+`_Shifts` in `seat_shaker.py` learns each gear's overall ratio per car (rpm over the driven wheels' speed: RBR's wheels_speed,
+else the wheels' rotation, else the ground speed with the tyres not slipping; in gear, clutch engaged, median), and sees a
+shift as a gear change, through neutral (gear 0, the time kept, the engine unloaded) or direct. Once the new gear is in and
+the clutch is back, the engine's rpm against that gear's input rpm (ratio x speed) is the engagement's mismatch. The clunk
+(32 Hz, decaying) grows with the mismatch, the torque passed (torque where sent, else throttle on the torque curve) and
+the clutch's release speed (where sent); a matched shift at low load is faint, the worst about twice a firm one. The
+driveline surge (4.5 Hz, ~0.45 s) is the game's own longitudinal acceleration ringing afterwards (its 1.5 to 7 Hz band
+beyond the road's), sized by the peak; it plays only for a game whose shifts have been seen to ring (median peak over 1.6x
+the road's), and the same test gates the lash clunk on a throttle reversal (the drive torque changing sign). A class label
+(clean, flat, missed, over-rev, unblipped down, rough, engage) is for the log and the check script and sizes nothing.
+
+## Zones, and the audio output's two channels
+
+Each part has a seat and a pedals weight (`seat_shaker.ZONE_WEIGHTS`, reasons in `docs/seat-shaker-physics.md`); the pad and
+HD outputs keep the mono mix (every part at 1). The audio output is stereo: each channel (left, right) is assigned **both**
+(the mono mix, the default: nothing changes until set), **seat**, **pedals** or **off**, with its own strength 0 to 100 %
+(default 100) applied after the engine and traction levels and before the soft limiter. Profile keys, each with the app-wide
+fallback: `seat_shaker_left_zone`, `seat_shaker_right_zone`, `seat_shaker_left_level`, `seat_shaker_right_level`. The FFB tab
+and the web page show, under the sound output, a zone dropdown, a strength and a **Test** button per channel, and **Swap**
+(zone and strength trade places). Test plays 40 Hz pulses on that channel alone at its strength for 1.5 s (left: two
+pulses, right: three) through the shaker process's audio output only: it needs the shaker on with Audio chosen (else it says
+so) and never reaches a pad or the Switch HD rumble; it does not need a game, and a test in progress is not restarted by
+another press.
 
 ## Audio output and a dedicated seat shaker
 

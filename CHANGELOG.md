@@ -8,6 +8,7 @@
 - Several outputs at once: a checkbox per output found, each opened (and lost) on its own; older single-output settings still read.
 - A pad you tick by name is hidden from games while the shaker uses it (Steam can still see a Switch Pro through its raw device; the app says so), and a mounting tip shows how to fix it to the seat.
 - The Flatpak now has sound access (`--socket=pulseaudio`) for the audio output.
+- Gear shifts and throttle reversals are felt from what the data shows: the clunk grows with the engine's rpm against the new gear's learnt input rpm and the torque passed, a missed or rough shift is harder, and a driveline surge plays only where the game's own acceleration rings; the audio output is stereo with a zone (seat, pedals, both), a strength and a Test per channel, and Swap. Inventory and each part's evidence: `docs/seat-shaker-physics.md`.
 
 ### Steering force
 - RBR: brake pull from pedal pressure and each wheel's load, with the car's own scrub from ACR (else 30 mm). FH6's brake pull and front-drive torque steer were tried and left off: FH6 sends no wheel loads, so its brake pull estimate stays too weak to feel (0.006 Nm), and torque steer needs the differential type, which no game sends.

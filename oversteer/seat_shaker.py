@@ -8,8 +8,10 @@ What is synthesised, and why (reality is the baseline; the pad's motors only dec
   (Sample.cylinders where sent, Forza; else 4), with its 2nd harmonic. Amplitude grows with the load: engine torque
   over the largest seen where the game sends it, else throttle x a torque curve that falls off at the rev ends. A
   floor keeps it felt on a closed throttle (engine braking is still the engine), and rises at idle, where the engine
-  is rough: an idle lope (uneven firing, ~2.7 Hz). A gear change is a decaying 32 Hz thump (the driveline's torque
-  step); the rev limiter cuts fuel and spark ~11 times a second (the amplitude gate).
+  is rough: an idle lope (uneven firing, ~2.7 Hz). A gear change is a decaying 32 Hz clunk (the driveline's torque
+  step) whose size follows the shift (_Shifts: the engine's rpm against the new gear's input rpm, the torque passed,
+  the clutch's release) with a decaying ~4.5 Hz driveline surge after a rough one; a throttle reversal is a smaller
+  lash clunk; the rev limiter cuts fuel and spark ~11 times a second (the amplitude gate).
 - Traction, in units of the tyre's own peak (1 = at the limit, so the figures of every game mean the same):
   wheelspin (a driven wheel faster than the ground: shudder, 38 Hz), lock-up (a wheel slower than the ground under the
   brake: judder, 17 Hz), ABS (the game's flag: 14 Hz on/off pulses), sliding (slip angle past the peak: broadband
@@ -21,6 +23,8 @@ What is synthesised, and why (reality is the baseline; the pad's motors only dec
 - Band split: below SPLIT_HZ goes to the strong (heavy, slow) motor, above it to the weak (light, fast) one. Each
   band's amplitude is the root mean square of the band times sqrt 2 (the amplitude of the sine of that power)."""
 import math
+from collections import deque
+from statistics import median
 
 RATE = 1000.0                    # Hz of the waveform: enough for the pad; render() takes any rate (48 kHz for audio)
 PEAK_RATIO = 0.15                # raw slip ratio at a tyre's peak force
@@ -36,11 +40,20 @@ CYLINDERS_DEFAULT = 4
 
 ENGINE_PEAK = 0.55               # waveform amplitude (1 = the full range of a motor) of full load
 TRACTION_PEAK = 0.8
+# Where a real car puts each part: (seat, pedals) weights. The mono mix (pads, HD, an audio channel on 'both') is every
+# part at 1, as before zones; docs/seat-shaker-physics.md gives the reasons.
+ZONES = ('seat', 'pedals')
+ZONE_WEIGHTS = {'engine': (1.0, 0.5), 'clunk': (1.0, 0.5), 'surge': (1.0, 0.3), 'spin': (1.0, 0.0), 'lock': (0.4, 1.0),
+                'abs': (0.25, 1.0), 'slide': (1.0, 0.0), 'road': (1.0, 0.0)}
+CLUNK_HZ = 32.0                  # the driveline's torque step (gear change, lash)
+SURGE_HZ = 4.5                   # the driveline's torsional mode after a rough shift (3 to 6 Hz in real cars)
+SURGE_TAU = 0.45                 # s: 2 to 3 visible cycles
 
 # What a Sample must carry for the synth (Frame is those and nothing else, cheap to send to the shaker process)
 FIELDS = ('rpm', 'max_rpm', 'idle_rpm', 'throttle', 'brake', 'gear', 'speed', 'drivetrain', 'cylinders', 'torque',
           'running', 'handbrake', 'wheel_rot', 'wheels_speed', 'slip_ratio', 'slip_kind', 'slip_angle',
-          'tyre_slip_angle', 'tyre_slip_ratio', 'combined_slip', 'surface_rumble', 'abs_active', 'car', 'yaw_rate', 'steer')
+          'tyre_slip_angle', 'tyre_slip_ratio', 'combined_slip', 'surface_rumble', 'abs_active', 'car', 'yaw_rate', 'steer',
+          'clutch')
 
 
 class Frame:
@@ -77,6 +90,299 @@ def _sat(x):
     return 0.0 if x <= 0.0 else 1.0 if x >= 1.0 else x
 
 
+class _Shifts:
+    """What a real driveline puts through the seat at a gear change and at a throttle reversal, from what the telemetry
+    shows happened (nothing is played that the data does not show).
+
+    Each gear's overall ratio (rpm per m/s of the speed the driven wheels turn at) is learnt per car: the median of the
+    in-gear samples with the clutch engaged and the speed over 3 m/s. That speed is what the wheels read where the game
+    sends it (RBR's wheels_speed), else the driven wheels' rotation x a nominal 0.33 m (the radius cancels: the ratio
+    is only ever used against the same figure), else the ground speed, where the tyres must also not slip (under 0.3 of
+    their peak). A rigid driveline keeps rpm / wheel speed fixed even in wheelspin. A shift is a gear change, through
+    neutral (gear 0: no drive torque, the time there is kept) or direct. Measured when the new gear is in and the
+    clutch is back (at least SETTLE_S after, at most WAIT_S): the engine's rpm against the new gear's input rpm (ratio
+    x speed), which is the jolt of the engagement (a missed shift's flare and a downshift's rpm shortfall are in it);
+    the clunk grows with that mismatch, the torque passed and the clutch's release speed. The surge is the game's own
+    longitudinal acceleration ringing after it: the 1.5 to 7 Hz band of the acceleration (the fast mean over the slow
+    one) beyond what the road makes (twice its typical peak over such a window): sized by its peak. It is played only once the
+    game has shown that its shift windows ring (rings(): their median peak over 1.6 times the road's), so a game that
+    shows none gets none.
+    Throttle reversal with a gear in (the drive torque changes sign, sent or estimated) is a lash clunk only when the
+    same band then rings. The class is a label for the log and the check script (clean, engage, missed, over-rev,
+    unblipped down, rough, flat); it sizes nothing."""
+
+    MIN_N = 12                   # samples of a gear before its ratio is trusted
+    KEEP = 240
+    SETTLE_S = 0.04
+    WAIT_S = 0.30
+    MISSED_S = 0.6
+    NEUTRAL_MAX = 3.0            # a neutral longer than this is not a shift
+    TOL_RPM, TOL_FRAC = 250.0, 0.07
+    REF_RPM = 1500.0             # the mismatch that is a full jolt
+    R_NOM = 0.33                 # m: the nominal rolling radius that turns a wheel's rad/s into the reference speed
+    LASH_GAP = 0.4               # s between lash clunks, and after a gear change
+    BAND_FAST, BAND_SLOW = 0.03, 0.25      # s: the acceleration band's two means
+    WINDOW_S = 0.4               # s after a shift or reversal in which its ringing is looked for
+    EVIDENCE = 2.0               # x the road's own typical peak of the band over a window
+    EVIDENCE_MIN = 1.5           # m/s2: and never under this
+    RING_GAIN = 1.6              # the windows' median peak over the road's median block peak that counts as ringing
+    RING_REF = 8.0               # m/s2 of ringing that is a full surge
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.samples = {}                  # gear -> recent ratios
+        self._learnt_at = {}
+        self.pending = None
+        self.neutral = None                # (t0, the gear left, throttle at the start)
+        self.last_gear = None              # the forward gear last in (None: reverse or none yet)
+        self.change_at = -1e9
+        self.gear = None
+        self._rpm = self._t = None
+        self._clutch = None
+        self._release = (0.0, -1e9)        # the clutch's fastest release (per s) and when
+        self._state = 0                    # sign of the drive torque, with hysteresis: +1 on, -1 off, 0 unknown
+        self._slow = 0.0                   # its slow mean
+        self._lash_at = -1e9
+        self.events = deque(maxlen=256)
+        self.count = 0
+        self._fast = self._slow_a = None   # the acceleration's means
+        self._road = 1.0                   # the band's typical peak over a window on the road (m/s2)
+        self._blk = (0.0, 0.0)             # (the start of the block now, its peak)
+        self._road_peaks = deque(maxlen=80)            # the road's block peaks, and the peaks inside shift and lash windows:
+        self._window_peaks = {'shift': deque(maxlen=40), 'lash': deque(maxlen=40)}      # does this game ring at them at all?
+        self.ring = 0.0                    # the band now (m/s2)
+        self.window = None                 # {'until', 'peak', 'lash': the reversal's size or None, 'shift': bool}
+        self.surge = 0.0                   # the surge to play now (0: the data shows none)
+        self.fired = None                  # a lash event this update fired (shifts are returned)
+
+    def _band(self, s, dt):
+        """The acceleration's 1.5 to 7 Hz band (m/s2, signed) from the car's longitudinal acceleration; None where the
+        game sends none."""
+        acc = getattr(s, 'accel', None)
+        a = _num(acc[0]) if isinstance(acc, (tuple, list)) and acc else None
+        if a is None:
+            return None
+        if self._fast is None:
+            self._fast = self._slow_a = a
+        if dt > 0.0:
+            self._fast += (a - self._fast) * (1.0 - math.exp(-dt / self.BAND_FAST))
+            self._slow_a += (a - self._slow_a) * (1.0 - math.exp(-dt / self.BAND_SLOW))
+        return self._fast - self._slow_a
+
+    def _reference(self, s):
+        """(the speed behind the gearing in m/s or None, whether it is the driven wheels' own)."""
+        wheels = _num(getattr(s, 'wheels_speed', None))
+        if wheels is not None:
+            return abs(wheels), True
+        rot = getattr(s, 'wheel_rot', None)
+        if isinstance(rot, (tuple, list)) and len(rot) == 4:
+            vals = [abs(r) for r in rot if _num(r) is not None]
+            if len(vals) == 4:
+                drive = getattr(s, 'drivetrain', None)
+                if drive in ('fwd', 'rwd'):
+                    pair = vals[:2] if drive == 'fwd' else vals[2:]
+                    return sum(pair) / 2.0 * self.R_NOM, True
+                vals.sort()
+                return 0.5 * (vals[1] + vals[2]) * self.R_NOM, True      # all driven or unknown: the median wheel
+        v = _num(getattr(s, 'speed', None))
+        return (abs(v), False) if v is not None else (None, False)
+
+    def ratio(self, gear):
+        v = self.samples.get(gear)
+        return median(v) if v is not None and len(v) >= self.MIN_N else None
+
+    def ratios(self):
+        """{gear: (ratio, samples)} of the gears learnt."""
+        return {g: (median(v), len(v)) for g, v in sorted(self.samples.items()) if len(v) >= self.MIN_N}
+
+    def _learn(self, g, ratio):
+        v = self.samples.setdefault(g, deque(maxlen=self.KEEP))
+        known = median(v) if len(v) >= self.MIN_N else None
+        if known is None or abs(ratio - known) < 0.25 * known:        # (a slipping tyre or clutch is not the gearing)
+            v.append(ratio)
+
+    def update(self, s, c):
+        """s: the Sample; c: the Synth's context (clock, rpm, limit, load, drive, spin, lock, torque_max). Returns an event
+        dict where one fired (also kept in events), else None."""
+        g = getattr(s, 'gear', None)
+        t, rpm = c['clock'], c['rpm']
+        v, rigid = self._reference(s)
+        thr = _num(getattr(s, 'throttle', None)) or 0.0
+        clutch = _num(getattr(s, 'clutch', None))
+        dt = t - self._t if self._t is not None else 0.0
+        rate = abs(rpm - self._rpm) / dt if dt > 1e-3 and self._rpm is not None else 0.0
+        if clutch is not None and self._clutch is not None and dt > 1e-3:
+            drop = (self._clutch - clutch) / dt
+            if drop > self._release[0] or t - self._release[1] > 0.6:
+                self._release = (max(drop, 0.0), t)
+        self._clutch = clutch
+        self._rpm, self._t = rpm, t
+        self._watch(self._band(s, dt), t, dt, v)
+        if g is None:
+            self.gear = None
+            return None
+        event = None
+        self.fired = None
+        if self.gear is not None and g != self.gear:
+            event = self._changed(self.gear, g, t, thr, clutch)
+        self.gear = g
+        if self.pending is not None and g >= 1:
+            p = self.pending
+            waited = t - p['t']
+            if waited >= self.WAIT_S or (waited >= self.SETTLE_S and (clutch is None or clutch < 0.15)):
+                event = self._measure(p, s, c, v, rpm, thr, clutch)
+                self.pending = None
+        elif self.pending is None and g >= 1 and v is not None and v >= 3.0 and (clutch is None or clutch < 0.1) \
+                and (rigid or (c['spin'] < 0.3 and c['lock'] < 0.3)) and rate < 2500.0 and t - self.change_at > 0.3:
+            if t - self._learnt_at.get(g, -1e9) >= 0.05:
+                self._learn(g, rpm / v)
+                self._learnt_at[g] = t
+        if event is None and g >= 1 and self.pending is None and self.window is None and t - self.change_at > self.LASH_GAP:
+            self._lash(s, c, t, clutch, v)
+        return event
+
+    def rings(self, kind):
+        """Whether this game's `kind` windows ('shift', 'lash') ring more than its road does: the median peak over the last
+        windows beyond RING_GAIN times the road's median block peak (8 of each seen). A game that shows none gets no surge
+        and no lash clunk, whatever one window's noise does."""
+        mine, road = self._window_peaks[kind], self._road_peaks
+        return len(mine) >= 8 and len(road) >= 8 and median(mine) > self.RING_GAIN * median(road)
+
+    def _watch(self, band, t, dt, v):
+        """The band's level on the road, and the ringing inside a shift's or reversal's window: a surge sized by its peak
+        where it is beyond the road's; a reversal's lash clunk fires when it is first seen."""
+        w = self.window
+        self.ring = abs(band) if band is not None else 0.0
+        if w is not None and t > w['until']:
+            if band is not None:
+                self._window_peaks['lash' if w['lash'] is not None else 'shift'].append(w['peak'])
+            w = self.window = None
+        if band is None:
+            return
+        if w is None:
+            if v is not None and v >= 3.0 and dt > 0.0:
+                t0, peak = self._blk
+                if t - t0 >= self.WINDOW_S:
+                    if t0 != 0.0:
+                        self._road_peaks.append(peak)
+                    self._road = max(peak if t0 == 0.0 else self._road + 0.1 * (peak - self._road), 0.2)
+                    t0, peak = t, 0.0
+                self._blk = (t0 or t, max(peak, abs(band)))
+            return
+        w['peak'] = max(w['peak'], abs(band))
+        if w['peak'] <= max(self.EVIDENCE * self._road, self.EVIDENCE_MIN) or not self.rings('lash' if w['lash'] is not None else 'shift'):
+            return
+        size = min(w['peak'] / self.RING_REF, 1.0)
+        if w['lash'] is not None and w['ev'] is None:
+            ev = {'t': w['t'], 'kind': 'lash', 'from': None, 'to': self.gear, 'neutral': 0.0, 'class': 'lash',
+                  'rpm': self._rpm, 'input': None, 'mismatch': 0.0, 'load': w['lash'], 'release': 0.0,
+                  'clunk': 0.1 + 0.4 * size, 'surge': 0.0, 'tau': 0.09, 'ring': w['peak']}
+            w['ev'] = ev
+            self._push(ev)
+            self.fired = ev
+        elif w['ev'] is not None:
+            w['ev']['ring'] = w['peak']
+            if w['lash'] is None:
+                w['ev']['surge'] = max(w['ev']['surge'], 0.5 * size)
+        self.surge = max(self.surge, 0.5 * size) if w['lash'] is None else self.surge
+
+    def _changed(self, old, new, t, thr, clutch):
+        self.change_at = t
+        if new == 0:
+            if old >= 1:
+                self.neutral = (t, old, thr)
+            elif self.pending is not None:
+                self.neutral = (t, self.pending['from'], self.pending['thr'])
+            self.pending = None
+            return None
+        # a gear is in: from the neutral just left, a direct change, or from reverse / a standstill neutral
+        if self.pending is not None:
+            self.pending['to'], self.pending['t'] = new, t
+            self.pending['thr'] = max(self.pending['thr'], thr)
+            self.window = {'until': t + self.WINDOW_S, 'peak': 0.0, 'lash': None, 'ev': None, 't': t}
+            return None
+        came, dwell, from_thr = None, 0.0, thr
+        if old >= 1:
+            came = old
+        elif old == 0 and self.neutral is not None and t - self.neutral[0] < self.NEUTRAL_MAX:
+            came, dwell, from_thr = self.neutral[1], t - self.neutral[0], max(thr, self.neutral[2])
+        if new >= 1 and self.neutral is not None and old == 0:
+            self.neutral = None
+        self.pending = {'from': came, 'to': new, 't': t, 'neutral': dwell, 'thr': from_thr}
+        self.window = {'until': t + self.WINDOW_S, 'peak': 0.0, 'lash': None, 'ev': None, 't': t}
+        self.surge = 0.0
+        return None
+
+    def _measure(self, p, s, c, v, rpm, thr, clutch):
+        t = c['clock']
+        to, frm = p['to'], p['from']
+        p['release'] = self._release[0] if t - self._release[1] < 0.6 else 0.0      # (the clutch comes back after the change)
+        ratio = self.ratio(to)
+        inp = ratio * v if ratio is not None and v is not None and v >= 2.0 else None
+        mm = rpm - inp if inp is not None else 0.0
+        load = c['load']
+        limit = c['limit']
+        tol = max(self.TOL_RPM, self.TOL_FRAC * (inp or 0.0))
+        down = frm is not None and to < frm
+        if frm is None:
+            cls = 'engage'
+        elif p['neutral'] > self.MISSED_S:
+            cls = 'missed'
+        elif inp is None:
+            cls = 'clean'
+        elif down and limit and inp > limit:
+            cls, mm = 'over-rev', inp - limit + abs(mm)
+        elif down and -mm > tol:
+            cls = 'unblipped down'
+        elif abs(mm) > tol:
+            cls = 'rough'
+        elif frm is not None and to > frm and p['thr'] >= 0.8 and (clutch is None or clutch < 0.15) and p['release'] < 1.0:
+            cls = 'flat'
+        else:
+            cls = 'clean'
+        torque = max(load, 0.5) if cls in ('over-rev', 'unblipped down', 'rough', 'missed') else load
+        m1 = min(abs(mm) / self.REF_RPM, 1.0)
+        release = 0.5 + 0.5 * min(p['release'] / 6.0, 1.0) if p['release'] > 0.0 else 1.0       # a clutch dumped is a jolt
+        if cls == 'engage':
+            clunk = 0.15 + 0.4 * load
+        else:
+            clunk = 0.15 + 0.6 * load + 0.6 * m1 * (0.5 + 0.5 * torque) * release
+        ev = {'t': p['t'], 'kind': 'shift', 'from': frm, 'to': to, 'neutral': p['neutral'], 'class': cls, 'rpm': rpm,
+              'input': inp, 'mismatch': mm, 'load': load, 'release': p['release'], 'clunk': clunk, 'surge': 0.0,
+              'tau': 0.11, 'ring': 0.0}
+        if self.window is not None and self.window['lash'] is None:
+            self.window['ev'] = ev
+            ev['ring'] = self.window['peak']
+            if self.window['peak'] > max(self.EVIDENCE * self._road, self.EVIDENCE_MIN) and self.rings('shift'):
+                ev['surge'] = 0.5 * min(self.window['peak'] / self.RING_REF, 1.0)
+        self._push(ev)
+        return ev
+
+    def _lash(self, s, c, t, clutch, v):
+        """The drive torque's sign changes with a gear in: a window opens in which the band must ring for the clunk."""
+        d = c['drive']
+        slow, self._slow = self._slow, self._slow + 0.08 * (d - self._slow)
+        if clutch is not None and clutch > 0.3 or v is None or v < 2.0:
+            self._state = 0
+            self._slow = d
+            return
+        new = 1 if d > 0.06 else -1 if d < -0.04 else self._state
+        old, self._state = self._state, new
+        if old == 0 or new == old or t - self._lash_at < self.LASH_GAP or c['limiter']:
+            return
+        size = min(abs(d - slow), 1.0)
+        if size < 0.12:
+            return
+        self._lash_at = t
+        self.window = {'until': t + self.WINDOW_S, 'peak': 0.0, 'lash': size, 'ev': None, 't': t}
+
+    def _push(self, ev):
+        self.events.append(ev)
+        self.count += 1
+
+
 class Synth:
     """The seat's vibration from a stream of Samples. update() takes the newest; render(n) makes the next n points."""
 
@@ -87,9 +393,16 @@ class Synth:
         self._radius = [None] * 4
         self._car = None
         self._reset_car()
+        self.line = _Shifts()
         self._gear = None
-        self._thump = 0.0                  # the gear change's thump: its amplitude now (decays while rendering)
+        self._thump = 0.0                  # the gear change's (or lash's) clunk: its amplitude now (decays while rendering)
         self._thump_t = 0.0
+        self._thump_tau = 0.11
+        self._surge = 0.0                  # the driveline surge after a rough shift (decays while rendering)
+        self._surge_t = 0.0
+        self._surge_set = 0.0              # the surge amplitude the data last asked for
+        self._load = self._drive = 0.0
+        self._limit_now = None
         # targets (set by update), the smoothed values (moved by render)
         self.engine_hz = 0.0               # Hz: the firing frequency now
         self.target = {'hz': 0.0, 'engine': 0.0, 'spin': 0.0, 'lock': 0.0, 'abs': 0.0, 'slide': 0.0, 'road': 0.0}
@@ -121,6 +434,8 @@ class Synth:
         self._gear_at = -1e9
         self._clock = 0.0
         self._locked, self._lock_at, self._lock_rate = False, None, None
+        if hasattr(self, 'line'):
+            self.line.reset()
 
     def set_levels(self, engine, traction):
         """Each 0..1 (the settings' % / 100)."""
@@ -140,6 +455,7 @@ class Synth:
             self.motion = {'ground': 0.0, 'spinning': 0.0, 'braked': 0.0, 'lock_rate': None}
             self.limiter = False
             self._gear = None
+            self.line.gear, self.line.pending, self.line.neutral = None, None, None
             return
         car = getattr(s, 'car', None)
         if car != self._car:
@@ -148,6 +464,7 @@ class Synth:
             self._car = car
         self._engine(s)
         self._traction(s)
+        self._driveline(s)
 
     def _learn_limit(self, rpm, throttle, gear):
         """A game that sends no max_rpm (RBR): the limiter is where the rpm is cut again and again with the throttle
@@ -198,10 +515,37 @@ class Synth:
         self.limiter = bool(limit and rpm >= 0.985 * limit and throttle > 0.8)
         gear = getattr(s, 'gear', None)
         if self._gear is not None and gear is not None and gear != self._gear:
-            self._thump, self._thump_t = 0.9, 0.0
             self._gear_at = self._clock
         self._gear = gear
+        if gear == 0:                                           # no drive torque through the box: the engine unloaded
+            t['engine'] = (0.06 + 0.14 * self.idleness + 0.08 * frac) / 0.72 * ENGINE_PEAK
+        self._load = load
+        if torque is not None and self._torque_max > 0.0:
+            self._drive = max(-1.0, min(torque / self._torque_max, 1.0))
+        else:
+            self._drive = load if throttle > 0.05 else -0.1             # off the throttle the engine brakes the car
+        self._limit_now = limit
         self.engine_hz = t['hz']
+
+    def _driveline(self, s):
+        """A gear change or throttle reversal's clunk (and surge) from _Shifts."""
+        rpm = _num(getattr(s, 'rpm', None))
+        if rpm is None or rpm < RPM_ALIVE:
+            return
+        ev = self.line.update(s, {'clock': self._clock, 'rpm': rpm, 'limit': self._limit_now, 'load': self._load,
+                                  'drive': self._drive, 'spin': self.traction['spin'], 'lock': self.traction['lock'],
+                                  'limiter': self.limiter})
+        ev = ev or self.line.fired
+        if ev is not None:
+            self._thump, self._thump_t, self._thump_tau = ev['clunk'], 0.0, ev['tau']
+        want = self.line.surge
+        if want < self._surge_set:
+            self._surge_set = want
+        elif want > self._surge_set + 0.02:                    # the band rings beyond the road's (sized by its peak)
+            self._surge_set = want
+            if self._surge < 0.01:
+                self._surge_t = 0.0
+            self._surge = max(self._surge, want)
 
     def _traction(self, s):
         t = self.target
@@ -315,6 +659,13 @@ class Synth:
 
     def render(self, n):
         """The next n points of the waveform (rate Hz): engine and traction, each at its level, about -1..1."""
+        return self._render(n, False)
+
+    def render_zones(self, n):
+        """(mono, seat, pedals): the same n points, and the seat's and the pedals' own mix of the parts (ZONE_WEIGHTS)."""
+        return self._render(n, True)
+
+    def _render(self, n, zones):
         dt = 1.0 / self.rate
         k = 1.0 - math.exp(-dt / 0.02)                            # amplitudes' smoothing, 20 ms
         kf = 1.0 - math.exp(-dt / 0.03)                           # the firing frequency's, 30 ms
@@ -322,8 +673,10 @@ class Synth:
         now, tgt, ph = self._now, self.target, self._phase
         self._clock += n * dt
         tau = 2.0 * math.pi
-        out = []
+        out, seat, pedals = [], [], []
         amp_sum = 0.0
+        w = ZONE_WEIGHTS
+        el, tl = self.engine_level, self.traction_level
         for _ in range(n):
             for key in ('engine', 'spin', 'lock', 'abs', 'slide', 'road'):
                 now[key] += (tgt[key] - now[key]) * k
@@ -340,26 +693,40 @@ class Synth:
             wave = math.sin(ph['engine'])
             if 2.0 * hz < 0.45 * self.rate:
                 wave = (wave + 0.4 * math.sin(2.0 * ph['engine'] + 0.6)) / 1.2
-            engine = amp * wave
+            base = engine = amp * wave
+            clunk = surge = 0.0
             if self._thump > 0.01:
                 self._thump_t += dt
-                self._thump *= math.exp(-dt / 0.11)
-                engine += self._thump * math.sin(tau * 32.0 * self._thump_t) * ENGINE_PEAK
+                self._thump *= math.exp(-dt / self._thump_tau)
+                clunk = self._thump * math.sin(tau * CLUNK_HZ * self._thump_t) * ENGINE_PEAK
+                engine += clunk
+            if self._surge > 0.01:
+                self._surge_t += dt
+                self._surge *= math.exp(-dt / SURGE_TAU)
+                surge = self._surge * math.sin(tau * SURGE_HZ * self._surge_t) * ENGINE_PEAK
+                engine += surge
             noise = self._rand()
             self._lp += (noise - self._lp) * kn
-            traction = (now['spin'] * math.sin(ph['spin']) + now['lock'] * math.sin(ph['lock'])
-                        + now['abs'] * (1.0 if math.sin(ph['abs']) > 0.0 else -1.0)
-                        + now['slide'] * self._lp * 4.0 + now['road'] * noise)
-            out.append(engine * self.engine_level + traction * self.traction_level)
+            spin = now['spin'] * math.sin(ph['spin'])
+            lock = now['lock'] * math.sin(ph['lock'])
+            absw = now['abs'] * (1.0 if math.sin(ph['abs']) > 0.0 else -1.0)
+            slide = now['slide'] * self._lp * 4.0
+            road = now['road'] * noise
+            traction = spin + lock + absw + slide + road
+            out.append(engine * el + traction * tl)
+            if zones:
+                for i, dest in ((0, seat), (1, pedals)):
+                    dest.append(el * (w['engine'][i] * base + w['clunk'][i] * clunk + w['surge'][i] * surge)
+                                + tl * (w['spin'][i] * spin + w['lock'][i] * lock + w['abs'][i] * absw
+                                        + w['slide'][i] * slide + w['road'][i] * road))
         if n > 0:
-            el, tl = self.engine_level, self.traction_level
             self.parts = {'hz': now['hz'], 'engine': amp_sum / n * el,
-                          'thump': self._thump * ENGINE_PEAK * el if self._thump > 0.01 else 0.0,
+                          'thump': (self._thump + self._surge) * ENGINE_PEAK * el if self._thump + self._surge > 0.01 else 0.0,
                           'spin': now['spin'] * tl, 'lock': now['lock'] * tl, 'abs': now['abs'] * tl,
                           'slide': now['slide'] * tl, 'road': now['road'] * tl,
                           'v_spinning': self.motion['spinning'], 'v_braked': self.motion['braked'],
                           'lock_rate': self.motion['lock_rate']}
-        return out
+        return (out, seat, pedals) if zones else out
 
 
 class _Biquad:

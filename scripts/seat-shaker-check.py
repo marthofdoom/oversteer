@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """The seat shaker's synth (oversteer/seat_shaker.py) over a recording: no device is touched.
 
-    scripts/seat-shaker-check.py CAPTURE [CAPTURE ...] [--engine PCT] [--traction PCT]
+    scripts/seat-shaker-check.py CAPTURE [CAPTURE ...] [--engine PCT] [--traction PCT] [--shifts]
 
 Per capture: the engine's firing frequency range (5th to 95th percentile and the extremes while the engine runs), the share of
 time each motor is above its start threshold, and the share of time each traction source fires (spin, lock, abs, slide), in
 all of the drive, on launches (speed under 12 m/s, throttle over 0.8), under braking (brake over 0.3) and in steady cruising
 (speed over 15 m/s, speed within 0.3 m/s over the second before and after, throttle under 0.6, no brake, which must stay quiet).
+Then the shifts (gear from -> to, time in neutral, rpm against the new gear's input rpm, class, clunk and surge amplitude
+in units of ENGINE_PEAK; --shifts lists each one), the lash clunks of throttle reversals, and the ratios learnt per gear.
 Log: ~/.cache/seat-shaker-check/latest.log. Reads only.
 """
 import argparse
@@ -25,12 +27,13 @@ LOG = os.path.expanduser('~/.cache/seat-shaker-check/latest.log')
 FIRE = 0.05                 # a traction source's target amplitude at which it counts as firing
 
 
-def run(path, engine, traction, out):
+def run(path, engine, traction, out, listing=False):
     meta, samples = ffb_benchmark._walk(path)
     synth, mapper = ss.Synth(), ss.ErmMapper()
     synth.set_levels(engine, traction)
     rows = []
     last_t = None
+    seen, events, kept = 0, [], {}
     for t, s in samples:
         if last_t is not None:
             dt = min(max(t - last_t, 0.0), 0.2)
@@ -39,6 +42,11 @@ def run(path, engine, traction, out):
             n = 0
         last_t = t
         synth.update(s)
+        if synth.line.ratios():
+            kept = synth.line.ratios()
+        if synth.line.count != seen:
+            events.extend(list(synth.line.events)[-(synth.line.count - seen):])
+            seen = synth.line.count
         strong, weak = mapper.feed(synth.render(n)) if n else (mapper.p[0] ** 0.5, mapper.p[1] ** 0.5)
         tg = synth.target
         rows.append((t, s.speed or 0.0, s.throttle or 0.0, s.brake or 0.0, synth.engine_hz,
@@ -71,6 +79,36 @@ def run(path, engine, traction, out):
             out('    %-8s %5.1f %%   %s' % (name, 100 * n / len(a), '  '.join('%s %4.1f %%' % (f, 100 * fires[mask, i].mean()) for i, f in enumerate(names))))
         else:
             out('    %-8s none' % name)
+    shifts(kept, events, t[0], out, listing)
+
+
+def shifts(ratios, events, t0, out, listing):
+    sh = [e for e in events if e['kind'] == 'shift']
+    lash = [e for e in events if e['kind'] == 'lash']
+    out('  gear ratios learnt (rpm per m/s, samples): %s' % (', '.join('%d: %.0f (%d)' % (g, r, n) for g, (r, n) in ratios.items()) or 'none'))
+    if ratios:
+        gears = sorted(ratios)
+        steps = ['%d>%d %.2f' % (a, b, ratios[a][0] / ratios[b][0]) for a, b in zip(gears, gears[1:])]
+        out('  ratio steps: %s' % ', '.join(steps))
+    counts = {}
+    for e in sh:
+        counts[e['class']] = counts.get(e['class'], 0) + 1
+    out('  shifts %d: %s; lash clunks %d' % (len(sh), ', '.join('%s %d' % kv for kv in sorted(counts.items())) or 'none', len(lash)))
+    if sh:
+        amp = np.array([e['clunk'] + e['surge'] for e in sh])
+        out('  clunk+surge amplitude (x ENGINE_PEAK): median %.2f  max %.2f; lash median %.2f'
+            % (np.median(amp), amp.max(), np.median([e['clunk'] for e in lash]) if lash else 0.0))
+        rung = [e for e in sh if e['surge'] > 0.0]
+        out('  surge from the data: %d of %d shifts rang beyond the road (median peak %.1f m/s2, all shifts %.1f); lash clunks fired by ringing %d'
+            % (len(rung), len(sh), np.median([e['ring'] for e in rung]) if rung else 0.0, np.median([e['ring'] for e in sh]), len(lash)))
+    if listing:
+        for e in events:
+            if e['kind'] == 'shift':
+                out('    %7.1f s  %s>%d  neutral %.2f s  rpm %5.0f  input %s  mismatch %+5.0f  %-14s clunk %.2f surge %.2f ring %.1f'
+                    % (e['t'] - t0, '-' if e['from'] is None else e['from'], e['to'], e['neutral'], e['rpm'],
+                       '    -' if e['input'] is None else '%5.0f' % e['input'], e['mismatch'], e['class'], e['clunk'], e['surge'], e['ring']))
+            else:
+                out('    %7.1f s  lash        rpm %5.0f  size %.2f  clunk %.2f' % (e['t'] - t0, e['rpm'], e['load'], e['clunk']))
 
 
 def main():
@@ -78,6 +116,7 @@ def main():
     p.add_argument('captures', nargs='+')
     p.add_argument('--engine', type=float, default=100.0)
     p.add_argument('--traction', type=float, default=100.0)
+    p.add_argument('--shifts', action='store_true', help='list every shift and lash clunk')
     args = p.parse_args()
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     with open(LOG, 'w') as log:
@@ -85,7 +124,7 @@ def main():
             print(line)
             log.write(line + '\n')
         for c in args.captures:
-            run(tools.capture_path(c), args.engine / 100.0, args.traction / 100.0, out)
+            run(tools.capture_path(c), args.engine / 100.0, args.traction / 100.0, out, args.shifts)
 
 
 if __name__ == '__main__':

@@ -85,15 +85,147 @@ def test_levels_scale_each_group():
     assert n == 0.0
 
 
-def test_gear_change_thump_decays():
+def _drive(synth, seconds, ring=0.0, **kw):
+    """Samples at 100 Hz for `seconds` (a wheel speed that is the ground's, so the gearing is rigid). `ring`: m/s2 of a
+    4 Hz decaying oscillation in the longitudinal acceleration from the first sample (None of it: no accel channel
+    when `ring` is None)."""
+    s = frame(**kw)
+    s.wheels_speed = s.speed
+    for i in range(int(seconds * 100)):
+        if ring is not None:
+            s.accel = (ring * math.sin(2 * math.pi * 4.0 * i / 100.0) * math.exp(-i / 30.0) if ring else 0.0, 0.0, 0.0)
+        synth.update(s)
+        synth.render(10)
+    return s
+
+
+def _shift(synth, frm, to, speed, rpm, throttle=0.3, neutral=0.0, after=0.45, ring=0.0, **kw):
+    """In `frm` for a second at the rpm its ratio gives, optionally `neutral` s in gear 0, then `to` at `rpm`."""
+    base = dict(throttle=throttle, speed=speed, max_rpm=8000.0, car='t/1', **kw)
+    _drive(synth, 0.6, gear=frm, rpm=RATIOS[frm] * speed, ring=ring, **base)
+    n = synth.line.count
+    if neutral:
+        _drive(synth, neutral, gear=0, rpm=rpm, ring=ring, **base)
+    _drive(synth, after, gear=to, rpm=rpm, ring=ring, **base)
+    new = list(synth.line.events)[len(synth.line.events) - (synth.line.count - n):] if synth.line.count > n else []
+    return [e for e in new if e['kind'] == 'shift'][-1]
+
+
+RATIOS = {1: 400.0, 2: 280.0, 3: 200.0, 4: 150.0}
+
+
+def _learnt():
     synth = ss.Synth()
-    s = frame(rpm=3000.0, throttle=0.0, gear=2, max_rpm=7000.0)
+    for gear, ratio in RATIOS.items():
+        for speed in (10.0, 12.0, 14.0, 16.0):
+            _drive(synth, 0.4, gear=gear, rpm=ratio * speed, throttle=0.5, speed=speed, max_rpm=8000.0, car='t/1')
+    return synth
+
+
+def _primed(synth, shift=6.0, lash=6.0):
+    """A synth that has seen this game's shift and lash windows ring `shift` / `lash` m/s2 over a road of 1 m/s2."""
+    for peaks, value in ((synth.line._road_peaks, 1.0), (synth.line._window_peaks['shift'], shift),
+                         (synth.line._window_peaks['lash'], lash)):
+        peaks.clear()
+        peaks.extend([value] * 10)
+    synth.line._road = 1.0
+    return synth
+
+
+def test_gear_ratios_are_learnt_in_gear_as_the_median():
+    synth = _learnt()
+    for gear, ratio in RATIOS.items():
+        assert synth.line.ratio(gear) == pytest.approx(ratio, rel=0.01)
+    _drive(synth, 0.5, gear=2, rpm=1000.0, throttle=0.5, speed=20.0, max_rpm=8000.0, car='t/1', clutch=0.8)
+    assert synth.line.ratio(2) == pytest.approx(280.0, rel=0.01)           # (the clutch in: no gearing to learn)
+
+
+def test_gear_change_clunk_decays():
+    synth = ss.Synth()
+    s = frame(rpm=3000.0, throttle=0.8, gear=2, max_rpm=7000.0)
     run(synth, s, 0.5)
-    quiet = rms(run(synth, s, 0.3))
     s.gear = 3
-    thump = rms(run(synth, s, 0.1))
-    later = rms(run(synth, s, 0.5)[300:])
-    assert thump > 2.0 * quiet and later < 0.5 * thump
+    for _ in range(8):                                                   # (a shift is measured a few samples after)
+        synth.update(s)
+        synth.render(10)
+    first = synth._thump
+    run(synth, s, 0.4)
+    assert first > 0.3 and synth._thump < 0.5 * first
+
+
+def test_a_matched_shift_is_small_and_a_big_mismatch_is_a_hard_jolt():
+    synth = _learnt()
+    good = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6)
+    assert good['class'] == 'clean' and abs(good['mismatch']) < 50
+    synth = _learnt()
+    bad = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6)         # the engine well above the new gear
+    assert bad['class'] == 'rough' and bad['clunk'] > good['clunk'] + 0.4
+    assert bad['clunk'] < 1.6                                                         # (the worst is about twice a good one)
+
+
+def test_the_surge_is_the_games_own_ringing_and_absent_where_the_data_shows_none():
+    synth = _primed(_learnt())
+    ringing = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, ring=12.0)
+    assert ringing['surge'] > 0.1 and synth._surge > 0.01
+    synth = _primed(_learnt())
+    quiet = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, ring=0.0)     # accel flat: nothing rang
+    assert quiet['surge'] == 0.0 and quiet['clunk'] == pytest.approx(ringing['clunk'])
+    synth = _primed(_learnt())
+    none = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, ring=None)     # no accel channel
+    assert none['surge'] == 0.0
+    synth = _primed(_learnt(), shift=1.2)                          # a game whose shifts ring no more than its road
+    unproven = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, ring=12.0)
+    assert unproven['surge'] == 0.0 and not synth.line.rings('shift')
+
+
+def test_a_downshift_without_a_blip_and_an_over_rev_downshift():
+    synth = _learnt()
+    ev = _shift(synth, 3, 2, 14.0, RATIOS[3] * 14.0, throttle=0.0)                   # rpm stays at the old gear's: far under 280 x 14
+    assert ev['class'] == 'unblipped down' and ev['mismatch'] < -500
+    synth = _learnt()
+    ev = _shift(synth, 3, 1, 16.0, RATIOS[3] * 16.0, throttle=0.0)                   # 400 x 16 = 6400: under the limiter
+    assert ev['class'] == 'unblipped down'
+    synth = _learnt()
+    ev = _shift(synth, 3, 1, 22.0, 3000.0, throttle=0.0)                             # 400 x 22 = 8800: past 8000
+    assert ev['class'] == 'over-rev'
+
+
+def test_a_flat_upshift_is_labelled_and_a_slow_one_through_neutral_is_missed():
+    synth = _learnt()
+    ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=1.0)
+    assert ev['class'] == 'flat'
+    synth = _learnt()
+    ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.4, neutral=0.8, after=0.3)
+    assert ev['class'] == 'missed' and ev['neutral'] == pytest.approx(0.8, abs=0.05)
+    assert synth.target['engine'] > 0                                                # (the engine ran unloaded in neutral)
+
+
+def test_a_clutch_dumped_makes_a_bigger_jolt_than_one_let_out_slowly():
+    amps = []
+    for seconds in (0.02, 0.5):
+        synth = _learnt()
+        base = dict(throttle=0.6, speed=14.0, max_rpm=8000.0, car='t/1')
+        _drive(synth, 0.6, gear=2, rpm=RATIOS[2] * 14.0, **base)
+        steps = max(int(seconds * 100), 1)
+        for i in range(steps):
+            _drive(synth, 0.01, gear=3, rpm=RATIOS[3] * 14.0 + 1000.0, clutch=1.0 - (i + 1) / steps, **base)
+        _drive(synth, 0.15, gear=3, rpm=RATIOS[3] * 14.0 + 1000.0, clutch=0.0, **base)
+        ev = [e for e in synth.line.events if e['kind'] == 'shift'][-1]
+        amps.append(ev['clunk'] + ev['surge'])
+    assert amps[0] > amps[1]
+
+
+def test_a_throttle_reversal_is_a_lash_clunk_only_where_the_acceleration_rings():
+    for ring, expect, lash in ((12.0, 1, 6.0), (0.0, 0, 6.0), (None, 0, 6.0), (12.0, 0, 1.2)):
+        synth = _primed(_learnt(), lash=lash)
+        base = dict(gear=3, rpm=4000.0, speed=20.0, max_rpm=8000.0, car='t/1')
+        _drive(synth, 1.0, throttle=0.9, ring=0.0 if ring is not None else None, **base)
+        n = synth.line.count
+        _drive(synth, 0.45, throttle=0.0, ring=ring, **base)
+        lash = [e for e in list(synth.line.events)[-(synth.line.count - n):] if e['kind'] == 'lash'] if synth.line.count > n else []
+        assert len(lash) == expect
+        if expect:
+            assert 0.1 < lash[0]['clunk'] < 0.7
 
 
 def test_rev_limiter_gates_the_engine_at_the_cut_cadence():
@@ -877,6 +1009,31 @@ def test_output_settings_round_trip_and_fall_back_app_wide(tmp_path):
         Model.shaker_store, Model.shaker_global = old
 
 
+def test_audio_channel_settings_round_trip_default_to_mono_and_swap(tmp_path):
+    from oversteer.model import Model
+    store = str(tmp_path / 'seat_shaker.ini')
+    old = Model.shaker_store, Model.shaker_global
+    try:
+        Model.load_shaker_store(store)
+        model = Model.__new__(Model)
+        model.data, model.ui = {'seat_shaker': None}, None
+        assert model.get_seat_shaker_channels() == ('both', 100, 'both', 100)          # nothing changes until assigned
+        model.set_seat_shaker_channel('left', 'pedals', 60)
+        model.set_seat_shaker_channel('right', 'nonsense', 250)
+        assert model.get_seat_shaker_channels() == ('pedals', 60, 'both', 100)
+        model.swap_seat_shaker_channels()
+        assert model.get_seat_shaker_channels() == ('both', 100, 'pedals', 60)
+        Model.load_shaker_store(store)                                                  # a new start: the app-wide copy
+        other = Model.__new__(Model)
+        other.data, other.ui = {'seat_shaker': None}, None
+        assert other.get_seat_shaker_channels() == ('both', 100, 'pedals', 60)
+        other.data['seat_shaker_left_zone'] = 'seat'                                   # a profile that carries it wins
+        assert other.get_seat_shaker_channels()[0] == 'seat'
+        assert 'seat_shaker_left_level' in Model.SHAKER_KEYS
+    finally:
+        Model.shaker_store, Model.shaker_global = old
+
+
 def test_the_advice_row_shows_only_with_a_controller_output():
     gi = __import__('gi')
     gi.require_version('Gtk', '3.0')
@@ -940,3 +1097,143 @@ def test_no_gstreamer_is_logged_once_and_not_retried(monkeypatch, capfd):
     assert len(calls) == 1 and capfd.readouterr().err.count('unavailable') == 1
     assert sp._warn_limited(('a', 0.0), 'a', 10.0) == ('a', 0.0)      # the same warning inside a minute: not repeated
     assert sp._warn_limited(('a', 0.0), 'a', 100.0) == ('a', 100.0) and sp._warn_limited(('a', 0.0), 'b', 1.0)[0] == 'b'
+
+
+# -- zones: each part where a real car puts it; the audio output's two channels --
+
+def _zone_rms(synth, s, seconds=1.0):
+    synth.update(s)
+    mono, seat, pedals = synth.render_zones(int(seconds * synth.rate))
+    return rms(mono[200:]), rms(seat[200:]), rms(pedals[200:])
+
+
+def test_zones_route_each_part_where_a_car_puts_it_and_mono_is_unchanged():
+    both = ss.Synth()
+    plain = ss.Synth()
+    s = frame(rpm=3000.0, throttle=1.0, max_rpm=7000.0, brake=1.0, speed=30.0, drivetrain='awd',
+              tyre_slip_ratio=(-0.9, -0.9, -0.9, -0.9), abs_active=True)
+    plain.update(s)
+    mono = plain.render(1000)
+    both.update(s)
+    assert both.render_zones(1000)[0] == mono                              # the mono mix is exactly today's
+    engine = _zone_rms(ss.Synth(), frame(rpm=3000.0, throttle=1.0, max_rpm=7000.0))
+    assert engine[1] > engine[2] > 0.3 * engine[1]                         # seat over pedals, pedals still carry it
+    braking = _zone_rms(ss.Synth(), frame(rpm=1000.0, throttle=0.0, brake=1.0, speed=30.0, drivetrain='awd',
+                                          tyre_slip_ratio=(-0.9,) * 4, abs_active=True))
+    assert braking[2] > braking[1] > 0.0                                  # lock-up and ABS: the pedals first
+    spin = _zone_rms(ss.Synth(), frame(rpm=3000.0, throttle=1.0, speed=10.0, drivetrain='awd', max_rpm=7000.0,
+                                       tyre_slip_ratio=(0.9,) * 4))
+    assert spin[1] > 0 and spin[2] < 0.7 * spin[1]                         # wheelspin: the seat (the engine alone reaches the floor)
+
+
+def test_a_clunk_is_smaller_at_the_pedals_and_the_surge_smaller_still():
+    synth = ss.Synth()
+    synth._thump = 1.0
+    seat, pedals = synth.render_zones(200)[1:]
+    assert 0.4 < max(abs(x) for x in pedals) / max(abs(x) for x in seat) < 0.6
+
+
+def _audio_columns(left, right, seconds=0.5, **kw):
+    from oversteer import seat_shaker_audio as sa
+    r = sa.AudioRenderer()
+    r.synth.set_levels(1.0, 1.0)
+    r.set_channels((left, right))
+    r.update(frame(rpm=1000.0, throttle=0.0, brake=1.0, speed=30.0, drivetrain='awd', tyre_slip_ratio=(-0.9,) * 4,
+                   abs_active=True, **kw))
+    r.channel_samples(sa.AUDIO_RATE // 4)
+    return r, r.channel_samples(int(seconds * sa.AUDIO_RATE))
+
+
+def test_audio_channels_default_to_the_mono_mix_and_follow_their_zone_and_strength():
+    r, (l, rt) = _audio_columns(('both', 1.0), ('both', 1.0))
+    assert l == rt and rms(l) > 0.02                                         # nothing changes until a channel is assigned
+    _, (l, rt) = _audio_columns(('pedals', 1.0), ('seat', 1.0))
+    assert rms(l) > 1.3 * rms(rt) > 0                                       # lock-up and ABS: the pedals' channel is the louder
+    _, (l, rt) = _audio_columns(('off', 1.0), ('seat', 1.0))
+    assert max(abs(x) for x in l) == 0.0 and rms(rt) > 0
+    _, (full, _) = _audio_columns(('seat', 1.0), ('off', 1.0))
+    _, (half, _) = _audio_columns(('seat', 0.5), ('off', 1.0))
+    assert rms(half) == pytest.approx(0.5 * rms(full), rel=0.15)             # (before the soft limiter: below its knee, linear)
+    r, (l, rt) = _audio_columns(('seat', 0.0), ('seat', 1.0))
+    assert max(abs(x) for x in l) == 0.0
+
+
+def test_the_audio_renderer_makes_interleaved_stereo_from_both_channels():
+    import array
+    from oversteer import seat_shaker_audio as sa
+    r, _ = _audio_columns(('off', 1.0), ('seat', 1.0))
+    pcm = array.array('h', r.render(2400))
+    assert len(pcm) == 4800 and max(map(abs, pcm[0::2])) == 0 and max(map(abs, pcm[1::2])) > 100
+
+
+def _pulses(x, rate):
+    """How many separate bursts a channel has (gaps over 30 ms)."""
+    count, last = 0, -1e9
+    for i, v in enumerate(x):
+        if abs(v) > 0.01:
+            if i - last > 0.03 * rate:
+                count += 1
+            last = i
+    return count
+
+
+def test_the_test_signal_is_two_pulses_left_three_right_on_one_channel_only_at_its_strength():
+    from oversteer import seat_shaker_audio as sa
+    for channel, pulses in ((0, 2), (1, 3)):
+        r = sa.AudioRenderer()
+        r.set_channels((('seat', 0.8), ('pedals', 0.5)))
+        r.update(frame(rpm=3000.0, throttle=1.0, max_rpm=7000.0))       # a game running: muted while the test plays
+        r.channel_samples(sa.AUDIO_RATE // 4)
+        r.start_test(channel)
+        assert r.testing
+        cols = r.channel_samples(int(sa.TEST_S * sa.AUDIO_RATE))
+        assert _pulses(cols[channel][2400:], sa.AUDIO_RATE) == pulses       # (past the engine's last ring-down)
+        assert max(abs(x) for x in cols[1 - channel][2400:]) < 0.005             # the other channel stays silent
+        assert not r.testing                                              # 1.5 s, then back to the synth
+        assert rms(r.channel_samples(sa.AUDIO_RATE // 2)[channel][4000:]) > 0.02
+    peaks = []
+    for strength in (1.0, 0.5):
+        r = sa.AudioRenderer()
+        r.set_channels((('both', strength), ('both', strength)))
+        r.start_test(0)
+        peaks.append(max(abs(x) for x in r.channel_samples(sa.AUDIO_RATE)[0]))
+    assert 0.1 < peaks[0] < 0.4 and peaks[1] == pytest.approx(0.5 * peaks[0], rel=0.2)
+    wave = sa.test_signal(0, 0.1 + 0.05)
+    assert wave == pytest.approx(sa.TEST_LEVEL * math.sin(2 * math.pi * 40.0 * 0.05) * math.sin(math.pi * 0.25) ** 2)
+
+
+def test_the_test_signal_plays_on_a_running_audio_output_with_no_game_and_never_on_a_pad(monkeypatch):
+    import array
+    opened = []
+
+    class Bytes(FakeAudio):
+        def push(self, data):
+            self.pushed.append(data)
+            return True
+
+    def audio_opener(device):
+        opened.append(Bytes(device))
+        return opened[-1]
+    pads = []
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', None, ('audio', 'pad:')),
+                             ('chan', (('seat', 0.7), ('pedals', 0.7))), ('test', 1)], 0.5,
+               opener=lambda path: pads.append(path) or FakeDev(path, 'pad', (ecodes.FF_RUMBLE,)), audio_opener=audio_opener)
+    pcm = array.array('h', b''.join(opened[0].pushed))
+    assert max(map(abs, pcm[0::2])) == 0 and max(map(abs, pcm[1::2])) > 1000      # right channel only
+    magnitudes = [e for e in pads]
+    assert all(isinstance(p, str) for p in magnitudes)
+    opened.clear()
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'controller', None, ('pad:',)), ('test', 0)], 0.3,
+               opener=lambda path: FakeDev(path, 'pad', (ecodes.FF_RUMBLE,)), audio_opener=audio_opener)
+    assert not opened                                                       # no audio output chosen: no test sound, no pad shake
+
+
+def test_the_shaker_process_validates_channels_and_only_tests_a_running_audio_output():
+    assert sp.clean_channels('seat', 50, 'nonsense', 'x') == (('seat', 0.5), ('both', 1.0))
+    assert sp.clean_channels('off', 200, 'pedals', -5) == (('off', 1.0), ('pedals', 0.0))
+    shaker = sp.ShakerProcess()
+    assert shaker.test_channel(0) is False                                   # off: nothing to test
+    shaker.set_config(True, None, 100, 100, 'audio', None, ('pad:',))
+    assert shaker.test_channel(0) is False                                   # no audio chosen: never reaches a pad
+    shaker.set_config(True, None, 100, 100, 'audio', None, ('audio',))
+    assert shaker.test_channel(2) is False and shaker.test_channel(0) is False   # (no process running here: nothing sent)

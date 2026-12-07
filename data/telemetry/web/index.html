@@ -2964,6 +2964,45 @@ function buildCs() {
   }}));
   shk.appendChild(reg(S("Engine level", percent, "The engine's vibration, 0 to 100 %.", "seat_shaker_engine")));
   shk.appendChild(reg(S("Traction level", percent, "The traction vibration, 0 to 100 %.", "seat_shaker_traction")));
+  // the sound output's two channels: what each plays (zone), how strongly, a Test that plays on that channel alone, and Swap
+  const zoneNames = [["both", "Seat and pedals (mono mix)"], ["seat", "Seat"], ["pedals", "Pedals"], ["off", "Off"]];
+  const channels = [];
+  for (const [side, name, pulses] of [["left", "Left channel", 2], ["right", "Right channel", 3]]) {
+    const root = el("div", null, "row"), head = el("div", null, "row-h"), line = el("div"), select = document.createElement("select");
+    const test = el("button", "Test", "btn ghost"), note = el("div", "", "hint");
+    test.type = "button";
+    select.setAttribute("aria-label", name + " plays");
+    for (const [id, text] of zoneNames) { const o = document.createElement("option"); o.value = id; o.textContent = text; select.appendChild(o); }
+    line.style.cssText = "display:flex;gap:10px;align-items:center";
+    line.append(select, test);
+    head.appendChild(el("span", name, "name"));
+    const level = reg(S(name + " strength", percent, "", "seat_shaker_" + side + "_level"));
+    const row = {root, key: "seat_shaker_" + side + "_zone", active: false, until: 0};
+    const touch = guard(row);
+    select.addEventListener("change", () => { touch(); change(row.key, select.value); });
+    test.addEventListener("click", async () => {
+      const r = await send({do: "seat_shaker_test", arg: side === "left" ? 0 : 1});
+      note.textContent = r ? "" : "Turn the shaker on and choose the sound output first.";
+    });
+    row.update = (spec, can, state) => {
+      const out = state && state.settings && state.settings.seat_shaker_outputs;
+      root.hidden = !spec || !out || !out.value.includes("audio");
+      if (!spec) return;
+      select.disabled = !can || spec.enabled === false;
+      if (!busy(row)) select.value = spec.value;
+    };
+    root.append(head, line, level, note);
+    root.appendChild(el("div", "Plays " + pulses + " pulses of 40 Hz on this channel alone, at its strength; works with no game running, only through the sound output.", "hint"));
+    channels.push(row);
+    shk.appendChild(reg(row));
+  }
+  const swap = el("button", "Swap channels", "btn ghost");
+  swap.type = "button";
+  swap.addEventListener("click", () => act("seat_shaker_swap"));
+  shk.appendChild(reg({root: swap, update: (spec, can, state) => {
+    const out = state && state.settings && state.settings.seat_shaker_outputs;
+    swap.hidden = !out || !out.value.includes("audio");
+  }}));
   const game = mkPanel(b, "Game-specific");
   const corr = mkPanel(b, "Wheel correction");
   corr.appendChild(reg(mkCsCalibration()));

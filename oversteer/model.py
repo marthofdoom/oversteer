@@ -104,6 +104,10 @@ class Model:
         'seat_shaker_audio_device': None,
         'seat_shaker_engine': None,
         'seat_shaker_traction': None,
+        'seat_shaker_left_zone': None,
+        'seat_shaker_left_level': None,
+        'seat_shaker_right_zone': None,
+        'seat_shaker_right_level': None,
         'countersteer_gear_guard': None,
         'countersteer_gear_guard_level': None,
         'countersteer_gear_flip': None,
@@ -183,6 +187,10 @@ class Model:
         'seat_shaker_audio_device': 'string',
         'seat_shaker_engine': 'integer',
         'seat_shaker_traction': 'integer',
+        'seat_shaker_left_zone': 'string',
+        'seat_shaker_left_level': 'integer',
+        'seat_shaker_right_zone': 'string',
+        'seat_shaker_right_level': 'integer',
         'countersteer_gear_guard': 'boolean',
         'countersteer_gear_guard_level': 'integer',
         'countersteer_gear_flip': 'integer',
@@ -1049,7 +1057,9 @@ class Model:
     # it needs no wheel, so unlike the countersteer keys it is not tied to the driver's replace mode
     SHAKER_LEVEL = 100
     SHAKER_KEYS = ('seat_shaker', 'seat_shaker_device', 'seat_shaker_engine', 'seat_shaker_traction', 'seat_shaker_output',
-                   'seat_shaker_audio_device', 'seat_shaker_outputs')
+                   'seat_shaker_audio_device', 'seat_shaker_outputs', 'seat_shaker_left_zone', 'seat_shaker_left_level',
+                   'seat_shaker_right_zone', 'seat_shaker_right_level')
+    SHAKER_ZONES = ('both', 'seat', 'pedals', 'off')      # what an audio channel plays (seat_shaker.ZONES, the mono mix, nothing)
     SHAKER_OUTPUTS = ('controller', 'audio', 'hd')
     shaker_store = None             # the app-wide copy's file (set by the Gui): a profile that does not carry the keys
     shaker_global = {}              # (or no wheel and so no profile at all) keeps the last choice
@@ -1070,6 +1080,12 @@ class Model:
                                  'seat_shaker_audio_device': section.get('seat_shaker_audio_device', '')}
             if 'seat_shaker_outputs' in section:
                 cls.shaker_global['seat_shaker_outputs'] = section['seat_shaker_outputs']
+            for key in ('seat_shaker_left_zone', 'seat_shaker_right_zone'):
+                if key in section:
+                    cls.shaker_global[key] = section[key]
+            for key in ('seat_shaker_left_level', 'seat_shaker_right_level'):
+                if key in section:
+                    cls.shaker_global[key] = int(section[key])
         except (OSError, ValueError, configparser.Error) as e:
             logging.debug("seat shaker store: %s", e)
 
@@ -1197,6 +1213,47 @@ class Model:
     def get_seat_shaker_traction(self):
         value = self._shaker_value('seat_shaker_traction')
         return self.SHAKER_LEVEL if value is None else min(max(int(value), 0), 100)
+
+    def set_seat_shaker_channel(self, side, zone=None, level=None):
+        """An audio channel ('left' or 'right'): its zone (SHAKER_ZONES) and strength 0..100 % (each None: unchanged)."""
+        changed = False
+        if zone is not None:
+            changed = self._set_shaker('seat_shaker_%s_zone' % side, zone if zone in self.SHAKER_ZONES else 'both')
+        if level is not None:
+            changed = self._set_shaker('seat_shaker_%s_level' % side, min(max(int(level), 0), 100)) or changed
+        if changed and self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def set_seat_shaker_left_zone(self, value):
+        self.set_seat_shaker_channel('left', zone=value)
+
+    def set_seat_shaker_right_zone(self, value):
+        self.set_seat_shaker_channel('right', zone=value)
+
+    def set_seat_shaker_left_level(self, value):
+        self.set_seat_shaker_channel('left', level=value)
+
+    def set_seat_shaker_right_level(self, value):
+        self.set_seat_shaker_channel('right', level=value)
+
+    def swap_seat_shaker_channels(self):
+        """Left and right trade zone and strength."""
+        lz, ll, rz, rl = self.get_seat_shaker_channels()
+        self._set_shaker('seat_shaker_left_zone', rz)
+        self._set_shaker('seat_shaker_left_level', rl)
+        self._set_shaker('seat_shaker_right_zone', lz)
+        self._set_shaker('seat_shaker_right_level', ll)
+        if self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker_channels(self):
+        """(left zone, left strength, right zone, right strength): both channels the mono mix at 100 % until set."""
+        out = []
+        for side in ('left', 'right'):
+            zone = self._shaker_value('seat_shaker_%s_zone' % side)
+            level = self._shaker_value('seat_shaker_%s_level' % side)
+            out += [zone if zone in self.SHAKER_ZONES else 'both', self.SHAKER_LEVEL if level is None else min(max(int(level), 0), 100)]
+        return tuple(out)
 
     def set_countersteer_gear_guard(self, value):
         """Gear guard (ffb_gear) on or off."""
@@ -1549,7 +1606,8 @@ class Model:
         self.ui.set_countersteer_kick(data['countersteer_kick'], data['countersteer_kick_level'])
         self.ui.set_seat_shaker(self.get_seat_shaker(), self.get_seat_shaker_device(), self.get_seat_shaker_engine(),
                                 self.get_seat_shaker_traction(), self.get_seat_shaker_output(),
-                                self.get_seat_shaker_audio_device(), self.get_seat_shaker_outputs())
+                                self.get_seat_shaker_audio_device(), self.get_seat_shaker_outputs(),
+                                self.get_seat_shaker_channels())
         self.ui.set_countersteer_gear_guard(data['countersteer_gear_guard'], data['countersteer_gear_guard_level'])
         self.ui.set_countersteer_gear_flip(data['countersteer_gear_flip'])
         self.ui.set_countersteer_texture(data['countersteer_texture'],

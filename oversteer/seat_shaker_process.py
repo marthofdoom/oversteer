@@ -124,6 +124,22 @@ def clean_outputs(outputs):
     return tuple(out)
 
 
+CHANNEL_ZONES = ('both', 'seat', 'pedals', 'off')      # what an audio channel plays: the mono mix, a zone, nothing
+
+
+def clean_channels(left_zone='both', left_level=100, right_zone='both', right_level=100):
+    """((zone, strength 0..1), (zone, strength 0..1)) for the left and right audio channels; anything invalid reads as the
+    mono mix at 100 %."""
+    out = []
+    for zone, level in ((left_zone, left_level), (right_zone, right_level)):
+        try:
+            level = min(max(float(level), 0.0), 100.0) / 100.0
+        except (TypeError, ValueError):
+            level = 1.0
+        out.append((zone if zone in CHANNEL_ZONES else 'both', level))
+    return tuple(out)
+
+
 def output_options(selected=(), pads=None, hds=None):
     """[(id, label, note)] for the window and the web page: one entry per output found here (sysfs only, nothing is
     opened) and per chosen one that is not here now. The Switch Pro Controller is listed once, as its HD rumble."""
@@ -224,6 +240,7 @@ class ShakerProcess:
         self._lock = threading.Lock()
         # enabled, pad name, engine %, traction %, output (the older single choice), sink, the output set
         self._cfg = (False, None, 100, 100, 'controller', None, ('pad:',))
+        self._channels = clean_channels()
         self._sock = None
         self._proc = None
         self._executable = executable or sys.executable
@@ -253,6 +270,24 @@ class ShakerProcess:
             self._cfg = cfg
             self._send(('cfg',) + cfg)
         self._wake.set()
+
+    def set_channels(self, left_zone='both', left_level=100, right_zone='both', right_level=100):
+        """The audio output's two channels: each a zone (seat, pedals, both: the mono mix, off) and a strength in %."""
+        channels = clean_channels(left_zone, left_level, right_zone, right_level)
+        with self._lock:
+            self._channels = channels
+            self._send(('chan', channels))
+
+    def test_channel(self, channel):
+        """Play the identifiable test signal on one audio channel (0 left, 1 right) and nothing else: through the process's
+        audio output only (never a pad or the Switch HD rumble), where the shaker is on with Audio chosen. True where the
+        request was sent to a running process."""
+        if channel not in (0, 1) or not self._cfg[0] or 'audio' not in self._cfg[6]:
+            return False
+        with self._lock:
+            sent = self._sock is not None
+            self._send(('test', channel))
+        return sent
 
     def offer(self, now, sample):
         """The listener thread: the sample's fields to the child, or dropped. Never waits."""
@@ -336,6 +371,7 @@ class ShakerProcess:
         with self._lock:
             self._proc, self._sock = proc, parent
             self._send(('cfg',) + self._cfg)
+            self._send(('chan', self._channels))
         self.status = 'on'
         logging.info("Seat shaker: process %d started", proc.pid)
 
@@ -447,6 +483,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     hd_refused, hd_checked = {}, 0.0                   # raw node -> when its open failed; the fallback's last recheck
     audio, audio_for, audio_failed_at, audio_opened_at = None, None, 0.0, 0.0
     audio_delay, audio_unavailable, audio_logged = AUDIO_RETRY[0], False, ('', 0.0)
+    channels = clean_channels()                       # the audio output's left and right (zone, strength)
     enabled, device, output, audio_device, outputs = False, None, 'controller', None, ('pad:',)
     engine = traction = 100
     last_sample = 0.0
@@ -479,6 +516,13 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     if renderer is not None:
                         renderer.update(frame)
                     last_sample = clock()
+                elif message[0] == 'chan':
+                    channels = message[1]
+                    if renderer is not None:
+                        renderer.set_channels(channels)
+                elif message[0] == 'test':
+                    if renderer is not None and audio is not None and enabled and 'audio' in outputs:
+                        renderer.start_test(message[1])
                 elif message[0] == 'cfg':
                     _, enabled, device, engine, traction, *more = message
                     output, audio_device, outputs = (more + ['controller', None, None][len(more):])[:3]
@@ -497,6 +541,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 from .seat_shaker_audio import AudioRenderer
                 renderer = AudioRenderer()
                 renderer.set_levels(engine / 100.0, traction / 100.0)
+                renderer.set_channels(channels)
             if now - last_sample > STALE:
                 synth.update(None)
                 if renderer is not None:

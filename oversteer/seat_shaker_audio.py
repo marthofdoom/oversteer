@@ -7,7 +7,11 @@ shaker") on an amplifier. Used only inside the shaker's process (seat_shaker_pro
 
 The waveform stays physical: the only processing is the transducer's band (15 to 200 Hz: no DC or infrasound, nothing the
 transducer cannot move), a soft limiter BEFORE the filters (so the peaks never reach full scale and no clip harmonics get
-to the amplifier) and a 40 ms fade in and out so a start or a stop never steps the cone. Both channels carry the same signal.
+to the amplifier) and a 40 ms fade in and out so a start or a stop never steps the cone. Each channel plays what it is set
+to: a zone (seat, pedals: Synth.render_zones, each part where a real car puts it) or the mono mix ('both', the default:
+both channels the same signal as before zones) or nothing, at its own strength (0 to 1, after the engine and traction
+levels, before the soft limiter). start_test(channel) plays an identifiable signal on one channel alone (TEST_PULSES
+pulses of 40 Hz: two on the left, three on the right, 1.5 s) at that channel's strength.
 
 Pacing: the process tops the appsrc queue up to TARGET_QUEUE_MS every pass (it reads appsrc's current-level-bytes) and the
 sink is not synced to a clock (sync=false: its ring buffer's backpressure is the clock), so the queue cannot grow whatever
@@ -38,6 +42,11 @@ QUIET = 1e-4                     # a peak below this is silence
 QUIET_S = 1.0                    # s of silence after which zeros are sent without rendering
 SILENCE_MS = 60.0               # zeros after the fade and before the end of stream: sync=false, so the stop lands in silence
 EOS_WAIT_NS = 150 * 1000 * 1000
+TEST_HZ = 40.0
+TEST_LEVEL = 0.3                 # the test pulses' amplitude at 100 %: the soft limiter's knee, firm but moderate
+TEST_S = 1.5
+TEST_PULSE_S = 0.2
+TEST_PULSES = ((0.1, 0.7), (0.1, 0.5, 0.9))      # left: two pulses, right: three, so the channels cannot be mistaken
 
 
 def soft_limit(x):
@@ -49,6 +58,16 @@ def soft_limit(x):
     return y if x > 0 else -y
 
 
+def test_signal(channel, t):
+    """The test signal's value (before the channel's strength) `t` seconds in: 40 Hz pulses with a raised-cosine envelope;
+    the left channel has two, the right three; 0 after TEST_S."""
+    for start in TEST_PULSES[channel]:
+        x = t - start
+        if 0.0 <= x < TEST_PULSE_S:
+            return TEST_LEVEL * math.sin(2.0 * math.pi * TEST_HZ * x) * math.sin(math.pi * x / TEST_PULSE_S) ** 2
+    return 0.0
+
+
 class AudioRenderer:
     """The Synth at AUDIO_RATE, band-limited, as 16-bit interleaved frames. Starts with a fade in."""
 
@@ -56,10 +75,14 @@ class AudioRenderer:
         self.rate = int(rate)
         self.channels = channels
         self.synth = ss.Synth(self.rate)
-        self.hp = (ss._Biquad(high_pass, self.rate, True), ss._Biquad(high_pass, self.rate, True))
-        self.lp = (ss._Biquad(low_pass, self.rate, False), ss._Biquad(low_pass, self.rate, False))
+        self._chains = [((ss._Biquad(high_pass, self.rate, True), ss._Biquad(high_pass, self.rate, True)),
+                         (ss._Biquad(low_pass, self.rate, False), ss._Biquad(low_pass, self.rate, False)))
+                        for _ in range(channels)]
+        self.hp, self.lp = self._chains[0]                 # (the first channel's filters)
         self.quiet_for = 0.0
         self.gain, self.gain_target = 1.0, 1.0
+        self.zones = [('both', 1.0)] * channels            # per channel: what it plays and how strongly
+        self._test = None                                  # (channel, points played)
         self.fade_in()
 
     def update(self, frame):
@@ -67,6 +90,20 @@ class AudioRenderer:
 
     def set_levels(self, engine, traction):
         self.synth.set_levels(engine, traction)
+
+    def set_channels(self, zones):
+        """((zone, strength 0..1), ...) per channel; zone 'both', 'seat', 'pedals' or 'off'."""
+        self.zones = [(z if z in ('both', 'seat', 'pedals', 'off') else 'both', min(max(float(k), 0.0), 1.0))
+                      for z, k in list(zones)[:self.channels]] + [('both', 1.0)] * max(self.channels - len(zones), 0)
+
+    def start_test(self, channel):
+        """Play the test signal on `channel` (0 left, 1 right) and silence the other: the synth is muted meanwhile."""
+        if 0 <= channel < self.channels and self._test is None:         # (a press during a test does not restart it)
+            self._test = (channel, 0)
+
+    @property
+    def testing(self):
+        return self._test is not None
 
     def fade_in(self):
         """From silence to full over FADE_S (when the output opens)."""
@@ -76,46 +113,62 @@ class AudioRenderer:
     def idle(self):
         """Silent for QUIET_S and nothing pending: zeros can be sent without rendering."""
         t = self.synth.target
-        return self.quiet_for >= QUIET_S and not any(t.values()) and self.synth._thump <= 0.01
+        return (self.quiet_for >= QUIET_S and not any(t.values()) and self.synth._thump <= 0.01
+                and self.synth._surge <= 0.01 and self._test is None)
 
     def samples(self, n):
-        """The next n points: limited, band-limited, faded, in -1..1."""
-        h1, h2 = self.hp
-        l1, l2 = self.lp
+        """The next n points of the first channel (see channel_samples)."""
+        return self.channel_samples(n)[0]
+
+    def channel_samples(self, n):
+        """The next n points of each channel (lists): per channel its zone's mix at its strength, limited, band-limited,
+        faded, in -1..1."""
+        mono, seat, pedals = self.synth.render_zones(n)
         step = 1.0 / (FADE_S * self.rate)
-        out = []
+        source = {'both': mono, 'seat': seat, 'pedals': pedals}
+        test, played = self._test if self._test is not None else (None, 0)
+        cols = [[] for _ in range(self.channels)]
         peak = 0.0
-        for x in self.synth.render(n):
-            y = l2(l1(h2(h1(soft_limit(x)))))
-            peak = max(peak, abs(y))
+        for i in range(n):
             if self.gain != self.gain_target:
                 self.gain = min(self.gain + step, self.gain_target) if self.gain < self.gain_target \
                     else max(self.gain - step, self.gain_target)
-            out.append(max(-1.0, min(1.0, y * self.gain)))
+            for c in range(self.channels):
+                zone, strength = self.zones[c]
+                if test is not None:
+                    raw = test_signal(c, (played + i) / self.rate) * strength if c == test else 0.0
+                else:
+                    raw = source[zone][i] * strength if zone in source else 0.0
+                (h1, h2), (l1, l2) = self._chains[c]
+                y = l2(l1(h2(h1(soft_limit(raw)))))
+                peak = max(peak, abs(y))
+                cols[c].append(max(-1.0, min(1.0, y * self.gain)))
+        if test is not None:
+            played += n
+            self._test = (test, played) if played < int(TEST_S * self.rate) else None
         if peak < QUIET:
             self.quiet_for += n / self.rate
         else:
             self.quiet_for = 0.0
-        return out
+        return cols
 
-    def _pcm(self, pts):
+    def _pcm(self, cols):
         pcm = array.array('h')
-        for x in pts:
-            v = int(round(x * 32767.0))
-            pcm.extend([v] * self.channels)
+        for frame in zip(*cols):
+            pcm.extend([int(round(x * 32767.0)) for x in frame])
         return pcm.tobytes()
 
     def render(self, n):
         """n points as S16LE interleaved bytes (zeros without rendering while idle)."""
         if self.idle and self.gain == self.gain_target:
             return bytes(n * self.channels * 2)
-        return self._pcm(self.samples(n))
+        return self._pcm(self.channel_samples(n))
 
     def fade_out(self):
         """FADE_S of the waveform going to zero, as bytes: pushed before the output stops, so it never cuts mid-cycle."""
         self.gain_target = 0.0
         n = int(FADE_S * self.rate)
-        data = self._pcm(self.samples(n))
+        data = self._pcm(self.channel_samples(n))
         self.gain = 0.0
         return data
 

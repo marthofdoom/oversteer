@@ -250,6 +250,23 @@ def test_the_seat_shaker_switch_and_levels_work_from_the_web(rig):  # noqa: F811
         assert set_(rig, seat_shaker_outputs=bad)[0] == 400
 
 
+def test_the_audio_channels_zone_strength_swap_and_test_work_from_the_web_with_no_wheel(rig):  # noqa: F811
+    rig.device.is_ready = lambda: False
+    rig.bridge.refresh()
+    settings = rig.state()['settings']
+    assert settings['seat_shaker_left_zone']['value'] == 'both' and settings['seat_shaker_right_level']['value'] == 100
+    assert set_(rig, seat_shaker_left_zone='pedals', seat_shaker_right_zone='seat', seat_shaker_left_level=40,
+                seat_shaker_right_level=250)[0] == 200
+    assert rig.model.get_seat_shaker_channels() == ('pedals', 40, 'seat', 100)
+    assert set_(rig, seat_shaker_left_zone='middle')[0] == 400
+    assert rig.post({'do': 'seat_shaker_swap'})[0] == 200
+    assert rig.model.get_seat_shaker_channels() == ('seat', 100, 'pedals', 40)
+    assert rig.post({'do': 'seat_shaker_test', 'arg': 1})[0] == 409            # the shaker is off: nothing plays
+    set_(rig, seat_shaker=True, seat_shaker_outputs=['audio'])
+    assert rig.post({'do': 'seat_shaker_test', 'arg': 1})[0] == 200 and rig.controller.shaker_tests[-1] == 1
+    assert rig.post({'do': 'seat_shaker_test', 'arg': 2})[0] == 400
+
+
 def test_the_seat_shaker_works_from_the_web_with_no_wheel(rig):  # noqa: F811
     rig.device.is_ready = lambda: False
     rig.bridge.refresh()

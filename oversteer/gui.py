@@ -578,7 +578,8 @@ class Gui:
         self.populate_profiles()
         m = self.model
         self.ui.set_seat_shaker(m.get_seat_shaker(), m.get_seat_shaker_device(), m.get_seat_shaker_engine(), m.get_seat_shaker_traction(),
-                                m.get_seat_shaker_output(), m.get_seat_shaker_audio_device(), m.get_seat_shaker_outputs())
+                                m.get_seat_shaker_output(), m.get_seat_shaker_audio_device(), m.get_seat_shaker_outputs(),
+                                m.get_seat_shaker_channels())
         self.apply_seat_shaker()
 
     def change_device(self, device_id):
@@ -790,6 +791,11 @@ class Gui:
     def _shaker_wanted(self):
         return bool(self.model is not None and self.model.get_seat_shaker())
 
+    def seat_shaker_test(self, channel):
+        """The Test button: a test signal on one audio channel (0 left, 1 right) through the shaker process; False where
+        the shaker is off or the sound output is not chosen."""
+        return self.seat_shaker.test_channel(channel)
+
     def apply_seat_shaker(self):
         """The seat shaker's switch, pad and levels (FFB tab) to its process; the listener started or stopped where
         only the shaker needs it."""
@@ -799,6 +805,7 @@ class Gui:
         self.seat_shaker.set_config(wanted, model.get_seat_shaker_device(), model.get_seat_shaker_engine(),
                                     model.get_seat_shaker_traction(), model.get_seat_shaker_output(),
                                     model.get_seat_shaker_audio_device(), model.get_seat_shaker_outputs())
+        self.seat_shaker.set_channels(*model.get_seat_shaker_channels())
         telemetry = self.telemetry
         if wanted and telemetry is None:
             self.apply_rev_leds()

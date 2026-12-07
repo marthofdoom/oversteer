@@ -29,7 +29,10 @@ RANGE_MIN = 40                                  # the GTK range scale's lower en
 LEVELS = ('spring_level', 'damper_level', 'friction_level', 'rumble_level')
 REV_MODES = ('auto', 'percent', 'rpm')
 SHIFT_LIMITS = {'percent': (50, 100), 'rpm': (1000, 25000)}
-ACTIONS = ('reset_ffb', 'load_profile', 'save_profile', 'try_effect', 'calibrate_handbrake')
+ACTIONS = ('reset_ffb', 'load_profile', 'save_profile', 'try_effect', 'calibrate_handbrake', 'seat_shaker_test', 'seat_shaker_swap')
+SHAKER_ACTIONS = ('seat_shaker_test', 'seat_shaker_swap')      # (they need no wheel)
+SHAKER_CHANNEL_ZONES = Model.SHAKER_ZONES
+SHAKER_CHANNEL_KEYS = ('seat_shaker_left_zone', 'seat_shaker_right_zone', 'seat_shaker_left_level', 'seat_shaker_right_level')
 EFFECTS = ('constant', 'spring', 'damper', 'friction', 'rumble')
 # Countersteer FFB (its own tab): number settings and the range the GTK scale has; the texture parts are switches
 COUNTERSTEER_NUMBERS = {'countersteer_strength': (STRENGTH_MIN, STRENGTH_MAX), 'countersteer_knee': (KNEE_MIN, KNEE_MAX),
@@ -42,7 +45,7 @@ COUNTERSTEER_NUMBERS = {'countersteer_strength': (STRENGTH_MIN, STRENGTH_MAX), '
                         'countersteer_linearity': (0, 100), 'countersteer_lightness': (0, 100)}
 COUNTERSTEER_TOGGLES = ('countersteer_column', 'countersteer_align', 'countersteer_friction_removal')
 SHAKER_OUTPUTS = ('controller', 'audio', 'hd')
-SHAKER_NUMBERS = ('seat_shaker_engine', 'seat_shaker_traction')      # 0..100 %; with the switch 'seat_shaker' (needs no wheel)
+SHAKER_NUMBERS = ('seat_shaker_engine', 'seat_shaker_traction', 'seat_shaker_left_level', 'seat_shaker_right_level')      # 0..100 %; with the switch 'seat_shaker' (needs no wheel)
 COUNTERSTEER_FLAGS = ('countersteer_ffb', 'countersteer_drive_pull', 'countersteer_kick', 'countersteer_gear_guard') + COUNTERSTEER_TOGGLES + ('countersteer_fast_spin_relief',) + tuple('countersteer_texture_' + p for p in Model.TEXTURE_PARTS)
 # Greyed in the GTK window while force feedback is off (GtkUi.set_ffb_enabled)
 NEEDS_FFB = ('ff_gain', 'app_gain', 'inertia_mode') + LEVELS
@@ -180,8 +183,10 @@ class Bridge:
         try:
             if not self.caps:
                 self.refresh()
-            shaker_only = isinstance(payload.get('set'), dict) and payload['set'] \
-                and all(k in ('seat_shaker', 'seat_shaker_output', 'seat_shaker_outputs') or k in SHAKER_NUMBERS for k in payload['set'])
+            shaker_only = (isinstance(payload.get('set'), dict) and payload['set']
+                           and all(k in ('seat_shaker', 'seat_shaker_output', 'seat_shaker_outputs', 'seat_shaker_left_zone',
+                                         'seat_shaker_right_zone') or k in SHAKER_NUMBERS for k in payload['set'])) \
+                or payload.get('do') in SHAKER_ACTIONS
             if (not self.caps and not shaker_only) or self.controller.model is None:
                 raise Rejected(409, "No wheel is connected")
             kinds = [k for k in ('set', 'do') if k in payload]
@@ -280,6 +285,10 @@ class Bridge:
             return min(max(value, 0), 100)
         if key == 'seat_shaker':
             return _bool(value, key)
+        if key in ('seat_shaker_left_zone', 'seat_shaker_right_zone'):
+            if value not in SHAKER_CHANNEL_ZONES:
+                raise Rejected(400, "{} must be one of {}".format(key, ', '.join(SHAKER_CHANNEL_ZONES)))
+            return value
         if key == 'seat_shaker_output':
             if value not in SHAKER_OUTPUTS:
                 raise Rejected(400, "seat_shaker_output must be one of {}".format(', '.join(SHAKER_OUTPUTS)))
@@ -400,7 +409,8 @@ class Bridge:
                 elif group == 'seat_shaker':
                     ui.set_seat_shaker(model.get_seat_shaker(), model.get_seat_shaker_device(), model.get_seat_shaker_engine(),
                                        model.get_seat_shaker_traction(), model.get_seat_shaker_output(),
-                                       model.get_seat_shaker_audio_device(), model.get_seat_shaker_outputs())
+                                       model.get_seat_shaker_audio_device(), model.get_seat_shaker_outputs(),
+                                       model.get_seat_shaker_channels())
                 elif group == 'countersteer_kick':
                     ui.set_countersteer_kick(data['countersteer_kick'], data['countersteer_kick_level'])
                 elif group == 'countersteer_gear_guard':
@@ -445,6 +455,13 @@ class Bridge:
                      'cancel': controller.handbrake_calibration_cancel}[arg]()
             if error:
                 raise Rejected(409, error)
+        elif action == 'seat_shaker_swap':
+            model.swap_seat_shaker_channels()
+        elif action == 'seat_shaker_test':
+            if arg not in (0, 1) or isinstance(arg, bool):
+                raise Rejected(400, "the channel is 0 (left) or 1 (right)")
+            if not controller.seat_shaker_test(arg):
+                raise Rejected(409, "Turn the shaker on and choose the sound output first")
         elif action == 'load_profile':
             if not isinstance(arg, str) or arg not in self.profiles():
                 raise Rejected(400, "unknown profile")
@@ -486,6 +503,10 @@ class Bridge:
                                       'notes': {i: note for i, _label, note in options if note}, 'enabled': True}
         for key, getter in (('seat_shaker_engine', model.get_seat_shaker_engine), ('seat_shaker_traction', model.get_seat_shaker_traction)):
             out[key] = {'value': getter(), 'min': 0, 'max': 100, 'step': 1, 'enabled': on}
+        lz, ll, rz, rl = model.get_seat_shaker_channels()
+        for side, zone, level in (('left', lz, ll), ('right', rz, rl)):
+            out['seat_shaker_%s_zone' % side] = {'value': zone, 'options': list(SHAKER_CHANNEL_ZONES), 'enabled': on}
+            out['seat_shaker_%s_level' % side] = {'value': level, 'min': 0, 'max': 100, 'step': 1, 'enabled': on}
         return out
 
     def state(self):
