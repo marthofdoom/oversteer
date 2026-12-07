@@ -1101,6 +1101,11 @@ class RackForce:
             curve = self._assist.curve(self.p99)
             if curve:
                 return self._game_torque(mz, cls, hyd, ratio, curve)
+        if self._boost < 1.0 and cls > 0.0:
+            # (the engine stopping or starting: the assisted torque is faded with the share, not the assist class - at a class near 0 the
+            # curve still has its hydraulic top end, 28 Nm of column torque played 4.8 Nm, and the unassisted column is played whole)
+            full = ffb_carprops.driver_from_column(mz / ratio, speed, cls / self._boost, hyd)
+            return mz / ratio + self._boost * (full - mz / ratio)
         return ffb_carprops.driver_from_column(mz / ratio, speed, cls, hyd)
 
     def _game_torque(self, mz, cls, hyd, ratio, curve):
@@ -2125,7 +2130,7 @@ class ForzaRack(RackForce):
         self._ay_lp = self._fast_lp = self._ay_sample = self._ay_at = None
         self._ay_slip, self._gain_xy, self._gain_xx = False, 0.0, 0.0
         self._lead_fy = None
-        self._impact, self._imp_mode, self._imp_cap = ffb_forza.ImpactGate(), ffb_forza.ImpactGate.OK, math.inf
+        self._impact, self._imp_mode, self._imp_cap = ffb_forza.ImpactGate(ramp=True), ffb_forza.ImpactGate.OK, math.inf
         self._fy_last = [0.0, 0.0]                      # (the last good Fy_f of _front and of the lead)
         self.rdot = 0.0
         self._sides = (0, 0)                            # the one-sided rumble / puddle now (+1 FL, -1 FR)

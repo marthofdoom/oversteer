@@ -86,3 +86,15 @@ def test_forza_cornering_at_the_grip_limit_is_not_clipped():
     s = fsample(t, ay=12.0, yaw=0.0, dt='awd')
     rack.feed(t, s, None)
     assert rack._bounded(1000.0, 0) == 1000.0
+
+
+def test_the_engine_fading_out_plays_no_step_at_the_end_of_the_fade():
+    rack = fe.ForzaRack()
+    rack.reset('forza-fh/4259')
+    s = fsample(0.0, ay=12.0, dt='awd')
+    rack.feed(0.0, s, None)
+    out = []
+    for boost in (1.0, 0.5, 0.1, 0.01, 0.0):
+        rack._boost = boost
+        out.append(rack.rim_torque(s))
+    assert abs(out[-2] - out[-1]) < 0.1 * abs(out[-1])

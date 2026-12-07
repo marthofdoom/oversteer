@@ -250,22 +250,28 @@ class ImpactGate:
     (20261120-163519, 20261121-192824, 20261120-215151: axle p99 1.08 / 1.29 / 1.08, max 1.31 / 1.76 / 1.35 over the front pair's Fz,
     max over p99 1.21 / 1.36 / 1.25). Not a filter: a sample that passes is untouched. An impact sample plays what the last good one
     played (HOLD) for HOLD_S, the length of a contact; one that goes on longer is grip the estimate has not reached yet and is played
-    bounded at the cap (CLIP), so the estimate can climb to it."""
+    bounded at the cap (CLIP), so the estimate can climb to it.
+    `ramp` (a packet with no tyre loads: the static load ignores downforce, and a car with aero really corners over the cap): over the cap is
+    an impact only when the front's force jumped from the last good one by more than the margin band over grip, (MARGIN - 1) / MARGIN of the
+    cap, in one sample; real cornering gets over it by a ramp and is never held."""
     OK, HOLD, CLIP = 0, 1, 2
     MARGIN = 1.4
     HOLD_S = 0.05
 
-    def __init__(self):
-        self.since = None
+    def __init__(self, ramp=False):
+        self.since, self.ramp, self.good = None, ramp, None
 
     def reset(self):
-        self.since = None
+        self.since, self.good = None, None
 
     def check(self, t, fy_f, fy_r, cap_f, cap_r):
         """OK, HOLD or CLIP for this sample. fy_f, fy_r: the axles' forces from the unclipped accelerations; cap_f, cap_r: their limits
         (N, MARGIN x mu x Fz)."""
         if not all(finite(v) for v in (fy_f, fy_r, cap_f, cap_r)) or (abs(fy_f) <= cap_f and abs(fy_r) <= cap_r):
-            self.since = None
+            self.since, self.good = None, fy_f
+            return self.OK
+        if self.ramp and self.since is None and self.good is not None and abs(fy_f - self.good) <= (self.MARGIN - 1.0) / self.MARGIN * cap_f:
+            self.good = fy_f
             return self.OK
         if self.since is None or not finite(t):
             self.since = t
