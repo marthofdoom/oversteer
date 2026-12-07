@@ -2175,7 +2175,8 @@ class ForzaRack(RackForce):
         self._sa_lp = self._sa_sample = None             # (the front slip angle through the tyre's relaxation lag: [game time, value], the sample it is for)
         self._impact, self._imp_mode, self._imp_cap = ffb_forza.ImpactGate(ramp=True), ffb_forza.ImpactGate.OK, math.inf
         self._fy_last = [0.0, 0.0]                      # (the last good Fy_f of _front and of the lead)
-        self.rdot = 0.0
+        self.rdot = self.rdot_tyre = 0.0
+        self._rdot_lp = None                            # (the yaw acceleration through the tyres' relaxation lag: [game time, value])
         self._sides = (0, 0)                            # the one-sided rumble / puddle now (+1 FL, -1 FR)
         self._trigger = None                            # (time, step of Fx_FL - Fx_FR)
         self._mass_saved = None
@@ -2270,7 +2271,7 @@ class ForzaRack(RackForce):
         if accel is None or len(accel) < 2 or not ffb_forza.finite(accel[1]):
             return None
         bl = ffb_forza.front_share(sample.drivetrain)
-        fy = self._bounded(ffb_forza.front_lateral(self.mass, bl, self._fast_ay(sample, accel[1]), self.rdot, di=self.YAW_WEIGHT), 0)
+        fy = self._bounded(ffb_forza.front_lateral(self.mass, bl, self._fast_ay(sample, accel[1]), self.rdot_tyre, di=self.YAW_WEIGHT), 0)
         lead = self._lead_fy
         if lead is not None and lead[0] is sample:
             fy = lead[1]
@@ -2305,7 +2306,7 @@ class ForzaRack(RackForce):
         if sa is not None and len(sa) > 1 and ffb_forza.finite(sa[0]) and ffb_forza.finite(sa[1]):
             slip = 0.5 * (sa[0] + sa[1])
         bl = ffb_forza.front_share(sample.drivetrain)
-        fy = self._bounded(ffb_forza.front_lateral(self.mass, bl, accel[1], self.rdot, di=self.YAW_WEIGHT), 1)
+        fy = self._bounded(ffb_forza.front_lateral(self.mass, bl, accel[1], self.rdot_tyre, di=self.YAW_WEIGHT), 1)
         self._lead_fy = (sample, self._lead.step(t, fy, slip))
 
     def _kicked(self, sample, share, ratio, assist):
@@ -2321,11 +2322,26 @@ class ForzaRack(RackForce):
             return None
         return event[1]
 
+    def _tyre_rdot(self, t, sample):
+        """The yaw acceleration as the tyres can have made it: through their relaxation lag sigma / V (ffb_forza.relaxation_s; 13 ms at
+        30 m/s, so that much delay at most at the lowest frequencies). A side force follows the slip with that lag, so what the body's yaw does
+        faster than that is not the tyres' force (the road, the kerbs, the frame clock), and Newton's Fy_f must not read it as one. A first-order
+        lag on the game's clock, exact for the step between packets; restarted after a gap."""
+        g = sample.game_time if ffb_forza.finite(sample.game_time) else t
+        lp = self._rdot_lp
+        if lp is None or not 0.0 <= g - lp[0] <= self.YAW_GAP:
+            self._rdot_lp = lp = [g, self.rdot]
+        else:
+            a = 1.0 - math.exp(-(g - lp[0]) / ffb_forza.relaxation_s(sample.speed))
+            self._rdot_lp = lp = [g, lp[1] + a * (self.rdot - lp[1])]
+        return lp[1]
+
     def _track_yaw(self, t, sample):
         r = sample.yaw_rate
         if not ffb_forza.finite(r):
             self._yaw.clear()
             self.rdot = 0.0
+            self._rdot_lp = None
             return
         self._yaw.append((sample.game_time if ffb_forza.finite(sample.game_time) else t, r))
         if len(self._yaw) < 3:
@@ -2432,6 +2448,7 @@ class ForzaRack(RackForce):
             self._mass_saved = t
             ffb_carprops.STORE.set_mass(self.car, self.mass, self._pi)
         self._events(t, sample, ffb_forza.front_share(sample.drivetrain))
+        self.rdot_tyre = self._tyre_rdot(t, sample)
         self._lead_update(t, sample)
         if self.car is not None and self.moving:
             self._learn_lock(t, sample, dt)

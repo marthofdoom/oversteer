@@ -166,3 +166,30 @@ def test_a_one_packet_slip_step_at_low_speed_is_not_a_tyre_force():
         t += dt
     jump = abs(out[40] - out[39])
     assert jump < 0.5                                         # (unlagged the lead moves a_y by gain x the tanh step, about 1.4 m/s^2 here; through the lag about a fifth of it in the first packet)
+
+
+def _yawing(rack, t, dt, n, rate):
+    """n samples at dt of a car at 30 m/s whose yaw rate is rate(i); returns rack.rdot_tyre after each."""
+    out = []
+    for i in range(n):
+        rack.feed(t, fsample(t, ay=0.0, yaw=rate(i), dt='awd'), None)
+        out.append(rack.rdot_tyre)
+        t += dt
+    return out
+
+
+def test_forza_yaw_acceleration_follows_the_tyres_lag_not_a_single_sample():
+    dt = 1.0 / 60.0
+    rack = fe.ForzaRack()
+    rack.reset('forza-fh/4259')
+    tau = fz.relaxation_s(fsample(0.0, ay=0.0, yaw=0.0, dt='awd').speed)
+    ramp = _yawing(rack, 0.0, dt, 60, lambda i: 0.5 * i * dt)             # a clean ramp, rdot = 0.5 rad/s^2
+    assert ramp[-1] == pytest.approx(0.5, rel=0.02)                       # played undelayed once past a few tau (the lag is on the level, not a ramp's slope)
+    assert tau < 3 * dt                                                    # (the lag at speed is less than three packets)
+    rack = fe.ForzaRack()
+    rack.reset('forza-fh/4259')
+    still = _yawing(rack, 0.0, dt, 30, lambda i: 0.0)
+    jit = _yawing(rack, 30 * dt, dt, 1, lambda i: 0.02)                   # one sample of yaw rate +0.02 rad/s (rdot raw +-1.2 rad/s^2)
+    assert abs(jit[0]) < abs(rack.rdot) and abs(jit[0]) < 0.8 * 0.02 / dt  # the lagged reading is under the raw one
+    after = _yawing(rack, 31 * dt, dt, 2, lambda i: 0.0)
+    assert max(abs(x) for x in after) < abs(rack.rdot) + 1.0 and still[-1] == 0.0
