@@ -28,12 +28,16 @@ much of the time each motor is on, and where traction fires (launch, braking, cr
 ## Audio output and a dedicated seat shaker
 
 `oversteer/seat_shaker_audio.py` renders the same Synth at 48 kHz (engine firing frequency and harmonic, wheelspin, lock-up,
-ABS, sliding, road), low-passes it at 200 Hz (two cascaded Butterworth sections, -6 dB at 200 Hz: the transducer's band, nothing else is
-added) and plays it with GStreamer, `appsrc ! audioconvert ! pulsesink` (PipeWire's pulse server; the Flatpak has
-`--socket=pulseaudio`), both channels the same, 16-bit. It runs in the shaker's own process, never in the window or the FFB
-engine. Buffers are small: the process passes every 10 ms and pulsesink holds 16 ms (latency-time 4 ms), at most about 26 ms
-from the synth to the transducer. The output closes (silence) when the shaker is switched off, the output changed, or the
-app exits; after one second of silence nothing more is pushed until a sound comes.
+ABS, sliding, road), soft-limits it (peaks never reach full scale, before the filters, so no clip harmonics), band-passes it
+15 to 200 Hz (two cascaded Butterworth sections each, -6 dB at the corners: the transducer's band, no DC) and plays it with
+GStreamer, `appsrc ! audioconvert ! pulsesink` (PipeWire's pulse server; the Flatpak has `--socket=pulseaudio`), both
+channels the same, 16-bit. It runs in the shaker's own process, never in the window or the FFB engine. The output fades in
+over 40 ms and fades out (then end of stream) on switch-off, a changed output or sink, EOF and SIGTERM; a dead output (bus
+error, refused push) is logged once a minute at most and reopened after 2 s, doubling to 30 s. The process keeps the appsrc
+queue at 14 ms (it reads `current-level-bytes`; the sink has `sync=false`, so clock drift cannot fill the queue) and
+pulsesink holds 12 ms (latency-time 4 ms): at most about 26 ms from the synth to the transducer plus the server's quantum
+for the stream (not measured here). After one second of silence zeros are sent without rendering. The sink list is read
+when the dropdown opens (each sink's `internal-name`).
 
 A controller's motors are small, slow to start and cannot play an engine's frequency (the pad mapping only follows the
 power in two bands). Where the output is a controller, the window and the web page recommend a dedicated shaker: any tactile

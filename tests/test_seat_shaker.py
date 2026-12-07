@@ -476,51 +476,128 @@ def test_audio_waveform_is_limited_to_the_transducers_band():
         assert lo <= gain <= hi, (hz, gain)
 
 
-def test_audio_frames_are_s16_stereo_and_stop_after_silence():
+def test_audio_frames_are_s16_stereo_and_idle_after_silence():
     from oversteer import seat_shaker_audio as sa
     r = _engine_renderer(3000.0)
-    data, audible = r.render(480)
-    assert audible and len(data) == 480 * 2 * 2
+    data = r.render(480)
+    assert len(data) == 480 * 2 * 2 and not r.idle
     import array
     pcm = array.array('h', data)
     assert pcm[0::2] == pcm[1::2] and max(map(abs, pcm)) > 100
     r.update(None)
-    audible = True
     for _ in range(300):                                       # the synth fades, then a second of nothing
-        _, audible = r.render(480)
-    assert not audible
+        r.render(480)
+    assert r.idle
+    assert r.render(480) == bytes(480 * 4)                     # zeros, without rendering
+    r.update(frame(rpm=3000.0, throttle=1.0, max_rpm=7000.0))
+    assert not r.idle                                          # a sound again: rendered
+
+
+def test_audio_never_reaches_full_scale_and_has_no_dc():
+    from oversteer import seat_shaker_audio as sa
+    r = sa.AudioRenderer()
+    r.synth.set_levels(1.0, 1.0)
+    # every source at once at full tilt: engine on the limiter, spin, lock, abs, slide, road
+    r.update(frame(rpm=7900.0, throttle=1.0, max_rpm=8000.0, brake=1.0, speed=30.0, drivetrain='awd',
+                   tyre_slip_ratio=(-0.9, -0.9, 0.9, 0.9), tyre_slip_angle=(0.5,) * 4, abs_active=True,
+                   surface_rumble=(1.0,) * 4, cylinders=4))
+    x = r.samples(sa.AUDIO_RATE)
+    assert max(abs(v) for v in x) < 0.9
+    assert abs(sum(x[sa.AUDIO_RATE // 2:]) / (sa.AUDIO_RATE // 2)) < 0.02
+    assert sa.soft_limit(0.3) == 0.3 and sa.soft_limit(5.0) <= sa.CEILING and sa.soft_limit(-5.0) == -sa.soft_limit(5.0)
+    g = sa.AudioRenderer()                                    # the infrasonic end: 5 Hz is taken out
+    sine = [math.sin(2 * math.pi * 5.0 * i / sa.AUDIO_RATE) for i in range(sa.AUDIO_RATE)]
+    out = [g.lp[1](g.lp[0](g.hp[1](g.hp[0](v)))) for v in sine]
+    assert rms(out[sa.AUDIO_RATE // 2:]) < 0.2 * rms(sine)
+
+
+def test_audio_starts_with_a_fade_in_and_ends_with_a_fade_to_zero():
+    from oversteer import seat_shaker_audio as sa
+    r = sa.AudioRenderer()
+    r.synth.set_levels(1.0, 1.0)
+    r.update(frame(rpm=3000.0, throttle=1.0, max_rpm=7000.0, cylinders=4))
+    first = r.samples(int(sa.FADE_S * sa.AUDIO_RATE))
+    assert abs(first[0]) < 0.01 and r.gain == pytest.approx(1.0)
+    r.samples(sa.AUDIO_RATE // 5)
+    import array
+    tail = array.array('h', r.fade_out())
+    n = len(tail) // 2
+    assert n == int(sa.FADE_S * sa.AUDIO_RATE)
+    assert max(abs(v) for v in tail[:200]) > 500                # it starts where the waveform was
+    assert max(abs(v) for v in tail[-20:]) < 200 and abs(tail[-2]) < 40       # and ends at zero
+    r.fade_in()
+    assert r.gain == 0.0 and r.gain_target == 1.0
 
 
 class FakeSrc:
-    def __init__(self):
-        self.props, self.buffers = {}, []
+    def __init__(self, gst=None):
+        self.props, self.buffers, self.gst, self.level = {}, [], gst, 0
 
     def set_property(self, key, value):
         self.props[key] = value
 
-    def emit(self, name, buf):
+    def get_property(self, key):
+        assert key == 'current-level-bytes'
+        return self.level
+
+    def emit(self, name, buf=None):
+        if name == 'end-of-stream':
+            self.gst.events.append('eos')
+            return 'ok'
         assert name == 'push-buffer'
         self.buffers.append(buf)
-        return 'ok'
+        return self.gst.flow
+
+
+class FakeBuf(bytes):
+    pass
 
 
 class FakeGst:
+    SECOND = 10 ** 9
+
     class State:
         PLAYING, NULL = 'playing', 'null'
 
+    class StateChangeReturn:
+        FAILURE, ASYNC = 'failure', 'async'
+
     class FlowReturn:
-        OK = 'ok'
+        OK, FLUSHING, ERROR = 'ok', 'flushing', 'error'
+
+    class MessageType:
+        ERROR, EOS = 1, 2
 
     class Buffer:
         @staticmethod
         def new_wrapped(data):
-            return bytes(data)
+            class B:
+                pass
+            b = B()
+            b.data = bytes(data)
+            return b
 
     def __init__(self):
         self.desc = None
         self.states = []
-        self.src, self.sink = FakeSrc(), FakeSrc()
+        self.events = []
+        self.flow = 'ok'
+        self.state_result = 'async'
+        self.bus_error = None
+        self.src, self.sink = FakeSrc(self), FakeSrc(self)
         gst = self
+
+        class Msg:
+            def parse_error(self):
+                return type('E', (), {'message': gst.bus_error})(), None
+
+        class Bus:
+            def timed_pop_filtered(self, timeout, types):
+                if types == 1 and gst.bus_error:
+                    return Msg()
+                if types == 3:
+                    gst.events.append('wait-eos')
+                return None
 
         class Pipeline:
             def get_by_name(self, name):
@@ -528,6 +605,10 @@ class FakeGst:
 
             def set_state(self, state):
                 gst.states.append(state)
+                return gst.state_result
+
+            def get_bus(self):
+                return Bus()
         self.pipeline = Pipeline()
 
     def parse_launch(self, desc):
@@ -535,20 +616,64 @@ class FakeGst:
         return self.pipeline
 
 
-def test_audio_output_builds_a_small_buffer_pulse_pipeline_and_closes_to_silence():
+def test_audio_output_builds_a_small_buffer_pulse_pipeline_and_closes_with_a_fade():
     from oversteer import seat_shaker_audio as sa
     gst = FakeGst()
     out = sa.AudioOutput('alsa_output.usb-card', gst=gst)
     assert gst.desc.startswith('appsrc') and 'audioconvert' in gst.desc and 'pulsesink' in gst.desc
-    assert 'rate=48000' in gst.desc and 'buffer-time=16000' in gst.desc and 'latency-time=4000' in gst.desc
-    assert gst.sink.props == {'device': 'alsa_output.usb-card'} and gst.states == ['playing']
-    assert out.push(b'\x00\x01' * 480) and gst.src.buffers
+    assert 'rate=48000' in gst.desc and 'buffer-time=12000' in gst.desc and 'latency-time=4000' in gst.desc
+    assert 'do-timestamp=false' in gst.desc
+    assert gst.sink.props == {'device': 'alsa_output.usb-card', 'sync': False} and gst.states == ['playing']
+    assert gst.src.props['leaky-type'] == 2
     assert out.configured_latency_ms() < 30.0
+    assert out.wanted_frames() == int(sa.TARGET_QUEUE_MS / 1000.0 * 48000)       # an empty queue: topped up
+    gst.src.level = 4 * 48000 * 4 // 100
+    assert out.wanted_frames() == 0                                              # full enough: nothing
+    assert out.push(b'\x00\x01' * 480) and out.push(b'\x00\x01' * 480)
+    assert [b.pts for b in gst.src.buffers] == [0, 240 * 10 ** 9 // 48000 * 1]    # from the sample count, not a clock
+    out.close(b'\x00\x01' * 100)
     out.close()
-    out.close()
+    assert gst.events == ['eos', 'wait-eos'] and len(gst.src.buffers) == 3       # the tail, then end of stream, then down
     assert gst.states == ['playing', 'null'] and not out.push(b'\x00\x01')
     default = sa.AudioOutput(None, gst=FakeGst())              # no device: the system default is left alone
-    assert default.sink.props == {}
+    assert 'device' not in default.sink.props
+
+
+def test_a_dead_audio_output_is_noticed_from_the_bus_the_push_and_the_start():
+    from oversteer import seat_shaker_audio as sa
+    gst = FakeGst()
+    out = sa.AudioOutput(None, gst=gst)
+    assert out.failed() is None
+    gst.bus_error = 'Connection terminated'
+    assert out.failed() == 'Connection terminated'
+    out.close(b'\x00\x01' * 10)                                # dead: no fade, no wait for the end of stream
+    assert gst.events == [] and gst.states[-1] == 'null'
+    gst = FakeGst()
+    out = sa.AudioOutput(None, gst=gst)
+    gst.flow = 'error'
+    assert not out.push(b'\x00\x01' * 10) and out.failed()
+    bad = FakeGst()
+    bad.state_result = 'failure'
+    with pytest.raises(RuntimeError):
+        sa.AudioOutput(None, gst=bad)
+    assert bad.states[-1] == 'null'
+
+
+def test_the_real_pipeline_description_parses_in_gstreamer_with_a_fakesink():
+    gi = pytest.importorskip('gi')
+    from oversteer import seat_shaker_audio as sa
+    try:
+        Gst = sa._gst()
+    except (ImportError, ValueError):
+        pytest.skip("no GStreamer")
+    pipe = Gst.parse_launch(sa.pipeline_description(sink='fakesink name=sink'))     # parsed, never set playing
+    src = pipe.get_by_name('src')
+    assert src.get_property('max-bytes') == int(48000 * 4 * sa.MAX_QUEUE_MS / 1000) and not src.get_property('do-timestamp')
+    assert src.get_property('current-level-bytes') == 0
+    assert 'rate=(int)48000' in src.get_property('caps').to_string()
+    real = Gst.parse_launch(sa.pipeline_description())
+    assert real.get_by_name('sink').get_property('buffer-time') == sa.BUFFER_US
+    assert real.get_by_name('sink').get_property('latency-time') == sa.LATENCY_US
 
 
 def test_sound_outputs_are_listed_by_the_device_monitor_without_opening_one():
@@ -562,14 +687,18 @@ def test_sound_outputs_are_listed_by_the_device_monitor_without_opening_one():
             return self.d.get(key)
 
     class Dev:
-        def __init__(self, name, props):
-            self.name, self.props = name, props
+        def __init__(self, name, props, internal=None):
+            self.name, self.props, self.internal = name, props, internal
 
         def get_display_name(self):
             return self.name
 
         def get_properties(self):
             return Props(self.props)
+
+        def get_property(self, key):
+            assert key == 'internal-name'
+            return self.internal
 
     class Monitor:
         started = stopped = False
@@ -585,8 +714,9 @@ def test_sound_outputs_are_listed_by_the_device_monitor_without_opening_one():
             Monitor.stopped = True
 
         def get_devices(self):
-            return [Dev('USB card', {'node.name': 'alsa_output.usb'}), Dev('Built-in', {'device.name': 'alsa_output.pci'}),
-                    Dev('No name', {})]
+            return [Dev('USB card', {'node.name': 'node.usb', 'device.name': 'alsa_card.usb'}, 'alsa_output.usb'),
+                    Dev('Built-in', {'node.name': 'alsa_output.pci', 'device.name': 'alsa_card.pci'}),
+                    Dev('No name', {'device.name': 'alsa_card.x'})]      # (a card's name is not a sink)
 
     class Gst:
         class DeviceMonitor:
@@ -600,14 +730,20 @@ def test_sound_outputs_are_listed_by_the_device_monitor_without_opening_one():
 
 class FakeAudio:
     def __init__(self, device):
-        self.device, self.pushed, self.closed = device, [], False
+        self.device, self.pushed, self.closed, self.tail, self.error = device, [], False, None, None
+
+    def wanted_frames(self):
+        return 480
+
+    def failed(self):
+        return self.error
 
     def push(self, data):
         self.pushed.append(len(data))
         return True
 
-    def close(self):
-        self.closed = True
+    def close(self, tail=None):
+        self.closed, self.tail = True, tail
 
 
 def _run_child(monkeypatch, messages, seconds, **kw):
@@ -644,6 +780,7 @@ def test_child_plays_audio_only_when_on_and_audio_is_chosen_and_closes_at_eof(mo
     _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', 'sink.a'), s], 0.4,
                opener=lambda path: pads.append(path), audio_opener=audio_opener)
     assert len(opened) == 1 and opened[0].device == 'sink.a' and opened[0].closed
+    assert opened[0].tail and len(opened[0].tail) == int(0.04 * 48000) * 4       # at EOF: a fade to zero, then stop
     assert opened[0].pushed and sum(opened[0].pushed) > 0 and not pads    # audio, and the pad never touched
     opened.clear()
     _run_child(monkeypatch, [('cfg', False, None, 100, 100, 'audio', None), s], 0.2, audio_opener=audio_opener)
@@ -734,3 +871,49 @@ def test_the_advice_row_shows_only_with_a_controller_output():
     assert not ui.seat_shaker_advice_row.get_visible() and not ui.seat_shaker_device_row.get_visible()
     assert ui.seat_shaker_audio_row.get_visible()
     assert 'driver' in GtkUi.SEAT_SHAKER_ADVICE and 'bass shaker' in GtkUi.SEAT_SHAKER_ADVICE
+
+
+def test_a_dead_audio_output_is_reopened_with_a_backoff_and_logged_once(monkeypatch, capfd):
+    opened = []
+    now = [100.0]
+
+    def audio_opener(device):
+        opened.append(FakeAudio(device))
+        return opened[-1]
+    import threading
+    import signal as _signal
+    monkeypatch.setattr(sp, '_prctl', lambda *a: None)
+    monkeypatch.setattr(_signal, 'signal', lambda *a: None)
+    monkeypatch.setattr(sp, 'pad_candidates', lambda devices=None, root=None: [])
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+
+    def tick():
+        now[0] += 0.5
+        return now[0]
+
+    def feed():
+        parent.send(pickle.dumps(('cfg', True, None, 100, 100, 'audio', None)))
+        time.sleep(0.3)
+        opened[0].error = 'Connection terminated'                   # the sound server died
+        time.sleep(0.5)
+        parent.close()
+    t = threading.Thread(target=feed)
+    t.start()
+    sp._child_main(child, 0, audio_opener=audio_opener, clock=tick)
+    t.join()
+    assert opened[0].closed and opened[0].tail is None               # dead: closed without a fade
+    assert len(opened) >= 2                                          # and reopened, after the delay
+    stopped = [ln for ln in capfd.readouterr().err.splitlines() if 'stopped' in ln]     # (the child logs to stderr)
+    assert len(stopped) == 1 and 'Connection terminated' in stopped[0]
+
+
+def test_no_gstreamer_is_logged_once_and_not_retried(monkeypatch, capfd):
+    calls = []
+
+    def missing(device):
+        calls.append(1)
+        raise ImportError("No module named 'gi'")
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', None)], 0.3, audio_opener=missing)
+    assert len(calls) == 1 and capfd.readouterr().err.count('unavailable') == 1
+    assert sp._warn_limited(('a', 0.0), 'a', 10.0) == ('a', 0.0)      # the same warning inside a minute: not repeated
+    assert sp._warn_limited(('a', 0.0), 'a', 100.0) == ('a', 100.0) and sp._warn_limited(('a', 0.0), 'b', 1.0)[0] == 'b'

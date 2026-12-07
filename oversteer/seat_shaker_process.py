@@ -314,6 +314,27 @@ def _prctl(option, arg):
         pass
 
 
+AUDIO_RETRY = (2.0, 30.0)      # s: the first retry of a dead sound output, doubling to the second
+AUDIO_HEALTHY = 10.0           # s it must have run for the next retry to start from the first again
+LOG_EVERY = 60.0               # s: the same warning is not repeated sooner
+
+
+def _warn_limited(last, message, now):
+    """Log `message` unless it is the one logged less than LOG_EVERY ago; returns the new (message, time)."""
+    if message == last[0] and now - last[1] < LOG_EVERY:
+        return last
+    logging.warning("Seat shaker: %s", message)
+    return message, now
+
+
+def _close_audio(audio, renderer):
+    """Close the sound output after a fade to zero (renderer; None: a dead output, at once)."""
+    try:
+        audio.close(renderer.fade_out() if renderer is not None else None)
+    except Exception:
+        logging.debug("Seat shaker: closing the sound output", exc_info=True)
+
+
 def _open_audio(device):
     from .seat_shaker_audio import AudioOutput
     return AudioOutput(device)
@@ -341,7 +362,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     synth, mapper = ss.Synth(), ss.ErmMapper()
     renderer = None                                   # the audio output's synth (48 kHz), made when audio is first used
     pad, pad_name, pad_for, pad_failed_at = None, None, None, 0.0
-    audio, audio_for, audio_failed_at, last_audio = None, None, 0.0, 0.0
+    audio, audio_for, audio_failed_at, audio_opened_at = None, None, 0.0, 0.0
+    audio_delay, audio_unavailable, audio_logged = AUDIO_RETRY[0], False, ('', 0.0)
     enabled, device, output, audio_device = False, None, 'controller', None
     engine = traction = 100
     last_sample = 0.0
@@ -377,6 +399,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 elif message[0] == 'cfg':
                     _, enabled, device, engine, traction, *more = message
                     output, audio_device = (more + ['controller', None])[:2]
+                    audio_unavailable = False             # (a new choice is tried at once)
                     synth.set_levels(engine / 100.0, traction / 100.0)
                     if renderer is not None:
                         renderer.set_levels(engine / 100.0, traction / 100.0)
@@ -394,24 +417,32 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 if renderer is not None:
                     renderer.update(None)
                 last_sample = now - STALE            # (once per stale spell is enough, but it is cheap)
-            if use_audio and audio is None and now - audio_failed_at > 2.0:
+            if audio is not None and audio.failed():            # a dead sound server, a sink unplugged
+                audio_logged = _warn_limited(audio_logged, "the sound output stopped: {}".format(audio.failed()), now)
+                _close_audio(audio, None)
+                audio = None
+                audio_delay = AUDIO_RETRY[0] if now - audio_opened_at > AUDIO_HEALTHY else min(audio_delay * 2.0, AUDIO_RETRY[1])
+                audio_failed_at = now
+            if use_audio and audio is None and not audio_unavailable and now - audio_failed_at > audio_delay:
                 try:
                     audio = (audio_opener or _open_audio)(audio_device)
-                    audio_for, last_audio = audio_device, now
+                    audio_for, audio_opened_at = audio_device, now
+                    renderer.fade_in()
                     logging.info("Seat shaker: playing on sound output %s", audio_device or 'default')
-                except Exception as e:                # no GStreamer, no sound server, no such sink
-                    logging.warning("Seat shaker: cannot open the sound output: %s", e)
+                except (ImportError, ValueError) as e:     # no gi or GStreamer here: not worth trying again
+                    audio_unavailable = True
+                    logging.warning("Seat shaker: no GStreamer, the audio output is unavailable: %s", e)
+                except Exception as e:                      # no sound server, no such sink
+                    audio_logged = _warn_limited(audio_logged, "cannot open the sound output: {}".format(e), now)
+                    audio_delay = min(audio_delay * 2.0, AUDIO_RETRY[1])
                     audio_failed_at = now
             if audio is not None and (not use_audio or audio_device != audio_for):
-                audio.close()                         # off, the pad chosen again, or another sink: silence at once
+                _close_audio(audio, renderer)               # off, another output or sink: fade to silence first
                 audio = None
             if audio is not None:
-                m = min(int((now - last_audio) * renderer.rate), _audio_max())
+                m = min(audio.wanted_frames(), _audio_max())
                 if m >= 1:
-                    last_audio += m / renderer.rate
-                    data, audible = renderer.render(m)
-                    if audible:
-                        audio.push(data)
+                    audio.push(renderer.render(m))
             n = min(int(round((now - last_pass) * ss.RATE)), 100)
             if n < 1:
                 continue
@@ -448,4 +479,4 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
         if pad is not None:
             pad.close()
         if audio is not None:
-            audio.close()
+            _close_audio(audio, renderer)               # (SIGTERM too: the cone is not cut mid-cycle)
