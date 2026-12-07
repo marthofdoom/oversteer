@@ -40,7 +40,7 @@ import threading
 import time
 import urllib.parse
 
-from . import coach, data_view, live_buffer, run_analysis, tuning
+from . import coach, data_view, live_buffer, replay, run_analysis, tuning
 from .telemetry_store import open_reader
 
 DEFAULT_PORT = 5301
@@ -438,7 +438,7 @@ class TelemetryWeb(http.server.ThreadingHTTPServer):
     def _query(self, reader, profile, path, query):
         parts = path.split('/')
         if parts == ['cars']:
-            return 200, reader.car_list(profile)
+            return 200, [dict(c, name=data_view.display_name(c['name'])) for c in reader.car_list(profile)]
         if parts[0] == 'cars' and len(parts) >= 2:
             car = self._car(reader, profile, parts[1])
             if car is None:
@@ -525,13 +525,27 @@ class TelemetryWeb(http.server.ThreadingHTTPServer):
     def _data(self, reader, profile, parts, query):
         """The Data view (oversteer/data_view.py): `data` the filters' choices, `data/runs?game=&car=&stage=&session=&class=
         &surface=&discipline=&from=&to=&q=&limit=&offset=` the runs, `data/runs/<id>` one run's detail, `data/stage?stage=
-        &car=` a car's PB history and times trend on a stage."""
+        &car=` a car's PB history and times trend on a stage, `data/stats` the totals per game and the driving per car,
+        `data/stats/car?car=<ids>` one car's shift points and launches, `data/runs/<id>/replay?vs=pb|<run id>` a run's
+        rows with its delta against another for the Live view to play (oversteer/replay.py)."""
         if parts == ['data']:
             return 200, data_view.index(reader, profile)
         try:
             if parts == ['data', 'runs']:
                 return 200, data_view.runs_page(reader, profile, query, _int(query.get('limit'), 50),
                                                 _int(query.get('offset'), 0))
+            if parts == ['data', 'stats']:
+                return 200, data_view.stats(reader, profile)
+            if parts == ['data', 'stats', 'car']:
+                ids = [data_view._num(i) for i in (query.get('car') or '').split(',')[:50]]
+                found = data_view.car_stats(reader, profile, ids)
+                return (200, found) if found else (404, {'error': 'no such car'})
+            if len(parts) == 4 and parts[1] == 'runs' and parts[3] == 'replay':
+                run = reader.run(_int(parts[2], -1))
+                if run is None or self._car(reader, profile, run['car']) is None:
+                    return 404, {'error': 'no such run'}
+                body, why = replay.build(reader, run['id'], query.get('vs') or 'pb')
+                return (200, body) if body else (404, {'error': why})
             if parts == ['data', 'stage']:
                 car = self._car(reader, profile, query.get('car'))
                 if car is None or not query.get('stage'):

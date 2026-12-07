@@ -30,6 +30,10 @@
 ### Telemetry
 - Data view: browse every run with filters, run details, each stage's PB history and trend, and Open in Run.
 - PBs are protected on every deletion path (pruning, retention, re-analysis, merge, forget).
+- Data view, Play in Live: a stored run is replayed through the Live view at 1x or 4x against its PB (or a run you choose), marked as a replay, and the real live data returns on Stop or when a game starts sending. A run whose trace was pruned shows the button disabled with the reason.
+- Data view, Cars: totals per game (km and hours), and per car the stages, runs, distance and time, the median revs of its flat-out upshifts per gear, and its launches to 50 km/h. 0-100 km/h and 0-60 mph are left out: a stored trace begins at 3 m/s.
+- Car names stored with underscores (`Alpine_A110`) read with spaces, and one car stored under both spellings is one in the Data filters and stats; the database is not rewritten.
+- New deep links: `#telemetry/data/cars`, `#telemetry/live?replay=<run>&vs=pb&x=4`.
 
 ### Tools
 - Replays of one drive give the same force every time; RBR captures record the car.
