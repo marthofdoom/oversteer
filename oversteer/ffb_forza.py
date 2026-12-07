@@ -232,10 +232,12 @@ TP0_MU_RANGE = (0.659, 1.342)            # the grips the law was fitted over (sc
 TP0_RANGE = tuple(TP0_FIT[0] + TP0_FIT[1] * m for m in TP0_MU_RANGE)          # m: the law's trail there, 29.5-41.3 mm
 
 
-def front_lateral(mass, bl, ay, rdot, wheelbase=WHEELBASE, di=DI):
-    """Fy_f (N, left positive): m (b/L) (a_y + di a rdot), a = wheelbase (1 - b/L); a_y and rdot clipped."""
-    ay = min(max(ay, -AY_MAX), AY_MAX)
-    rdot = min(max(rdot, -RDOT_MAX), RDOT_MAX)
+def front_lateral(mass, bl, ay, rdot, wheelbase=WHEELBASE, di=DI, clip=True):
+    """Fy_f (N, left positive): m (b/L) (a_y + di a rdot), a = wheelbase (1 - b/L); a_y and rdot clipped (`clip` False: as they are,
+    for ImpactGate's test)."""
+    if clip:
+        ay = min(max(ay, -AY_MAX), AY_MAX)
+        rdot = min(max(rdot, -RDOT_MAX), RDOT_MAX)
     return mass * bl * (ay + di * wheelbase * (1.0 - bl) * rdot)
 
 
@@ -309,6 +311,58 @@ class BrakePull:
         mu = self.mu()
         f_l, f_r = brake_split(share * self.mass * -accel[0], mu * max(load[0], 0.0), mu * max(load[1], 0.0))
         return gain * (f_r - f_l)             # Fx = -f, so Fx_FL - Fx_FR = f_r - f_l
+
+
+RELAX_LENGTH = 0.4                       # m: a car tyre's lateral relaxation length sigma (Pacejka, Tyre and Vehicle Dynamics: about 0.2-0.7 m; not in the
+                                         # repo's data, taken as the middle): its force follows the slip and the load with the lag sigma / V
+RELAX_V_MIN = 4.0                        # m/s: under it the lag is held at sigma / V_MIN (0.1 s)
+
+
+def relaxation_s(speed):
+    """The tyre's force lag sigma / V (s), V at least RELAX_V_MIN."""
+    return RELAX_LENGTH / max(speed if finite(speed) else 0.0, RELAX_V_MIN)
+
+
+class ImpactGate:
+    """The Newton route reads the tyres' side force off the body's motion (front_lateral); in an impact the acceleration comes from a
+    contact outside the tyres and the reading is not a tyre force. A tyre's side force is at most its grip times its load, so a reading
+    the axles cannot have produced is not played: Newton's pair (Fy_f + Fy_r = m a_y, a Fy_f - b Fy_r = I rdot, I = m a b as front_lateral
+    has it) gives both axles' forces from the same two accelerations, and the sample is an impact when either axle's |Fy| is over
+    MARGIN x mu x its load (`caps`). MARGIN 1.4: the most the tyres' Fy/Fz ran over the grip top in ACR's post-update drives
+    (20261120-163519, 20261121-192824, 20261120-215151: axle p99 1.08 / 1.29 / 1.08, max 1.31 / 1.76 / 1.35 over the front pair's Fz,
+    max over p99 1.21 / 1.36 / 1.25). Not a filter: a sample that passes is untouched. An impact sample plays what the last good one
+    played (HOLD) for the tyre's relaxation time sigma / V (relaxation_s: a tyre's force cannot follow a contact shorter than that, and a
+    real reversal is slower); one that goes on longer is grip the estimate has not reached yet and is played bounded at the cap (CLIP).
+    `ramp` (a packet with no tyre loads: the static load ignores downforce, and a car with aero really corners over the cap): over the cap is
+    an impact only when an axle's force changed from the last good one faster than the tyre can follow, 2 mu Fz V / sigma = (2 / MARGIN) cap / tau
+    (a full reversal under a first-order lag); real cornering gets over it by a ramp and is never held."""
+    OK, HOLD, CLIP = 0, 1, 2
+    MARGIN = 1.4
+    PACKET_S = 1.0 / 236.0               # s: the fastest telemetry (RBR's): packets can be 0.1 ms apart in a capture, but the Newton reading is a difference over packets
+
+    def __init__(self, ramp=False):
+        self.since, self.ramp, self.good = None, ramp, None
+
+    def reset(self):
+        self.since, self.good = None, None
+
+    def check(self, t, fy_f, fy_r, cap_f, cap_r, tau):
+        """OK, HOLD or CLIP for this sample. fy_f, fy_r: the axles' forces from the unclipped accelerations; cap_f, cap_r: their limits
+        (N, MARGIN x mu x Fz); tau: the tyre's relaxation time (relaxation_s)."""
+        if not all(finite(v) for v in (fy_f, fy_r, cap_f, cap_r, t)):
+            self.since, self.good = None, None
+            return self.OK
+        if abs(fy_f) <= cap_f and abs(fy_r) <= cap_r:
+            self.since, self.good = None, (fy_f, t, fy_r)
+            return self.OK
+        if self.ramp and self.since is None and self.good is not None:
+            room = 2.0 / self.MARGIN * max(t - self.good[1], self.PACKET_S) / tau       # (the reading resolves no finer than a packet, a full reversal under a first-order lag changes at 2 mu Fz / tau = 2 cap / MARGIN / tau)
+            if abs(fy_f - self.good[0]) <= cap_f * room and abs(fy_r - self.good[2]) <= cap_r * room:
+                self.good = (fy_f, t, fy_r)
+                return self.OK
+        if self.since is None:
+            self.since = t
+        return self.HOLD if t - self.since <= tau else self.CLIP
 
 
 def axle_fade(use, x, use_table=None, past=None, blend=None, weight=1.0):

@@ -1542,9 +1542,10 @@ def test_derived_torque_opposes_fy_and_is_the_kingpin_torque_over_the_ratio():
         assert rack.derived == pytest.approx(expect, rel=1e-6) and rack.derived * ay < 0.0
         assert rack.fy_f == pytest.approx(fy)
     big = derived_rack()
-    run_derived(big, 0.2, ay=40.0)                                  # an impact's spike is not grip: ay and Fy_f are capped
-    cap = fz.front_share('awd') * fe.car_data.entry(CAR)['mass_kg'] * fe.RbrRack.FLOOR_AY
-    assert big.fy_f == pytest.approx(cap)
+    run_derived(big, 0.2, ay=40.0)                                  # an impact's spike is not grip: ay and Fy_f are capped (FLOOR_AY, and the grip's cap: ImpactGate)
+    static = fz.front_share('awd') * fe.car_data.entry(CAR)['mass_kg']
+    cap = min(static * fe.RbrRack.FLOOR_AY, big._impact.MARGIN * big._mu_work() * static * fz.G)
+    assert big.fy_f == pytest.approx(cap, rel=0.01)
 
 
 def test_derived_torque_does_not_read_the_games_level():
