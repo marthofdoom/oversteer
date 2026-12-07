@@ -23,7 +23,7 @@ REPO = os.environ.get('OVERSTEER_REPO', os.path.dirname(os.path.dirname(HERE)))
 WORK = os.path.expanduser(os.environ.get('OVERSTEER_DEMO_WORK', '~/.cache/oversteer-demo'))
 sys.path.insert(0, REPO)
 
-from oversteer import coach, coach_context as cc, stage_tables, telemetry_store as ts  # noqa: E402
+from oversteer import coach, coach_context as cc, data_view, stage_tables, telemetry_store as ts  # noqa: E402
 
 SOURCES = [  # (copy, live database, profile the coach reads)
     ('flat.db', os.path.expanduser('~/.var/app/io.github.berarma.Oversteer/data/oversteer/telemetry.db'), 'AC Rally'),
@@ -318,6 +318,53 @@ def build_stage(g):
             'multi': len(ranked) > 1, 'runs': runs, 'xy': xy, 'pos': bool(real), 'elev': elev, 'tips': tips}
 
 
+def scrub(text):
+    return DATE_THAN.sub('than your previous best', DATE.sub('', text))
+
+
+def data_pages():
+    """The Data tab's answers, as oversteer/data_view.py gives them (the page's /api/v1/data, data/runs, data/runs/<id>,
+    data/stage), for every database copy: {'index', 'runs' (newest first), 'detail' {run id}, 'stage' {'stage|car'}}.
+    Ids (runs, sessions, cars) are offset per copy so two copies never meet; dates in advice text are stripped."""
+    out = {'index': {'games': [], 'cars': [], 'stages': [], 'surfaces': [], 'disciplines': [], 'classes': list(data_view.CLASSES)},
+           'runs': [], 'detail': {}, 'stage': {}}
+    for k, (copy, _live, profile) in enumerate(SOURCES):
+        path = os.path.join(WORK, copy)
+        if not os.path.exists(path):
+            continue
+        off = (k + 1) * 1000000
+        reader = ts.open_reader(path)
+        idx = data_view.index(reader, profile)
+        for c in idx['cars']:
+            out['index']['cars'].append(dict(c, id=c['id'] + off))
+        known = {s['key'] for s in out['index']['stages']}
+        out['index']['stages'] += [s for s in idx['stages'] if s['key'] not in known and not s['key'].startswith('cell:')]
+        for key in ('games', 'surfaces', 'disciplines'):
+            out['index'][key] = sorted(set(out['index'][key]) | set(idx[key]))
+        for r in data_view.runs_page(reader, profile, {}, data_view.MAX_PAGE)['runs']:
+            if (r['stage'] or '').startswith('cell:'):
+                continue            # a stage the game's level data has no name for (an unnamed map cell)
+            if r['finished'] == 1 and r['trace']:
+                d = data_view.run_detail(reader, profile, r['id'], path)
+                if d:
+                    d['id'] += off
+                    for t in d['advice']:
+                        t['text'] = scrub(t['text'])
+                    out['detail'][str(d['id'])] = {k2: d[k2] for k2 in ('id', 'advice', 'sectors', 'sob', 'potential')}
+            if r['stage'] and r['car'] is not None and '{}|{}'.format(r['stage'], r['car'] + off) not in out['stage']:
+                d = data_view.stage_detail(reader, r['stage'], r['car'])
+                d['car'] += off
+                d['history'] = [dict(h, run=h['run'] + off) for h in d['history']]
+                d['trend'] = [dict(h, run=h['run'] + off) for h in d['trend']]
+                d['pb'] = d['pb'] and dict(d['pb'], run=d['pb']['run'] + off)
+                d.pop('potential', None)
+                out['stage']['{}|{}'.format(r['stage'], d['car'])] = d
+            r.update(id=r['id'] + off, session=r['session'] + off, car=r['car'] + off)
+            out['runs'].append(r)
+    out['runs'].sort(key=lambda r: (r['started'] or 0, r['id']), reverse=True)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--refresh', action='store_true')
@@ -361,7 +408,7 @@ def main():
     out = os.path.join(WORK, 'site')
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, 'data.js'), 'w') as f:
-        f.write('const DATA = ' + json.dumps({'stages': stages}, separators=(',', ':'), ensure_ascii=False) + ';\n')
+        f.write('const DATA = ' + json.dumps({'stages': stages, 'data': data_pages()}, separators=(',', ':'), ensure_ascii=False) + ';\n')
     with open(os.path.join(HERE, 'template.html')) as f, open(os.path.join(out, 'index.html'), 'w') as o:
         o.write(f.read())
     size = sum(os.path.getsize(os.path.join(out, n)) for n in os.listdir(out))

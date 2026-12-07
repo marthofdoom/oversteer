@@ -77,7 +77,7 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 
 /* -- the page -- */
 main { padding: 0 max(12px, env(safe-area-inset-right)) calc(var(--nav-h) + env(safe-area-inset-bottom) + 16px) max(12px, env(safe-area-inset-left)); }
-.seg { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 3px; background: var(--panel); border: 1px solid var(--line);
+.seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; padding: 3px; background: var(--panel); border: 1px solid var(--line);
   border-radius: 11px; margin: 10px 0; }
 .seg button { height: 34px; border-radius: 8px; font-size: 13px; font-weight: 600; letter-spacing: .06em; color: var(--dim); }
 .seg button[aria-selected="true"] { background: var(--raised); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
@@ -161,6 +161,43 @@ tr.tap { cursor: pointer; } tr.tap:active td { background: var(--raised); }
 tr.sel td { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .lossbar { display: inline-block; height: 6px; border-radius: 2px; vertical-align: 1px; margin-right: 5px; background: var(--slower); }
 .foot { color: var(--faint); font-size: 11.5px; margin: 6px 2px 0; }
+
+/* -- the Data view (as data/telemetry/web/index.html has it) -- */
+select { font: inherit; font-size: 15px; height: 40px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--raised); color: var(--text); max-width: 100%; min-width: 0; width: 100%; }
+.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.stats div { display: grid; gap: 2px; min-width: 0; }
+.stats b { font: 600 17px/1.2 var(--mono); }
+.sectors { display: grid; grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)); gap: 6px; margin: 10px 0 2px; }
+.sectors div { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; display: grid; gap: 1px; min-width: 0; }
+.sectors b { font: 600 14px/1.2 var(--mono); }
+.sectors span.d { font: 12.5px/1.2 var(--mono); }
+ul.tips { list-style: none; margin: 0; padding: 0; }
+ul.tips li { padding: 10px 0; border-top: 1px solid var(--line); font-size: 15px; line-height: 1.4; }
+ul.tips li:first-child { border-top: 0; padding-top: 2px; }
+.note { color: var(--dim); font-size: 12.5px; margin: 6px 0 0; }
+.empty { color: var(--dim); }
+.wide { overflow-x: auto; }
+td.best { font-weight: 700; }
+.dv-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 6px; }
+.dv-filters input { height: 40px; font: inherit; font-size: 14px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--raised); color: var(--text); min-width: 0; width: 100%; box-sizing: border-box; }
+.dv-filters label { display: grid; gap: 2px; min-width: 0; }
+.dv-grp { display: flex; justify-content: space-between; gap: 8px; padding: 10px 2px 4px; border-bottom: 1px solid var(--line); color: var(--dim); font-size: 12px; cursor: pointer; }
+.dv-row { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; gap: 0 10px; align-items: baseline; width: 100%; text-align: left; padding: 8px 2px; border-bottom: 1px solid var(--grid); }
+.dv-row .t { font: 700 16px/1.3 var(--mono); }
+.dv-row .d { font: 600 14px/1.3 var(--mono); min-width: 4ch; text-align: right; }
+.dv-row .w { font-size: 12px; color: var(--dim); grid-column: 1 / -1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dv-row .k { font-size: 11.5px; color: var(--dim); text-align: right; }
+.dv-row[aria-expanded="true"] { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.dv-row .pbm { color: var(--ls-gold); font-weight: 700; }
+.dv-det { padding: 8px 2px 12px; border-bottom: 1px solid var(--line); }
+.dv-det .acts { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 0; }
+.dv-det .acts .chip { height: 36px; }
+.dv-det .acts .chip:disabled, .dv-pbs .chip:disabled { opacity: .45; }
+.dv-det .stats { grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); margin-top: 6px; padding-top: 6px; }
+#dv-chart-note { margin-bottom: 10px; }
+#dv-chart svg { display: block; width: 100%; height: 120px; overflow: visible; }
+.dv-pbs td, .dv-pbs th { height: 32px; }
 
 /* -- bottom sub-tab bar, in thumb reach -- */
 .nav { position: fixed; left: 0; right: 0; bottom: 0; z-index: 6; background: color-mix(in srgb, var(--bg) 92%, transparent);
@@ -260,6 +297,7 @@ body.ap .demo { display: none; }
     <div class="seg" role="tablist" aria-label="Telemetry view">
       <button role="tab" id="seg-live" aria-selected="true">LIVE</button>
       <button role="tab" id="seg-run" aria-selected="false">RUN</button>
+      <button role="tab" id="seg-data" aria-selected="false">DATA</button>
     </div>
 
     <div class="view on" id="live">
@@ -298,6 +336,44 @@ body.ap .demo { display: none; }
         <div class="duo">
           <div class="panel"><div class="panel-h"><span class="lbl">g-g</span><span class="lbl num" id="gtot">0.0 g</span></div><canvas id="c-gg"></canvas></div>
           <div class="panel"><div class="panel-h"><span class="lbl">Stage</span><span class="lbl num" id="km">0.0 / 5.0</span></div><canvas id="c-minimap"></canvas></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="view" id="data">
+      <div class="dv-grid">
+        <div>
+          <div class="panel">
+            <div class="panel-h"><span class="lbl">Filters</span><span class="lbl num" id="dv-n"></span></div>
+            <div class="dv-filters">
+              <label><span class="lbl">Game</span><select id="dv-game"></select></label>
+              <label><span class="lbl">Car</span><select id="dv-car"></select></label>
+              <label><span class="lbl">Stage</span><select id="dv-stage-sel"></select></label>
+              <label><span class="lbl">Class</span><select id="dv-class"></select></label>
+              <label><span class="lbl">Surface</span><select id="dv-surface"></select></label>
+              <label><span class="lbl">Discipline</span><select id="dv-disc"></select></label>
+              <label><span class="lbl">From</span><input type="date" id="dv-from"></label>
+              <label><span class="lbl">To</span><input type="date" id="dv-to"></label>
+              <label><span class="lbl">Search stage</span><input type="search" id="dv-q" placeholder="stage name" autocomplete="off"></label>
+            </div>
+            <div class="chips"><button type="button" class="chip" id="dv-reset">Clear filters</button><button type="button" class="chip" id="dv-session" hidden></button></div>
+          </div>
+          <div class="panel">
+            <div class="panel-h"><span class="lbl">Runs</span><span class="lbl">newest first · by session</span></div>
+            <div id="dv-list"></div>
+            <div class="chips"><button type="button" class="chip" id="dv-more" hidden>More runs</button></div>
+          </div>
+        </div>
+        <div>
+          <div class="panel" id="dv-stage" hidden>
+            <div class="panel-h"><span class="lbl" id="dv-st-name">Stage</span><span class="lbl" id="dv-st-car"></span></div>
+            <div class="stats" id="dv-st-stats"></div>
+            <div id="dv-chart"></div>
+            <p class="note" id="dv-chart-note"></p>
+            <div class="panel-h"><span class="lbl">PB history</span><span class="lbl" id="dv-pb-n"></span></div>
+            <div class="wide"><table class="dv-pbs" id="dv-pbs"></table></div>
+          </div>
+          <div class="panel empty" id="dv-hint">Pick a run to open it, or its stage to see the PB history and the trend of the times.</div>
         </div>
       </div>
     </div>
@@ -929,6 +1005,236 @@ function drawRun() {
 }
 
 // ======================================================================
+// Data: the stored runs. The page's /api/v1/data, data/runs, data/runs/<id> and data/stage are answered here from
+// DATA.data (build.py: oversteer/data_view.py over the same database copies); the view is the web page's own.
+// ======================================================================
+const DD = DATA.data, DV = {index: null, rows: [], total: 0, open: null, token: 0, timer: 0, session: null, loaded: false, stage: null};
+const DV_PAGE = 50;
+const GAMES = {acr: "Assetto Corsa Rally"}, SHORT = {acr: "ACR"};
+function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined && text !== null) e.textContent = text; if (cls) e.className = cls; return e; }
+function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+function words(x) { return (x || "").replace(/-/g, " "); }
+function rvShortStage(name) { return (name || "").replace(/ - .*/, ""); }
+function rvDate(t) { return new Date(t * 1000).toLocaleDateString([], {day: "numeric", month: "short"}) + " " + new Date(t * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}); }
+async function get(path) {
+  const [p, qs] = path.split("?"), q = new URLSearchParams(qs || "");
+  if (p === "/api/v1/data") return DD.index;
+  if (p === "/api/v1/data/runs") {
+    let rows = DD.runs.filter((r) => (!q.get("game") || r.game === q.get("game")) && (!q.get("car") || r.car === Number(q.get("car"))) &&
+      (!q.get("stage") || r.stage === q.get("stage")) && (!q.get("session") || r.session === Number(q.get("session"))) &&
+      (!q.get("class") || (r.run_class || "unclassified") === q.get("class")) && (!q.get("surface") || r.surface === q.get("surface")) &&
+      (!q.get("discipline") || r.discipline === q.get("discipline")) && (!q.get("from") || r.started >= Number(q.get("from"))) &&
+      (!q.get("to") || r.started < Number(q.get("to"))) &&
+      (!q.get("q") || ((r.stage_name || "") + " " + (r.stage || "")).toLowerCase().includes(q.get("q").toLowerCase())));
+    const off = Number(q.get("offset")) || 0;
+    return {total: rows.length, runs: rows.slice(off, off + (Number(q.get("limit")) || DV_PAGE))};
+  }
+  let m = p.match(/^\/api\/v1\/data\/runs\/(\d+)$/);
+  if (m) { const d = DD.detail[m[1]]; if (d) return d; throw new Error("no detail"); }
+  if (p === "/api/v1/data/stage") { const d = DD.stage[q.get("stage") + "|" + q.get("car")]; if (d) return d; throw new Error("no stage"); }
+  throw new Error("unknown " + p);
+}
+const dvSel = (id) => $("dv-" + id);
+function dvOptions(sel, items, any) {
+  const keep = sel.value;
+  clear(sel);
+  const o = el("option", any); o.value = ""; sel.appendChild(o);
+  for (const it of items) { const x = el("option", it[1]); x.value = String(it[0]); sel.appendChild(x); }
+  if (keep && items.some((it) => String(it[0]) === keep)) sel.value = keep;
+}
+async function dvEnsure() {
+  if (!DV.index) {
+    try { DV.index = await get("/api/v1/data"); } catch (e) { $("dv-n").textContent = "Not answering"; return; }
+    dvFilterOptions();
+  }
+  if (!DV.loaded) { DV.loaded = true; dvLoad(true); }
+}
+function dvFilterOptions() {
+  const x = DV.index, game = dvSel("game").value;
+  dvOptions(dvSel("game"), x.games.map((g) => [g, SHORT[g] || GAMES[g] || g]), "All games");
+  dvOptions(dvSel("car"), x.cars.filter((c) => !game || c.game === game).map((c) => [c.id, c.name]), "All cars");
+  dvOptions(dvSel("stage-sel"), x.stages.filter((st) => !game || st.game === game).map((st) => [st.key, (st.name || st.key) + " · " + st.runs]), "All stages");
+  dvOptions(dvSel("class"), x.classes.map((c) => [c, c]), "All classes");
+  dvOptions(dvSel("surface"), x.surfaces.map((c) => [c, c]), "Any surface");
+  dvOptions(dvSel("disc"), x.disciplines.map((c) => [c, words(c)]), "Any discipline");
+}
+function dvQuery(offset) {
+  const q = new URLSearchParams();
+  const put = (k, v) => { if (v) q.set(k, v); };
+  put("game", dvSel("game").value); put("car", dvSel("car").value); put("stage", dvSel("stage-sel").value);
+  put("class", dvSel("class").value); put("surface", dvSel("surface").value); put("discipline", dvSel("disc").value);
+  put("q", dvSel("q").value.trim());
+  if (DV.session != null) q.set("session", DV.session);
+  if (dvSel("from").value) q.set("from", String(new Date(dvSel("from").value + "T00:00:00").getTime() / 1000));
+  if (dvSel("to").value) q.set("to", String(new Date(dvSel("to").value + "T00:00:00").getTime() / 1000 + 86400));
+  q.set("limit", String(DV_PAGE)); q.set("offset", String(offset));
+  return q.toString();
+}
+async function dvLoad(fresh) {
+  const tok = ++DV.token;
+  let page;
+  try { page = await get("/api/v1/data/runs?" + dvQuery(fresh ? 0 : DV.rows.length)); } catch (e) { $("dv-n").textContent = "Not answering"; return; }
+  if (tok !== DV.token) return;
+  if (fresh) { DV.rows = []; DV.open = null; }
+  DV.rows = DV.rows.concat(page.runs); DV.total = page.total;
+  dvRender();
+}
+function dvDelayed() { clearTimeout(DV.timer); DV.timer = setTimeout(() => dvLoad(true), 250); }
+function dvDay(t) { return new Date(t * 1000).toLocaleDateString([], {weekday: "short", day: "numeric", month: "short", year: "numeric"}); }
+function dvRender() {
+  const list = $("dv-list");
+  clear(list);
+  $("dv-n").textContent = DV.total + (DV.total === 1 ? " run" : " runs");
+  $("dv-more").hidden = DV.rows.length >= DV.total;
+  const sb = $("dv-session");
+  sb.hidden = DV.session == null; if (DV.session != null) sb.textContent = "Session " + DV.session + " ✕";
+  if (!DV.rows.length) { list.appendChild(el("p", "No run matches these filters.", "note")); return; }
+  let session = null;
+  for (const r of DV.rows) {
+    if (r.session !== session) {
+      session = r.session;
+      const g = el("div", null, "dv-grp");
+      g.appendChild(el("span", dvDay(r.session_started) + " · " + (r.car_name || "")));
+      g.appendChild(el("span", "Session " + r.session));
+      g.addEventListener("click", () => { DV.session = DV.session === r.session ? null : r.session; dvLoad(true); });
+      list.appendChild(g);
+    }
+    list.appendChild(dvRow(r));
+    if (DV.open === r.id) list.appendChild(el("div", "Loading…", "dv-det note")), dvDetail(r);
+  }
+}
+function dvRow(r) {
+  const b = el("button", null, "dv-row");
+  b.type = "button"; b.setAttribute("aria-expanded", String(DV.open === r.id));
+  b.appendChild(el("span", r.time != null ? clock(r.time) : "–", "t num"));
+  const d = el("span", r.pb ? "PB" : r.delta == null ? "" : signed(r.delta), "d num" + (r.pb ? " pbm" : r.delta != null && Math.round(r.delta * 10) > 0 ? " pos-slower" : r.delta != null && Math.round(r.delta * 10) < 0 ? " pos-faster" : ""));
+  b.appendChild(d);
+  b.appendChild(el("span", (r.run_class || "unclassified") + (r.offs ? " · " + r.offs + (r.offs === 1 ? " off" : " offs") : "") + (r.pb_set && !r.pb ? " · was PB" : ""), "k"));
+  b.appendChild(el("span", "Run " + r.n, "k num"));
+  b.appendChild(el("span", [rvShortStage(r.stage_name) || r.stage || "no stage", rvDate(r.started), r.surface, words(r.discipline)].filter(Boolean).join(" · "), "w"));
+  b.addEventListener("click", () => { DV.open = DV.open === r.id ? null : r.id; dvRender(); if (DV.open != null && r.stage) dvStage(r); });
+  return b;
+}
+async function dvDetail(r) {
+  const tok = DV.token;
+  let d;
+  try { d = await get("/api/v1/data/runs/" + r.id); } catch (e) { d = null; }
+  if (tok !== DV.token || DV.open !== r.id) return;
+  const rows = [...$("dv-list").querySelectorAll(".dv-det")];
+  const box = rows.find((x) => x.classList.contains("note")) || null;
+  if (!box) return;
+  const det = el("div", null, "dv-det");
+  if (!d) det.appendChild(el("p", "This run's details can't be read.", "note"));
+  else {
+    const st = el("div", null, "stats");
+    const kv = (k, v) => { const c = el("div"); c.appendChild(el("span", k, "lbl")); c.appendChild(el("b", v, "num")); st.appendChild(c); };
+    kv("Time", clock(r.time)); kv("Δ PB", signed(r.delta)); kv("Sum of best", clock(d.sob));
+    kv("Grip layer", d.potential ? clock(d.potential.grip) : "–"); kv("Car layer", d.potential ? clock(d.potential.car) : "–"); kv("Offs", String(r.offs));
+    det.appendChild(st);
+    if (d.sectors) {
+      const sec = el("div", null, "sectors");
+      for (const x of d.sectors) {
+        const c = el("div"); c.appendChild(el("span", x.name, "lbl")); c.appendChild(el("b", clock(x.time), "num"));
+        c.appendChild(el("span", x.delta == null ? "" : signed(x.delta), "num " + (x.delta != null && Math.round(x.delta * 10) > 0 ? "pos-slower" : x.delta != null && Math.round(x.delta * 10) < 0 ? "pos-faster" : "")));
+        sec.appendChild(c);
+      }
+      det.appendChild(sec);
+    } else det.appendChild(el("p", r.trace ? "No game sectors for this stage." : "No trace kept, so no sectors.", "note"));
+    if (d.advice && d.advice.length) {
+      const ul = el("ul", null, "tips");
+      for (const t of d.advice) ul.appendChild(el("li", t.text));
+      det.appendChild(el("p", "The coach's calls on this run", "lbl")); det.appendChild(ul);
+    } else det.appendChild(el("p", "The coach made no call on this run.", "note"));
+  }
+  const acts = el("div", null, "acts");
+  const open = el("button", "Open in Run", "chip"); open.type = "button";
+  const at = dvDemoStage(r); open.disabled = at < 0;
+  open.title = at < 0 ? "The demo's Run view has the PB run of four stages" : "";
+  open.addEventListener("click", () => { selectStage(at); showView("run"); });
+  acts.appendChild(open);
+  if (r.stage) {
+    const hist = el("button", "PB history", "chip"); hist.type = "button";
+    hist.addEventListener("click", () => { const p = $("dv-stage"); if (!p.hidden) p.scrollIntoView({behavior: "smooth", block: "start"}); });
+    acts.appendChild(hist);
+  }
+  det.appendChild(acts);
+  box.replaceWith(det);
+}
+
+// -- a stage's PB history and the trend of its times --
+
+async function dvStage(r) {
+  const key = r.stage + "/" + r.car;
+  if (DV.stage === key) return;
+  DV.stage = key;
+  let d;
+  try { d = await get("/api/v1/data/stage?stage=" + encodeURIComponent(r.stage) + "&car=" + r.car); } catch (e) { return; }
+  if (DV.stage !== key) return;
+  $("dv-hint").hidden = true; $("dv-stage").hidden = false;
+  $("dv-st-name").textContent = rvShortStage(d.name) || d.stage; $("dv-st-car").textContent = d.car_name || "";
+  const stats = $("dv-st-stats"); clear(stats);
+  const kv = (k, v) => { const c = el("div"); c.appendChild(el("span", k, "lbl")); c.appendChild(el("b", v, "num")); stats.appendChild(c); };
+  kv("PB", d.pb ? clock(d.pb.time) : "–"); kv("Sum of best", clock(d.sob)); kv("Runs", String(d.runs));
+  dvChart(d);
+  const t = $("dv-pbs"); clear(t);
+  const head = el("tr"); for (const h of ["Date", "PB", "Gain", "Class", ""]) head.appendChild(el("th", h));
+  t.appendChild(head);
+  for (const h of d.history.slice().reverse()) {
+    const tr = el("tr");
+    tr.appendChild(el("td", rvDate(h.started))); tr.appendChild(el("td", clock(h.time), "best"));
+    tr.appendChild(el("td", h.gain == null ? "first" : signed(h.gain), h.gain != null ? "pos-faster" : ""));
+    tr.appendChild(el("td", h.run_class));
+    const td = el("td"); const a = el("button", "Run ›", "chip"); a.type = "button";
+    const at = dvDemoStage({stage_name: d.name, car_name: d.car_name, time: h.time}); a.disabled = at < 0;
+    a.addEventListener("click", () => { selectStage(at); showView("run"); });
+    td.appendChild(a); tr.appendChild(td); t.appendChild(tr);
+  }
+  $("dv-pb-n").textContent = d.history.length + (d.history.length === 1 ? " PB" : " PBs");
+}
+function dvChart(d) {
+  const box = $("dv-chart"); clear(box);
+  const pts = d.trend;
+  $("dv-chart-note").textContent = pts.length < 2 ? "The trend appears from two finished runs." : pts.length + " finished runs · quicker higher up · gold line: the PB as it improved, grey: every time, dashes: sum of best";
+  if (pts.length < 2) return;
+  const W = 400, H = 120, pad = 12;
+  const ts = pts.map((p) => p.time);
+  const lo = Math.min(...ts, d.sob != null ? d.sob : Infinity), hi = Math.max(...ts);
+  const y = (t) => pad + (hi === lo ? 0.5 : (t - lo) / (hi - lo)) * (H - 2 * pad);
+  const x = (i) => pad + i / (pts.length - 1) * (W - 2 * pad);
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H); svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("role", "img"); svg.setAttribute("aria-label", "The times of " + pts.length + " finished runs, quicker higher up");
+  const mk = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); svg.appendChild(e); return e; };
+  if (d.sob != null) mk("line", {x1: 0, x2: W, y1: y(d.sob), y2: y(d.sob), stroke: "var(--ref)", "stroke-dasharray": "5 4", "stroke-width": 1.5, "vector-effect": "non-scaling-stroke"});
+  mk("polyline", {points: pts.map((p, i) => x(i) + "," + y(p.time)).join(" "), fill: "none", stroke: "var(--dim)", "stroke-width": 1.5, "vector-effect": "non-scaling-stroke"});
+  let best = Infinity; const steps = [];
+  pts.forEach((p, i) => { if (p.pb) { best = p.time; steps.push([x(i), y(best)]); } });
+  if (steps.length) {
+    const line = [];
+    steps.forEach((st, k) => { if (k) line.push(st[0] + "," + steps[k - 1][1]); line.push(st[0] + "," + st[1]); });
+    line.push((W - pad) + "," + steps[steps.length - 1][1]);
+    mk("polyline", {points: line.join(" "), fill: "none", stroke: "var(--ls-gold)", "stroke-width": 1.5, "vector-effect": "non-scaling-stroke"});
+  }
+  box.appendChild(svg);
+}
+
+for (const id of ["game", "car", "stage-sel", "class", "surface", "disc", "from", "to"]) dvSel(id).addEventListener("change", () => {
+  if (id === "game") dvFilterOptions();
+  dvLoad(true);
+});
+dvSel("q").addEventListener("input", dvDelayed);
+$("dv-more").addEventListener("click", () => dvLoad(false));
+$("dv-session").addEventListener("click", () => { DV.session = null; dvLoad(true); });
+$("dv-reset").addEventListener("click", () => {
+  for (const id of ["game", "car", "stage-sel", "class", "surface", "disc", "from", "to", "q"]) dvSel(id).value = "";
+  DV.session = null; dvFilterOptions(); dvLoad(true);
+});
+
+// the demo's Run view has the PB run of each of its stages: "Open in Run" goes there for that run
+function dvDemoStage(r) { return STAGES.findIndex((s) => s.name === r.stage_name && s.car === r.car_name && r.time != null && Math.abs(s.runs[s.feat].time - r.time) < 0.006); }
+
+// ======================================================================
 // Debrief: the coach's own tips for the car, text unchanged
 // ======================================================================
 function calls() {
@@ -940,13 +1246,15 @@ function calls() {
 // ======================================================================
 // Navigation, theme, speed, stage picker, autoplay
 // ======================================================================
-function curView() { return $("run").classList.contains("on") ? "run" : "live"; }
+function curView() { return $("run").classList.contains("on") ? "run" : $("data").classList.contains("on") ? "data" : "live"; }
 function showView(v) {
   $("live").classList.toggle("on", v === "live");
   $("run").classList.toggle("on", v === "run");
+  $("data").classList.toggle("on", v === "data");
+  $("seg-data").setAttribute("aria-selected", String(v === "data"));
   $("seg-live").setAttribute("aria-selected", String(v === "live"));
   $("seg-run").setAttribute("aria-selected", String(v === "run"));
-  if (v === "run") drawRun(); else if (hist.length) drawLive(hist[hist.length - 1]);
+  if (v === "run") drawRun(); else if (v === "data") dvEnsure(); else if (hist.length) drawLive(hist[hist.length - 1]);
 }
 function showTab(t) {
   $("tab-telemetry").hidden = t !== "telemetry";
@@ -976,6 +1284,7 @@ STAGES.forEach((s, i) => {
 
 $("seg-live").onclick = () => showView("live");
 $("seg-run").onclick = () => showView("run");
+$("seg-data").onclick = () => showView("data");
 $("open-run").onclick = () => showView("run");
 $("open-debrief").onclick = () => showTab("coaching");
 $("replay").onclick = () => { restartLive(); setState("live"); };
@@ -985,7 +1294,7 @@ $("theme").onclick = () => {
   const r = document.documentElement, t = r.dataset.theme === "dark" ? "light" : "dark"; r.dataset.theme = t;
   try { localStorage.setItem("rr-theme", t); } catch (e) {}
   document.querySelector('meta[name="theme-color"]').content = css("--bg");
-  if (curView() === "run") drawRun(); else if (hist.length) drawLive(hist[hist.length - 1]);
+  if (curView() === "run") drawRun(); else if (curView() === "live" && hist.length) drawLive(hist[hist.length - 1]);
 };
 try { const t = localStorage.getItem("rr-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
 $("demo-btn").onclick = () => $("demo").classList.toggle("open");
@@ -1034,6 +1343,7 @@ window.addEventListener("resize", () => { clearTimeout(resizeT); resizeT = setTi
 // startup
 selectStage(Math.max(0, Math.min(STAGES.length - 1, Number(HASH.s) || 0)));
 if (HASH.run) showView("run");
+if (HASH.data) showView("data");
 if (HASH.coaching) showTab("coaching");
 if (HASH.sheet) $("splits").click();                                      // #sheet: the splits sheet open (screenshots)
 if (HASH.t) clockT = Number(HASH.t) || 0;                             // #t=70: the replay starts 70 s in (screenshots)
