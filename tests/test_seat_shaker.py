@@ -39,9 +39,9 @@ def _as_the_shaker_process_sees_it(monkeypatch):
     monkeypatch.setattr(games, 'GAMES', dict(games.GAMES))
 
 
-def _game(jolt=False, shift=False, lash=False, trigger=1.0):
-    """What the shipped table says of the game 't' (the games the tests' frames come from)."""
-    games.GAMES['t'] = {'jolt': jolt, 'trigger': trigger, 'rings': {k: True for k, v in (('shift', shift), ('lash', lash)) if v}}
+def _game(size=None, shift=False, lash=False):
+    """What the shipped table says of the game 't' (the games the tests' frames come from): which estimate sizes its clunk."""
+    games.GAMES['t'] = {'size': size, 'r': {}, 'rings': {k: True for k, v in (('shift', shift), ('lash', lash)) if v}}
 
 
 def frame(**kw):
@@ -171,7 +171,7 @@ def test_gear_change_clunk_decays():
 
 def _moving(synth, median_step=2.0):
     """A synth of a game whose jolt shows at shifts (the table), whose car's own shifts have jolted `median_step` m/s2."""
-    _game(jolt=True, trigger=0.2)
+    _game('accel')
     synth.line._sizes.extend([median_step] * 10)
     return synth
 
@@ -191,46 +191,64 @@ def test_the_clunk_is_the_games_own_jolt_against_the_cars_shifts():
     assert rough['class'] == 'rough' and flat['clunk'] == pytest.approx(rough['clunk'])        # a label only
 
 
-def test_a_game_whose_acceleration_shows_nothing_at_shifts_gets_the_small_fixed_clunk():
-    _game(jolt=False)
+def test_a_game_with_no_estimate_that_tracks_its_jolt_gets_the_small_fixed_clunk_at_the_gear_change():
+    _game(None)
     for ring in (0.0, None):
         synth = _learnt()
         ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, jolt=5.0 if ring is not None else 0.0, ring=ring)
-        assert ev['clunk'] == pytest.approx(ss._Shifts.CLUNK_FIXED) and ev['delay'] == 0.0      # at the gear change itself
-    _game(jolt=True)                                       # a game whose jolt shows but a car with no accel channel at all
+        assert ev['clunk'] == pytest.approx(ss._Shifts.CLUNK_FIXED) and ev['delay'] == 0.0
+    _game('accel')                                         # an accel estimate but a car with no accel channel at all
     ev = _shift(_learnt(), 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, ring=None)
     assert ev['clunk'] == pytest.approx(ss._Shifts.CLUNK_FIXED) and ev['delay'] == 0.0
 
 
-def test_the_clunk_fires_when_the_jolt_crosses_the_trigger_not_at_the_engagement():
-    # the jolt grows from 40 ms after the gear change; the engagement (rpm tracking) is 0.2 s after it
-    def run_shift(slope):
-        _game(jolt=True, trigger=1.0)
-        synth = _learnt()
-        synth.line._sizes.extend([6.0] * 10)
-        base = dict(throttle=0.6, speed=14.0, max_rpm=8000.0, car='t/1')
-        _drive(synth, 0.6, gear=2, rpm=RATIOS[2] * 14.0, ring=0.0, **base)
-        n = synth.line.count
-        s = frame(gear=3, rpm=RATIOS[3] * 14.0 + 1400.0, **base)
-        s.wheels_speed = s.speed
-        fired_at = None
-        for i in range(60):
-            s.accel = (min(max(i - 4, 0) * slope, 8.0), 0.0, 0.0)
-            if i == 20:
-                s.rpm = RATIOS[3] * 14.0
-            synth.update(s)
-            synth.render(10)
-            if fired_at is None and synth.line.fired is not None:
-                fired_at = i * 0.01
-        return fired_at, list(synth.line.events)[-1]
-    at, ev = run_shift(0.5)                                # 50 m/s2 per s: crosses 1.0 at 60 ms, sized 20 ms later
-    assert at is not None and at < 0.15 and ev['delay'] < 0.15 and ev['size'] < 4.0
-    at, ev = run_shift(4.0)                                # a hard step: sized as it was within the 20 ms
-    assert ev['delay'] < 0.08 and ev['size'] > 4.0 and ev['clunk'] > run_shift(0.5)[1]['clunk']
-    _game(jolt=True, trigger=50.0)                         # nothing crosses: the data shows no jolt at this shift
+def test_every_gear_change_clunks_at_the_change_sized_by_the_games_estimate():
+    # accel: the step GROWTH s after the change (a ramp 4 m/s2 per 10 ms: 8 m/s2 by then), fired then, not at the engagement
+    _game('accel')
     synth = _learnt()
-    ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, jolt=5.0)
-    assert ev['clunk'] is None and synth.line.fired is None
+    synth.line._sizes.extend([6.0] * 10)
+    base = dict(throttle=0.6, speed=14.0, max_rpm=8000.0, car='t/1')
+    _drive(synth, 0.6, gear=2, rpm=RATIOS[2] * 14.0, ring=0.0, **base)
+    s = frame(gear=3, rpm=RATIOS[3] * 14.0 + 1400.0, **base)
+    s.wheels_speed = s.speed
+    fired = None
+    for i in range(30):
+        s.accel = (4.0 * i, 0.0, 0.0)
+        if i == 20:
+            s.rpm = RATIOS[3] * 14.0
+        synth.update(s)
+        synth.render(10)
+        if fired is None and synth.line.fired is not None:
+            fired = (i * 0.01, synth.line.fired)
+    assert fired is not None and fired[0] <= 0.03 and fired[1]['size'] == pytest.approx(8.0, abs=4.1)
+    # drive / mismatch: known at the change itself, nothing waited for
+    for kind, hard, soft in (('drive', dict(throttle=1.0), dict(throttle=0.1)), ('mismatch', dict(), dict())):
+        _game(kind)
+        out = []
+        for gap, kw in ((1400.0, hard), (0.0, soft)):
+            synth = _learnt()
+            synth.line._sizes.extend([0.5] * 10)
+            ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + gap, **dict(dict(throttle=0.6), **kw))
+            assert ev['delay'] == 0.0 and ev['clunk'] is not None
+            out.append(ev['clunk'])
+        assert out[0] > out[1]
+    # a second change before the first was sized (within GROWTH): the first still clunks, from its step so far
+    _game('accel')
+    synth = _learnt()
+    base = dict(throttle=0.6, speed=14.0, max_rpm=8000.0, car='t/1')
+    _drive(synth, 0.6, gear=2, rpm=RATIOS[2] * 14.0, ring=0.0, **base)
+    for g in (3, 4):
+        s = frame(gear=g, rpm=RATIOS[g] * 14.0, **base)
+        s.wheels_speed, s.accel = s.speed, (0.0, 0.0, 0.0)
+        synth.update(s)
+    _drive(synth, 0.3, gear=4, rpm=RATIOS[4] * 14.0, ring=0.0, **base)
+    assert [e['clunk'] is not None for e in synth.line.events if e['kind'] == 'shift'][-2:] == [True, True]
+    # no gear change goes silent, in any game
+    _game('accel')
+    synth = _learnt()
+    for _ in range(3):
+        assert _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, jolt=0.0)['clunk'] is not None
+        _shift(synth, 3, 2, 14.0, RATIOS[2] * 14.0, throttle=0.6, jolt=0.0)
 
 
 def test_the_mismatch_is_measured_to_the_engagement_for_the_label():
@@ -1312,7 +1330,7 @@ def test_the_test_says_why_it_did_not_play(monkeypatch):
     answers = []
     _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', None, ('audio',)), ('test', 0)], 0.3,
                audio_opener=broken, answers=answers)
-    assert answers and set(answers) == {('test', "The audio output is not open.")}      # the output is not open: not "played"
+    assert answers and set(answers) == {('test', 'closed')}      # the output is not open: not "played"
     answers.clear()
     _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', None, ('audio',)), ('test', 0)], 0.3,
                audio_opener=lambda device: FakeAudio(device), answers=answers)
@@ -1320,7 +1338,7 @@ def test_the_test_says_why_it_did_not_play(monkeypatch):
     answers.clear()
     _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'controller', None, ('pad:',)), ('test', 0)], 0.2,
                opener=lambda path: FakeDev(path, 'pad', (ecodes.FF_RUMBLE,)), answers=answers)
-    assert answers and set(answers) == {('test', "Turn the shaker on and choose the sound output first.")}
+    assert answers and set(answers) == {('test', 'off')}
 
 
 def test_the_shaker_process_validates_channels_and_only_tests_a_running_audio_output():

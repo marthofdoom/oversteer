@@ -25,7 +25,7 @@ from oversteer import seat_shaker as ss  # noqa: E402
 
 LOG = os.path.expanduser('~/.cache/seat-shaker-check/latest.log')
 FIRE = 0.05                 # a traction source's target amplitude at which it counts as firing
-STEP_GAIN = 2.0             # the shifts' median step over the random stretches' that shows a game's jolt (clear of its noise)
+MIN_R = 0.7                 # the correlation with the game's real jolt at which an estimate sizes its clunk
 RING_GAIN = 2.0             # a game rings after its events this many times as often as at random stretches
 RING_RATE = 0.25            # and after at least this share of them
 MIN_SHIFTS, MIN_ROAD = 8, 20
@@ -35,8 +35,8 @@ def run(path, engine, traction, out, listing=False, fast=False):
     meta, samples = ffb_benchmark._walk(path)
     synth, mapper = ss.Synth(), ss.ErmMapper()
     synth.set_levels(engine, traction)
-    flags = {'shift': [], 'lash': [], 'road': [], 'stepshift': [], 'steproad': []}
-    synth.line.sink = lambda kind, ok: flags[kind].append(ok if kind.startswith('step') else bool(ok))
+    flags = {'shift': [], 'lash': [], 'road': []}
+    synth.line.sink = lambda kind, ok: flags[kind].append(bool(ok))
     rows = []
     last_t = None
     seen, events, kept, game = 0, [], {}, None
@@ -141,20 +141,26 @@ def ring_passes(events, road, shuffles=2000):
     return (a.mean() >= RING_RATE and a.mean() >= RING_GAIN * b.mean() and p < 0.01), a.mean(), b.mean(), p
 
 
-def jolt_passes(shifts, road, shuffles=2000):
-    """(passes, shifts' median step, random median, p, gain): the same step (0.3 s from a gear change, and from a random
-    start) at shifts against random stretches of driving; passes with STEP_GAIN and a shuffle p under 0.01."""
-    if len(shifts) < MIN_SHIFTS or len(road) < MIN_ROAD:
-        return None
-    a, b = np.array(shifts), np.array(road)
-    observed = np.median(a) - np.median(b)
-    pool, rng, more = np.concatenate([a, b]), np.random.RandomState(1), 0
-    for _ in range(shuffles):
-        rng.shuffle(pool)
-        more += np.median(pool[:len(a)]) - np.median(pool[len(a):]) >= observed
-    p = (more + 1) / (shuffles + 1)
-    gain = np.median(a) / max(np.median(b), 1e-6)
-    return gain >= STEP_GAIN and p < 0.01, np.median(a), np.median(b), p, gain
+def estimator_r(events):
+    """{estimate: (r, n)}: the Pearson correlation, over the shifts, of each causal estimate (available within GROWTH of the
+    gear change: 'accel' the step then, 'drive' the torque before the change, 'mismatch' the rpm the new gear forces) with
+    the game's real jolt (its peak |a_x - a_x before| within 0.3 s: not causal, for this validation only)."""
+    out = {}
+    for name in ('accel', 'drive', 'mismatch'):
+        pairs = [(e['est'][name], e['step']) for e in events
+                 if e['kind'] == 'shift' and e['step'] is not None and e['est'].get(name) is not None]
+        if len(pairs) >= MIN_SHIFTS:
+            x, y = np.array(pairs, float).T
+            r = float(np.corrcoef(x, y)[0, 1]) if x.std() > 0 and y.std() > 0 else 0.0
+            out[name] = (r, len(pairs))
+    return out
+
+
+def best_estimator(events):
+    """The estimate with the best r where it is at least MIN_R (None: the game's clunk is fixed), and all the r."""
+    r = estimator_r(events)
+    best = max(r, key=lambda k: r[k][0], default=None)
+    return (best if best is not None and r[best][0] >= MIN_R else None), r
 
 
 def ring_result(game, kind, events, road):
@@ -165,25 +171,22 @@ def ring_result(game, kind, events, road):
         game, kind, 100 * r[1], len(events), 100 * r[2], len(road), r[3], 'PLAYS' if r[0] else 'none')
 
 
-def step_result(game, shifts, road):
-    r = jolt_passes(shifts, road)
-    if r is None:
-        return '%-9s too few (%d shifts, %d random)' % (game, len(shifts), len(road))
-    return '%-9s shifts median %.2f (%d, p90 %.2f), random %.2f (%d), x%.1f, shuffle p %.4f: %s' % (
-        game, r[1], len(shifts), np.percentile(shifts, 90), r[2], len(road), r[4], r[3],
-        'sized by the game\'s jolt' if r[0] else 'fixed small clunk')
+def step_result(game, events):
+    pick, r = best_estimator(events)
+    return '%-9s r with the real jolt: %s -> %s' % (
+        game, ', '.join('%s %.2f (%d)' % (k, v[0], v[1]) for k, v in r.items()) or 'no accel channel',
+        pick or 'fixed small clunk')
 
 
 def timing_result(game, events):
-    """The clunk's delay from the gear change against the jolt's own peak (shifts the game's jolt sized)."""
-    sized = [e for e in events if e['kind'] == 'shift' and e.get('size') is not None]
-    if not sized:
-        return '%-9s no clunk sized by a jolt (%d shifts)' % (game, sum(e['kind'] == 'shift' for e in events))
-    d = np.array([e['delay'] for e in sized])
-    pk = np.array([e['peak_dt'] for e in sized if e.get('peak_dt') is not None])
-    return '%-9s %d jolt-sized clunks of %d shifts: delay median %.3f s p90 %.3f s; jolt peak median %.3f s p90 %.3f s' % (
-        game, len(sized), sum(e['kind'] == 'shift' for e in events), np.median(d), np.percentile(d, 90),
-        np.median(pk) if len(pk) else float('nan'), np.percentile(pk, 90) if len(pk) else float('nan'))
+    """The clunk's delay from the gear change, and the shifts left without one (none should be)."""
+    sh = [e for e in events if e['kind'] == 'shift']
+    done = [e for e in sh if e.get('delay') is not None]
+    if not done:
+        return '%-9s no clunk (%d shifts)' % (game, len(sh))
+    d = np.array([e['delay'] for e in done])
+    return '%-9s %d shifts: clunk delay median %.3f s p90 %.3f s max %.3f s; silent shifts %d' % (
+        game, len(sh), np.median(d), np.percentile(d, 90), d.max(), len(sh) - len(done))
 
 
 def main():
@@ -209,10 +212,10 @@ def main():
         for game, kinds in sorted(pooled.items(), key=lambda kv: str(kv[0])):
             for kind in ('shift', 'lash'):
                 out('  %s' % ring_result(game, kind, kinds.get(kind, []), kinds.get('road', [])))
-        out('acceleration step at shifts against random stretches (median m/s2, shuffle test of the medians):')
-        for game, kinds in sorted(pooled.items(), key=lambda kv: str(kv[0])):
-            out('  %s' % step_result(game, kinds.get('stepshift', []), kinds.get('steproad', [])))
-        out('clunk timing against the jolt, with the shipped table (oversteer/seat_shaker_games.py):')
+        out('each causal estimate against the game\'s real jolt (Pearson r over the shifts):')
+        for game in sorted(evs, key=str):
+            out('  %s' % step_result(game, evs[game]))
+        out('clunk timing, with the shipped table (oversteer/seat_shaker_games.py):')
         for game in sorted(evs, key=str):
             out('  %s' % timing_result(game, evs[game]))
 

@@ -462,7 +462,8 @@ class Bridge:
                 raise Rejected(400, "the channel is 0 (left) or 1 (right)")
             ok, why = controller.seat_shaker_test(arg)
             if not ok:
-                raise Rejected(409, why)
+                from .seat_shaker_process import TEST_REASONS
+                raise Rejected(409, TEST_REASONS.get(why, why))
         elif action == 'load_profile':
             if not isinstance(arg, str) or arg not in self.profiles():
                 raise Rejected(400, "unknown profile")

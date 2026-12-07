@@ -158,7 +158,7 @@ class FakeController:
     def seat_shaker_test(self, channel):
         self.shaker_tests = getattr(self, 'shaker_tests', []) + [channel]
         ok = bool(self.model.get_seat_shaker() and 'audio' in self.model.get_seat_shaker_outputs())
-        return ok, "" if ok else "Turn the shaker on and choose the sound output first."
+        return ok, None if ok else 'off'
 
     apply_countersteer_gear_guard = Gui.apply_countersteer_gear_guard
     apply_countersteer_linearity = Gui.apply_countersteer_linearity

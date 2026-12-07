@@ -1774,7 +1774,9 @@ class GtkUi:
     def _on_seat_shaker_test(self, index):
         """Test signal on one channel through the shaker process's audio path (nothing is started or restarted)."""
         sent, why = self.controller.seat_shaker_test(index)
-        self.seat_shaker_channel_status[index].set_text("" if sent else _(why))
+        reasons = {'off': _("Turn the shaker on and choose the sound output first."), 'stopped': _("The shaker is not running yet."),
+                   'silent': _("The shaker did not answer."), 'closed': _("The audio output is not open.")}
+        self.seat_shaker_channel_status[index].set_text("" if sent else reasons.get(why, ""))
 
     def set_seat_shaker_channels(self, channels):
         """(left zone, left strength, right zone, right strength) from the model into the rows."""
