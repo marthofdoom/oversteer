@@ -51,7 +51,9 @@ ZONE_WEIGHTS = {'engine': (1.0, 0.5), 'clunk': (1.0, 0.5), 'surge': (1.0, 0.3), 
 # The frequency each traction part is rendered at (render() below; slide and road are noise low-passed at about 130 Hz,
 # weighted at half that): what a crossover weighs a part by where no physical carrier is known
 TRACTION_HZ = {'spin': 38.0, 'lock': 17.0, 'abs': 14.0, 'slide': 65.0, 'road': 65.0}
+ENGINE_PARTS = ('engine', 'clunk', 'surge')
 TRACTION_PARTS = ('spin', 'lock', 'abs', 'slide', 'road')
+PARTS = ENGINE_PARTS + TRACTION_PARTS
 TREAD = 0.030                    # m: a road tyre's tread pitch; assumed (about 64 blocks round 1.9 m), not from a checked source
 BELIEVABLE = 20.0                # Hz: a tread frequency under this (hardly any speed) is not used
 CLUNK_HZ = 32.0                  # the driveline's torque step (gear change, lash)
@@ -818,12 +820,12 @@ class Synth:
         return self._render(n, True)
 
     def render_parts(self, n):
-        """(engine, {part: wave}): the same n points as render() split into the engine (with its clunk and surge) and each
-        traction part (spin, lock, abs, slide, road), each at its level: for an output that weighs each part by its own
+        """{part: wave}: the same n points as render() split into the engine, the gear clunk, the surge and each traction
+        part (spin, lock, abs, slide, road), each at its level: for an output that weighs each part by its own
         frequency (the pad beside the Switch controller)."""
-        split = {k: [] for k in ('engine',) + TRACTION_PARTS}
+        split = {k: [] for k in PARTS}
         self._render(n, False, split)
-        return split.pop('engine'), split
+        return split
 
     def _render(self, n, zones, split=None):
         dt = 1.0 / self.rate
@@ -875,9 +877,8 @@ class Synth:
             traction = spin + lock + absw + slide + road
             out.append(engine * el + traction * tl)
             if split is not None:
-                split['engine'].append(engine * el)
-                for key, value in (('spin', spin), ('lock', lock), ('abs', absw), ('slide', slide), ('road', road)):
-                    split[key].append(value * tl)
+                for key, value in (('engine', base * el), ('clunk', clunk * el), ('surge', surge * el), ('spin', spin), ('lock', lock), ('abs', absw), ('slide', slide), ('road', road)):
+                    split[key].append(value if key in ENGINE_PARTS else value * tl)
             if zones:
                 for i, dest in ((0, seat), (1, pedals)):
                     dest.append(el * (w['engine'][i] * base + w['clunk'][i] * clunk + w['surge'][i] * surge)
@@ -942,21 +943,32 @@ def glide_split(now, target, dt, octaves_per_s=2.0):
 
 
 def minor_fade(share):
-    """The fade of the device that carries the smaller share of a part: 0 at a share of 0.1 or less, a smooth rise to 1
-    at 0.3, 1 beyond (the dominant device, share 0.5 or more, is never faded)."""
+    """The fade of the device that carries the smaller share of a part: 0 at a share of 0.1 or less, a smoothstep
+    (3t^2 - 2t^3) rise to 1 at 0.3, 1 beyond (the dominant device, share 0.5 or more, is never faded)."""
     t = min(max((share - 0.1) / 0.2, 0.0), 1.0)
     return t * t * (3.0 - 2.0 * t)
 
 
-def pad_low_share(parts, split=SPLIT_HZ):
-    """The pad's share of what is playing: each part's amplitude weighted by the crossover's low share at that part's own
-    frequency (the engine's firing frequency, the clunk's CLUNK_HZ, the surge's, each traction part's); 1 when silent."""
-    hz, thump = parts.get('hz') or 0.0, parts.get('thump') or 0.0
-    surge = min(max(parts.get('surge') or 0.0, 0.0), thump)
-    items = [(parts.get('engine') or 0.0, hz), (thump - surge, CLUNK_HZ), (surge, parts.get('surge_hz') or SURGE_HZ)]
-    items += [(parts.get(part) or 0.0, traction_frequency(parts, part)) for part in TRACTION_PARTS]
-    total = sum(a for a, _f in items)
-    return sum(a * lr_weights(f, split)[0] for a, f in items) / total if total > 0.0 else 1.0
+def part_frequencies(parts):
+    """{part: Hz}: the ONE frequency a crossover weighs each part by: the engine's firing frequency, the clunk's CLUNK_HZ,
+    the surge's own, each traction part's (traction_frequency)."""
+    out = {'engine': parts.get('hz') or 0.0, 'clunk': CLUNK_HZ, 'surge': parts.get('surge_hz') or SURGE_HZ}
+    out.update({part: traction_frequency(parts, part) for part in TRACTION_PARTS})
+    return out
+
+
+def part_gains(parts, split=SPLIT_HZ):
+    """{part: (low device gain, high device gain)} for two outputs that share the content by frequency. Each part's level
+    is split linearly (low(f), high(f), f its own frequency), and the device that carries the smaller share of THAT part
+    is faded by minor_fade (the other is not): the gains are applied to the part's waveform (engine, clunk, surge: the
+    pad's filters then do the frequency weighting) or are the weights themselves (traction parts, which bypass them)."""
+    out = {}
+    for part, hz in part_frequencies(parts).items():
+        low, high = lr_weights(hz, split)
+        fade_low = minor_fade(low) if low < 0.5 else 1.0
+        fade_high = minor_fade(high) if high < 0.5 else 1.0
+        out[part] = (low * fade_low, high * fade_high) if part in TRACTION_PARTS else (fade_low, fade_high)
+    return out
 
 
 def route_magnitudes(magnitudes, route='full'):
@@ -976,37 +988,32 @@ class ErmMapper:
     HYSTERESIS = 0.7            # a motor that is on stays on down to this share of ERM_FLOOR
 
     def __init__(self, rate=RATE, split=SPLIT_HZ, window=0.04):
-        self.rate, self.split, self._pt = rate, split, 0.0
+        self.rate, self.split, self._pt = rate, split, [0.0, 0.0]
         self.k = 1.0 - math.exp(-1.0 / (window * rate))
         self.low = (_Biquad(split, rate, False), _Biquad(split, rate, False))
         self.high = (_Biquad(split, rate, True), _Biquad(split, rate, True))
         self.p = [0.0, 0.0]
         self._on = [False, False]
 
-    GLIDE_OCTAVES_PER_S = 2.0           # the crossover moves at most this fast
+    GLIDE_OCTAVES_PER_S = 2.0           # the crossover moves at most this fast (glide_split)
 
-    def glide(self, target, dt):
-        """Move the split toward `target` Hz by at most one octave per half second (a jump from 200 to 40 Hz would
-        drive the strong motor through a transient); returns the split now."""
-        new = glide_split(self.split, target, dt)
-        if new != self.split:
-            self.set_split(new)
-        return new
-
-    def feed_split(self, engine_block, traction_block):
-        """Like feed(), the engine through the crossover's two filters and the traction (already weighted by each part's
-        own low share, so it bypasses them) added to the strong motor's power: (strong, weak) 0..1."""
+    def feed_split(self, low_block, high_block, traction_low, traction_high):
+        """Two outputs share the content by frequency. `low_block` and `high_block`: the engine-like parts (each already
+        faded for its device) through the crossover's low and high filters; `traction_low` and `traction_high`: the
+        traction parts weighted and faded per part (they bypass the filters), their power added to the strong and the
+        weak motor. (strong, weak) amplitudes 0..1; the ERM motor power is the sum of the parts' powers."""
         k, p = self.k, self.p
-        pt = self._pt
+        pl, ph = self._pt
         l1, l2, h1, h2 = self.low[0], self.low[1], self.high[0], self.high[1]
-        for x, t in zip(engine_block, traction_block):
+        for x, y, tl, th in zip(low_block, high_block, traction_low, traction_high):
             low = l2(l1(x))
-            high = h2(h1(x))
+            high = h2(h1(y))
             p[0] += (low * low - p[0]) * k
             p[1] += (high * high - p[1]) * k
-            pt += (t * t - pt) * k
-        self._pt = pt
-        return min(math.sqrt(2.0 * (p[0] + pt)), 1.0), min(math.sqrt(2.0 * p[1]), 1.0)
+            pl += (tl * tl - pl) * k
+            ph += (th * th - ph) * k
+        self._pt = [pl, ph]
+        return min(math.sqrt(2.0 * (p[0] + pl)), 1.0), min(math.sqrt(2.0 * (p[1] + ph)), 1.0)
 
     def set_split(self, split):
         """Move the split live: new coefficients, the filters' and the power smoothers' state kept."""

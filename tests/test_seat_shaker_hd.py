@@ -1193,14 +1193,14 @@ def test_each_traction_part_has_one_frequency_and_the_two_devices_split_it_linea
     for split in (40.0, 80.0, 200.0):
         h = ss.lr_weights(38.0, split)[1]
         assert _tone_level(spin, 'high', split) == pytest.approx(_expected_hd(0.6, h), rel=1e-6)
-        assert ss.pad_low_share(spin, split) == pytest.approx(1.0 - h)
+        assert ss.lr_weights(ss.traction_frequency(spin, 'spin'), split)[0] == pytest.approx(1.0 - h)
     for v in (8.0, 20.0, 40.0):                                                                # a rolling tyre: ONE frequency, the tread's
         rolling = dict(spin, v_spinning=v)
         for split in (40.0, 80.0, 200.0):
             f = ss.traction_frequency(rolling, 'spin')
             assert f == pytest.approx(v / ss.TREAD)
             high = ss.lr_weights(f, split)[1]
-            assert high + ss.pad_low_share(rolling, split) == pytest.approx(1.0)               # linear shares add up to one part
+            assert high + ss.lr_weights(f, split)[0] == pytest.approx(1.0)                    # linear shares add up to one part
     lock = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'lock': 0.6}
     assert ss.traction_frequency(lock, 'lock') == 17.0 and ss.traction_frequency(dict(lock, v_braked=10.0), 'lock') == pytest.approx(10 / ss.TREAD)
 
@@ -1211,7 +1211,7 @@ def test_the_minor_device_fades_the_dominant_one_never_does_and_no_event_is_lost
     spin = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'spin': 0.05}                           # a small event, at the crossover
     at_xo = 38.0                                                                              # (the synth's 38 Hz part)
     hd_level = _tone_level(spin, 'high', at_xo)
-    pad_share = ss.pad_low_share(spin, at_xo)
+    pad_share = ss.lr_weights(ss.traction_frequency(spin, 'spin'), at_xo)[0]
     assert hd_level > 0.0 or ss.ErmMapper.magnitude(0.05 * pad_share) > 0.0                   # felt on at least one device
     assert hd_level == pytest.approx(hd.feel(320.0, 0.05 * 0.5, band='high'), rel=1e-6) and hd_level > 0.5    # (a weak event: the high band; shares 0.5: neither fades)
 
@@ -1223,10 +1223,11 @@ def test_sweeping_a_part_across_the_crossover_gives_no_step_on_either_device():
         f = 20.0 + i * 1.0                                                                     # 20 .. 260 Hz, 1 Hz steps
         parts = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'spin': 1.0, 'v_spinning': f * ss.TREAD}
         hd_level = _tone_level(parts, 'high', split)
-        pad = ss.minor_fade(ss.pad_low_share(parts, split)) if ss.pad_low_share(parts, split) < 0.5 else 1.0
-        pad_level = ss.ErmMapper.magnitude(1.0 * ss.pad_low_share(parts, split)) * pad
+        pad_level = ss.ErmMapper.magnitude(ss.part_gains(parts, split)['spin'][0])
         if last_hd is not None:
-            assert abs(hd_level - last_hd) < 0.12 and abs(pad_level - last_pad) < 0.12
+            assert abs(hd_level - last_hd) < 0.12
+            onset = min(pad_level, last_pad) == 0.0 and max(pad_level, last_pad) <= ss.ERM_START + 0.07     # the pad's own ERM_FLOOR/ERM_START onset
+            assert abs(pad_level - last_pad) < 0.12 or onset
         last_hd, last_pad = hd_level, pad_level
 
 
@@ -1240,7 +1241,7 @@ def test_a_big_crossover_jump_glides_without_overshooting_the_strong_motor():
         peak = 0.0
         for _ in range(200):
             if jump:
-                erm.glide(40.0, 0.01)
+                erm.set_split(ss.glide_split(erm.split, 40.0, 0.01))
             strong, weak = erm.feed(wave)
             peak = max(peak, strong)
         return steady, peak, erm.split
@@ -1250,3 +1251,46 @@ def test_a_big_crossover_jump_glides_without_overshooting_the_strong_motor():
     for _ in range(100):
         final = end_level.feed(wave * 10)[0]
     assert peak <= max(steady, final) + 0.02                                                  # no overshoot of either steady level
+
+
+def _pair_levels(parts, split=80.0, n=400):
+    """(strong, weak) of a pad pair played as the pad routing does: every part through its own gains."""
+    mapper = ss.ErmMapper(split=split)
+    synth = ss.Synth()
+    gains = ss.part_gains(parts, split)
+    amps = (0.0, 0.0)
+    for _ in range(n // 10):
+        waves = {p: [parts.get(p if p in ss.TRACTION_PARTS else 'amp_' + p, 0.0) * math.sin(2 * math.pi * f * i / ss.RATE)
+                     for i in range(10)] for p, f in {**ss.TRACTION_HZ, 'engine': parts.get('hz') or 30.0, 'clunk': ss.CLUNK_HZ,
+                                                      'surge': 4.5}.items() if p in ss.PARTS}
+        rows = range(10)
+        amps = mapper.feed_split(*[[sum(gains[p][side] * waves[p][i] for p in group) for i in rows]
+                                   for group, side in ((ss.ENGINE_PARTS, 0), (ss.ENGINE_PARTS, 1), (ss.TRACTION_PARTS, 0), (ss.TRACTION_PARTS, 1))])
+    return amps
+
+
+def test_a_pad_routed_high_gets_each_traction_parts_high_share_and_the_shares_sum_to_one():
+    spin = {'hz': 0.0, 'spin': 0.8, 'v_spinning': 15.0}                         # a 500 Hz tread: far above the crossover
+    gains = ss.part_gains(spin)
+    assert gains['spin'][0] + ss.lr_weights(500.0)[1] == pytest.approx(gains['spin'][0] + gains['spin'][1], abs=1e-2)
+    low, high = ss.lr_weights(ss.traction_frequency(spin, 'spin'))
+    assert gains['spin'][0] == 0.0 and gains['spin'][1] == pytest.approx(high)    # the low device is faded out, the high has it
+    strong, weak = _pair_levels(spin)
+    assert weak > 0.5 and strong < 0.05                                           # felt on the high device
+    for f in (60.0, 80.0, 100.0, 300.0):                                          # (shares of one part add up to one)
+        l, h = ss.lr_weights(f)
+        assert l + h == pytest.approx(1.0)
+
+
+def test_each_part_is_faded_by_its_own_share_not_the_mixs():
+    mix = {'hz': 30.0, 'spin': 0.85, 'v_spinning': 15.0, 'engine': 0.15}         # a quiet 30 Hz engine under a loud 500 Hz spin
+    gains = ss.part_gains(mix)
+    assert gains['engine'][0] == 1.0                                              # the pad's engine: dominant at 30 Hz, never faded
+    assert gains['spin'][0] == 0.0 and gains['spin'][1] > 0.9                     # spin follows its own share
+    assert gains['engine'][1] == 0.0                                              # and the engine is not the high device's
+    strong, weak = _pair_levels(dict(mix, amp_engine=0.15))
+    alone = _pair_levels({'hz': 30.0, 'engine': 0.15, 'amp_engine': 0.15})[0]
+    assert strong == pytest.approx(alone, rel=0.05) and strong > 0.05             # the engine is felt on the pad whatever the spin does
+    assert weak > 0.5                                                             # and the spin on the other device
+    hd_side = hd.HdMapper(compensate=True).bands({'hz': 30.0, 'engine': 0.15, 'thump': 0.0}, 0.0, 'high')[0]
+    assert hd_side is None                                                        # (the Switch controller: not its content)

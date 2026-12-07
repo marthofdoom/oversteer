@@ -257,7 +257,7 @@ class HdMapper:
         high share of the event for this output); None where the tyres grip. The share (1 for the full mix) is the
         crossover's at the event's own frequency: the tread frequency where a rolling tyre gives one, else the
         frequency the synth renders that part at (TRACTION_HZ); the pad weighs the same part by the low share of that one
-        frequency (`seat_shaker.pad_low_share`), so the two add up to one part."""
+        frequency (`seat_shaker.part_gains`), so the two add up to one part."""
         spin = parts.get('spin') or 0.0
         kind = max(CHATTER_RATE, key=lambda k: parts.get(k) or 0.0)
         chatter = parts.get(kind) or 0.0
@@ -284,21 +284,29 @@ class HdMapper:
         crossover enters without a step and the dominant output is never faded. `scale`: this output's strength, on the
         requested level before all that."""
         terms, traction = self._terms(parts), self.traction(parts, now, route, split)
-        engine, share = None, 1.0
-        if terms is not None:
-            share = self._share(terms, route, split)
-            amp = min(terms[2] + terms[3] + terms[4], 1.0)
-            if amp * share >= FLOOR:
-                engine = (terms[0], amp * scale)
+        engine, parts_in = None, []
+        if terms is not None and terms[2] + terms[3] + terms[4] > 0.0:
+            total = terms[2] + terms[3] + terms[4]
+            keep = min(total, 1.0) / total                               # (never over full)
+            frequencies = (terms[1], CLUNK_HZ, terms[5] or SURGE_HZ)
+            parts_in = [(a * keep * scale, lr_weights(f, split)[1] if route == 'high' else 1.0)
+                        for a, f in zip(terms[2:5], frequencies)]
+            if self._share(terms, route, split) * min(total, 1.0) >= FLOOR:
+                engine = terms[0]
         if engine is None and traction is None:
             return None, None
         comp = self.compensate
 
         def felt(hz, level, band='low', fade=1.0):
             return (feel(hz, level, band=band) if comp else level) * (minor_fade(fade) if fade < 0.5 else 1.0)
-        low_hz, low = engine or (RESONANCE[0], 0.0)
-        high_hz, high = RESONANCE[1], low * self.boost
-        low, high = felt(low_hz, low * share, fade=share), felt(high_hz, high * share, 'high', share)
+
+        def engine_level(hz, factor, band):
+            """The engine part's amplitude: each component (firing, clunk, surge) split linearly by its own high share,
+            felt, and faded where this output carries the smaller share of it; then summed."""
+            return min(sum(felt(hz, a * factor * h, band, h) for a, h in parts_in), 1.0)
+        low_hz, low = (engine, engine_level(engine, 1.0, 'low')) if engine is not None else (RESONANCE[0], 0.0)
+        high_hz = RESONANCE[1]
+        high = engine_level(high_hz, self.boost, 'high') if engine is not None else 0.0
         if traction is not None:
             pulse, strength, carrier, tshare = traction
             pulse *= scale * tshare
