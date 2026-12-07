@@ -433,7 +433,8 @@ PULL_SCRUB = 0.0094                     # m: Drive pull at 100 % where no scrub 
 # (rim_torque); the fit and the classifier read the game's Mz as it is.
 TP_MIN = -0.02                          # m
 TP_MAX = 0.05                           # m
-TP_FY_MIN = 500.0                       # N: under this |Fy| the implied trail means nothing (Mz over a near-zero Fy) and the game's Mz stands
+TP_FY_MIN = 500.0                       # N: under this |Fy| the implied trail means nothing (Mz over a near-zero Fy): the bounds stay what they are at
+                                        # TP_FY_MIN (not switched off, which stepped the force by the clamp's whole size as |Fy| crossed 500 N)
 
 
 def front_torque(sample, trail=CASTER_TRAIL, scrub=SCRUB, clamp=False):
@@ -448,9 +449,11 @@ def front_torque(sample, trail=CASTER_TRAIL, scrub=SCRUB, clamp=False):
     if fy is not None:
         side = fy[0] + fy[1]
         if math.isfinite(side):
-            if clamp and abs(side) >= TP_FY_MIN:
-                lo, hi = sorted((-TP_MAX * side, -TP_MIN * side))
-                mz = min(max(mz, lo), hi)
+            if clamp:
+                # the bounds -TP_MAX * Fy .. -TP_MIN * Fy, written as a centre and a half-width in |Fy| so that under TP_FY_MIN the half-width stays
+                # that of TP_FY_MIN and the bounds change with Fy by the centre only: they are continuous through 500 N and through Fy = 0
+                centre, half = 0.5 * (TP_MAX + TP_MIN) * side, 0.5 * (TP_MAX - TP_MIN) * max(abs(side), TP_FY_MIN)
+                mz = min(max(mz, -centre - half), -centre + half)
             mz -= trail * side
     if fx is not None:
         couple = fx[0] - fx[1]
@@ -1277,7 +1280,9 @@ class RackForce:
         limit = FULL * self._ceiling()
         vel = getattr(sample, 'vel', None)
         if vel is not None and len(vel) and vel[0] is not None and vel[0] < -REVERSE_SPEED:
-            limit = min(limit, FULL * REVERSE_MAX)
+            # (the bound comes in over REVERSE_RAMP m/s: at the speed itself it was a step of the whole difference, 0.69 Nm at the rim in one Alpine A110 crawl)
+            ramp = min((-vel[0] - REVERSE_SPEED) / REVERSE_RAMP, 1.0)
+            limit = min(limit, limit + ramp * (FULL * REVERSE_MAX - limit))
         return min(max(FULL * share, -limit), limit)
 
 
@@ -2958,6 +2963,7 @@ SLEW = FULL / 0.010                      # ext_force units/s: the most the writt
                                          # being a step)
 REVERSE_SPEED = 1.5                      # m/s backwards: the car is reversing
 REVERSE_MAX = 0.6                        # share of full scale: the most a reversing car's rack force pushes
+REVERSE_RAMP = 1.0                       # m/s: the bound is brought in over this speed past REVERSE_SPEED (not at once)
 SOURCE_RETRY = 5.0                       # s before binding BeamNG's port again after it failed
 GAIN_POLL = 0.1                          # s between reads of the driver's master gain while playing
 GAIN_TAU = 0.15                          # s: the gain we divide by follows the driver's (no step in what is written)

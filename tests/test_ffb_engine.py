@@ -1360,6 +1360,21 @@ def test_the_steering_path_clamps_the_implied_pneumatic_trail():
     assert fe.front_torque(s, 0.0, 0.0, clamp=True) == pytest.approx(30.0)
 
 
+def test_the_trail_clamp_has_no_step_where_fy_crosses_its_floor():
+    # ACR, an Alpine A110 creeping (20261120-163519, t 119.514-119.517): Mz 16 Nm over Fy 484 -> 501 N; the clamp used to switch on at 500 N and
+    # cut the front torque by 6 Nm in one sample
+    below = fe.front_torque(tyre_sample(16.0, 499.0), 0.0, 0.0, clamp=True)
+    above = fe.front_torque(tyre_sample(16.0, 501.0), 0.0, 0.0, clamp=True)
+    assert abs(above - below) < 0.1
+    for fy in (-501.0, -499.0, -1.0, 0.0, 1.0, 499.0, 501.0):          # and the bounds are continuous in Fy over zero too
+        a = fe.front_torque(tyre_sample(40.0, fy), 0.0, 0.0, clamp=True)
+        b = fe.front_torque(tyre_sample(40.0, fy + 2.0), 0.0, 0.0, clamp=True)
+        assert abs(a - b) < 0.1
+    # over the floor the bounds are the implied trail's, as before; under it a modest Mz stands
+    assert fe.front_torque(tyre_sample(949.0, -8627.0), 0.0, 0.0, clamp=True) == pytest.approx(fe.TP_MAX * 8627.0)
+    assert fe.front_torque(tyre_sample(-8.0, 200.0), 0.0, 0.0, clamp=True) == pytest.approx(-8.0)
+
+
 def test_rim_torque_uses_the_clamped_mz():
     model = fe.RackForce()
     spike = tyre_sample(949.0, -8627.0)
