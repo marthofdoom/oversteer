@@ -1089,8 +1089,8 @@ class RackForce:
         not ready: the kingpin torque goes through the steering ratio, the driver's boost curve slope at the present torque and the hand-force
         mapping's slope (the same chain as the played force, differentiated), so the texture is the force the road makes at the hands."""
         ratio = self.ratio
-        if not ratio or not self.ready:
-            return None
+        if not ratio or not self.ready or getattr(sample, 'tyre_mz', None) is not None:
+            return None                  # (a game that sends tyre forces has this band in its Mz and Drive pull already)
         peak = self.wheel_peak or wheel_torque.DEFAULT_PEAK_NM
         speed = getattr(sample, 'speed', None)
         mz = ffb_kick.rack_front_torque(self, sample)
@@ -1516,7 +1516,7 @@ class RbrRack(RackForce):
     100 with a note when it is not known.
 
     Not used here: the fit to the game's force (ready is the sign latch alone, the upload rate being the
-    classifier's), the trail and scrub learner and the assist detector. Kickback plays on the struts' load step (`kick_trigger`: ffb_kick.HIT_SLOPE x the step of
+    classifier's), the trail and scrub learner and the assist detector. Kickback is off (ffb_kick.HIT_DIRECTION); `kick_trigger` is the struts' load step ( ffb_kick.HIT_SLOPE x the step of
     Fz_FL - Fz_FR stands for the step of Fx_FL - Fx_FR, through the car's scrub as Drive pull has it). Drive pull plays the
     brakes' couple, PULL_SCRUB x Fx_FL - Fx_FR, the difference estimated from the pedal, the loads and the deceleration (`_pull`, ffb_forza.BrakePull,
     validated on ACR by scripts/ffb-pull-fit.py), through RBR_PULL_SCRUB or the scrub ACR learnt for the same car (RBR's data cannot teach one); the derived
@@ -1602,11 +1602,22 @@ class RbrRack(RackForce):
     DERIVED_SLOPE_MIN = 0.01              # the spring's k keeps this share of the small-signal slope past the derived shape's peak
 
     @property
+    def kick_on(self):
+        return False
+
+    @kick_on.setter
+    def kick_on(self, value):
+        pass                             # (no Kickback: ffb_kick.HIT_DIRECTION)
+
+    @property
     def kick_scrub(self):
         return self._pull_scrub
 
     def road_scrub(self):
         return self._pull_scrub
+
+    def road_gain(self, sample):
+        return super().road_gain(sample) if self.source == 'derived' else None      # (the game's own source has the game's texture)
 
     def kick_trigger(self, sample):
         """Kickback's event from the front struts' load: the step over Kick.WINDOW of ffb_kick.HIT_SLOPE x (Fz_FL - Fz_FR), the one-sided
@@ -1614,9 +1625,11 @@ class RbrRack(RackForce):
         front axle's mean load (the impact pulse's RISE, over its MEAN_TAU mean), which is rare on a road and not on gravel's noise; None otherwise."""
         couple = ffb_kick.hit_couple(sample)
         hist = self._hit_hist
-        if couple is None:
-            hist.clear()
-            return None
+        if couple is None or (hist and not 0.0 <= self._now - hist[-1][0] <= ffb_kick.Kick.SAMPLE_GAP):
+            hist.clear()                 # (no loads, or a gap: the step must not span it)
+            self._hit_mean = None
+            if couple is None:
+                return None
         front = max(sample.tyre_load[0], 0.0) + max(sample.tyre_load[1], 0.0)
         if self._hit_mean is None or self._now < self._hit_at:
             self._hit_mean = front

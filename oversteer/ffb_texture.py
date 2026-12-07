@@ -152,6 +152,8 @@ class RoadTexture:
           acting on the scrub radius: the same estimate as the hit direction, ffb_kick.HIT_SLOPE), and
       the load sensitivity  tau = -ROAD_TRAIL * (ay / g) * bp(Fz_FL + Fz_FR)  (a tyre's side force is the load times its use, which is the
           axle's ay / g: a load ripple is a side-force ripple, and the pneumatic plus the caster trail turn it into torque).
+    The fit is on ACR's contact load; its transfer to RBR's strut force is not validated. It plays only where the game sends no tyre forces and
+    only on the derived force source (ACR's own Mz and Drive pull already carry this band, and RBR's game source has the game's texture).
     Kingpin Nm in, ext_force out through the rack's chain (ratio, boost curve, hand-force mapping: RackForce.road_gain). No cap and no tanh:
     the sum is only limited by the Texture's headroom limiter."""
 
@@ -248,7 +250,7 @@ class ImpactPulse:
     LEAD = 0.018                         # s: the first lobe
     RETURN = 0.10                        # s: the slow return (peak LEAD / RETURN of the first lobe)
     LENGTH = LEAD + RETURN
-    FX_STEP = ffb_kick.HIT_MIN_STEP      # N: the step of Fx_FL - Fx_FR that gives the pulse a direction
+    FX_STEP = 150.0                      # N: the step of Fx_FL - Fx_FR that gives the pulse a direction
     NEUTRAL = 0.5                        # share of the size of the symmetric pulse without one
     CAP = 0.05
     LOW = 0.3                            # share of the cap at RISE; full at RISE + 2

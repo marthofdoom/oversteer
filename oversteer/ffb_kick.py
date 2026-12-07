@@ -33,14 +33,20 @@ HIT_SLOPE = -0.0492                      # Fx_FL - Fx_FR per N of Fz_FL - Fz_FR,
                                          # a longitudinal force of its load step times the tangent of the contact's slope, backwards (c = -tan, 2.8 deg).
                                          # Fitted on ACR's true tyre_fx against tyre_load (scripts/ffb-hit-fit.py: five drives, held out by drive, c -0.038 to -0.055,
                                          # sign right in 53-94 % of the steps, r2 0.0-0.2: the rest of Fx is the drive and brake torque); for a game with no Fx
-HIT_MIN_STEP = 150.0                     # N: the least estimated step of Fx_FL - Fx_FR that is an event (the impact pulse's direction threshold)
+HIT_DIRECTION = False                    # OFF: the sign of a one-sided hit from the struts' load step is not reliable. ACR's sign agreement of
+                                         # c * dFz with the true dFx by step size: the Alpine 0.60 rising to 0.95 with size, the Fabia, the Quattro and
+                                         # 20261121-203413 0.51-0.65 at every size, and no gate by wheel or step type moves it more than 0.05. And as a Kickback
+                                         # trigger it is not derivable: RBR's strut force is not a contact-load step (12-19 % of the time on against ACR's 0-1 %).
+                                         # The code stays (hit_couple, RbrRack.kick_trigger, the impact pulse's sign) for a better estimate
 OVERALL_KICK = True                      # "Kickback" default
 OVERALL_KICK_LEVEL = 100                 # ... and its level, % of the amplitude (100 = the physically derived KICK_K)
 
 
 def hit_couple(sample):
     """The front couple Fx_FL - Fx_FR (N) of a game that sends the wheels' vertical load and no Fx (RBR: the strut force): HIT_SLOPE times
-    Fz_FL - Fz_FR, so its step over a window is the one-sided hit's force. None without the loads."""
+    Fz_FL - Fz_FR, so its step over a window is the one-sided hit's force. None without the loads, or while HIT_DIRECTION is off."""
+    if not HIT_DIRECTION:
+        return None
     load = getattr(sample, 'tyre_load', None)
     try:
         left, right = float(load[0]), float(load[1])

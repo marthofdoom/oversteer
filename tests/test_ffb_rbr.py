@@ -649,7 +649,7 @@ def test_drive_pull_and_kickback_reach_rbr(tmp_path):
     engine.step(0.0)
     assert engine.model.pull_on and engine.model.kick_on                 # ACR has them
     rack = engine.rbr_rack
-    assert rack.pull_on and rack.pull_level == 1.0 and rack.kick_on and rack.kick_level == 1.0 and rack.pull_scrub() == fe.RBR_PULL_SCRUB
+    assert rack.pull_on and rack.pull_level == 1.0 and not rack.kick_on and rack.pull_scrub() == fe.RBR_PULL_SCRUB
     assert rack.kick_scrub == fe.RBR_PULL_SCRUB and rack.road_scrub() == fe.RBR_PULL_SCRUB      # (the same car scrub as the brake pull)
     assert rack.knee == engine.model.knee and rack.damping_pct == 30.0   # the rest of the settings are shared
 
@@ -2132,7 +2132,8 @@ def hit_samples(rack, left, right, seconds=0.4, hz=720.0):
     return out
 
 
-def test_a_one_sided_hit_gives_kickback_a_signed_step_by_the_fitted_slope():
+def test_a_one_sided_hit_gives_kickback_a_signed_step_by_the_fitted_slope(monkeypatch):
+    monkeypatch.setattr(ffb_kick, 'HIT_DIRECTION', True)
     rack = fe.RbrRack()
     got = [x for _, x, _ in hit_samples(rack, 8000.0, 0.0) if x is not None]
     assert got and all(x == pytest.approx(ffb_kick.HIT_SLOPE * 8000.0) for x in got) and got[0] < 0      # the left wheel's load up: dFx negative
@@ -2147,7 +2148,8 @@ def test_a_one_sided_hit_gives_kickback_a_signed_step_by_the_fitted_slope():
     assert all(x is None for _, x, _ in hit_samples(rack, 3000.0, 0.0))
 
 
-def test_kickback_pulses_toward_the_hit_wheel_and_uses_the_cars_scrub():
+def test_kickback_pulses_toward_the_hit_wheel_and_uses_the_cars_scrub(monkeypatch):
+    monkeypatch.setattr(ffb_kick, 'HIT_DIRECTION', True)
     rack = fe.RbrRack()
     rack._pull_scrub = 0.040
     kick = ffb_kick.Kick()
@@ -2166,7 +2168,8 @@ def test_kickback_pulses_toward_the_hit_wheel_and_uses_the_cars_scrub():
     assert nm['left'] == pytest.approx(ffb_kick.KICK_K * 0.040 * abs(ffb_kick.HIT_SLOPE) * 8000.0 / 12.0, rel=0.1)
 
 
-def test_the_impact_pulse_takes_its_direction_from_the_struts_without_fx():
+def test_the_impact_pulse_takes_its_direction_from_the_struts_without_fx(monkeypatch):
+    monkeypatch.setattr(ffb_kick, 'HIT_DIRECTION', True)
     def pulse(left, right):
         impact = ft.ImpactPulse()
         out = []
@@ -2182,3 +2185,44 @@ def test_the_impact_pulse_takes_its_direction_from_the_struts_without_fx():
     left, right = pulse(4000.0, 0.0), pulse(0.0, 4000.0)
     assert max(left, key=abs) == pytest.approx(-max(right, key=abs)) and max(left, key=abs) != 0.0
     assert max(left) > -min(left) and max(right, key=abs) < 0        # a one-sided lobe first (the lobe toward the hit wheel), the thin return after
+
+
+def test_the_hit_direction_is_off_by_default_and_kickback_stays_off_on_rbr():
+    assert ffb_kick.HIT_DIRECTION is False and ffb_kick.hit_couple(rbr_sample()) is None
+    rack = fe.RbrRack()
+    assert all(x is None for _, x, _ in hit_samples(rack, 8000.0, 0.0))
+    rack.kick_on = True
+    assert not rack.kick_on
+
+
+def test_a_gap_in_the_samples_clears_the_hit_history(monkeypatch):
+    monkeypatch.setattr(ffb_kick, 'HIT_DIRECTION', True)
+    rack = fe.RbrRack()
+    s = rbr_sample()
+    s.tyre_load = (3000.0, 3000.0, 2500.0, 2500.0)
+    for i in range(10):
+        rack._now = i / 720.0
+        rack.kick_trigger(s)
+    s = rbr_sample()
+    s.tyre_load = (11000.0, 3000.0, 2500.0, 2500.0)
+    rack._now = 5.0                                      # a pause: the old history is not a step's start
+    assert rack.kick_trigger(s) is None
+
+
+def test_the_derived_road_plays_only_without_tyre_forces_and_on_the_derived_source():
+    from oversteer import ffb_kick as _k  # noqa: F401
+    rack = fe.RbrRack()
+    rack.ready, rack.ratio, rack.column = True, 12.0, 5.0
+    s = rbr_sample()
+    s.tyre_load = (3000.0, 3000.0, 2500.0, 2500.0)
+    rack.source = 'derived'
+    gain = rack.road_gain(s)
+    assert gain is not None and gain[0] == fe.RBR_PULL_SCRUB and gain[1] > 0.0
+    rack.source = 'ngp'                                  # the game's own force has the game's texture
+    assert rack.road_gain(s) is None
+    rack.source = 'derived'
+    s.tyre_mz = (1.0, 1.0, 0.0, 0.0)                     # a game with tyre forces: its Mz and Drive pull carry the band
+    assert rack.road_gain(s) is None
+    acr = fe.RackForce()
+    acr.ready, acr.ratio = True, 12.0
+    assert acr.road_gain(s) is None
