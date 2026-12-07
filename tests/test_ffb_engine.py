@@ -1557,3 +1557,16 @@ def test_the_real_driver_detects_notification_and_gives_up_when_stuck(tmp_path):
     assert quiet.notify_fd() is None                       # and a later stuck read switches it off
     for d in (driver, stuck, quiet):
         d.close()
+
+
+def test_acr_has_a_parked_twist_from_its_front_loads_and_none_rolling():
+    from types import SimpleNamespace
+    rack = fe.RackForce()
+    rack.reset('car')
+    for i in range(10):
+        rack._twist_step(i / 60.0, SimpleNamespace(tyre_load=(3500.0, 3500.0), speed=0.0, tyre_pressure=None))
+    assert rack.twist_hands() > 0.5
+    rack._twist_step(1.0, SimpleNamespace(tyre_load=(3500.0, 3500.0), speed=3.0, tyre_pressure=None))
+    assert rack.twist_hands() == 0.0
+    rack._twist_step(1.1, SimpleNamespace(tyre_load=None, speed=0.0, tyre_pressure=None))
+    assert rack.twist_hands() == 0.0

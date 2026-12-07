@@ -579,8 +579,8 @@ def kingpin(fy, s, tp_scale=1.0, caster=CASTER, mu=None, use=None, peak=None, bl
 # d the kingpin's lateral offset at the wheel (0.08 m: scrub radius ~0.02 m + wheel radius 0.3 m x tan KPI), so the kingpin term's lever is
 # J_KPI = d sin(12 deg) = 0.017 m on the axle load, and the caster term's J_CASTER = d sin(5 deg) = 0.007 m on the left-right load difference
 # (positive = left: it needs wheel loads: RBR sends them, FH6 does not, so FH6 has the kingpin term only).
-# The patch pressure p is the game's own tyre pressure where it sends one (telemetry's tyre_pressure, kPa, the front pair's mean: ACR and the
-# DiRT line do; RBR and FH6 send none), else a road tyre's 30 psi (SCRUB_PRESSURE, the usual cold inflation). ASSUMED: d, sigma, R, tau (typical
+# The patch pressure p is the game's own tyre pressure where it sends one (telemetry's tyre_pressure, kPa, the front pair's mean: RBR and the
+# DiRT line do; ACR and FH6 send none), else a road tyre's 30 psi (SCRUB_PRESSURE, the usual cold inflation). ASSUMED: d, sigma, R, tau (typical
 # values, no car's own).
 SCRUB_K = 2.0 / 3.0
 SCRUB_PRESSURE = 30.0 * 6894.757         # Pa: the contact patch's mean pressure where the game sends none: 30 psi (206.8 kPa)

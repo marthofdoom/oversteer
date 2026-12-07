@@ -688,6 +688,7 @@ class RackForce:
         self._grip = ffb_forza.GripScale()
         self._limit_grip = ffb_forza.LimitGrip()
         self._relax = ffb_forza.LoadRelax()
+        self._low, self._low_speed = ffb_forza.LowSpeedTorque(), None     # (the tyres' twist at parking speed: ACR's force has none, twist_hands)
         self.trail, self.scrub = ffb_carprops.default_trail(CASTER_TRAIL), SCRUB    # (rally class: 26.4 mm until learnt)
         self.learner = None
         if self.LEARNS:
@@ -796,6 +797,7 @@ class RackForce:
         self._last = self._now = t
         self._engine(t, sample)
         mz = self._torque(sample)
+        self._twist_step(t, sample)
         if raw is not None and new:
             self._raw_at = t
             if mz is not None:
@@ -1158,6 +1160,18 @@ class RackForce:
 
     def _low_ratio(self):
         return self.ratio
+
+    def _twist_step(self, t, sample):
+        """The tyres' twist at parking speed from the delivered front loads and the speed (ACR's tyre model has none: its force carries no twist,
+        and its jacking is not added here, only the friction coefficient `twist` is read, by twist_hands). 30 psi unless the game sends a pressure."""
+        load, speed = getattr(sample, 'tyre_load', None), getattr(sample, 'speed', None)
+        if load is None or len(load) < 2 or not (ffb_forza.finite(load[0]) and ffb_forza.finite(load[1])):
+            self._low.twist = 0.0
+            return
+        self._low.step(t, 0.0, speed if speed is not None else math.nan, load[0] + load[1], self._limit_grip.mu() or 1.0, 0.0,
+                       getattr(sample, 'tyre_pressure', None) and sample.tyre_pressure[:2])
+        self._low.jack = 0.0
+        self._low_speed = speed if ffb_forza.finite(speed) else None
 
     def twist_hands(self):
         """The tyres' twist torque (ffb_forza.LowSpeedTorque.twist) as the driver's column FRICTION, Nm of Coulomb friction at the rim in hand force
@@ -3022,13 +3036,13 @@ class LockStop:
     degrees from the centre (positive toward increasing ABS_X)."""
 
     ONSET = 3.0                          # degrees past the lock over which the spring comes in
-    K = 0.05                             # share of full scale per degree past the lock: MAX at 18 degrees. A stiffer ramp
-                                         # chatters against the wheel's 12 ms loop at 60 Hz samples (a hand pressed on the stop
-                                         # at 1.5 Nm: 8 degrees of limit cycle at 0.075, none at 0.05; a simulation of the
-                                         # calibrated G29, J 0.0103 kg m2, own damping 0.16 Nm s/rad, friction 0.2 Nm)
-    DAMP = 0.0015                        # share of full scale per degree/s (B T / J about 0.4 at the 25 ms loop, so the damping
-                                         # itself is stable; 30 % rebound loss at 600 degrees/s); applied both ways, the sum never
-                                         # pulls outward
+    K = 0.075                            # share of full scale per degree past the lock: MAX at 12 degrees. The stiffest that stays still at the
+                                         # real write rates (ACR 333/s, RBR >= 100/s, FH6 up to ~1 kHz; the position is read at each write):
+                                         # a hand pressed on the stop at 0.3-2.5 Nm moves 0.003 degrees at 100, 236, 333 and 1000 Hz in a
+                                         # simulation of the calibrated G29 (J 0.0103 kg m2, own damping 0.16 Nm s/rad, friction 0.2 Nm, 12 ms
+                                         # loop, 15 ms velocity low-pass); 0.1 and up cycles by 6-8 degrees at 100 Hz
+    DAMP = 0.003                         # share of full scale per degree/s (0.005 cycles by 5 degrees at 100 Hz; 0.0015 rebounds more); applied
+                                         # both ways, the sum never pulls outward. A slam at 600 degrees/s goes 14 degrees deep and keeps 68 % speed back
     MAX = wheel_torque.TOP               # share of full scale: the most it pushes, the top the rim mapping uses (measured: the
                                          # wheel's 3.08 Nm lies at 0.92); a real lock is as hard as the hardware can safely be
     VEL_TAU = 0.015                      # s: the speed's low-pass
@@ -3953,7 +3967,7 @@ class FfbEngine:
         relief = self._fast_spin_relief and self._gear_drive == 'gear' and not model.classic()
         stage.column(t, model.impedance(), model.wheel_peak, model.rho() ** 2 if relief else model.damping_scale(),
                      not model.classic() and not relief, ffb_carprops.rack_preload() * model.rho(),
-                     model.twist_hands() if rbr or fz else 0.0, None if model.classic() else model.rho())
+                     model.twist_hands(), None if model.classic() else model.rho())
 
     def _align_write(self, theta_a_deg, k_fs, tau_fs):
         """RackForce's spring to the driver (its k already carries the overall steering strength, like the rest of the
