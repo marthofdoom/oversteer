@@ -13,7 +13,7 @@ import types
 import numpy as np
 import pytest
 
-from oversteer import ffb_engine as fe, ffb_forza as fz, ffb_rbr as r
+from oversteer import ffb_engine as fe, ffb_forza as fz, ffb_kick, ffb_rbr as r, ffb_texture as ft
 from oversteer.telemetry_formats import Sample
 from tests.test_ffb_engine import FakeDriver, forces, levels, upload, wheel  # noqa: F401 (the autouse fixture)
 from tests.test_ffb_engine import _clean_log  # noqa: F401
@@ -640,7 +640,7 @@ def test_ready_is_the_gates_and_the_sign_latch_alone_no_fit_to_the_tyres(tmp_pat
     assert rack.moving_time == 0.0 and rack.learner is None
 
 
-def test_drive_pull_reaches_rbr_and_kickback_is_forced_off(tmp_path):
+def test_drive_pull_and_kickback_reach_rbr(tmp_path):
     engine, path = engine_on(tmp_path)
     engine.set_drive_pull(True, 100.0)
     engine.set_kick(True, 100.0)
@@ -649,7 +649,8 @@ def test_drive_pull_reaches_rbr_and_kickback_is_forced_off(tmp_path):
     engine.step(0.0)
     assert engine.model.pull_on and engine.model.kick_on                 # ACR has them
     rack = engine.rbr_rack
-    assert rack.pull_on and rack.pull_level == 1.0 and not rack.kick_on and rack.pull_scrub() == fe.RBR_PULL_SCRUB
+    assert rack.pull_on and rack.pull_level == 1.0 and rack.kick_on and rack.kick_level == 1.0 and rack.pull_scrub() == fe.RBR_PULL_SCRUB
+    assert rack.kick_scrub == fe.RBR_PULL_SCRUB and rack.road_scrub() == fe.RBR_PULL_SCRUB      # (the same car scrub as the brake pull)
     assert rack.knee == engine.model.knee and rack.damping_pct == 30.0   # the rest of the settings are shared
 
 
@@ -704,11 +705,11 @@ def test_the_texture_runs_for_rbr_without_the_lock_part(tmp_path):
     tx = ft.Texture()
     tx.set(1.0, {name: name in ('road', 'impact') for name in ft.PARTS})
     peak = 0.0
+    road = types.SimpleNamespace(road_gain=lambda sample: (fe.RBR_PULL_SCRUB, 900.0))
     for i in range(400):
         s = rbr_sample()
-        s.susp_vel = (rnd.gauss(0, 0.3), rnd.gauss(0, 0.3), 0.0, 0.0)           # a rough road: the struts' velocity
-        s.tyre_load = (3000.0, 3000.0, 2500.0, 2500.0)
-        peak = max(peak, abs(tx.force(i / 236.0, s, 4000.0)))
+        s.tyre_load = (3000.0 + rnd.gauss(0, 600.0), 3000.0 + rnd.gauss(0, 600.0), 2500.0, 2500.0)   # a rough road: the struts' force
+        peak = max(peak, abs(tx.force(i / 236.0, s, 4000.0, road)))
     assert peak > 0.0 and peak <= ft.TOTAL_CAP * ft.FULL
     # the lock part is off: wheels locked under braking say nothing for RBR
     lock = ft.Texture()
@@ -2114,3 +2115,70 @@ def test_dyn_play_hands_the_twist_to_the_driver_as_column_friction(tmp_path, mon
     engine._dyn_play(drive.t, spring_sample())
     assert seen[-1] == 0.0                                                  # (ACR's own force: no twist)
     engine.stop()
+
+
+# -- the hit's direction (ffb_kick.hit_couple: the front struts' load step is a longitudinal force) --
+
+def hit_samples(rack, left, right, seconds=0.4, hz=720.0):
+    """Feed the rack (its clock) load samples stepping to (left, right) after 0.2 s; the triggers kick_trigger gives."""
+    out = []
+    for i in range(int(seconds * hz)):
+        t = i / hz
+        rack._now = t
+        s = rbr_sample()
+        up = t >= 0.2
+        s.tyre_load = (3000.0 + (left if up else 0.0), 3000.0 + (right if up else 0.0), 2500.0, 2500.0)
+        out.append((t, rack.kick_trigger(s), s))
+    return out
+
+
+def test_a_one_sided_hit_gives_kickback_a_signed_step_by_the_fitted_slope():
+    rack = fe.RbrRack()
+    got = [x for _, x, _ in hit_samples(rack, 8000.0, 0.0) if x is not None]
+    assert got and all(x == pytest.approx(ffb_kick.HIT_SLOPE * 8000.0) for x in got) and got[0] < 0      # the left wheel's load up: dFx negative
+    rack = fe.RbrRack()
+    got = [x for _, x, _ in hit_samples(rack, 0.0, 8000.0) if x is not None]
+    assert got and got[0] > 0
+    # both struts together (a bump across, a landing): no one-sided force
+    rack = fe.RbrRack()
+    assert all(x is None for _, x, _ in hit_samples(rack, 8000.0, 8000.0))
+    # a step under the front axle's mean load (6000 N here) is no hit: gravel's noise
+    rack = fe.RbrRack()
+    assert all(x is None for _, x, _ in hit_samples(rack, 3000.0, 0.0))
+
+
+def test_kickback_pulses_toward_the_hit_wheel_and_uses_the_cars_scrub():
+    rack = fe.RbrRack()
+    rack._pull_scrub = 0.040
+    kick = ffb_kick.Kick()
+    nm = {}
+    for side, (left, right) in (('left', (8000.0, 0.0)), ('right', (0.0, 8000.0))):
+        rack = fe.RbrRack()
+        rack._pull_scrub = 0.040
+        kick = ffb_kick.Kick()
+        peak = 0.0
+        for t, trig, s in hit_samples(rack, left, right):
+            s.speed = 20.0
+            y = kick.update(t, s, 'car', 12.0, lambda: 0.0, trig, rack.kick_scrub)
+            peak = y if abs(y) > abs(peak) else peak
+        nm[side] = peak
+    assert nm['left'] > 0 > nm['right'] and nm['left'] == pytest.approx(-nm['right'])
+    assert nm['left'] == pytest.approx(ffb_kick.KICK_K * 0.040 * abs(ffb_kick.HIT_SLOPE) * 8000.0 / 12.0, rel=0.1)
+
+
+def test_the_impact_pulse_takes_its_direction_from_the_struts_without_fx():
+    def pulse(left, right):
+        impact = ft.ImpactPulse()
+        out = []
+        for i in range(int(2.0 * 720)):
+            t = i / 720.0
+            s = rbr_sample()
+            air = 0.3 <= t < 0.6
+            hit = t >= 0.6
+            s.tyre_load = (0.0, 0.0, 0.0, 0.0) if air else ((3000.0 + left, 3000.0 + right, 2500.0, 2500.0) if hit else (3000.0, 3000.0, 2500.0, 2500.0))
+            s.contact_normal = None
+            out.append(impact.step(1.0 / 720.0, s))
+        return out
+    left, right = pulse(4000.0, 0.0), pulse(0.0, 4000.0)
+    assert max(left, key=abs) == pytest.approx(-max(right, key=abs)) and max(left, key=abs) != 0.0
+    assert max(left) > -min(left) and max(right, key=abs) < 0        # a one-sided lobe first (the lobe toward the hit wheel), the thin return after

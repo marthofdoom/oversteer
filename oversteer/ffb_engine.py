@@ -109,6 +109,7 @@ from .ffb_addon import ForzaLightness
 from . import ffb_rbr
 from .ffb_rbr import RbrForce
 from .ffb_sources import BeamNGForceSource
+from . import ffb_texture
 from .ffb_texture import Texture
 
 AC_GAMES = ('acr', 'acc', 'ac')          # the bridge's games (OVST version 3 on names them)
@@ -1077,6 +1078,36 @@ class RackForce:
         """An injected Kickback event (the step of Fx_FL - Fx_FR, N) for ffb_kick, None: the Fx and contact-normal test."""
         return None
 
+    kick_scrub = None                    # the scrub radius (m) Kickback's amplitude uses: None, ffb_kick.SCRUB
+
+    def road_scrub(self):
+        """The scrub radius (m) the road texture's front-load couple acts on: the learnt one (ACR), else PULL_SCRUB."""
+        return self.scrub if self.LEARNS else PULL_SCRUB
+
+    def road_gain(self, sample):
+        """(scrub radius m, ext_force units per Nm of kingpin torque) for the road texture's small-signal torque, None where the chain is
+        not ready: the kingpin torque goes through the steering ratio, the driver's boost curve slope at the present torque and the hand-force
+        mapping's slope (the same chain as the played force, differentiated), so the texture is the force the road makes at the hands."""
+        ratio = self.ratio
+        if not ratio or not self.ready:
+            return None
+        peak = self.wheel_peak or wheel_torque.DEFAULT_PEAK_NM
+        speed = getattr(sample, 'speed', None)
+        mz = ffb_kick.rack_front_torque(self, sample)
+        column = mz / ratio if mz is not None else getattr(self, 'column', None)      # (RBR: the game's recovered column torque)
+        if column is None:
+            return None
+        c = 0.0 if self.power_steering() == 'off' else self.assist * self.assist_level()
+        slope = ffb_carprops.driver_slope(column, speed, c, not self.classic())
+        if self.classic():
+            scale = self.CLASSIC_SCALE if peak <= wheel_torque.G29_CLASS_MAX_NM else self.impedance()
+            share = scale * self.strength / peak
+        else:
+            rho = self.rho()
+            torque = self.last_torque if self.last_torque is not None else 0.0
+            share = rho * wheel_torque.rim_share_slope(torque * rho, self.wheel_peak, self.strength, self.top_torque() * rho, self.knee) * self.strength / peak
+        return self.road_scrub(), FULL * share * slope / ratio
+
     def rim_torque(self, sample, trail=None, scrub=None, ratio=None, assist=None):
         """The driver's torque at the rim (Nm, signed like the front torque) for this sample, None without Mz.
         Our boost curve (class `assist` x countersteer_assist_strength) where the game's force has no assist;
@@ -1485,7 +1516,8 @@ class RbrRack(RackForce):
     100 with a note when it is not known.
 
     Not used here: the fit to the game's force (ready is the sign latch alone, the upload rate being the
-    classifier's), the trail and scrub learner, the assist detector and Kickback (off for RBR: no tyre forces). Drive pull plays the
+    classifier's), the trail and scrub learner and the assist detector. Kickback plays on the struts' load step (`kick_trigger`: ffb_kick.HIT_SLOPE x the step of
+    Fz_FL - Fz_FR stands for the step of Fx_FL - Fx_FR, through the car's scrub as Drive pull has it). Drive pull plays the
     brakes' couple, PULL_SCRUB x Fx_FL - Fx_FR, the difference estimated from the pedal, the loads and the deceleration (`_pull`, ffb_forza.BrakePull,
     validated on ACR by scripts/ffb-pull-fit.py), through RBR_PULL_SCRUB or the scrub ACR learnt for the same car (RBR's data cannot teach one); the derived
     source only (NGP's own force may carry it), with its throttle side on front-driven cars. The aligning spring (RackForce.align, played through the driver as ACR's) works from a
@@ -1570,12 +1602,36 @@ class RbrRack(RackForce):
     DERIVED_SLOPE_MIN = 0.01              # the spring's k keeps this share of the small-signal slope past the derived shape's peak
 
     @property
-    def kick_on(self):
-        return False
+    def kick_scrub(self):
+        return self._pull_scrub
 
-    @kick_on.setter
-    def kick_on(self, value):
-        pass                             # (no Kickback either)
+    def road_scrub(self):
+        return self._pull_scrub
+
+    def kick_trigger(self, sample):
+        """Kickback's event from the front struts' load: the step over Kick.WINDOW of ffb_kick.HIT_SLOPE x (Fz_FL - Fz_FR), the one-sided
+        hit's longitudinal force (the same estimate gives the impact pulse its direction), when the load step is a hit: as large as the
+        front axle's mean load (the impact pulse's RISE, over its MEAN_TAU mean), which is rare on a road and not on gravel's noise; None otherwise."""
+        couple = ffb_kick.hit_couple(sample)
+        hist = self._hit_hist
+        if couple is None:
+            hist.clear()
+            return None
+        front = max(sample.tyre_load[0], 0.0) + max(sample.tyre_load[1], 0.0)
+        if self._hit_mean is None or self._now < self._hit_at:
+            self._hit_mean = front
+        else:
+            self._hit_mean += (front - self._hit_mean) * (self._now - self._hit_at) / (ffb_texture.ImpactPulse.MEAN_TAU + self._now - self._hit_at)
+        self._hit_at = self._now
+        if not hist or self._now > hist[-1][0]:
+            hist.append((self._now, couple))
+        while len(hist) > 1 and self._now - hist[1][0] >= ffb_kick.Kick.WINDOW:
+            hist.popleft()
+        old = hist[0]
+        if self._now - old[0] < 0.5 * ffb_kick.Kick.WINDOW:
+            return None
+        step = couple - old[1]
+        return step if abs(step) >= abs(ffb_kick.HIT_SLOPE) * ffb_texture.ImpactPulse.RISE * self._hit_mean else None
 
     def reset(self, car=None):
         super().reset(car)
@@ -1632,6 +1688,8 @@ class RbrRack(RackForce):
             self._table_frame(car)
             self._car_pull_scrub(car)
             self._brake_pull, self.pull_dfx = ffb_forza.BrakePull(), 0.0      # (the grip and the mass are the old car's)
+            self._hit_hist.clear()
+            self._hit_mean = None
 
     def _car_pull_scrub(self, car):
         """Drive pull's scrub for this car: the one ACR learnt for the same real car (the car table's screen name against ACR's car names:
@@ -1708,6 +1766,8 @@ class RbrRack(RackForce):
         self._low_speed = None           # (the speed it was for: twist_hands' assist)
         self._d_ay = self._d_rd = None   # the low-passes of a_y and of the yaw acceleration
         self._brake_pull = ffb_forza.BrakePull()        # Drive pull's Fx_FL - Fx_FR under braking (RBR sends no tyre forces)
+        self._hit_hist = collections.deque()            # (t, estimated Fx_FL - Fx_FR) over Kickback's window (kick_trigger) ...
+        self._hit_mean, self._hit_at = None, 0.0        # ... and the front axle's mean load
         self.pull_dfx = 0.0              # ... its last value (N)
         self._impact = ffb_forza.ImpactGate(ramp=True)
         self._imp_sample, self._imp_mode, self._imp_cap = None, ffb_forza.ImpactGate.OK, math.inf   # (the verdict on the sample, once; the front's cap, N)
@@ -4135,7 +4195,7 @@ class FfbEngine:
         self._hand_note(self.model, sample, base, t)
         ours = base + self._lock_stop_force(t, sample)
         # The texture on top (0.0 exactly when off: the steering force then goes out unchanged)
-        texture = self.texture.force(t, sample, ours)
+        texture = self.texture.force(t, sample, ours, self.model)
         w = self._glide(t)
         if w >= 1.0:
             self._out(t, ours + texture)
@@ -4557,7 +4617,7 @@ class FfbEngine:
         ours = base + self._lock_stop_force(now, sample)
         if sample is not None and sample is not self._rbr_tex_sample:      # the texture steps with the telemetry
             self._rbr_tex_sample = sample
-            self._rbr_tex = self.texture.force(self._last_t if self._last_t is not None else now, sample, ours)
+            self._rbr_tex = self.texture.force(self._last_t if self._last_t is not None else now, sample, ours, rack)
         w = self._glide(now)
         game = self._rbr_level or 0
         self._out(now, game + w * (ours - game) + w * self._rbr_tex)

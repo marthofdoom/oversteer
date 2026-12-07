@@ -7,10 +7,11 @@ import random
 
 import pytest
 
-from oversteer import ffb_engine as fe, ffb_texture as ft
+from oversteer import ffb_engine as fe, ffb_kick, ffb_texture as ft
 from oversteer.telemetry_formats import Sample
 from tests.test_ffb_engine import FakeDriver, _clean_log, acr, engine_on, forces, game_raw, upload  # noqa: F401
 
+K_STRUT = 300000.0                # N per m of strut travel (a rally car's wheel rate with the tyre)
 HZ = 333.0
 DT = 1.0 / HZ
 FULL = ft.FULL
@@ -28,17 +29,27 @@ def car(speed=20.0, susp=(0.1, 0.1, 0.1, 0.1), load=(3000.0, 3000.0, 2500.0, 250
     return s
 
 
+class Rack:
+    """What the engine's rack gives the road part: the scrub radius and ext_force per Nm of kingpin torque (a 3 Nm wheel, ratio 12)."""
+    def __init__(self, gain=(0.0155, FULL / (3.0 * 12.0))):
+        self.gain = gain
+
+    def road_gain(self, sample):
+        return self.gain
+
+
 def texture(level=1.0, **parts):
     tx = ft.Texture()
     tx.set(level, {name: parts.get(name, False) for name in ft.PARTS})
     return tx
 
 
-def drive(tx, samples, steering=8000.0, t0=0.0):
+def drive(tx, samples, steering=8000.0, t0=0.0, rack=None):
     """Texture values for (sample) at 333 Hz, from t0."""
+    rack = Rack() if rack is None else rack
     out = []
     for i, s in enumerate(samples):
-        out.append(tx.force(t0 + i * DT, s, steering))
+        out.append(tx.force(t0 + i * DT, s, steering, rack))
     return out
 
 
@@ -53,7 +64,7 @@ def rough(seconds, seed=1, amp=0.002, roll=0.0, roll_hz=1.0):
         fl = 0.7 * fl + rnd.gauss(0.0, amp)
         fr = 0.7 * fr + rnd.gauss(0.0, amp)
         body = roll * math.sin(2 * math.pi * roll_hz * t)
-        out.append(car(susp=(0.1 + fl + body, 0.1 + fr - body, 0.1, 0.1)))
+        out.append(car(susp=(0.1 + fl + body, 0.1 + fr - body, 0.1, 0.1), load=(3000.0 + K_STRUT * (fl + body), 3000.0 + K_STRUT * (fr - body), 2500.0, 2500.0)))
     return out
 
 
@@ -65,15 +76,23 @@ def mean_rms(values):
 
 # -- the parts --
 
-def test_road_texture_averages_to_zero_and_stays_under_its_cap():
+def test_road_texture_averages_to_zero_and_has_no_cap_of_its_own():
     tx = texture(road=True)
     out = drive(tx, rough(20.0))
     mean, rms = mean_rms(out[int(HZ):])
     assert rms > 0.004 * FULL                          # there is texture ...
     assert abs(mean) < 0.02 * rms                      # ... and it never pulls
     assert max(abs(v) for v in out) <= ft.TOTAL_CAP * FULL
+    # Linear in the force: ten times the bumps, ten times the torque (the old tanh and 4 % cap are gone)
+    gain = Rack().gain
     road = ft.RoadTexture()
-    assert max(abs(road.step(DT, x)) for x in rough(5.0, amp=0.05)) <= ft.RoadTexture.CAP * FULL
+    small = [road.step(DT, x, gain) for x in rough(5.0, amp=0.002)]
+    road = ft.RoadTexture()
+    big = [road.step(DT, x, gain) for x in rough(5.0, amp=0.02)]
+    assert max(abs(v) for v in big) == pytest.approx(10.0 * max(abs(v) for v in small), rel=0.05)
+    assert max(abs(v) for v in big) > 0.04 * FULL      # past the old cap, as the physics asks
+    # ... and no rack, no texture
+    assert all(v == 0.0 for v in (ft.RoadTexture().step(DT, x, None) for x in rough(1.0)))
 
 
 def kerb(seconds, hz=12.0, depth=0.03):
@@ -82,17 +101,17 @@ def kerb(seconds, hz=12.0, depth=0.03):
     for i in range(int(seconds * HZ)):
         phase = (i * DT * hz) % 1.0
         up = phase / 0.2 if phase < 0.2 else 1.0 - (phase - 0.2) / 0.8
-        out.append(car(susp=(0.1 + depth * up, 0.1, 0.1, 0.1)))
+        out.append(car(susp=(0.1 + depth * up, 0.1, 0.1, 0.1), load=(3000.0 + K_STRUT * depth * up, 3000.0, 2500.0, 2500.0)))
     return out
 
 
 def test_a_lopsided_input_never_pulls():
-    """The road part alone (tanh after the band-pass) turns the sawtooth into a steady pull; the sum's DC
-    blocker takes it out."""
+    """The road part is linear in the force, so a sawtooth under one wheel has no mean after the band-pass (the old tanh made it a
+    steady pull); the sum's DC blocker is a second guard."""
     road = ft.RoadTexture()
-    raw = [road.step(DT, x) for x in kerb(6.0)][int(HZ):]
+    raw = [road.step(DT, x, Rack().gain) for x in kerb(6.0)][int(HZ):]
     raw_mean, raw_rms = mean_rms(raw)
-    assert abs(raw_mean) > 0.05 * raw_rms                       # the pull is there before the blocker
+    assert raw_rms > 0.002 * FULL and abs(raw_mean) < 0.02 * raw_rms
     out = drive(texture(1.0, road=True), kerb(6.0))[int(2 * HZ):]
     mean, rms = mean_rms(out)
     assert rms > 0.002 * FULL
@@ -116,34 +135,42 @@ def test_a_new_car_starts_the_impact_mean_again():
     assert impact._mean == pytest.approx(4000.0)
 
 
-def test_the_high_pass_removes_slow_suspension_motion():
-    """Body roll at 1.5 Hz (5 cm each way, far more travel than any bump) against a 20 Hz bump of the same
-    velocity: the roll is 20+ dB down."""
-    def response(hz, amp):
+BAND_GAIN = 0.6                   # the road band's gain at 15 Hz at 333 samples a second (two first-order stages each side of 6 and 30 Hz)
+
+
+def test_the_road_is_the_two_laws_in_the_band():
+    """A load ripple of A newtons at 15 Hz (mid-band): the difference gives -scrub * HIT_SLOPE * A, the sum gives
+    -TRAIL * ay/g * A (the load sensitivity), each times the rack's gain; slow body motion (1.5 Hz) is 16+ dB down; a common ripple
+    with no lateral acceleration does not steer."""
+    scrub, per_nm = Rack().gain
+
+    def peak(hz, left, right, ay=0.0, seconds=4):
         road = ft.RoadTexture()
-        samples = [car(susp=(0.1 + amp * math.sin(2 * math.pi * hz * i * DT), 0.1, 0.1, 0.1))
-                   for i in range(int(4 * HZ))]
-        values = [road.step(DT, s) for s in samples]
-        return max(abs(v) for v in values[int(2 * HZ):])
-    slow = response(1.5, 0.05)
-    fast = response(20.0, 0.05 * 1.5 / 20.0)            # the same peak velocity
-    assert fast > 0.1 * ft.RoadTexture.CAP * FULL
-    assert slow < 0.1 * fast
-    # Both wheels moving together (heave, a symmetric bump) does not steer
-    road = ft.RoadTexture()
-    heave = [road.step(DT, car(susp=(0.1 + 0.01 * math.sin(2 * math.pi * 20 * i * DT),) * 2 + (0.1, 0.1)))
-             for i in range(int(HZ))]
-    assert max(abs(v) for v in heave) == 0.0
+        out = []
+        for i in range(int(seconds * HZ)):
+            x = math.sin(2 * math.pi * hz * i * DT)
+            s = car(load=(3000.0 + left * x, 3000.0 + right * x, 2500.0, 2500.0))
+            s.accel = (0.0, ay * 9.80665, 0.0)
+            out.append(road.step(DT, s, (scrub, per_nm)))
+        return max(abs(v) for v in out[int(2 * HZ):])
+    a = 2000.0
+    one = peak(15.0, a, -a)                              # opposite loads: the difference is 2a
+    assert one == pytest.approx(per_nm * scrub * abs(ffb_kick.HIT_SLOPE) * 2 * a * BAND_GAIN, rel=0.2)
+    assert peak(15.0, a, a) < 0.02 * one                 # heave with no lateral acceleration: nothing
+    cornering = peak(15.0, a, a, ay=1.0)                 # 1 g: the load sensitivity, 2a of sum
+    assert cornering == pytest.approx(per_nm * ft.RoadTexture.TRAIL * 2 * a * BAND_GAIN, rel=0.2)
+    assert peak(1.5, a, -a) < 0.15 * one
 
 
-def test_a_suspension_reset_or_nan_never_spikes_it():
+def test_a_load_reset_or_nan_never_spikes_it():
     road = ft.RoadTexture()
-    values = [road.step(DT, car(susp=(0.1, 0.1, 0.1, 0.1))) for _ in range(50)]
-    values.append(road.step(DT, car(susp=(30.0, -30.0, 0.1, 0.1))))       # a teleport: 18000 m/s
-    values.append(road.step(DT, car(susp=(float('nan'), 0.1, 0.1, 0.1))))
-    values.append(road.step(DT, car(susp=None)))
-    values += [road.step(DT, car(susp=(0.1, 0.1, 0.1, 0.1))) for _ in range(50)]
-    assert all(math.isfinite(v) and abs(v) <= ft.RoadTexture.CAP * FULL for v in values)
+    gain = Rack().gain
+    values = [road.step(DT, car(load=(3000.0, 3000.0, 2500.0, 2500.0)), gain) for _ in range(50)]
+    values.append(road.step(DT, car(load=(1e9, -1e9, 0.0, 0.0)), gain))      # a glitch
+    values.append(road.step(DT, car(load=(float('nan'), 3000.0, 0.0, 0.0)), gain))
+    values.append(road.step(DT, car(load=None), gain))
+    values += [road.step(DT, car(load=(3000.0, 3000.0, 2500.0, 2500.0)), gain) for _ in range(50)]
+    assert all(math.isfinite(v) and abs(v) < 0.01 * FULL for v in values)
 
 
 def landing(t_air=0.3, t_land=1.0, seconds=2.0, left=6000.0, right=6000.0, normal_step=False, fx=None):

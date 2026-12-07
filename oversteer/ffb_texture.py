@@ -8,10 +8,10 @@ through a master level (default 30 %).
 Four parts, each from the sample in hand (ACR through bridge version 5,
 333 a second, one per physics step):
 
-- road: the front suspension's velocity (d/dt travel, FL minus FR: a bump
-  under one wheel steers, both at once mostly does not), band-passed
-  8 to 60 Hz so body roll and pitch never reach the wheel, through tanh
-  to its cap.
+- road: the front struts' vertical forces (RBR's strut force, ACR's tyre_load) band-passed 6-30 Hz through the front axle's two
+  laws, the scrub couple of the left-right difference and the load sensitivity of the sum times ay / g (RoadTexture: fitted on
+  ACR's true tyre forces, no cap, no tanh), through the rack's chain to the hands. Forza has no loads: its hand-shaped road
+  stays (ShapedRoadTexture, travel velocity, tanh to a cap).
 - impact: a landing or a hit, from the front wheels' load rising by more
   than its mean within 35 ms, either out of the air (the load under 15 %
   of its mean first) or with the contact normals stepping (a ledge, a
@@ -44,7 +44,7 @@ and the parts' switches slew over SLEW.
 Games: TEXTURE_GAMES only. The hook for others is that list: a game whose
 telemetry arrives at 60 a second would have it 16 ms late and alias the
 road band, so it needs its own parts (or none) first. Richard Burns Rally:
-the road part from the strut velocity (susp_vel, FL minus FR) and the impact
+the road part from the strut load and the impact
 from the tyre load, stepped with each telemetry sample; no lock part (it has
 no wheel speeds); the engine hum from the rpm.
 
@@ -54,6 +54,8 @@ oscillators the engine steps every pass (1 ms) from the newest sample, and the s
 rumble strip under a front wheel as a sawtooth at the speed over the strip pitch (to 70 Hz); landings from the
 suspension travel (all four under 0.02 of travel, then the fronts rising). No lock part. The engine hum is the same."""
 import math
+
+from . import ffb_kick
 
 FULL = 32767                             # ext_force full scale (ffb_engine.FULL)
 
@@ -72,6 +74,7 @@ LIMIT_RELEASE = 0.3                      # s: the limiter's peak follower lets g
 ONSET = 0.3                              # s: it ramps in after a start or a gap
 SLEW = 0.3                               # s: the level and the switches move 0 -> 1 in this
 GAP = 0.05                               # s between samples past which the filters start again
+G = 9.80665                              # m/s^2
 MIN_SPEED = 2.0                          # m/s: no texture standing (it ramps with speed up to 2x this)
 
 
@@ -124,8 +127,68 @@ class _LowPass:
         return self.y
 
 
+class _Band:
+    """The road's band, ROAD_BAND Hz: two first-order high-passes and two low-passes."""
+
+    def __init__(self, lo, hi):
+        self._hp = (_HighPass(lo), _HighPass(lo))
+        self._lp = (_LowPass(hi), _LowPass(hi))
+
+    def reset(self):
+        for f in self._hp + self._lp:
+            f.reset()
+
+    def step(self, x, dt):
+        for f in self._hp + self._lp:
+            x = f.step(x, dt)
+        return x
+
+
 class RoadTexture:
-    """Front suspension velocity, FL minus FR, band-passed: ext_force units."""
+    """The road, kerbs and gravel at the front wheels, from the vertical forces the road puts in: Newtons of strut or tyre load (RBR's strut
+    force, ACR's tyre_load), band-passed ROAD_BAND, through the front axle's two laws. Fitted and validated on ACR's true tyre forces
+    (scripts/ffb-hit-fit.py: five drives, held out by drive; r2 0.18-0.53, the derived rms 0.4-0.8 of the true band's):
+      the scrub couple  tau = -scrub * HIT_SLOPE * bp(Fz_FL - Fz_FR)  (a one-sided load step is a longitudinal force of its slope's tangent,
+          acting on the scrub radius: the same estimate as the hit direction, ffb_kick.HIT_SLOPE), and
+      the load sensitivity  tau = -ROAD_TRAIL * (ay / g) * bp(Fz_FL + Fz_FR)  (a tyre's side force is the load times its use, which is the
+          axle's ay / g: a load ripple is a side-force ripple, and the pneumatic plus the caster trail turn it into torque).
+    Kingpin Nm in, ext_force out through the rack's chain (ratio, boost curve, hand-force mapping: RackForce.road_gain). No cap and no tanh:
+    the sum is only limited by the Texture's headroom limiter."""
+
+    BAND = (6.0, 30.0)                   # Hz: where ACR's true column torque was fitted (the body's 1-3 Hz is 20+ dB down)
+    AY_HZ = 2.0                          # Hz: the axle's side-force use ay / g is the slow part
+    TRAIL = 0.0276                       # m: -w of the load-sensitivity fit (ACR, pooled; held out by drive -0.021 .. -0.031 ~ the caster trail 0.027)
+    MAX_LOAD = 1e6                       # N: past any car: a glitch (NaN, a reset)
+
+    def __init__(self):
+        self._diff, self._sum = _Band(*self.BAND), _Band(*self.BAND)
+        self._ay = _LowPass(self.AY_HZ)
+        self.reset()
+
+    def reset(self):
+        self._diff.reset()
+        self._sum.reset()
+        self._ay.reset()
+
+    def step(self, dt, sample, gain=None):
+        """ext_force units. `gain`: (scrub m, ext_force per Nm of kingpin torque) from the rack, None: no model, no texture."""
+        load = _finite(sample.tyre_load, 2)
+        if load is None or abs(load[0]) > self.MAX_LOAD or abs(load[1]) > self.MAX_LOAD:
+            self.reset()
+            return 0.0
+        accel = getattr(sample, 'accel', None)
+        ay = self._ay.step(accel[1] / G if accel is not None and _finite_num(accel[1]) else 0.0, dt)
+        diff = self._diff.step(load[0] - load[1], dt)
+        total = self._sum.step(load[0] + load[1], dt)
+        if gain is None:
+            return 0.0
+        scrub, per_nm = gain
+        return per_nm * (-scrub * ffb_kick.HIT_SLOPE * diff - self.TRAIL * ay * total)
+
+
+class ShapedRoadTexture:
+    """Forza's road, still SHAPED, not derived: its telemetry is 60 a second with no vertical forces, so the front suspension travel rate
+    (FL minus FR, band-passed) is all there is: through tanh to a hand cap. The derived road (RoadTexture) needs the loads."""
 
     HP_HZ = 8.0                          # two first-order stages: body motion (1-3 Hz) is 20+ dB down
     LP_HZ = 60.0                         # the float travel's step noise, differentiated, above this
@@ -185,7 +248,7 @@ class ImpactPulse:
     LEAD = 0.018                         # s: the first lobe
     RETURN = 0.10                        # s: the slow return (peak LEAD / RETURN of the first lobe)
     LENGTH = LEAD + RETURN
-    FX_STEP = 150.0                      # N: the step of Fx_FL - Fx_FR that gives the pulse a direction
+    FX_STEP = ffb_kick.HIT_MIN_STEP      # N: the step of Fx_FL - Fx_FR that gives the pulse a direction
     NEUTRAL = 0.5                        # share of the size of the symmetric pulse without one
     CAP = 0.05
     LOW = 0.3                            # share of the cap at RISE; full at RISE + 2
@@ -218,7 +281,7 @@ class ImpactPulse:
                 if size > 1e-6:
                     normal = tuple(x / size for x in n)
         fx = _finite(sample.tyre_fx, 2) if getattr(sample, 'tyre_fx', None) is not None else None
-        couple = fx[0] - fx[1] if fx is not None else None
+        couple = fx[0] - fx[1] if fx is not None else ffb_kick.hit_couple(sample)      # (no Fx, RBR: HIT_SLOPE x the load difference)
         if load is not None:
             front = max(load[0], 0.0) + max(load[1], 0.0)
             if front > 1e6:              # past any car: a glitch (NaN, a reset)
@@ -340,7 +403,7 @@ class ForzaImpact(ImpactPulse):
 class ForzaCues:
     """Forza Horizon's road, surface, kerb and landings (see the module's docstring), for a stream of 60 a second.
 
-    - road: RoadTexture on the travel (FL - FR rate), 4 to 20 Hz, from each new sample, then a low-pass each pass so the
+    - road: ShapedRoadTexture on the travel (FL - FR rate), 4 to 20 Hz, from each new sample, then a low-pass each pass so the
       60/s staircase does not buzz.
     - surface: noise in 20 to 40 Hz (a sum of SURFACE_HZ sines), amplitude surface_rumble (the fronts' mean) x
       min(1, speed / SURFACE_SPEED), at most SURFACE_CAP of full scale.
@@ -359,7 +422,7 @@ class ForzaCues:
     GAP = 0.1                            # s between samples past which the road starts again
 
     def __init__(self):
-        self.road = RoadTexture(4.0, 20.0)
+        self.road = ShapedRoadTexture(4.0, 20.0)
         self.impact = ForzaImpact()
         self._smooth = _LowPass(self.ROAD_SMOOTH_HZ)
         self.reset()
@@ -665,9 +728,10 @@ class Texture:
         self._level = 0.0
         self._gains = dict.fromkeys(PARTS, 0.0)
 
-    def force(self, t, sample, steering):
+    def force(self, t, sample, steering, rack=None):
         """The texture to add to `steering` (ext_force units, before the
-        engine's fade gain) for this sample at time t."""
+        engine's fade gain) for this sample at time t. `rack`: the RackForce the road part's kingpin torque goes through
+        (RackForce.road_gain); without it (or not ready) that part is 0."""
         if sample.game not in TEXTURE_GAMES or not (self.enabled() or self._level > 0.0):
             self.reset()
             return 0.0
@@ -695,7 +759,8 @@ class Texture:
             total = (gains['road'] * road + gains['impact'] * impact) * moving
         else:
             lock = 0.0 if sample.game in NO_LOCK_GAMES else gains['lock'] * self.lock.step(dt, sample)
-            total = (gains['road'] * self.road.step(dt, sample) + gains['impact'] * self.impact.step(dt, sample)
+            gain = rack.road_gain(sample) if rack is not None and gains['road'] > 0.0 else None
+            total = (gains['road'] * self.road.step(dt, sample, gain) + gains['impact'] * self.impact.step(dt, sample)
                      + lock) * moving
         engine = gains['engine'] * self.engine.step(dt, sample)       # zero-mean, and outside the limiter: the road's peaks and a small steering force left it nothing to feel
         steering = abs(steering) if math.isfinite(steering) else 0.0
