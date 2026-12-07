@@ -52,7 +52,9 @@ Forza Horizon ('forza-fh', ForzaCues): its telemetry is 60 a second, so the part
 oscillators the engine steps every pass (1 ms) from the newest sample, and the sample-driven ones are band-limited to
 20 Hz: the road from the FL - FR travel rate, 4 to 20 Hz only; the surface (surface_rumble) as 20 to 40 Hz noise; a
 rumble strip under a front wheel as a sawtooth at the speed over the strip pitch (to 70 Hz); landings from the
-suspension travel (all four under 0.02 of travel, then the fronts rising). No lock part. The engine hum is the same."""
+suspension travel (all four under 0.02 of travel, then the fronts rising); the lock from the wheels' rotation against the
+car's speed (LockCue, its target once per sample, its 40 Hz sine every pass; the game's normalised slip_ratio is not a
+ratio and is not used). The engine hum is the same."""
 import math
 
 from . import ffb_kick
@@ -60,7 +62,7 @@ from . import ffb_kick
 FULL = 32767                             # ext_force full scale (ffb_engine.FULL)
 
 TEXTURE_GAMES = ('acr', 'rbr', 'forza-fh')   # the games it is tuned for (the hook for others)
-NO_LOCK_GAMES = ('rbr', 'forza-fh')      # ... of which these send no wheel speeds (or are made differently): the lock part is off
+NO_LOCK_GAMES = ('rbr',)                 # ... of which these send no wheel speeds: the lock part is off
 FORZA_GAMES = ('forza-fh',)              # ... and these are Forza's, 60 a second (ForzaCues)
 SUSP_VEL_GAMES = ('rbr',)                # ... and these send the strut velocity itself (no travel to differentiate)
 
@@ -411,6 +413,8 @@ class ForzaCues:
       min(1, speed / SURFACE_SPEED), at most SURFACE_CAP of full scale.
     - kerb: a front wheel's rumble flag on: a sawtooth at speed / KERB_PITCH Hz (at most KERB_MAX_HZ) of KERB_CAP.
     - landings: ForzaImpact.
+    - lock: LockCue's target from each new sample (the radius learns from it once, with the samples' dt), its envelope
+      and 40 Hz sine stepped every pass.
     The oscillators run on the engine's pass time, so the 60/s packets only set their amplitude and rate."""
 
     SURFACE_CAP = 0.02
@@ -426,14 +430,17 @@ class ForzaCues:
     def __init__(self):
         self.road = ShapedRoadTexture(4.0, 20.0)
         self.impact = ForzaImpact()
+        self.lock = LockCue()
         self._smooth = _LowPass(self.ROAD_SMOOTH_HZ)
         self.reset()
 
     def reset(self):
         self.road.reset()
         self.impact.reset()
+        self.lock.reset()
         self._smooth.reset()
         self._sample = self._gt = None
+        self._lock_target = 0.0
         self._road = 0.0
         self._surface_target = 0.0
         self._kerb_target = 0.0
@@ -454,7 +461,7 @@ class ForzaCues:
             self._kerb_hz = min(max(speed, 0.0) / self.KERB_PITCH, self.KERB_MAX_HZ)
 
     def step(self, t, dt, sample):
-        """(road part, landing part) in ext_force units for the pass `dt` after the last."""
+        """(road part, landing part, lock part) in ext_force units for the pass `dt` after the last."""
         new = sample is not self._sample
         sdt = 0.0
         if new:
@@ -468,6 +475,7 @@ class ForzaCues:
             else:
                 self._road = self.road.step(sdt, sample)
             self._targets(sample)
+            self._lock_target = self.lock.target(sample, sdt)
         k = dt / (self.ENV_TAU + dt)
         self._surface_env += (self._surface_target - self._surface_env) * k
         self._kerb_env += (self._kerb_target - self._kerb_env) * k
@@ -484,7 +492,7 @@ class ForzaCues:
             total += self.KERB_CAP * FULL * self._kerb_env * (2.0 * self._kerb_phase - 1.0)
         else:
             self.kerb_hz = 0.0
-        return total, self.impact.step(dt, sample, new, sdt)
+        return total, self.impact.step(dt, sample, new, sdt), self.lock.advance(dt, self._lock_target)
 
 
 class LockCue:
@@ -554,20 +562,29 @@ class LockCue:
     def slip(self, sample, dt=0.0):
         """The fronts' lock as a ratio (0 rolling, 1 locked), the larger of
         the two, or None. `dt`: learn the radius from this sample too."""
-        if sample.car != self._car:
+        if sample.car is not None and sample.car != self._car:     # a pause or menu packet has no car: not a change
             self._car = sample.car
             self._forget()
         speed = self.ground(sample)
         if speed is None or speed < self.SPEED:
             return None
+        loaded = (True, True)
+        if sample.game in FORZA_GAMES:
+            # A wheel in the air (travel under ForzaImpact.AIR) has no tyre force: a braked one stops and would read
+            # locked, the driven pair spins up together and would pull the learnt radius low
+            travel = _finite(sample.susp_norm, 2)
+            if travel is not None:
+                loaded = tuple(x >= ForzaImpact.AIR for x in travel)
+                if not any(loaded):
+                    return None
         wheels = _finite(sample.wheel_speed, 2)
         if wheels is None:
             rot = _finite(sample.wheel_rot, 2)
             if rot is not None:
-                if dt > 0.0:
+                if dt > 0.0 and all(loaded):
                     self._learn(dt, sample, speed, rot)
                 if self.radius is not None and self._learnt >= self.LEARN_TIME:
-                    wheels = tuple(r * self.radius for r in rot)
+                    wheels = tuple(r * self.radius for r, up in zip(rot, loaded) if up)
         if wheels is not None:
             return max(1.0 - abs(w) / speed for w in wheels)
         ratio = _finite(sample.tyre_slip_ratio, 2)
@@ -583,7 +600,10 @@ class LockCue:
         return min(max((slip - self.SLIP_START) / (self.SLIP_FULL - self.SLIP_START), 0.0), 1.0)
 
     def step(self, dt, sample):
-        target = self.target(sample, dt)
+        return self.advance(dt, self.target(sample, dt))
+
+    def advance(self, dt, target):
+        """The envelope and the sine for the pass `dt`, toward `target` (ForzaCues makes it once per sample)."""
         tau = self.ATTACK if target > self._env else self.RELEASE
         self._env += (target - self._env) * dt / (tau + dt)
         if self._env < 1e-3 and target == 0.0:
@@ -757,8 +777,8 @@ class Texture:
         onset = min((t - self._since) / ONSET, 1.0)
         # The road, the landings and the lock need the car rolling; the engine's idle shake does not
         if sample.game in FORZA_GAMES:
-            road, impact = self.forza.step(t, dt, sample)
-            total = (gains['road'] * road + gains['impact'] * impact) * moving
+            road, impact, lock = self.forza.step(t, dt, sample)
+            total = (gains['road'] * road + gains['impact'] * impact + gains['lock'] * lock) * moving
         else:
             lock = 0.0 if sample.game in NO_LOCK_GAMES else gains['lock'] * self.lock.step(dt, sample)
             gain = rack.road_gain(sample) if rack is not None and gains['road'] > 0.0 else None
