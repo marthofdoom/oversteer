@@ -40,7 +40,7 @@ import threading
 import time
 import urllib.parse
 
-from . import coach, live_buffer, run_analysis, tuning
+from . import coach, data_view, live_buffer, run_analysis, tuning
 from .telemetry_store import open_reader
 
 DEFAULT_PORT = 5301
@@ -484,6 +484,8 @@ class TelemetryWeb(http.server.ThreadingHTTPServer):
             return (200, found) if found else (404, {'error': 'no potential for that stage and car yet'})
         if parts[0] == 'runs':
             return self._runs(reader, profile, parts, query)
+        if parts[0] == 'data':
+            return self._data(reader, profile, parts, query)
         return 404, {'error': 'not found'}
 
     @staticmethod
@@ -518,6 +520,30 @@ class TelemetryWeb(http.server.ThreadingHTTPServer):
                 step = run_analysis.STEP
             found = run_analysis.analysis(reader, run['id'], query.get('vs') or 'pb', step, self.reader_path)
             return (200, found) if found is not None else (404, {'error': 'this run has no trace'})
+        return 404, {'error': 'not found'}
+
+    def _data(self, reader, profile, parts, query):
+        """The Data view (oversteer/data_view.py): `data` the filters' choices, `data/runs?game=&car=&stage=&session=&class=
+        &surface=&discipline=&from=&to=&q=&limit=&offset=` the runs, `data/runs/<id>` one run's detail, `data/stage?stage=
+        &car=` a car's PB history and times trend on a stage."""
+        if parts == ['data']:
+            return 200, data_view.index(reader, profile)
+        try:
+            if parts == ['data', 'runs']:
+                return 200, data_view.runs_page(reader, profile, query, _int(query.get('limit'), 50),
+                                                _int(query.get('offset'), 0))
+            if parts == ['data', 'stage']:
+                car = self._car(reader, profile, query.get('car'))
+                if car is None or not query.get('stage'):
+                    return 404, {'error': 'a stage and a car are needed'}
+                return 200, data_view.stage_detail(reader, query['stage'], car['id'])
+            if len(parts) == 3 and parts[1] == 'runs':
+                run = reader.run(_int(parts[2], -1))
+                if run is None or self._car(reader, profile, run['car']) is None:
+                    return 404, {'error': 'no such run'}
+                return 200, data_view.run_detail(reader, profile, run['id'], self.reader_path)
+        except (ValueError, OverflowError):
+            return 400, {'error': 'bad filter'}
         return 404, {'error': 'not found'}
 
     @staticmethod
