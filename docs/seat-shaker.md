@@ -41,13 +41,11 @@ Only what the telemetry shows happened is played (`docs/seat-shaker-physics.md` 
 `_Shifts` in `seat_shaker.py` learns each gear's overall ratio per car (rpm over the driven wheels' speed: RBR's wheels_speed,
 else the wheels' rotation, else the ground speed with the tyres not slipping; in gear, clutch engaged, median), and sees a
 shift as a gear change, through neutral (gear 0, the time kept, the engine unloaded) or direct. What the seat feels at a
-shift is the body's longitudinal jolt, so every gear change plays a clunk (32 Hz, decaying) at the change, sized by the
-estimate that is shown to track the game's own jolt (its peak |a_x - a_x before| within 0.3 s): a table shipped in
-`oversteer/seat_shaker_games.py`, built from recordings by `scripts/seat-shaker-table.py`, gives per game the causal estimate
-(the acceleration's step 20 ms on, the torque before the change, or the rpm the new gear forces) with a correlation of 0.7 or
-more, against the median of that car's own estimates (a median plays 0.6, the cap is 1.7: a car's clean shifts are small,
-its worst big). FH6 and RBR use the acceleration step; ACR shows nothing causal (its jolt peaks ~90 ms on) and gets the small
-fixed clunk (0.3). The engagement is the rpm
+shift is the body's longitudinal jolt, but no game's telemetry gives a size that can be had in time and shown to track it, so
+every gear change plays the same small clunk (32 Hz, decaying) at the change, when the game's gear channel says it happened.
+`scripts/seat-shaker-table.py` checks this per game from recordings (the played estimate against the jolt after its own
+window, per capture; `oversteer/seat_shaker_games.py` records the r) and a game's table entry switches a size estimate on
+only where that reaches 0.7; none does today. The chassis's own acceleration transient is a later part. The engagement is the rpm
 tracking the new gear's input within 4 %, or the clutch, where it was used, back (at most 0.5 s: a slow, 'missed' shift).
 The rpm mismatch over the last 50 ms before it is only the class label in the log (clean, flat, missed, over-rev, unblipped
 down, rough, engage) and sizes nothing. The driveline surge is the game's own acceleration ringing afterwards: its 1.5 to 7

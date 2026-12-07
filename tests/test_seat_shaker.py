@@ -1330,15 +1330,15 @@ def test_the_test_says_why_it_did_not_play(monkeypatch):
     answers = []
     _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', None, ('audio',)), ('test', 0)], 0.3,
                audio_opener=broken, answers=answers)
-    assert answers and set(answers) == {('test', 'closed')}      # the output is not open: not "played"
+    assert answers and set(answers) == {('test', 'closed', None)}      # the output is not open: not "played"
     answers.clear()
     _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', None, ('audio',)), ('test', 0)], 0.3,
                audio_opener=lambda device: FakeAudio(device), answers=answers)
-    assert answers and answers[-1] == ('test', None)                  # (once the output is open)
+    assert answers and answers[-1] == ('test', None, None)                  # (once the output is open)
     answers.clear()
     _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'controller', None, ('pad:',)), ('test', 0)], 0.2,
                opener=lambda path: FakeDev(path, 'pad', (ecodes.FF_RUMBLE,)), answers=answers)
-    assert answers and set(answers) == {('test', 'off')}
+    assert answers and set(answers) == {('test', 'off', None)}
 
 
 def test_the_shaker_process_validates_channels_and_only_tests_a_running_audio_output():
@@ -1358,3 +1358,46 @@ def test_every_field_the_synth_reads_is_one_the_shaker_process_is_sent():
     read = set(re.findall(r"getattr\(\w+, '(\w+)'", source))
     assert read - set(ss.FIELDS) == set()                    # (a field missing there is None live, whatever the tests feed)
     assert {'accel', 'game', 'clutch'} <= set(ss.FIELDS)
+
+
+def test_a_sized_clunk_is_not_played_late_after_a_gap_in_the_samples():
+    _game('accel')
+    synth = _learnt()
+    base = dict(throttle=0.6, speed=14.0, max_rpm=8000.0, car='t/1')
+    _drive(synth, 0.6, gear=2, rpm=RATIOS[2] * 14.0, ring=0.0, **base)
+    s = frame(gear=3, rpm=RATIOS[3] * 14.0, **base)
+    s.wheels_speed, s.accel = s.speed, (0.0, 0.0, 0.0)
+    synth.update(s)
+    synth.render(8000)                                     # 8 s with no sample
+    synth.update(s)
+    ev = [e for e in synth.line.events if e['kind'] == 'shift'][-1]
+    assert ev['clunk'] is None and synth.line.fired is None      # (nothing 8 s late: the stale window is dropped)
+
+
+def test_two_tests_at_once_each_get_their_own_answer():
+    shaker = sp.ShakerProcess()
+    shaker.set_config(True, None, 100, 100, 'audio', None, ('audio',))
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    shaker._sock = parent
+    stop = []
+
+    def answer():
+        child.settimeout(0.05)
+        while not stop:
+            try:
+                kind, channel, ident = pickle.loads(child.recv(1 << 16))
+            except socket.timeout:
+                continue
+            child.send(pickle.dumps(('test', 'closed' if channel == 0 else None, 99)))        # (a late answer of an old test)
+            child.send(pickle.dumps(('test', 'closed' if channel == 0 else None, ident)))
+    t = threading.Thread(target=answer, daemon=True)
+    t.start()
+    got = {}
+    threads = [threading.Thread(target=lambda c=c: got.__setitem__(c, shaker.test_channel(c))) for c in (0, 1)]
+    [x.start() for x in threads]
+    [x.join(5) for x in threads]
+    stop.append(1)
+    t.join(2)
+    assert got == {0: (False, 'closed'), 1: (True, None)}
+    parent.close()
+    child.close()

@@ -9,8 +9,8 @@ What is synthesised, and why (reality is the baseline; the pad's motors only dec
   over the largest seen where the game sends it, else throttle x a torque curve that falls off at the rev ends. A
   floor keeps it felt on a closed throttle (engine braking is still the engine), and rises at idle, where the engine
   is rough: an idle lope (uneven firing, ~2.7 Hz). A gear change is a decaying 32 Hz clunk (the driveline's torque
-  step) played at every gear change, sized by the estimate that is shown to track the game's own jolt (_Shifts; the fixed
-  small one where none does), with a decaying ~4.5 Hz driveline surge where the data shows the ring; a throttle
+  step) played at every gear change, fixed (_Shifts: a size estimate is used only where seat_shaker_games shows it to track
+  the game's own jolt: none does today), with a decaying ~4.5 Hz driveline surge where the data shows the ring; a throttle
   reversal is a smaller lash clunk likewise; the rev limiter cuts fuel and spark ~11
   times a second (the amplitude gate).
 - Traction, in units of the tyre's own peak (1 = at the limit, so the figures of every game mean the same):
@@ -140,10 +140,10 @@ class _Shifts:
     is only ever used against the same figure), else the ground speed, where the tyres must also not slip (under 0.3 of
     their peak). A rigid driveline keeps rpm / wheel speed fixed even in wheelspin. A shift is a gear change, through
     neutral (gear 0: no drive torque, the time there is kept) or direct. Every gear change plays the clunk (the gear channel
-    is delivered), at the change; its size is the estimate seat_shaker_games names for the game (built from recordings:
-    the one that correlates with the game's real jolt, its peak |a_x - a_x before| within STEP_W, at r >= 0.7): the step
-    of the longitudinal acceleration GROWTH after the change, the drive torque before it, or the rpm the new gear forces;
-    none: the fixed clunk. It is taken against the car's own median of that estimate. The engagement (the rpm
+    is delivered), at the change, fixed: a size estimate (the step of the longitudinal acceleration GROWTH after the
+    change, the drive torque before it, or the rpm the new gear forces) is used only where seat_shaker_games names it for
+    the game (its played value, against the car's own median, correlates per capture at r >= 0.7 with the jolt after the
+    estimate's window); none does today. The engagement (the rpm
     tracking the input within TRACK, or the clutch, where it was used, back; at most WAIT_S, past that a slow shift)
     only completes the event's label. The surge is the game's own longitudinal acceleration ringing after it
     (_Ring: the 1.5 to 7 Hz band, two alternating half-cycles over 3 times its noise of the 0.5 s before), with the
@@ -199,6 +199,7 @@ class _Shifts:
         self._hist = deque()               # (time, longitudinal acceleration) of the last HIST_S
         self._sizes = deque(maxlen=60)     # this car's estimates at its shifts (their median is the scale)
         self._sw = None                    # the step window of the gear change now: {'t0', 'before', 'step', 'peak_t', 'fired', 'ev'}
+        self._car_name = None
         self._drive_seen = 0.0             # the drive torque (-1..1) at the update before
         self.game = None
         self._noise = 0.0                  # the band's mean square on the road (m/s2)^2
@@ -270,6 +271,7 @@ class _Shifts:
         t, rpm = c['clock'], c['rpm']
         self.fired = None
         self.game = getattr(s, 'game', None)
+        self._car_name = getattr(s, 'car', None)
         v, rigid = self._reference(s)
         thr = _num(getattr(s, 'throttle', None)) or 0.0
         clutch = _num(getattr(s, 'clutch', None))
@@ -338,16 +340,21 @@ class _Shifts:
         w = self._sw
         if w is None:
             return
+        if t - w['t0'] > self.STEP_W + 0.1:                     # a gap in the samples: the window is stale, dropped
+            self._sw = None
+            return
         d = abs(a - w['before'])
         if d > w['step']:
             w['step'], w['peak_t'] = d, t
+        if w['fired'] and t > w['t_est']:                        # (the jolt after the estimate's own window)
+            w['late'] = max(w['late'], d)
         if not w['fired'] and t >= w['t0'] + self.GROWTH:
-            w['fired'] = True
+            w['fired'], w['t_est'] = True, t
             w['ev']['est']['accel'] = w['step']
             if game_entry(self.game)['size'] == 'accel':
                 self._fire(w['ev'], w['step'], t - w['t0'])
         if t - w['t0'] >= self.STEP_W:
-            w['ev']['step'], w['ev']['peak_dt'] = w['step'], w['peak_t'] - w['t0']
+            w['ev']['step'], w['ev']['peak_dt'], w['ev']['late'] = w['step'], w['peak_t'] - w['t0'], w['late']
             self._sw = None
 
     def _fire(self, ev, size, delay):
@@ -440,7 +447,7 @@ class _Shifts:
             self.neutral = None
         ev = {'t': t, 'kind': 'shift', 'from': came, 'to': new, 'neutral': dwell, 'class': None, 'rpm': self._rpm,
               'input': None, 'mismatch': 0.0, 'load': 0.0, 'release': 0.0, 'clunk': None, 'surge': 0.0, 'tau': 0.11,
-              'ring': 0.0, 'ring_hz': None, 'step': None, 'peak_dt': None, 'delay': None, 'size': None, 'est': {}}
+              'ring': 0.0, 'ring_hz': None, 'step': None, 'peak_dt': None, 'delay': None, 'size': None, 'est': {}, 'late': None, 'car': self._car_name}
         ratio = self.ratio(new)
         if ratio is not None and v is not None and v >= 2.0 and self._rpm is not None:
             ev['est']['mismatch'] = abs(self._rpm - ratio * v)             # the rpm drop (or rise) the new gear forces
@@ -451,7 +458,7 @@ class _Shifts:
         self.window['ev'] = ev
         before = self._before(t)
         if before is not None and self._a is not None:                         # the real jolt is measured wherever a_x is sent
-            self._sw = {'t0': t, 'before': before, 'step': 0.0, 'peak_t': t, 'fired': False, 'ev': ev}
+            self._sw = {'t0': t, 'before': before, 'step': 0.0, 'peak_t': t, 'fired': False, 't_est': t, 'late': 0.0, 'ev': ev}
         kind = game_entry(self.game)['size']
         if kind == 'accel' and self._sw is not None:                           # sized GROWTH s on, from the step then
             pass

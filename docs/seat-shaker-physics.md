@@ -36,7 +36,7 @@ and an audio channel set to "both") is the parts at weight 1, exactly as before 
 
 | Candidate | Physical origin and what the seat feels | Channels (ACR / RBR / FH6) | Status |
 | --- | --- | --- | --- |
-| Shift quality | engagement of the new gear while the engine is not at its input rpm: a clunk (impulse, 20-40 Hz, 50-150 ms) at the gear change as big as the body's jolt, then a driveline torsional surge (3-6 Hz, 2-3 cycles, ~0.5 s) on a rough one | gear (all: the moment); accel (RBR, FH6: the size); rpm, wheel speed (the ratios, the class label); torque (FH6) | **in synth** (`seat_shaker._Shifts`): derived |
+| Shift quality | engagement of the new gear while the engine is not at its input rpm: a clunk (impulse, 20-40 Hz, 50-150 ms) at the gear change (size fixed), then a driveline torsional surge (3-6 Hz, 2-3 cycles, ~0.5 s) on a rough one | gear (all: the moment); rpm, wheel speed (the ratios, the class label); accel (the jolt, validated only); torque (FH6) | **in synth** (`seat_shaker._Shifts`): derived |
 | Missed / slow shift | gear 0: no drive torque, the revs flare or fall, the clunk when a gear engages | gear 0 time and rpm against the new input rpm (all) | **in synth**: the neutral dwell unloads the engine; the flare is in the class label |
 | Driveline lash on throttle reversal | slack in the splines and diff taken up: a clunk and a small surge, ~2-8 Hz | drive torque sign: torque (FH6) or throttle; accel to show it happened | **in synth, gated by the data**: plays only for a game whose reversal windows ring more than its road (`_Shifts.rings`); see the measurements below |
 | Clutch bite judder, stall | a slipping clutch's stick-slip (10-20 Hz) while the clutch is between engaged and released with load; the stall's lurch | clutch + rpm + speed (ACR, RBR); no judder channel | **not delivered**: no channel shows the stick-slip |
@@ -62,7 +62,7 @@ and an audio channel set to "both") is the parts at weight 1, exactly as before 
 | 2nd harmonic of the engine | assumed | a fixed 0.4 share |
 | Idle lope | assumed | 2.7 Hz and 28 % depth |
 | Rev limiter cut | derived / assumed | detected from rpm and throttle; the cut rate of 11 Hz and the 15 % residual are assumed |
-| Shift clunk moment and size | derived | the gear change (moment); the estimate the table shows tracking the game's jolt (accel in FH6 and RBR), against the car's median; fixed 0.3 for ACR |
+| Shift clunk moment and size | moment delivered; size assumed | the gear change (moment); size fixed 0.3, since no causal estimate tracks the game's jolt (see the shift measurements) |
 | Shift clunk frequency (32 Hz) and decay (110 ms) | assumed | a pattern chosen for the transducer's band |
 | Surge size | derived | the game's acceleration band after the shift |
 | Surge frequency (4.5 Hz) and decay | assumed | a pattern in the 3-6 Hz range of real cars |
@@ -93,25 +93,25 @@ poor, since a car is rarely over 3 m/s in it.
 | RBR (2) | 284 | clean 98, flat 13, rough 121, unblipped 45 |
 | FH6 (2) | 558 | clean 262, flat 195, rough 61, missed 27 |
 
-Every gear change clunks, at the gear change (the gear channel is delivered; nothing waits for a threshold and no shift is
-silent). Its size is the estimate that is shown to track the game's real jolt, per game, in a shipped table
-(`oversteer/seat_shaker_games.py`, built by `scripts/seat-shaker-table.py` from these captures). The real jolt is the peak
-|a_x - a_x before| (the median of the 0.28 to 0.03 s before the change) within 0.3 s of the change: not causal, used only to
-validate. The causal estimates are read within 20 ms of the change: `accel` the same step 20 ms on, `drive` the drive torque
-just before the change (torque where sent, else the throttle's load), `mismatch` the rpm the new gear forces (|rpm - ratio x
-speed|). Pearson r with the real jolt over the shifts; an estimate is used at r of 0.7 or more, else the fixed 0.3. The
-estimate is taken against the car's own median live (a median one plays 0.6, the cap is 1.7). The rpm mismatch over the last
-50 ms before the engagement is only the class label (the gear index can lead the dogs, so it is ambiguous).
+Every gear change plays the same fixed clunk (0.3) at the gear change: the gear channel is delivered, so the moment is
+known; no causal size estimate is shown to track the game's jolt in any game, so the size is not guessed. The check:
+`scripts/seat-shaker-table.py` takes three estimates read within 20 ms of the change (`accel` the step of the longitudinal
+acceleration, `drive` the drive torque just before it, `mismatch` the rpm the new gear forces), turns each into the value
+that would be played (against the car's own median, median 0.6, cap 1.7), and correlates it per capture with the game's jolt
+AFTER the estimate's own window (peak |a_x - a_x before| from 20 ms to 0.3 s, so the estimate is not a prefix of what it is
+compared with). A game switches to an estimate only where its median per-capture r is 0.7 or more (`oversteer/seat_shaker_games.py`,
+`size`). Median per-capture r of the played value (per capture in brackets):
 
 | Game | accel | drive | mismatch | Clunk |
 | --- | --- | --- | --- | --- |
-| ACR (368 shifts) | 0.10 | 0.11 | 0.00 | fixed 0.3 at the gear change (the jolt peaks ~90 ms on: nothing causal tracks it) |
-| FH6 (615) | 0.86 | 0.32 | -0.07 | the accel step, 20 ms on |
-| RBR (279) | 0.74 | -0.14 | -0.21 | the accel step, 20 ms on |
+| ACR (3 captures) | 0.02 (0.02 -0.03 0.28) | 0.04 | -0.02 | fixed 0.3 |
+| FH6 (3) | 0.46 (0.46 0.21 0.61) | 0.14 | 0.06 | fixed 0.3 |
+| RBR (2) | 0.39 (0.25 0.54) | -0.29 | -0.22 | fixed 0.3 |
 
-Clunk delay from the gear change (shifts with no clunk: 0): ACR 0 ms (fixed); FH6 median 33 ms, p90 35 ms (the 20 ms read, on
-the next sample); RBR median 21 ms, p90 22 ms. (The earlier design fired at the engagement, 0.15 to 0.2 s on, and then on a
-threshold the road's noise crossed in half the windows.)
+(An earlier version validated the 20 ms estimate against the whole 0.3 s peak, of which it is a prefix, and pooled the
+captures: RBR then reached 0.75, and only because half its shifts peak inside 20 ms; without them it is 0.02.) The step
+and size of poor shifts are left to a later part that plays the chassis's own longitudinal acceleration transient directly.
+The rpm mismatch over the last 50 ms before the engagement is only the class label (the gear index can lead the dogs).
 
 Does the data show the shunt? The ring test (the 1.5 to 7 Hz band of the longitudinal acceleration shows at least two
 alternating half-cycles over 3 times its noise rms of the 0.5 s before, within 0.4 s of the event) against the same test at

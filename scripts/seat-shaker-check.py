@@ -141,26 +141,61 @@ def ring_passes(events, road, shuffles=2000):
     return (a.mean() >= RING_RATE and a.mean() >= RING_GAIN * b.mean() and p < 0.01), a.mean(), b.mean(), p
 
 
-def estimator_r(events):
-    """{estimate: (r, n)}: the Pearson correlation, over the shifts, of each causal estimate (available within GROWTH of the
-    gear change: 'accel' the step then, 'drive' the torque before the change, 'mismatch' the rpm the new gear forces) with
-    the game's real jolt (its peak |a_x - a_x before| within 0.3 s: not causal, for this validation only)."""
-    out = {}
-    for name in ('accel', 'drive', 'mismatch'):
-        pairs = [(e['est'][name], e['step']) for e in events
-                 if e['kind'] == 'shift' and e['step'] is not None and e['est'].get(name) is not None]
-        if len(pairs) >= MIN_SHIFTS:
-            x, y = np.array(pairs, float).T
-            r = float(np.corrcoef(x, y)[0, 1]) if x.std() > 0 and y.std() > 0 else 0.0
-            out[name] = (r, len(pairs))
+def played(events, name):
+    """[(the clunk as played, the jolt after the estimate's window)] over the shifts of one capture: the estimate `name`
+    against the car's own median of it as _Shifts._fire does (a fresh median at each car change), and the game's jolt
+    measured after the estimate was taken (so the estimate is not a prefix of what it is compared with)."""
+    sizes, car, out = [], None, []
+    for e in events:
+        if e['kind'] != 'shift' or e['late'] is None or e['est'].get(name) is None:
+            continue
+        if e['car'] != car:
+            sizes, car = [], e['car']
+        x = e['est'][name]
+        z = x / max(float(np.median(sizes)), 1e-6) if len(sizes) >= ss._Shifts.SIZES_MIN else 1.0
+        out.append((min(ss._Shifts.CLUNK_MEDIAN * z ** 0.6, ss._Shifts.CLUNK_MAX), e['late']))
+        sizes = (sizes + [x])[-60:]
     return out
 
 
-def best_estimator(events):
-    """The estimate with the best r where it is at least MIN_R (None: the game's clunk is fixed), and all the r."""
-    r = estimator_r(events)
+def estimator_r(captures):
+    """{estimate: (median r, [r per capture])}: per capture the Pearson correlation of the PLAYED value of each causal
+    estimate ('accel' the step 20 ms on, 'drive' the torque before the change, 'mismatch' the rpm the new gear forces) with
+    the game's jolt after the estimate's window (peak |a_x - a_x before| from 20 ms to 0.3 s: not causal, for this
+    validation only). Captures with too few shifts are left out."""
+    out = {}
+    for name in ('accel', 'drive', 'mismatch'):
+        rs = []
+        for events in captures:
+            pairs = played(events, name)
+            if len(pairs) >= MIN_SHIFTS:
+                x, y = np.array(pairs, float).T
+                rs.append(float(np.corrcoef(x, y)[0, 1]) if x.std() > 0 and y.std() > 0 else 0.0)
+        if rs:
+            out[name] = (float(np.median(rs)), rs)
+    return out
+
+
+def best_estimator(captures):
+    """The estimate whose median per-capture r is best where it is at least MIN_R (None: the clunk is fixed), and all."""
+    r = estimator_r(captures)
     best = max(r, key=lambda k: r[k][0], default=None)
     return (best if best is not None and r[best][0] >= MIN_R else None), r
+
+
+def ring_passes(events, road, shuffles=2000):
+    """(passes, event rate, random rate, p): the share of event windows that rang against random stretches', and a shuffle
+    test (the flags' labels permuted); passes with RING_RATE, RING_GAIN and p under 0.01. None where too few windows."""
+    if len(events) < MIN_SHIFTS or len(road) < MIN_ROAD:
+        return None
+    a, b = np.array(events, float), np.array(road, float)
+    observed = a.mean() - b.mean()
+    pool, rng, more = np.concatenate([a, b]), np.random.RandomState(1), 0
+    for _ in range(shuffles):
+        rng.shuffle(pool)
+        more += pool[:len(a)].mean() - pool[len(a):].mean() >= observed
+    p = (more + 1) / (shuffles + 1)
+    return (a.mean() >= RING_RATE and a.mean() >= RING_GAIN * b.mean() and p < 0.01), a.mean(), b.mean(), p
 
 
 def ring_result(game, kind, events, road):
@@ -171,11 +206,11 @@ def ring_result(game, kind, events, road):
         game, kind, 100 * r[1], len(events), 100 * r[2], len(road), r[3], 'PLAYS' if r[0] else 'none')
 
 
-def step_result(game, events):
-    pick, r = best_estimator(events)
-    return '%-9s r with the real jolt: %s -> %s' % (
-        game, ', '.join('%s %.2f (%d)' % (k, v[0], v[1]) for k, v in r.items()) or 'no accel channel',
-        pick or 'fixed small clunk')
+def step_result(game, captures):
+    pick, r = best_estimator(captures)
+    return '%-9s median per-capture r of the played clunk with the later jolt: %s -> %s' % (
+        game, ', '.join('%s %.2f (%s)' % (k, v[0], ' '.join('%.2f' % x for x in v[1])) for k, v in r.items()) or 'no accel channel',
+        pick or 'fixed clunk')
 
 
 def timing_result(game, events):
@@ -205,7 +240,7 @@ def main():
         pooled, evs = {}, {}
         for c in args.captures:
             game, flags, events = run(tools.capture_path(c), args.engine / 100.0, args.traction / 100.0, out, args.shifts, args.fast)
-            evs.setdefault(game, []).extend(events)
+            evs.setdefault(game, []).append(events)
             for kind, values in flags.items():
                 pooled.setdefault(game, {}).setdefault(kind, []).extend(values)
         out('ring test per game (does the acceleration band ring after the event more often than at random stretches of driving?)')
@@ -217,7 +252,7 @@ def main():
             out('  %s' % step_result(game, evs[game]))
         out('clunk timing, with the shipped table (oversteer/seat_shaker_games.py):')
         for game in sorted(evs, key=str):
-            out('  %s' % timing_result(game, evs[game]))
+            out('  %s' % timing_result(game, [e for c in evs[game] for e in c]))
 
 
 if __name__ == '__main__':

@@ -5,8 +5,9 @@
 
 Each capture goes through the synth as the shaker process sees it (Frame of the FIELDS). Per game: `size`, the causal
 estimate of the gear change's jolt (the acceleration's step 20 ms on, the torque passed before the change, the rpm mismatch
-the new gear forces) that correlates best with the game's real jolt (its peak step within 0.3 s, not causal) where r is at
-least 0.7, else None (a fixed clunk); `r` of each; and `rings` per kind of event where the 1.5 to 7 Hz band rings more
+the new gear forces) whose PLAYED value (against the car's own median) has the best median per-capture correlation with the
+game's jolt after the estimate's window (20 ms to 0.3 s) where that r is at least 0.7, else None (a fixed clunk); `r` of
+each (that median); and `rings` per kind of event where the 1.5 to 7 Hz band rings more
 often than at random stretches (same 0.4 s ring test on both, shuffle test). Prints the table; --write replaces the file. Log: ~/.cache/seat-shaker-table/latest.log.
 Reads only the recordings.
 """
@@ -33,8 +34,9 @@ hand).
 
 Every gear change clunks, at the gear change. size: which causal estimate sizes it ('accel': the longitudinal acceleration's
 step 20 ms on; 'drive': the drive torque before the change; 'mismatch': the rpm the new gear forces against the engine's), the
-one whose correlation r with the game's real jolt (its peak step within 0.3 s) is at least 0.7; None: a fixed small clunk.
-The estimate is normalised by the car's own median live. rings: whether the 1.5 to 7 Hz band of the acceleration rings after the
+one whose played value (against the car's own median) has a median per-capture correlation r of at least 0.7 with the game's
+jolt after the estimate's window (20 ms to 0.3 s); None: the fixed small clunk. The estimate is normalised by the car's own
+median live. rings: whether the 1.5 to 7 Hz band of the acceleration rings after the
 event more often than at random stretches, per kind of event ('shift', 'lash'): where it does, the surge and the lash clunk
 play. A game not here shows nothing: a fixed small clunk at the gear change."""
 
@@ -64,7 +66,7 @@ def main():
         quiet = lambda line: None
         for c in args.captures:
             game, flags, evs = check.run(tools.capture_path(c), 1.0, 1.0, quiet, False, True)
-            events.setdefault(game, []).extend(evs)
+            events.setdefault(game, []).append(evs)
             out('%s: %s, %d shifts' % (c, game, sum(e['kind'] == 'shift' for e in evs)))
             for kind, values in flags.items():
                 pooled.setdefault(game, {}).setdefault(kind, []).extend(values)

@@ -241,6 +241,7 @@ class ShakerProcess:
 
     def __init__(self, executable=None):
         self._lock = threading.Lock()
+        self._test_lock, self._test_id = threading.Lock(), 0       # one Test at a time; its request number
         # enabled, pad name, engine %, traction %, output (the older single choice), sink, the output set
         self._cfg = (False, None, 100, 100, 'controller', None, ('pad:',))
         self._channels = clean_channels()
@@ -288,23 +289,25 @@ class ShakerProcess:
         its audio output is open). Waits for the answer outside the lock."""
         if channel not in (0, 1) or not self._cfg[0] or 'audio' not in self._cfg[6]:
             return False, 'off'
-        with self._lock:
-            sock = self._sock
-            if sock is None:
-                return False, 'stopped'
+        with self._test_lock:                                 # one Test at a time (the window's and the web page's)
+            with self._lock:
+                sock = self._sock
+                if sock is None:
+                    return False, 'stopped'
+                self._test_id += 1
+                ident = self._test_id
+                self._send(('test', channel, ident))
+            end = time.monotonic() + TEST_ANSWER_S
             try:
-                while sock.recv(MAX_MESSAGE, socket.MSG_DONTWAIT):      # (an answer to an earlier test that came late)
-                    pass
-            except OSError:
-                pass
-            self._send(('test', channel))
-        try:
-            if not select.select([sock], [], [], TEST_ANSWER_S)[0]:
+                while True:                                    # (an answer to an earlier, timed-out test is skipped by its id)
+                    left = end - time.monotonic()
+                    if left <= 0 or not select.select([sock], [], [], left)[0]:
+                        return False, 'silent'
+                    answer = pickle.loads(sock.recv(MAX_MESSAGE, socket.MSG_DONTWAIT))
+                    if len(answer) > 2 and answer[2] == ident:
+                        return (True, None) if answer[1] is None else (False, answer[1])
+            except (OSError, ValueError, pickle.UnpicklingError, EOFError):
                 return False, 'silent'
-            answer = pickle.loads(sock.recv(MAX_MESSAGE, socket.MSG_DONTWAIT))
-        except (OSError, ValueError, pickle.UnpicklingError, EOFError):
-            return False, 'silent'
-        return (True, None) if answer[1] is None else (False, answer[1])
 
     def offer(self, now, sample):
         """The listener thread: the sample's fields to the child, or dropped. Never waits."""
@@ -546,7 +549,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     else:
                         renderer.start_test(message[1])
                     try:
-                        sock.send(pickle.dumps(('test', why), pickle.HIGHEST_PROTOCOL), socket.MSG_DONTWAIT)
+                        sock.send(pickle.dumps(('test', why, message[2] if len(message) > 2 else None), pickle.HIGHEST_PROTOCOL), socket.MSG_DONTWAIT)
                     except OSError:
                         pass
                 elif message[0] == 'cfg':
