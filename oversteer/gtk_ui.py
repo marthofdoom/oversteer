@@ -625,7 +625,11 @@ class GtkUi:
         """{sys_path: include} as currently shown."""
         return {row[5]: bool(row[0]) for row in self.equipment_store}
 
+    SHAKER_HELD = _("Used as a seat shaker")
+
     def toggle_equipment(self, path):
+        if self.equipment_store[path][4] == self.SHAKER_HELD:
+            return
         self.equipment_store[path][0] = not self.equipment_store[path][0]
 
     def set_combine(self, enabled, status='', generic=None):

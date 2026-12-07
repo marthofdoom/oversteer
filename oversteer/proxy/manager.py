@@ -22,7 +22,7 @@ import threading
 import time
 
 from .device import ProxyDevice
-from .spec import ProxySpec, SpecError
+from .spec import ProxySpec, SpecError, shaker_held
 
 BUILTIN_DIR = os.path.join(os.path.dirname(__file__), 'profiles')
 SYSTEM_DIR = '/etc/oversteer/proxies'
@@ -98,8 +98,8 @@ def load_specs(dirs):
     return specs, errors
 
 
-def hidden_sources(specs):
-    """(vendor, product, label) for every hidden source of an enabled spec."""
+def hidden_sources(specs, shaker=()):
+    """(vendor, product, label) for every hidden source of an enabled spec, except a device the seat shaker uses."""
     seen = {}
     for spec in sorted(specs.values(), key=lambda s: s.id):
         if not spec.enabled:
@@ -107,11 +107,13 @@ def hidden_sources(specs):
         for source in spec.sources.values():
             if not source.hide or source.vendor is None or source.product is None:
                 continue
+            if shaker and shaker_held(shaker, source.vendor, source.product, source.name):
+                continue
             seen.setdefault((source.vendor, source.product), '{} ({})'.format(spec.name, source.key))
     return [(v, p, label) for (v, p), label in seen.items()]
 
 
-def hide_rules(specs, assignment='MODE="0600", GROUP="root"'):
+def hide_rules(specs, assignment='MODE="0600", GROUP="root"', shaker=()):
     """udev rules making every hidden source root-only, so games can't open
     the real device and only see the proxy. Returns the rules file text.
     Labels are reduced to printable ASCII: anything else could smuggle a
@@ -121,7 +123,7 @@ def hide_rules(specs, assignment='MODE="0600", GROUP="root"'):
         "# from games; the proxy daemon (root) re-presents them as virtual devices.",
         "",
     ]
-    for vendor, product, label in hidden_sources(specs):
+    for vendor, product, label in hidden_sources(specs, shaker):
         lines.append('# ' + re.sub(r'[^\x20-\x7e]', '?', label)[:120])
         for subsystem, kernel in (('input', 'KERNEL=="event*|js*", '), ('hidraw', '')):
             lines.append('SUBSYSTEM=="{}", {}ATTRS{{idVendor}}=="{:04x}", ATTRS{{idProduct}}=="{:04x}", {}'

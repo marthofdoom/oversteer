@@ -271,14 +271,17 @@ class Gui:
         if not os.path.exists(path):
             return None
         try:
-            return ProxySpec.load(path)
+            spec = ProxySpec.load(path)
         except SpecError as e:
             logging.warning("combined spec: %s", e)
             return None
+        from .proxy.equipment import drop_shaker_sources
+        return drop_shaker_sources(spec, self.model.get_seat_shaker_outputs())
 
     def refresh_equipment(self):
-        from .proxy.equipment import list_equipment, COMBINE_DEFAULT, KIND_WHEEL
+        from .proxy.equipment import list_equipment, shaker_held, COMBINE_DEFAULT, KIND_WHEEL, KIND_GAMEPAD
         from .proxy.manager import ProxyManager
+        shaker = self.model.get_seat_shaker_outputs()
         spec = self._load_combined_spec()
         wanted = None
         if spec is not None:
@@ -303,15 +306,21 @@ class Gui:
         self.equipment = list_equipment()
         wheel_seen = False
         for eq in self.equipment:
-            if eq.sys_path in previous:
+            held = shaker_held(shaker, eq.vendor, eq.product, eq.name, eq.ff)
+            if held:
+                include = False
+            elif eq.sys_path in previous:
                 include = previous[eq.sys_path]
             elif wanted is not None:
-                include = (eq.vendor, eq.product) in wanted
+                # a pad that can rumble is only ever combined by an explicit tick, never carried over
+                include = (eq.vendor, eq.product) in wanted and not (eq.kind == KIND_GAMEPAD and eq.ff)
             else:
                 include = eq.kind in COMBINE_DEFAULT and (eq.kind != KIND_WHEEL or not wheel_seen)
             if eq.kind == KIND_WHEEL and include:
                 wheel_seen = True
-            if eq.node in attached:
+            if held:
+                state = self.ui.SHAKER_HELD
+            elif eq.node in attached:
                 state = _("in combined device")
             elif not eq.readable:
                 state = _("hidden from games")
@@ -434,7 +443,10 @@ class Gui:
         if self.combine_busy:
             return
         included = set(self.ui.get_included_equipment())
-        selected = [eq for eq in self.equipment if eq.sys_path in included]
+        from .proxy.equipment import shaker_held
+        shaker = self.model.get_seat_shaker_outputs()
+        selected = [eq for eq in self.equipment if eq.sys_path in included
+                    and not shaker_held(shaker, eq.vendor, eq.product, eq.name, eq.ff)]
         path = self._combined_spec_path()
         if state:
             wheel = next((eq for eq in selected if eq.kind == KIND_WHEEL), None)
@@ -445,7 +457,7 @@ class Gui:
             others = [eq for eq in selected if eq is not wheel]
             try:
                 identity = 'generic' if self.ui.get_combine_generic() else 'wheel'
-                specs = [build_combined_spec(wheel, others, spec_id=self.COMBINED_ID, identity=identity)]
+                specs = [build_combined_spec(wheel, others, spec_id=self.COMBINED_ID, identity=identity, shaker=shaker)]
                 previous = [s for s in [self._load_combined_spec()] if s is not None]
                 specs = carry_calibration(specs, previous)
             except Exception as e:

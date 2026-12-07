@@ -7,10 +7,11 @@ works for devices the hide rules have made root-only.
 import ctypes
 import os
 import pyudev
+import logging
 import re
 from evdev import ecodes
 
-from .spec import ProxySpec, code_name
+from .spec import ProxySpec, code_name, shaker_held
 from .. import wheel_ids as wid
 
 KIND_WHEEL = 'wheel'
@@ -63,6 +64,18 @@ SPARE_AXES = [ecodes.ABS_THROTTLE, ecodes.ABS_RUDDER, ecodes.ABS_WHEEL, ecodes.A
               ecodes.ABS_DISTANCE, ecodes.ABS_TILT_X, ecodes.ABS_TILT_Y, ecodes.ABS_MISC]
 
 _KNOWN_WHEELS = {v for k, v in vars(wid).items() if k.isupper() and isinstance(v, str)}
+
+
+def drop_shaker_sources(spec, outputs):
+    """Take the sources the seat shaker uses out of a stored spec (with their mappings), whichever the file says."""
+    gone = [k for k, src in spec.sources.items()
+            if k not in (spec.passthrough, spec.ff_source) and shaker_held(outputs, src.vendor, src.product, src.name)]
+    for key in gone:
+        logging.warning("combined spec: %s dropped, it is used as a seat shaker", key)
+        del spec.sources[key]
+    if gone:
+        spec.mappings = [m for m in spec.mappings if m.source not in gone]
+    return spec
 
 
 class Equipment:
@@ -244,14 +257,15 @@ def carry_calibration(new_specs, old_specs):
     return new_specs
 
 
-def build_combined_specs(wheel, others, spec_id='combined-wheel'):
+def build_combined_specs(wheel, others, spec_id='combined-wheel', shaker=()):
     """Strict layout: a caps-identical virtual copy of `wheel` carrying the
     button-only devices, plus one virtual device per axis device (a
     handbrake becomes a Fanatec ClubSport Handbrake). Returns the specs in
     the order they must be created so the wheel enumerates first."""
+    others = [d for d in others if not shaker_held(shaker, d.vendor, d.product, d.name, d.ff)]
     folded = [d for d in others if d.kind in (KIND_SHIFTER, KIND_BUTTONBOX)]
     separate = [d for d in others if d.kind not in (KIND_SHIFTER, KIND_BUTTONBOX)]
-    specs = [build_combined_spec(wheel, folded, spec_id=spec_id, strict=True)]
+    specs = [build_combined_spec(wheel, folded, spec_id=spec_id, strict=True, shaker=shaker)]
     for index, dev in enumerate(separate):
         if dev.kind == KIND_HANDBRAKE and dev.axes:
             specs.append(ProxySpec.from_dict({
@@ -269,13 +283,14 @@ def build_combined_specs(wheel, others, spec_id='combined-wheel'):
     return specs
 
 
-def build_combined_spec(wheel, others, spec_id='combined-wheel', name=None, strict=False, identity='wheel'):
+def build_combined_spec(wheel, others, spec_id='combined-wheel', name=None, strict=False, identity='wheel', shaker=()):
     """A ProxySpec presenting `wheel` (passthrough + force feedback) with the
     other devices' controls folded in. With strict=True nothing is added to
     the wheel's own layout: overflow goes to the wheel's spare buttons
     (one gear onto the PS button) or is dropped."""
     if wheel.kind != KIND_WHEEL:
         raise ValueError("the combined device must be built around a wheel")
+    others = [d for d in others if not shaker_held(shaker, d.vendor, d.product, d.name, d.ff)]
     # identity 'wheel' (default): the combined device keeps the wheel's real
     # identity so games apply their built-in profile. 'generic': present as
     # "Oversteer Combined Wheel" — needed for Forza Horizon 6 under Proton,

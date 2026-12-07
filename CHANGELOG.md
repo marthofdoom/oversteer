@@ -7,6 +7,7 @@
 - Switch Pro controllers play HD rumble: engine pitch on the low band and traction as pulses around the actuators' resonance, with the lock cycle felt on braking.
 - Several outputs at once: a checkbox per output found, each opened (and lost) on its own; older single-output settings still read.
 - A pad you tick by name is hidden from games while the shaker uses it (Steam can still see a Switch Pro through its raw device; the app says so), and a mounting tip shows how to fix it to the seat.
+- A device chosen as a seat-shaker output is never folded into the combined device nor hidden by its udev rules (a stored spec listing it drops it), and the Devices tab shows it unticked as "Used as a seat shaker"; a rumble pad is never carried into a regenerated combined device, only an explicit tick adds it.
 - The Flatpak now has sound access (`--socket=pulseaudio`) for the audio output.
 
 ### Steering force
