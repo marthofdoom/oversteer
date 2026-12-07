@@ -421,7 +421,7 @@ def front_mz(sample):
 # and surface; 27 mm is also a typical rally-car mechanical trail.
 CASTER_TRAIL = 0.027                    # m
 SCRUB = 0.0155                          # m: the physical scrub radius (the Kickback's amplitude)
-PULL_SCRUB = 0.0094                     # m: Drive pull at 100 % where no scrub is learnt (RBR, Forza, BeamNG; ACR plays the car's own): one Fabia drive (finalFF fit on 20261103-152713: 9.4 mm; in ACR the
+PULL_SCRUB = 0.0094                     # m: Drive pull at 100 % where no scrub is learnt (Forza, BeamNG; ACR plays the car's own, RBR RBR_PULL_SCRUB or ACR's for the car): one Fabia drive (finalFF fit on 20261103-152713: 9.4 mm; in ACR the
                                         # pull is ~5 % of the force, mostly 5-150 Hz; 15.5 mm came from another drive)
 
 
@@ -1118,8 +1118,8 @@ class RackForce:
     def pull_scrub(self, own=None):
         """The scrub radius (m) the steering force plays: the Drive pull level times the car's own scrub where the rack learns it from the game's
         tyre forces (self.scrub: the stored or default SCRUB until the learner moves it, slewed by it, so learning starts with no step; the couple
-        is that car's scrub x dFx, and its sign is physical: a Delta S4 has a negative one), PULL_SCRUB where nothing can be learnt (RBR, Forza,
-        BeamNG); 0 with Drive pull off. `own`: the scrub of a held fit (a fade out after a car change), in place of self.scrub."""
+        is that car's scrub x dFx, and its sign is physical: a Delta S4 has a negative one), PULL_SCRUB where nothing can be learnt (Forza,
+        BeamNG; RbrRack has its own pull_scrub); 0 with Drive pull off. `own`: the scrub of a held fit (a fade out after a car change), in place of self.scrub."""
         if not self.pull_on:
             return 0.0
         if self.LEARNS:
@@ -1467,7 +1467,8 @@ class RbrRack(RackForce):
     Not used here: the fit to the game's force (ready is the sign latch alone, the upload rate being the
     classifier's), the trail and scrub learner, the assist detector and Kickback (off for RBR: no tyre forces). Drive pull plays the
     brakes' couple, PULL_SCRUB x Fx_FL - Fx_FR, the difference estimated from the pedal, the loads and the deceleration (`_pull`, ffb_forza.BrakePull,
-    validated on ACR by scripts/ffb-pull-fit.py; PULL_SCRUB stands for the car's scrub, which RBR's data cannot teach); no throttle side. The aligning spring (RackForce.align, played through the driver as ACR's) works from a
+    validated on ACR by scripts/ffb-pull-fit.py), through RBR_PULL_SCRUB or the scrub ACR learnt for the same car (RBR's data cannot teach one); the derived
+    source only (NGP's own force may carry it); no throttle side. The aligning spring (RackForce.align, played through the driver as ACR's) works from a
     kinematic front slip angle (`_slip`: the telemetry has no tyre slip angles), from the car table's ratio and lock.
 
     The sign latch is BeamNG's centring latch: on samples with little lateral acceleration
@@ -1610,6 +1611,7 @@ class RbrRack(RackForce):
             self._frame_car = car
             self._table_frame(car)
             self._car_pull_scrub(car)
+            self._brake_pull, self.pull_dfx = ffb_forza.BrakePull(), 0.0      # (the grip and the mass are the old car's)
 
     def _car_pull_scrub(self, car):
         """Drive pull's scrub for this car: the one ACR learnt for the same real car (the car table's screen name against ACR's car names:
@@ -1824,7 +1826,7 @@ class RbrRack(RackForce):
         pedal = getattr(sample, 'pedal_pressure', None)
         pedal = pedal[0] / self.PEDAL_FULL if pedal else getattr(sample, 'brake', None)
         dfx = self._brake_pull.step(t, getattr(sample, 'accel', None), getattr(sample, 'speed', None), getattr(sample, 'tyre_load', None),
-                                    pedal if pedal is not None else math.nan) if self.pull_on else None
+                                    pedal if pedal is not None else math.nan)      # (learns always, plays only with Drive pull on: rim_torque)
         self.pull_dfx = dfx or 0.0
 
     def _filtered(self, which, t, x):
@@ -2049,7 +2051,10 @@ class RbrRack(RackForce):
         if self.source != 'derived':
             column = self.column + self.floor_lift       # (grip: the lift is exactly 0.0)
         # Drive pull: the scrub couple of the fronts' brake forces, -scrub (Fx_FL - Fx_FR) at the kingpins, over the ratio (front_torque's term)
-        column -= self.pull_scrub() * self.pull_dfx / (self.ratio if self.ratio_known else self.DERIVED_RATIO)
+        # (the derived source only: the game's own column torque is NGP's rack force and may carry its own scrub couple, which could not be checked
+        # here; faded with the telemetry: a stream that stops must not hold the pull)
+        if self.source == 'derived':
+            column -= self.pull_scrub() * self.pull_dfx * self._fresh() / (self.ratio if self.ratio_known else self.DERIVED_RATIO)
         if self.power_steering() == 'off':
             return ffb_carprops.driver_from_column(column, speed, 0.0, hyd)
         return ffb_carprops.driver_from_column(column, speed, self.ASSIST * self.assist_level(), hyd)

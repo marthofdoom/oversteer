@@ -101,12 +101,12 @@ for name in args.captures:
         a = np.array([r[:1] + r[2:] for r in rows if r[1] == car], float)
         if len(a) >= 3000:
             rows_by_car.setdefault((name, car), a)
-print("BRAKE_PULL_GAIN %.2f is a fitted calibration (best scale per car at the played gain below: its spread); the friction-circle cap was tried and does not explain it" % ff.BRAKE_PULL_GAIN)
+print("BRAKE_PULL_GAIN %.2f is amplitude-matched (the prediction's braking rms equals ACR's true dFx rms); a value under 1 is the load sensitivity: the estimate's errors in the load split inflate its rms. The friction-circle cap was tried and does not explain it" % ff.BRAKE_PULL_GAIN)
 print("pull fit on ACR: %d capture/car groups; the estimate sees only the route's channels" % len(rows_by_car))
 for route in (('rbr', 'fh6') if args.route == 'both' else (args.route,)):
     print('\n== route %s ==' % route)
     print('%-16s %-24s | braking: held r2  as-played r2  best scale  n | all moving: held r2  best scale' % ('capture', 'car'))
-    pool = []
+    pool, amps = [], []
     for (name, car), a in rows_by_car.items():
         spd, br, ax = a[:, 1], a[:, 4], a[:, 5]
         d = a[:, 11] - a[:, 12]
@@ -118,7 +118,11 @@ for route in (('rbr', 'fh6') if args.route == 'both' else (args.route,)):
         moving = spd > 8
         rb, rs = fit_stats(d, p, brake, 1.0), fit_stats(d, p, moving, 1.0)
         print('%-16s %-24s | %6.2f %12.2f %11.2f %7d | %10.2f %11.2f' % (name, car[:24], rb[0], rb[1], rb[2], rb[3], rs[0], rs[2]))
+        amp = float(np.sqrt((d[brake] ** 2).sum() / max((p[brake] ** 2).sum(), 1e-9))) * (ff.BRAKE_PULL_GAIN if route == 'rbr' else 1.0)
+        print('%41s   amplitude-matched gain (braking rms of the true dFx over the prediction at gain 1) %.2f' % ('', amp))
+        amps.append(amp)
         pool.append((rb[0], rb[1], rb[2], rs[0]))
+    print('amplitude-matched gain: mean %.2f, per car %.2f-%.2f (BRAKE_PULL_GAIN is %.2f)' % (np.mean(amps), min(amps), max(amps), ff.BRAKE_PULL_GAIN))
     pool = np.array(pool)
     print('%-41s | %6.2f %12.2f %11.2f         | %10.2f' % ('mean over groups', *np.nanmean(pool[:, [0, 1, 2]], 0), np.nanmean(pool[:, 3])),
           '   (min braking held r2 %.2f)' % np.nanmin(pool[:, 0]))

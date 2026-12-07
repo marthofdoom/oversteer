@@ -1941,7 +1941,7 @@ def test_drive_pull_plays_the_brakes_couple_through_the_column():
     loads = (4500.0, 700.0, 3000.0, 3000.0)
     off, base = run(False, loads)
     on, played = run(True, loads)
-    assert off.pull_dfx == 0.0 and on.pull_dfx < 0.0 and played is not None
+    assert off.pull_dfx < 0.0 and on.pull_dfx < 0.0 and played is not None and played != base      # (estimated either way, played with the switch on)
     even, flat = run(True, (3000.0,) * 4)
     assert abs(even.pull_dfx) < 1.0
     # the column torque moves by -scrub dFx / ratio, which the boost curve then carries to the rim: the same sign
@@ -1963,3 +1963,51 @@ def test_acr_scrub_of_matches_names_and_ignores_the_prior():
     store._lock, store._cars = threading.RLock(), {'acr/Skoda Fabia RS Rally2': (0.027, 0.031), 'acr/Lancia Delta S4': (0.027, 0.0155)}
     assert store.acr_scrub_of('Skoda Fabia RS Rally2') == 0.031
     assert store.acr_scrub_of('Lancia Delta S4') is None and store.acr_scrub_of('Ford Fiesta') is None
+
+
+def _braking_rack(pull_on=True, source="derived", seconds=8.0):
+    rack = derived_rack()
+    rack.source = source
+    rack.pull_on, rack.pull_level = pull_on, 1.0
+    t, s = 0.0, None
+    while t < seconds:
+        s = physics_sample(t, ay=0.0)
+        s.accel, s.brake, s.tyre_load = (-9.0, 0.0, 0.0), 0.8, (4500.0, 700.0, 3000.0, 3000.0)
+        rack.feed(t, s, None)
+        t += 1 / 236.0
+    return rack, s, t
+
+
+def test_the_pull_fades_with_stale_telemetry():
+    rack, s, t = _braking_rack()
+    rack.play_t = t
+    fresh = rack.rim_torque(s)
+    rack.play_t = t + rack.ALIGN_FRESH + 0.1                 # the stream stopped mid-braking
+    stale = rack.rim_torque(s)
+    rack.pull_on = False
+    base_stale = rack.rim_torque(s)
+    assert stale == pytest.approx(base_stale)                # (no pull left: only what the derived torque itself fades)
+
+
+def test_the_pull_toggles_but_the_brake_grip_keeps_learning_with_it_off():
+    rack, s, t = _braking_rack(pull_on=False)
+    assert rack.pull_dfx != 0.0 and rack._brake_pull.mu() != fz.BRAKE_PULL_MU0      # learnt and estimated while off
+    rack.play_t = t
+    off = rack.rim_torque(s)
+    rack.pull_on = True
+    assert rack.rim_torque(s) != off
+
+
+def test_the_pull_is_the_derived_sources_only():
+    rack, s, t = _braking_rack(source='ngp')
+    rack.column, rack.play_t = 1.0, t
+    on = rack.rim_torque(s)
+    rack.pull_on = False
+    assert on == rack.rim_torque(s)
+
+
+def test_a_car_change_restarts_the_brake_grip():
+    rack, s, t = _braking_rack()
+    assert rack._brake_pull.mu() != fz.BRAKE_PULL_MU0
+    rack.set_car('rbr/106')
+    assert rack._brake_pull.mu() == fz.BRAKE_PULL_MU0 and rack.pull_dfx == 0.0
