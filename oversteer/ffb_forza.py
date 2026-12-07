@@ -346,18 +346,16 @@ class ImpactGate:
     def reset(self):
         self.since, self.good = None, None
 
-    def check(self, t, fy_f, fy_r, cap_f, cap_r, tau, slip_fy=None):
+    def check(self, t, fy_f, fy_r, cap_f, cap_r, tau):
         """OK, HOLD or CLIP for this sample. fy_f, fy_r: the axles' forces from the unclipped accelerations; cap_f, cap_r: their limits
-        (N, MARGIN x mu x Fz); tau: the tyre's relaxation time (relaxation_s); slip_fy: the front tyres' force from their own relaxed slip
-        (None: no slip route yet): the front reading further from it than cap_f is no tyre force either, however slow its rate."""
+        (N, MARGIN x mu x Fz); tau: the tyre's relaxation time (relaxation_s)."""
         if not all(finite(v) for v in (fy_f, fy_r, cap_f, cap_r, t)):
             self.since, self.good = None, None
             return self.OK
-        off_slip = slip_fy is not None and finite(slip_fy) and abs(fy_f - slip_fy) > cap_f
-        if abs(fy_f) <= cap_f and abs(fy_r) <= cap_r and not off_slip:
+        if abs(fy_f) <= cap_f and abs(fy_r) <= cap_r:
             self.since, self.good = None, (fy_f, t, fy_r)
             return self.OK
-        if self.ramp and not off_slip and self.since is None and self.good is not None:
+        if self.ramp and self.since is None and self.good is not None:
             room = 2.0 / self.MARGIN * max(t - self.good[1], self.PACKET_S) / tau       # (the reading resolves no finer than a packet, a full reversal under a first-order lag changes at 2 mu Fz / tau = 2 cap / MARGIN / tau)
             if abs(fy_f - self.good[0]) <= cap_f * room and abs(fy_r - self.good[2]) <= cap_r * room:
                 self.good = (fy_f, t, fy_r)
