@@ -81,21 +81,54 @@ says why.
   and it holds an endless zero FF_RUMBLE effect on the controller's event node, which the kernel stops when the process
   ends in any way (kill -9 too), making the driver send silence itself. Without that node the raw path is not used.
 
-Traction frequencies (`HdMapper`; the speeds are `Synth.motion`, from the same telemetry channels as the amplitudes):
+Traction frequencies (`HdMapper`; the speeds are `Synth.motion`, from the same telemetry channels as the amplitudes).
+A carrier is physical only where one frequency is believable, and that is a tyre that rolls: its tread blocks enter the
+contact patch at wheel surface speed / tread pitch (the tread-pattern frequency of tyre noise).
 
 | Event | Carrier | Pulse |
 | --- | --- | --- |
-| Lock-up, ABS | ground speed / tread spacing | the wheel's lock-and-release rate measured from the slip passing its peak (4 to 25 Hz, the last cycle); none measured: 17 Hz lock-up, 14 Hz ABS (the synth's) |
-| Wheelspin | slip speed / tread spacing, slip speed = slip ratio x max(speed, 3 m/s) | irregular |
-| Slide | sliding speed / tread spacing, sliding speed = speed x slip angle (rad) | irregular, softer |
+| Wheelspin | (ground speed + slip speed) / tread pitch: the spinning wheel's surface speed; slip speed = slip ratio x max(speed, 3 m/s) | irregular |
+| ABS, part lock | (ground speed - slip speed) / tread pitch: the braked wheel still turns | the wheel's lock-and-release rate measured from the slip passing its peak (4 to 25 Hz, the last cycle); none measured: 17 Hz lock-up, 14 Hz ABS (the synth's) |
+| Full lock | resonance: a wheel that stands still has no blocks passing | as above |
+| Slide | resonance | irregular, softer |
 
-Tread spacing is 30 mm (road tyres' tread blocks are about 25 to 40 mm apart). The formula is the tread-pattern (pitch)
-frequency of tyre noise, speed over pitch length, as in the tyre/road noise literature (Sandberg and Ejsmont, Tyre/Road
-Noise Reference Book; cited from memory, not checked against the book here). A game that sends slip already divided by
-the tyre's peak (Forza) is turned back into a speed with the synth's nominal peaks (slip ratio 0.15, angle 0.12 rad), so
-its carriers are approximate. The carrier is moved by octaves into 113 to 226 Hz on the low band (the octave around the
-160 Hz resonance) and plays an octave higher on the high band; under 20 Hz (hardly any sliding speed) or with no speed
-known, the resonance itself (160 and 320 Hz) plays.
+Why the resonance for a locked wheel and a slide: rubber dragged over the road is excited by the road's texture, and the
+macrotexture alone spans wavelengths of 0.5 to 50 mm (ISO 13473-1's definition), so the excitation at speed v covers two
+decades, v / 0.05 to v / 0.0005 Hz: noise, not a pitch. A stick-slip frequency would come from the tyre's and the
+suspension's own modes, which no game sends. The tread pitch is 30 mm, an assumption (about 64 blocks round a 1.9 m
+circumference), not taken from a checked source. A game that sends slip already divided by the tyre's peak (Forza) is
+turned back into a speed with the synth's nominal peak (slip ratio 0.15), so its carriers are approximate.
+
+No octave jump: the carrier is moved by octaves into 113 to 226 Hz on the low band (the octave around the 160 Hz
+resonance) and plays an octave higher on the high band, each weighted by its place in the two-octave span 113 to 453 Hz:
+with x the carrier's place in its octave (0 to 1), min(1, 2 sin^2(pi x / 2)) for the low one and min(1, 2 cos^2(pi x / 2))
+for the high one. At the edges the tone that enters (113 Hz) or leaves (453 Hz) is at zero and the 226 Hz one, which only
+changes band, is at full, so rising speed is heard as one rising pitch; both are at full near the resonances. Under
+20 Hz (hardly any wheel speed) the resonance plays. A weak event (under 0.3) plays on the high band's resonance.
+
+The loop never waits for the controller: a hidraw write is synchronous whatever the open flags (usbhid sends with
+`usb_interrupt_msg`, about one endpoint interval, and up to 5 s on a controller that hangs), so a thread of the output
+writes, holding only the newest packet. Closing hands it the silence and returns; on the way out of the process it is
+given 0.5 s, and if it is stuck the guard is stopped so the driver sends silence itself.
+
+## A chosen controller belongs to the shaker
+
+While a controller is a chosen output its input nodes are held with EVIOCGRAB (the pad's event node; the Switch
+controller's buttons and its motion sensors' node): no other program gets its buttons, sticks or motion from
+/dev/input (evdev readers, SDL's evdev backend, joydev's /dev/input/js). Nothing is unbound, removed or re-created, so
+no program sees a device come or go; the hold ends when the output is unticked or the process ends (the kernel releases
+it when the node closes). If another program already holds the grab, the shaker plays on without it.
+
+What stays visible, and why:
+- The device is still listed (its nodes exist); it is only silent. A program can still send rumble to a held pad
+  through its own evdev handle: the grab stops what a device sends, not what it is sent.
+- The Switch Pro Controller's raw HID node (/dev/hidrawN) cannot be held: hidraw has no exclusive open, and the one
+  revoke call (HIDIOCREVOKE) only revokes the caller's own handle. Steam Input, SDL's HIDAPI driver and Proton read
+  the controller there, so they still see its buttons and can still make it rumble. Hiding that node needs root: a
+  udev rule that changes its mode or owner. The rules this app installs natively cannot do it either, because a rule
+  is static (it would hide the controller from Steam always, not while it is chosen), and a Flatpak cannot install udev
+  rules at all. So nothing is installed; the line under the outputs says this, and the way out is Steam's own
+  controller settings (switch the controller off there).
 
 Mounting: clamp each controller firmly to the chair's frame tube with a layer of rubber or cloth between, so nothing
 rattles or buzzes loose. A controller that only lies on the seat loses most of its force.

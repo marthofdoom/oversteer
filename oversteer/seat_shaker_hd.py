@@ -37,6 +37,7 @@ Neutral (silence) is 00 01 40 40: 320 Hz and 160 Hz at amplitude 0."""
 import ctypes
 import math
 import os
+import threading
 import time
 
 VENDOR, PRODUCT = 0x057E, 0x2009            # the Switch Pro Controller (Joy-Cons are Bluetooth only: not played raw)
@@ -54,7 +55,7 @@ FLOOR = 0.02                                 # amplitude below which a part is n
 ENGINE_HZ = (41.0, 300.0)                    # the low band's range for the engine; above it the half order is played
 RESONANCE = (160.0, 320.0)                   # Hz, low and high band: where the actuators are far stronger (see HdMapper)
 CHATTER_RATE = {'lock': 17.0, 'abs': 14.0}   # Hz (the synth's): lock-up and ABS pulse at the part's own rate
-TREAD = 0.030                                # m: a road tyre's tread block spacing (25 to 40 mm), the texture the rubber slides over
+TREAD = 0.030                                # m: a road tyre's tread pitch; assumed (about 64 blocks round 1.9 m), not from a checked source
 STRONG_HZ = (RESONANCE[0] / 2 ** 0.5, RESONANCE[0] * 2 ** 0.5)     # the octave around the low resonance (113 to 226 Hz)
 BELIEVABLE = 20.0                            # Hz: a texture frequency under this (hardly any sliding speed) is not used
 STRONG = 0.3                                 # traction amplitude from which an event takes both bands and mutes the engine
@@ -133,17 +134,20 @@ class HdMapper:
     order, an octave down, until it fits), at the engine's amplitude (load, the idle lope and the limiter's cuts are in
     the block's mean) plus the gear change's thump. `boost` (ENGINE_BOOST) adds the high band at its resonance at that
     share of the amplitude, for more force at the cost of a fixed tone over the pitch.
-    Traction: pulses, silent between them, on a carrier from the event's physics. Rubber sliding over a texture of
-    spacing TREAD at speed v is excited at v / TREAD (the tread-pattern frequency of tyre noise: speed over pitch
-    length), with v the ground speed for lock-up and ABS (the texture passing under the braked wheel), the driven
-    tyres' slip speed for wheelspin and the sideways sliding speed for a slide (Synth.motion). The carrier is that
-    frequency moved by octaves into STRONG_HZ on the low band, and an octave above it on the high band, so both sit
-    around the resonances; under BELIEVABLE Hz, or with no speed known, it is the resonance itself.
-    Lock-up and ABS switch on and off at the wheel's own lock-and-release rate where the telemetry shows the cycle
-    (Synth: 4 to 25 Hz), else at the synth's rate for the part; wheelspin is irregular (each packet on or off at
-    random, its strength following the slip); sliding and the road are the same, softer. The strongest of the three
-    plays. From STRONG up it takes both bands and the engine is muted so that the event reads; a weaker one plays on
-    the high band alone over the engine."""
+    Traction: pulses, silent between them. Lock-up and ABS switch on and off at the wheel's own lock-and-release
+    rate where the telemetry shows the cycle (Synth: 4 to 25 Hz), else at the synth's rate for the part; wheelspin is
+    irregular (each packet on or off at random, its strength following the slip); sliding and the road are the same,
+    softer. The strongest of the three plays. From STRONG up it takes both bands and the engine is muted so that the
+    event reads; a weaker one plays on the high band's resonance alone, over the engine.
+    The carrier of a strong event is physical only where one frequency is believable: a rolling tyre's tread blocks
+    enter the contact patch at wheel surface speed / TREAD (the tread-pattern frequency of tyre noise). So wheelspin
+    uses the spinning wheel's surface speed (ground + slip) and a braked wheel that still turns (ABS, a part lock) its
+    own (ground - slip). A wheel that does not turn has no blocks passing, and neither it nor a sideways slide has one
+    frequency: the road's macrotexture spans wavelengths of 0.5 to 50 mm (ISO 13473-1), two decades of v / wavelength,
+    and a stick-slip frequency depends on the tyre and suspension, which no game sends. Those play at the resonance.
+    A physical frequency is played without an octave jump: it is moved by octaves into STRONG_HZ on the low band and
+    plays an octave above on the high band, and the two are weighted (`weights`) so that the one that enters or
+    leaves at an edge of the two-octave span does so at zero, while the 226 Hz one that changes band is at full."""
 
     def __init__(self, boost=None):
         self.boost = ENGINE_BOOST if boost is None else min(max(float(boost), 0.0), 1.0)
@@ -152,16 +156,25 @@ class HdMapper:
 
     @staticmethod
     def carrier(speed):
-        """The low band's carrier (Hz) for rubber sliding at `speed` m/s: speed / TREAD by octaves into STRONG_HZ;
-        the resonance where that is not believable."""
+        """The low band's carrier (Hz) for a tyre whose surface moves at `speed` m/s through the contact patch:
+        speed / TREAD by octaves into STRONG_HZ; None where that is not believable (under BELIEVABLE Hz, no speed)."""
         hz = (speed or 0.0) / TREAD
         if not hz >= BELIEVABLE:
-            return RESONANCE[0]
+            return None
         while hz >= STRONG_HZ[1]:
             hz *= 0.5
         while hz < STRONG_HZ[0]:
             hz *= 2.0
         return hz
+
+    @staticmethod
+    def weights(carrier):
+        """(low, high) amplitude shares 0..1 of the carrier and its octave. With x the carrier's place in STRONG_HZ in
+        octaves (0 to 1): min(1, 2 sin^2(pi x / 2)) and min(1, 2 cos^2(pi x / 2)). At the bottom edge the low one is 0
+        and at the top the high one, so the octave fold changes nothing that sounds; both are full near resonance."""
+        x = math.log2(carrier / STRONG_HZ[0])
+        low = math.sin(0.5 * math.pi * x) ** 2
+        return min(1.0, 2.0 * low), min(1.0, 2.0 * (1.0 - low))
 
     def _rand(self):
         x = self._noise
@@ -182,7 +195,8 @@ class HdMapper:
         return max(hz, ENGINE_HZ[0]), min(amp, 1.0)
 
     def traction(self, parts, now):
-        """(the pulse's amplitude now, the event's strength, the low band's carrier Hz); None where the tyres grip."""
+        """(the pulse's amplitude now, the event's strength, the low band's carrier Hz or None for the resonance);
+        None where the tyres grip."""
         spin = parts.get('spin') or 0.0
         kind = max(CHATTER_RATE, key=lambda k: parts.get(k) or 0.0)
         chatter = parts.get(kind) or 0.0
@@ -193,10 +207,10 @@ class HdMapper:
             return None
         if chatter >= spin and chatter >= slide:
             self._chatter = (self._chatter + dt * (parts.get('lock_rate') or CHATTER_RATE[kind])) % 1.0
-            return (strength if self._chatter < 0.5 else 0.0), strength, self.carrier(parts.get('v_ground'))
+            return (strength if self._chatter < 0.5 else 0.0), strength, self.carrier(parts.get('v_braked'))
         if spin >= slide:
-            return (strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spin'))
-        return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_slide'))
+            return (strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spinning'))
+        return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, None
 
     def bands(self, parts, now=0.0):
         """(left, right), each (low Hz, low amplitude, high Hz, high amplitude), the two the same; None for silence."""
@@ -207,9 +221,12 @@ class HdMapper:
         high_hz, high = RESONANCE[1], low * self.boost
         if traction is not None:
             pulse, strength, carrier = traction
-            high_hz, high = 2.0 * carrier, pulse
+            high = pulse
             if strength >= STRONG:                      # both bands around resonance, nothing between the pulses
-                low_hz, low = carrier, pulse
+                low_hz, low = RESONANCE[0], pulse
+                if carrier is not None:
+                    share = self.weights(carrier)
+                    low_hz, low, high_hz, high = carrier, pulse * share[0], 2.0 * carrier, pulse * share[1]
         side = (low_hz, low, high_hz, high)
         return side, side
 
@@ -233,8 +250,8 @@ def _ff_rumble(text):
 
 def hd_candidates(root=SYSFS_HIDRAW, dev='/dev', access=os.access):
     """Every Switch Pro Controller here, from sysfs (no device node is opened): dicts of name, hidraw (path), event
-    (the input node with FF_RUMBLE; None where there is none), raw (whether the raw path can be used) and reason (why
-    not, a sentence for the window; '' where raw)."""
+    (the input node with FF_RUMBLE; None where there is none), others (its other input nodes: the motion sensors'),
+    raw (whether the raw path can be used) and reason (why not, a sentence for the window; '' where raw)."""
     out = []
     try:
         nodes = sorted(n for n in os.listdir(root) if n.startswith('hidraw'))
@@ -253,7 +270,7 @@ def hd_candidates(root=SYSFS_HIDRAW, dev='/dev', access=os.access):
             continue
         if (vendor, product) != (VENDOR, PRODUCT):
             continue
-        event, name = None, info.get('HID_NAME') or 'Pro Controller'
+        event, name, nodes_all = None, info.get('HID_NAME') or 'Pro Controller', []
         try:
             inputs = sorted(os.listdir(os.path.join(base, 'input')))
         except OSError:
@@ -261,17 +278,17 @@ def hd_candidates(root=SYSFS_HIDRAW, dev='/dev', access=os.access):
         for entry in inputs:
             folder = os.path.join(base, 'input', entry)
             try:
+                events = sorted(n for n in os.listdir(folder) if n.startswith('event'))
+                nodes_all += [os.path.join(dev, 'input', n) for n in events]
                 with open(os.path.join(folder, 'capabilities', 'ff')) as f:
                     if not _ff_rumble(f.read()):
                         continue
-                events = sorted(n for n in os.listdir(folder) if n.startswith('event'))
-                with open(os.path.join(folder, 'name')) as f:
-                    name = f.read().strip() or name
+                if events and event is None:
+                    with open(os.path.join(folder, 'name')) as f:
+                        name = f.read().strip() or name
+                    event = os.path.join(dev, 'input', events[0])
             except OSError:
                 continue
-            if events:
-                event = os.path.join(dev, 'input', events[0])
-                break
         hidraw = os.path.join(dev, node)
         if info.get('DRIVER') != 'nintendo' or event is None:
             reason = "the kernel's Nintendo driver is not handling it"
@@ -279,11 +296,12 @@ def hd_candidates(root=SYSFS_HIDRAW, dev='/dev', access=os.access):
             reason = "it is connected over Bluetooth, where only the kernel driver can time the packets safely (use the USB cable)"
         elif not access(hidraw, os.W_OK):
             reason = "this system gives no write access to {}".format(hidraw)
-        elif not access(event, os.W_OK):
-            reason = "this system gives no write access to {}".format(event)
+        elif not access(event, os.R_OK | os.W_OK):         # (evdev opens the node for reading and writing)
+            reason = "this system gives no read and write access to {}".format(event)
         else:
             reason = ''
-        out.append({'name': name, 'hidraw': hidraw, 'event': event, 'raw': not reason, 'reason': reason})
+        out.append({'name': name, 'hidraw': hidraw, 'event': event, 'raw': not reason, 'reason': reason,
+                    'others': [n for n in nodes_all if n != event]})
     return out
 
 
@@ -298,39 +316,89 @@ def pick_hd(candidates, name=None):
     return candidates[0] if candidates else None
 
 
+HELD_NOTE = ("While it is chosen its buttons, sticks and motion sensors are held: no game or other program reads them "
+             "from /dev/input. Steam, SDL's HIDAPI driver and Proton read this controller through its raw HID node "
+             "instead, which a program without root cannot hold: they still see it and can still make it rumble. "
+             "If a game picks it up, switch the controller off for it in Steam's controller settings.")
+PAD_HELD_NOTE = ("While chosen, a controller is held for the shaker: games and other programs get no buttons or sticks "
+                 "from it (they may still list it, silent).")
+
+
 def status_text(candidate):
     """The window's line under the output for the controller that would play (pick_hd's)."""
     if candidate is None:
         return "No Switch Pro Controller found: nothing plays. Connect one with its USB cable."
     if candidate['raw']:
-        return "{}: plays the engine's own frequency (HD rumble).".format(candidate['name'])
+        return "{}: plays the engine's own frequency (HD rumble). {}".format(candidate['name'], HELD_NOTE)
     if candidate['event']:
-        return ("{}: plays as an ordinary rumble controller, without frequency control, because {}."
-                .format(candidate['name'], candidate['reason']))
+        return ("{}: plays as an ordinary rumble controller, without frequency control, because {}. {}"
+                .format(candidate['name'], candidate['reason'], HELD_NOTE))
     return "{}: cannot play, because {}.".format(candidate['name'], candidate['reason'])
 
 
-class HdOutput:
-    """The raw rumble reports to one controller, with the kernel-side guard (see the module's text). set() takes
-    HdMapper.bands()' two sides at most every PERIOD; close() leaves the actuators silent."""
+def grab(dev):
+    """EVIOCGRAB on an open evdev device: while it is held, no other reader of the node (a game, SDL, Steam, joydev's
+    /dev/input/js) gets its buttons and sticks. Nothing is unbound or re-created; closing the node releases it.
+    Returns whether it holds (False: another program holds the grab, or the node is read-only)."""
+    try:
+        dev.grab()
+        return True
+    except (OSError, AttributeError):
+        return False
 
-    def __init__(self, hidraw, event, opener=None, raw_opener=None, sleep=None):
+
+class HdOutput:
+    """The raw rumble reports to one controller, with the kernel-side guard (see the module's text).
+
+    set() takes HdMapper.bands()' two sides at most every PERIOD and never waits for the device: a hidraw write is
+    synchronous whatever the open flags (usbhid's usb_interrupt_msg: about one endpoint interval, up to 5 s on a
+    controller that hangs), so a thread of this output writes, holding only the newest packet (an older one that was
+    not sent yet is dropped). close() asks that thread to leave the actuators silent (twice, CLOSE_GAP apart), stop
+    the guard and close the nodes; it returns at once unless `wait`. If the thread is stuck in a write, the guard is
+    stopped from here so that the driver sends silence itself.
+    The controller's input nodes are grabbed while it is open (`grab`): `event` by the guard, `others` read-only."""
+
+    JOIN = 0.5                                         # s close(wait=True) gives the thread to finish
+
+    def __init__(self, hidraw, event, opener=None, raw_opener=None, sleep=None, others=(), writer=None):
         self.path = hidraw
         self.counter = 0
         self.sent_at = -1e9
         self.zeros = 0                                 # neutral packets still to send
-        self._sleep = sleep
-        self.guard, self.guard_id, self.fd = None, -1, None
+        self.error = None                              # the writer's OSError: set() raises it
+        self.grabbed = []                              # the input nodes held
+        self._sleep = sleep or time.sleep
+        self._write_raw = writer or os.write
+        self._opener = opener
+        self.guard, self.guard_id, self.fd, self._others = None, -1, None, []
+        self._cond = threading.Condition()
+        self._slot, self._busy, self._closing = None, False, False
         try:
             self._arm_guard(event, opener)
             self.fd = (raw_opener or self._open_raw)(hidraw)
         except BaseException:
             self._drop_guard()
             raise
+        if grab(self.guard):
+            self.grabbed.append(event)
+        for node in others:                            # (the motion sensors: silent to other programs too)
+            try:
+                dev = self._open_other(node)
+            except OSError:
+                continue
+            self._others.append(dev)
+            if grab(dev):
+                self.grabbed.append(node)
+        self._thread = threading.Thread(target=self._run, name='seat-shaker-hd', daemon=True)
+        self._thread.start()
 
     @staticmethod
     def _open_raw(path):
-        return os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        return os.open(path, os.O_WRONLY | os.O_CLOEXEC)
+
+    def _open_other(self, node):
+        from evdev import InputDevice
+        return (self._opener or InputDevice)(node)
 
     def _arm_guard(self, event, opener):
         """An endless zero FF_RUMBLE effect, playing: whatever ends this process, the kernel stops it and the driver
@@ -343,7 +411,8 @@ class HdOutput:
         self.guard.write(ecodes.EV_FF, self.guard_id, 1)
 
     def _drop_guard(self):
-        guard, self.guard = self.guard, None
+        with self._cond:
+            guard, self.guard = self.guard, None
         if guard is None:
             return
         try:
@@ -354,7 +423,7 @@ class HdOutput:
         except OSError:
             pass
         try:
-            guard.close()
+            guard.close()                                         # (the grab ends with it)
         except OSError:
             pass
         self.guard_id = -1
@@ -362,40 +431,80 @@ class HdOutput:
     def _write(self, left, right):
         data = packet(self.counter, left, right)
         self.counter = (self.counter + 1) & 0x0F
-        if os.write(self.fd, data) != len(data):
+        if self._write_raw(self.fd, data) != len(data):
             raise OSError("short write to {}".format(self.path))
 
-    def set(self, left, right, now):
-        """One packet when PERIOD has passed: the two sides, or silence (ZERO_PACKETS times, then nothing). Returns
-        whether it wrote. OSError: the controller is gone."""
-        if now - self.sent_at < PERIOD:
-            return False
-        silent = packet(0, left, right)[2:10] == NEUTRAL + NEUTRAL
-        if silent:
-            if self.zeros <= 0:
-                return False
-            self.zeros -= 1
-            self._write(None, None)
-        else:
-            self.zeros = ZERO_PACKETS
-            self._write(left, right)
-        self.sent_at = now
-        return True
-
-    def close(self):
-        """Silence (twice, CLOSE_GAP apart: a packet can be missed), then the guard's own, then the nodes closed."""
+    def _run(self):
+        """The writer: the newest packet, one at a time; at the end silence twice, the guard, the nodes."""
         try:
-            if self.fd is not None:
-                self._write(None, None)
-                (self._sleep or time.sleep)(CLOSE_GAP)
-                self._write(None, None)
-        except OSError:
-            pass
+            while True:
+                with self._cond:
+                    while self._slot is None and not self._closing:
+                        self._cond.wait()
+                    if self._slot is None:
+                        break
+                    sides, self._slot, self._busy = self._slot, None, True
+                try:
+                    self._write(*sides)
+                finally:
+                    with self._cond:
+                        self._busy = False
+                        self._cond.notify_all()
+            self._write(None, None)
+            self._sleep(CLOSE_GAP)
+            self._write(None, None)
+        except OSError as e:
+            self.error = e
         finally:
             fd, self.fd = self.fd, None
             self._drop_guard()
+            for dev in self._others:
+                try:
+                    dev.close()
+                except OSError:
+                    pass
             if fd is not None:
                 try:
                     os.close(fd)
                 except OSError:
                     pass
+            with self._cond:
+                self._busy = False
+                self._cond.notify_all()
+
+    def set(self, left, right, now):
+        """One packet when PERIOD has passed: the two sides, or silence (ZERO_PACKETS times, then nothing), handed to
+        the writer. Returns whether it handed one over. OSError: the controller is gone (the writer's error)."""
+        if self.error is not None:
+            raise OSError(getattr(self.error, 'errno', None) or 0, "{}: {}".format(self.path, self.error))
+        if now - self.sent_at < PERIOD:
+            return False
+        if packet(0, left, right)[2:10] == NEUTRAL + NEUTRAL:
+            if self.zeros <= 0:
+                return False
+            self.zeros -= 1
+            left = right = None
+        else:
+            self.zeros = ZERO_PACKETS
+        with self._cond:
+            self._slot = (left, right)                 # (replaces one the writer has not taken yet)
+            self._cond.notify_all()
+        self.sent_at = now
+        return True
+
+    def flush(self, timeout=1.0):
+        """Wait until the writer has sent what it was handed (the tests; the process never waits). Whether it has."""
+        with self._cond:
+            return self._cond.wait_for(lambda: self._slot is None and not self._busy, timeout)
+
+    def close(self, wait=False):
+        """Silence, the guard stopped, the grabs released and the nodes closed, by the writer; a packet not sent yet
+        is dropped for it. Returns at once; `wait`: up to JOIN s for it (on the way out of the process). A writer
+        stuck in the device: the guard is stopped here, so the kernel driver sends silence itself."""
+        with self._cond:
+            self._closing, self._slot = True, None
+            self._cond.notify_all()
+        if wait:
+            self._thread.join(self.JOIN)
+            if self._thread.is_alive():
+                self._drop_guard()

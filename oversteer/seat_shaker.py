@@ -104,9 +104,10 @@ class Synth:
         # firing frequency (Hz), the block's mean engine amplitude (lope and limiter cut included), the gear thump's
         # and each traction part's amplitude, all with their levels applied
         self.parts = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'spin': 0.0, 'lock': 0.0, 'abs': 0.0, 'slide': 0.0, 'road': 0.0}
-        # The speeds behind the traction parts (m/s; the last update's): the ground's under the car, the driven tyres'
-        # slip speed, the sideways sliding speed, and the lock-and-release cycle's rate (Hz; None: none measured)
-        self.motion = {'ground': 0.0, 'spin': 0.0, 'slide': 0.0, 'lock_rate': None}
+        # The speeds behind the traction parts (m/s; the last update's): the ground's under the car, the surface speed
+        # of a spinning driven wheel (ground + slip; 0: none spins) and of a braked wheel past its peak (ground - slip;
+        # 0: none, or it stands still), and the lock-and-release cycle's rate (Hz; None: none measured)
+        self.motion = {'ground': 0.0, 'spinning': 0.0, 'braked': 0.0, 'lock_rate': None}
 
     def _reset_car(self):
         """What was learnt about the last car (its radius, torque, rpm range, limiter) does not carry to another."""
@@ -136,7 +137,7 @@ class Synth:
                 t[k] = 0.0
             self.engine_hz = 0.0
             self.traction = dict.fromkeys(self.traction, 0.0)
-            self.motion = {'ground': 0.0, 'spin': 0.0, 'slide': 0.0, 'lock_rate': None}
+            self.motion = {'ground': 0.0, 'spinning': 0.0, 'braked': 0.0, 'lock_rate': None}
             self.limiter = False
             self._gear = None
             return
@@ -222,8 +223,10 @@ class Synth:
             slide = angle * _sat((v - 2.0) / 6.0)                # no scrub standing still
         self.traction = {'spin': spin, 'lock': lock, 'slide': slide}
         ground = max(v or 0.0, 0.0)
-        self.motion = {'ground': ground, 'spin': max(spin, 0.0) * PEAK_RATIO * max(ground, V_FLOOR),
-                       'slide': (angle or 0.0) * PEAK_ANGLE * ground, 'lock_rate': self._lock_cycle(lock)}
+        self.motion = {'ground': ground,
+                       'spinning': ground + spin * PEAK_RATIO * max(ground, V_FLOOR) if spin > 0.0 else 0.0,
+                       'braked': ground * (1.0 - min(lock * PEAK_RATIO, 1.0)) if lock > 0.0 else 0.0,
+                       'lock_rate': self._lock_cycle(lock)}
         t['spin'] = _sat((spin - 1.0) / 1.5) * TRACTION_PEAK
         t['lock'] = _sat((lock - 1.0) / 1.5) * TRACTION_PEAK * 0.8
         t['slide'] = _sat((slide - 1.0) / 1.5) * TRACTION_PEAK * 0.7
@@ -354,8 +357,8 @@ class Synth:
                           'thump': self._thump * ENGINE_PEAK * el if self._thump > 0.01 else 0.0,
                           'spin': now['spin'] * tl, 'lock': now['lock'] * tl, 'abs': now['abs'] * tl,
                           'slide': now['slide'] * tl, 'road': now['road'] * tl,
-                          'v_ground': self.motion['ground'], 'v_spin': self.motion['spin'],
-                          'v_slide': self.motion['slide'], 'lock_rate': self.motion['lock_rate']}
+                          'v_spinning': self.motion['spinning'], 'v_braked': self.motion['braked'],
+                          'lock_rate': self.motion['lock_rate']}
         return out
 
 

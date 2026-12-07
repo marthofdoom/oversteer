@@ -1113,8 +1113,10 @@ class Model:
         value = str(value or '').strip()
         outputs = self.get_seat_shaker_outputs()
         changed = self._set_shaker('seat_shaker_device', value)
-        if any(o.startswith('pad:') for o in outputs):          # (the one pad of the older single choice)
-            outputs = tuple(o for o in outputs if not o.startswith('pad:')) + ('pad:' + value,)
+        first = next((o for o in outputs if o.startswith('pad:')), None)
+        if first is not None:                                   # (the older single choice names the first pad of the set;
+            named = 'pad:' + value                              # the other chosen outputs stay)
+            outputs = tuple(named if o == first else o for o in outputs if o == first or o != named)
             changed = self._set_shaker('seat_shaker_outputs', json.dumps(outputs)) or changed
         if changed and self.ui is not None:
             self.ui.controller.apply_seat_shaker()

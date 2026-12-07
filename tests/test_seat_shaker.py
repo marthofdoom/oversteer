@@ -4,6 +4,7 @@ import math
 import os
 import pickle
 import socket
+import threading
 import time
 
 import pytest
@@ -12,6 +13,16 @@ from evdev import ecodes
 from oversteer import seat_shaker as ss
 from oversteer import seat_shaker_process as sp
 from oversteer.telemetry_formats import Sample
+
+
+def _feeder(feed):
+    """A daemon thread for a test's feed(): a send that fails once the child's end is closed just ends it."""
+    def run():
+        try:
+            feed()
+        except OSError:
+            pass
+    return threading.Thread(target=run, daemon=True)
 
 
 def frame(**kw):
@@ -279,12 +290,15 @@ def test_child_loop_plays_samples_and_stops_at_eof(monkeypatch):
             time.sleep(0.01)
         parent.close()
     import threading
-    t = threading.Thread(target=feed)
+    t = _feeder(feed)
     t.start()
     import signal as _signal
     monkeypatch.setattr(_signal, 'signal', lambda *a: None)
-    sp._child_main(child, 0, opener=lambda path: dev)
-    t.join()
+    try:
+        sp._child_main(child, 0, opener=lambda path: dev)
+    finally:
+        child.close()                               # (a feed still sending ends instead of waiting)
+        t.join(5)
     assert dev.uploads and any(w > 0 or s_ > 0 for _id, s_, w in dev.uploads)
     assert dev.erased == [3] and dev.closed
 
@@ -765,10 +779,13 @@ def _run_child(monkeypatch, messages, seconds, **kw):
                 parent.send(pickle.dumps(m))
             time.sleep(0.01)
         parent.close()
-    t = threading.Thread(target=feed)
+    t = _feeder(feed)
     t.start()
-    sp._child_main(child, 0, **kw)
-    t.join()
+    try:
+        sp._child_main(child, 0, **kw)
+    finally:
+        child.close()                               # (a feed still sending ends instead of waiting)
+        t.join(5)
 
 
 def test_child_plays_audio_only_when_on_and_audio_is_chosen_and_closes_at_eof(monkeypatch):
@@ -812,10 +829,13 @@ def test_switching_the_output_closes_the_audio_output(monkeypatch):
         time.sleep(0.2)
         assert opened and opened[0].closed                          # closed by the switch, before EOF
         parent.close()
-    t = threading.Thread(target=feed)
+    t = _feeder(feed)
     t.start()
-    sp._child_main(child, 0, audio_opener=audio_opener)
-    t.join()
+    try:
+        sp._child_main(child, 0, audio_opener=audio_opener)
+    finally:
+        child.close()                               # (a feed still sending ends instead of waiting)
+        t.join(5)
 
 
 def test_a_failing_audio_output_does_not_stop_the_child(monkeypatch):
@@ -897,10 +917,13 @@ def test_a_dead_audio_output_is_reopened_with_a_backoff_and_logged_once(monkeypa
         opened[0].error = 'Connection terminated'                   # the sound server died
         time.sleep(0.5)
         parent.close()
-    t = threading.Thread(target=feed)
+    t = _feeder(feed)
     t.start()
-    sp._child_main(child, 0, audio_opener=audio_opener, clock=tick)
-    t.join()
+    try:
+        sp._child_main(child, 0, audio_opener=audio_opener, clock=tick)
+    finally:
+        child.close()                               # (a feed still sending ends instead of waiting)
+        t.join(5)
     assert opened[0].closed and opened[0].tail is None               # dead: closed without a fade
     assert len(opened) >= 2                                          # and reopened, after the delay
     stopped = [ln for ln in capfd.readouterr().err.splitlines() if 'stopped' in ln]     # (the child logs to stderr)

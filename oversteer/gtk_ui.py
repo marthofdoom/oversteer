@@ -1264,7 +1264,8 @@ class GtkUi:
                                   "a sound output for a tactile transducer (bass shaker) on an amplifier, which plays the "
                                   "engine's real frequency, and a Nintendo Switch Pro Controller's HD rumble, which plays "
                                   "the engine's frequency too (on its USB cable; no setup). One that is unplugged does "
-                                  "not stop the others. Mounting: clamp each controller firmly to the chair's frame "
+                                  "not stop the others. A chosen controller is held for the shaker: games and other "
+                                  "programs get no buttons or sticks from it. Mounting: clamp each controller firmly to the chair's frame "
                                   "tube with a layer of rubber or cloth between, so nothing rattles or buzzes loose.")
     SEAT_SHAKER_AUDIO_TOOLTIP = ("The sound output the shaker plays on (automatic: the system's default). Nothing plays "
                                  "unless the shaker is on and Audio is chosen.")

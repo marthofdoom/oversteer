@@ -26,6 +26,16 @@ AMP_ROWS = ((0x00, 0x0040, 0), (0x02, 0x8040, 10), (0x04, 0x0041, 12), (0x1e, 0x
             (0xa0, 0x0068, 650), (0xc6, 0x8071, 981), (0xc8, 0x0072, 1003))
 
 
+def _feeder(feed):
+    """A daemon thread for a test's feed(): a send that fails once the child's end is closed just ends it."""
+    def run():
+        try:
+            feed()
+        except OSError:
+            pass
+    return threading.Thread(target=run, daemon=True)
+
+
 def kernel_encode(freq_low, freq_high, amp):
     """hid-nintendo.c joycon_encode_rumble over the rows above (one amplitude for both bands, as the driver does)."""
     high = next(h for h, _l, f in FREQ_ROWS if f == freq_high)
@@ -152,35 +162,57 @@ def test_traction_pulses_at_resonance_and_a_strong_event_mutes_the_engine():
     assert hd.HdMapper().bands(dict(engine, lock=2.0, slide=2.0), 0.0)[0][3] == 1.0
 
 
-def test_traction_carriers_come_from_the_sliding_speed_over_the_tread():
+def test_a_rolling_tyres_tread_frequency_is_the_carrier_and_the_fold_has_no_jump():
     mapper = hd.HdMapper()
     assert mapper.carrier(4.5) == 150.0                                    # 4.5 m/s over 30 mm: 150 Hz, in the band
     assert mapper.carrier(20.0) == pytest.approx(20.0 / 0.03 / 4)          # 667 Hz: two octaves down
     assert mapper.carrier(1.5) == pytest.approx(200.0)                     # 50 Hz: two octaves up
-    assert mapper.carrier(0.3) == mapper.carrier(None) == mapper.carrier(0.0) == 160.0     # not believable: resonance
+    assert mapper.carrier(0.3) is None and mapper.carrier(None) is None and mapper.carrier(0.0) is None
     for speed in (0.7, 3.0, 9.0, 31.0, 80.0):
         assert hd.STRONG_HZ[0] <= mapper.carrier(speed) < hd.STRONG_HZ[1]
+    assert mapper.weights(160.0) == pytest.approx((1.0, 1.0))              # at resonance: both bands full
+    low, high = mapper.weights(hd.STRONG_HZ[0])
+    assert low == pytest.approx(0.0, abs=1e-9) and high == 1.0             # the bottom edge: only its octave, 226 Hz
+    low, high = mapper.weights(hd.STRONG_HZ[1] * 0.9999)
+    assert low == 1.0 and high < 1e-6                                      # the top edge: only itself, 226 Hz
     engine = {'hz': 200.0, 'engine': 0.4}
-    lock = mapper.bands(dict(engine, lock=0.6, v_ground=20.0, v_spin=0.0, v_slide=9.0), 0.0)[0]
-    assert lock[0] == pytest.approx(166.67, abs=0.01) and lock[2] == pytest.approx(2 * lock[0])    # the ground speed's
-    spins = {mapper.bands(dict(engine, spin=0.6, v_ground=20.0, v_spin=4.5, v_slide=9.0), 0.0)[0][::2] for _ in range(10)}
-    assert spins == {(150.0, 300.0)}                                       # the slip speed's
-    slides = {mapper.bands(dict(engine, slide=0.6, v_ground=20.0, v_spin=4.5, v_slide=3.0), 0.0)[0][::2] for _ in range(10)}
-    assert slides == {(200.0, 400.0)}                                      # the sliding speed's
-    weak = mapper.bands(dict(engine, spin=0.1, v_spin=4.5), 0.0)[0]
-    assert weak[0] == 200.0 and weak[2] == 300.0                           # a weak one: the engine keeps the low band
+
+    def tones(speed):                                                      # what sounds: {Hz: amplitude}, a strong spin
+        for _ in range(50):
+            side = mapper.bands(dict(engine, spin=0.6, v_spinning=speed), 0.0)[0]
+            if side[1] or side[3]:
+                return {round(side[0], 1): side[1], round(side[2], 1): side[3]}
+    edge = hd.STRONG_HZ[1] * hd.TREAD                                      # the speed where the carrier folds an octave
+    before, after = tones(edge * 0.9999), tones(edge * 1.0001)
+    assert before[226.3] == pytest.approx(0.6, abs=1e-3) and after[226.3] == pytest.approx(0.6, abs=1e-3)
+    assert before[452.5] < 1e-3 and after[113.1] < 1e-3                    # what leaves and what enters do so at nothing
+    assert tones(4.8) == pytest.approx({160.0: 0.6, 320.0: 0.6})                          # (4.8 m/s: 160 Hz, both full)
+    locked = hd.HdMapper().bands(dict(engine, lock=0.6, v_braked=0.0), 0.0)[0]
+    assert locked == (160.0, 0.6, 320.0, 0.6)                              # a wheel that stands still: the resonance
+    turning = hd.HdMapper().bands(dict(engine, abs=0.6, v_braked=4.5), 0.0)[0]
+    assert turning[0] == 150.0 and turning[2] == 300.0                     # a braked wheel that still turns: its own
+    slides = {hd.HdMapper().bands(dict(engine, slide=0.6, v_spinning=4.5, v_braked=4.5), 0.0)[0][::2]}
+    assert slides == {(160.0, 320.0)}                                      # a slide has no one frequency: the resonance
+    weak = mapper.bands(dict(engine, spin=0.1, v_spinning=4.5), 0.0)[0]
+    assert weak[0] == 200.0 and weak[2] == 320.0                           # a weak one: the high band's resonance
     measured = hd.HdMapper()                                               # the pulse at the measured lock cycle
     sides = [measured.bands(dict(engine, lock=0.5, lock_rate=8.0), n * 0.001)[0] for n in range(1001)]
     assert sum(1 for a, b in zip(sides, sides[1:]) if a[3] == 0.0 and b[3] > 0.0) == 8
 
 
-def test_synth_reports_the_speeds_and_the_lock_cycle():
+def test_synth_reports_the_wheels_surface_speeds_and_the_lock_cycle():
     synth = ss.Synth()
-    synth.update(sample(rpm=5000.0, throttle=1.0, speed=20.0, drivetrain='rwd', tyre_slip_ratio=(0.0, 0.0, 0.3, 0.3),
-                        tyre_slip_angle=(0.0, 0.0, 0.2, 0.2)))
+    synth.update(sample(rpm=5000.0, throttle=1.0, speed=20.0, drivetrain='rwd', tyre_slip_ratio=(0.0, 0.0, 0.3, 0.3)))
     synth.render(10)
-    assert synth.parts['v_ground'] == 20.0 and synth.parts['v_spin'] == pytest.approx(0.3 * 20.0)
-    assert synth.parts['v_slide'] == pytest.approx(0.2 * 20.0) and synth.parts['lock_rate'] is None
+    assert synth.parts['v_spinning'] == pytest.approx(20.0 + 0.3 * 20.0)   # ground + slip
+    assert synth.parts['v_braked'] == 0.0 and synth.parts['lock_rate'] is None
+    synth.update(sample(rpm=3000.0, throttle=0.0, brake=1.0, speed=30.0, tyre_slip_ratio=(-0.4, -0.4, 0.0, 0.0)))
+    synth.render(10)
+    assert synth.parts['v_braked'] == pytest.approx(30.0 * 0.6) and synth.parts['v_spinning'] == 0.0     # ground - slip
+    synth.update(sample(rpm=3000.0, throttle=0.0, brake=1.0, speed=30.0, tyre_slip_ratio=(-1.0, -1.0, 0.0, 0.0)))
+    synth.render(10)
+    assert synth.parts['v_braked'] == 0.0                                  # locked: it does not turn
+    synth = ss.Synth()
     for n in range(60):                                                    # a wheel locking and released 10 times a second
         slip = -0.4 if n % 6 < 3 else -0.02
         synth.update(sample(rpm=3000.0, throttle=0.0, brake=1.0, speed=30.0, tyre_slip_ratio=(slip, slip, 0.0, 0.0)))
@@ -191,7 +223,7 @@ def test_synth_reports_the_speeds_and_the_lock_cycle():
     synth.update(sample(rpm=3000.0, throttle=0.0, brake=1.0, speed=30.0, tyre_slip_ratio=(-0.4,) * 4))
     assert synth.motion['lock_rate'] is None
     synth.update(None)
-    assert synth.motion == {'ground': 0.0, 'spin': 0.0, 'slide': 0.0, 'lock_rate': None}
+    assert synth.motion == {'ground': 0.0, 'spinning': 0.0, 'braked': 0.0, 'lock_rate': None}
 
 
 def test_the_engines_resonance_boost_is_an_option_and_off_by_default():
@@ -226,16 +258,18 @@ def test_the_pro_controller_is_found_in_sysfs_without_opening_a_node(tmp_path, m
     asked = []
 
     def access(path, mode):
-        asked.append(path)
+        asked.append((path, mode))
         return True
     found = hd.hd_candidates(str(tmp_path), '/dev', access)
     assert [c['hidraw'] for c in found] == ['/dev/hidraw3', '/dev/hidraw5', '/dev/hidraw6']
     usb, bt, generic = found
     assert usb == {'name': 'Nintendo Co., Ltd. Pro Controller', 'hidraw': '/dev/hidraw3', 'event': '/dev/input/event7',
-                   'raw': True, 'reason': ''}
+                   'raw': True, 'reason': '', 'others': ['/dev/input/event6']}      # (the motion sensors' node)
     assert not bt['raw'] and 'Bluetooth' in bt['reason'] and bt['event'] == '/dev/input/event7'
     assert not generic['raw'] and generic['event'] is None and 'driver' in generic['reason']
-    assert set(asked) == {'/dev/hidraw3', '/dev/input/event7'}
+    assert set(asked) == {('/dev/hidraw3', os.W_OK), ('/dev/input/event7', os.R_OK | os.W_OK)}     # evdev opens read-write
+    read_only = hd.hd_candidates(str(tmp_path), '/dev', lambda path, mode: not (mode & os.R_OK and 'event' in path))[0]
+    assert not read_only['raw'] and 'read and write access to /dev/input/event7' in read_only['reason']
     denied = hd.hd_candidates(str(tmp_path), '/dev', lambda path, mode: 'hidraw' not in path)[0]
     assert not denied['raw'] and '/dev/hidraw3' in denied['reason'] and denied['event']
     assert hd.hd_candidates(str(tmp_path / 'none')) == []
@@ -262,9 +296,9 @@ def test_choice_and_the_windows_line():
 # -- the output --
 
 class FakeGuard:
-    def __init__(self, path, fail=None):
-        self.path, self.fail = path, fail
-        self.uploads, self.writes, self.erased, self.closed = [], [], [], False
+    def __init__(self, path, fail=None, grab_fails=False):
+        self.path, self.fail, self.grab_fails = path, fail, grab_fails
+        self.uploads, self.writes, self.erased, self.closed, self.grabs = [], [], [], False, 0
 
     def upload_effect(self, effect):
         if self.fail:
@@ -279,40 +313,49 @@ class FakeGuard:
     def erase_effect(self, i):
         self.erased.append(i)
 
+    def grab(self):
+        if self.grab_fails:
+            raise OSError(16, 'Device or resource busy')
+        self.grabs += 1
+
     def close(self):
         self.closed = True
 
 
 def _output(tmp_path, **kw):
-    guard = FakeGuard('/dev/input/event7')
+    devs = {}
+
+    def opener(path):
+        devs[path] = FakeGuard(path)
+        return devs[path]
     target = tmp_path / 'hidraw'
     target.write_bytes(b'')
     slept = []
-    out = hd.HdOutput('/dev/hidraw3', guard.path, opener=lambda path: guard,
+    out = hd.HdOutput('/dev/hidraw3', '/dev/input/event7', opener=opener,
                       raw_opener=lambda path: os.open(str(target), os.O_WRONLY | os.O_APPEND), sleep=slept.append, **kw)
 
     def packets():
         data = target.read_bytes()
         assert len(data) % hd.PACKET_LEN == 0
         return [data[i:i + hd.PACKET_LEN] for i in range(0, len(data), hd.PACKET_LEN)]
-    return out, guard, packets, slept
+    return out, devs['/dev/input/event7'], packets, slept
 
 
 def test_the_guard_is_an_endless_zero_effect_that_plays_before_any_packet(tmp_path):
     out, guard, packets, _slept = _output(tmp_path)
     assert guard.uploads == [(ecodes.FF_RUMBLE, -1, 0, 0, 0)]              # replay length 0: it never runs out
     assert guard.writes == [(ecodes.EV_FF, 5, 1)] and packets() == []      # opening sends no report of ours
-    out.close()
+    out.close(wait=True)
 
 
 def test_packets_go_out_every_period_with_the_counter_and_silence_three_times(tmp_path):
     out, guard, packets, _slept = _output(tmp_path)
     side = (160.0, 0.46, 320.0, 0.2)
-    assert not out.set(None, None, 10.0) and packets() == []               # silent from the start: nothing to send
-    assert out.set(side, None, 10.0)
+    assert not out.set(None, None, 10.0) and out.flush() and packets() == []       # silent from the start: nothing to send
+    assert out.set(side, None, 10.0) and out.flush()
     assert not out.set(side, side, 10.0 + hd.PERIOD / 2)                   # too soon
     step = hd.PERIOD + 1e-6
-    assert out.set(side, side, 10.0 + step)                                # the same level again: the refresh
+    assert out.set(side, side, 10.0 + step) and out.flush()                # the same level again: the refresh
     sent = packets()
     assert sent[0] == hd.packet(0, side, None) and sent[1] == hd.packet(1, side, side)
     t = 10.0 + step
@@ -320,23 +363,72 @@ def test_packets_go_out_every_period_with_the_counter_and_silence_three_times(tm
     for _ in range(6):
         t += step
         wrote.append(out.set(None, (160.0, 0.001, 320.0, 0.0), t))         # under the smallest step: silence too
+        out.flush()
     assert wrote == [True] * hd.ZERO_PACKETS + [False] * 3
     assert packets()[2:] == [hd.packet(n) for n in (2, 3, 4)]
     for n in range(20):
         t += step
         out.set(side, side, t)
+        out.flush()
     assert [p[1] for p in packets()[5:]] == [(5 + n) % 16 for n in range(20)]     # 0..15, wrapping
-    out.close()
+    out.close(wait=True)
 
 
 def test_close_sends_silence_twice_then_stops_the_guard_and_closes(tmp_path):
     out, guard, packets, slept = _output(tmp_path)
     out.set((200.0, 0.5, 400.0, 0.2), None, 1.0)
-    out.close()
+    out.flush()
+    out.close(wait=True)
     assert [p[2:10] for p in packets()[-2:]] == [hd.NEUTRAL * 2] * 2 and slept == [hd.CLOSE_GAP]
     assert guard.writes[-1] == (ecodes.EV_FF, 5, 0) and guard.erased == [5] and guard.closed and out.fd is None
-    out.close()                                                             # again: nothing
+    out.close(wait=True)                                                    # again: nothing
     assert len(packets()) == 3
+
+
+class SlowDevice:
+    """A hidraw node whose write takes its time (as a real one does: one endpoint interval, 5 s when it hangs)."""
+
+    def __init__(self):
+        self.gate, self.started, self.sent = threading.Event(), threading.Event(), []
+
+    def __call__(self, fd, data):
+        self.started.set()
+        assert self.gate.wait(10)
+        self.sent.append(bytes(data))
+        return len(data)
+
+
+def test_a_slow_write_never_holds_up_the_caller_and_only_the_newest_packet_waits(tmp_path):
+    slow = SlowDevice()
+    out, guard, packets, _slept = _output(tmp_path, writer=slow)
+    step = hd.PERIOD + 1e-6
+    began = time.monotonic()
+    assert out.set((100.0, 0.3, 320.0, 0.0), None, 1.0) and slow.started.wait(2)     # the writer is in the device now
+    for n in range(2, 6):
+        assert out.set((100.0 + n, 0.3, 320.0, 0.0), None, 1.0 + n * step)           # handed over, never waited for
+    assert time.monotonic() - began < 1.0 and not slow.sent
+    slow.gate.set()
+    assert out.flush()
+    assert slow.sent == [hd.packet(0, (100.0, 0.3, 320.0, 0.0), None), hd.packet(1, (105.0, 0.3, 320.0, 0.0), None)]
+    out.close(wait=True)                                                    # (the stale ones between were dropped)
+    assert [p[2:10] for p in slow.sent[-2:]] == [hd.NEUTRAL * 2] * 2 and guard.closed
+
+
+def test_a_hung_controller_does_not_hold_up_close_and_the_driver_is_asked_for_silence(tmp_path, monkeypatch):
+    slow = SlowDevice()
+    out, guard, packets, _slept = _output(tmp_path, writer=slow)
+    monkeypatch.setattr(hd.HdOutput, 'JOIN', 0.2)
+    out.set((100.0, 0.3, 320.0, 0.0), None, 1.0)
+    assert slow.started.wait(2)
+    began = time.monotonic()
+    out.close()                                                             # in the loop: returns at once
+    assert time.monotonic() - began < 0.1 and not guard.closed
+    out.close(wait=True)                                                    # on the way out: the writer is still stuck
+    assert time.monotonic() - began < 1.0
+    assert guard.writes[-1] == (ecodes.EV_FF, 5, 0) and guard.erased == [5] and guard.closed      # the kernel's silence
+    slow.gate.set()                                                         # the device answers after all
+    out._thread.join(2)
+    assert not out._thread.is_alive() and out.fd is None and guard.erased == [5]
 
 
 def test_a_failed_open_leaves_nothing_behind_and_a_lost_controller_raises(tmp_path):
@@ -346,19 +438,46 @@ def test_a_failed_open_leaves_nothing_behind_and_a_lost_controller_raises(tmp_pa
         raise PermissionError(13, 'no access')
     with pytest.raises(OSError):
         hd.HdOutput('/dev/hidraw3', guard.path, opener=lambda path: guard, raw_opener=refuse)
-    assert guard.closed and guard.erased == [5]                             # the guard is not left playing
+    assert guard.closed and guard.erased == [5] and not guard.grabs         # the guard is not left playing
     broken = FakeGuard('/dev/input/event7', fail=OSError(19, 'gone'))
     opened = []
     with pytest.raises(OSError):
         hd.HdOutput('/dev/hidraw3', broken.path, opener=lambda path: broken, raw_opener=opened.append)
     assert broken.closed and not opened                                     # no guard: the raw node is never opened
-    out, guard, packets, _slept = _output(tmp_path)
-    os.close(out.fd)                                                        # unplugged
+
+    def gone(fd, data):
+        raise OSError(19, 'No such device')
+    out, guard, packets, _slept = _output(tmp_path, writer=gone)            # unplugged
+    assert out.set((200.0, 0.5, 400.0, 0.2), None, 1.0)                     # handed over: the writer finds out
+    out._thread.join(2)
     with pytest.raises(OSError):
-        out.set((200.0, 0.5, 400.0, 0.2), None, 1.0)
-    out.fd = None
-    out.close()
-    assert guard.closed
+        out.set((200.0, 0.5, 400.0, 0.2), None, 2.0)
+    out.close(wait=True)
+    assert guard.closed and out.fd is None
+
+
+def test_the_controllers_input_nodes_are_held_while_it_is_open(tmp_path):
+    devs = {}
+
+    def opener(path):
+        devs[path] = FakeGuard(path, grab_fails=path.endswith('event9'))
+        return devs[path]
+    target = tmp_path / 'hidraw'
+    target.write_bytes(b'')
+    out = hd.HdOutput('/dev/hidraw3', '/dev/input/event7', opener=opener, raw_opener=lambda path: os.open(str(target), os.O_WRONLY),
+                      sleep=lambda s: None, others=('/dev/input/event6', '/dev/input/event9'))
+    assert devs['/dev/input/event7'].grabs == 1 and devs['/dev/input/event6'].grabs == 1
+    assert out.grabbed == ['/dev/input/event7', '/dev/input/event6']       # (another program holds event9: it plays on)
+    assert not devs['/dev/input/event6'].uploads                            # the motion node is only held
+    out.close(wait=True)
+    assert all(d.closed for d in devs.values())                             # closing releases them
+    dev = FakeGuard('/dev/input/event28')
+    pad = sp.PadOutput(dev.path, opener=lambda path: dev)
+    assert pad.grabbed and dev.grabs == 1
+    pad.close()
+    assert dev.closed
+    assert sp.PadOutput('/x', opener=lambda path: FakeGuard(path, grab_fails=True)).grabbed is False
+    assert hd.grab(object()) is False                                       # (a device without grab: not held, no error)
 
 
 # -- in the shaker process --
@@ -373,7 +492,7 @@ class FakeHd:
         self.sets.append((left, right, now))
         return True
 
-    def close(self):
+    def close(self, wait=False):
         self.closed = True
 
 
@@ -396,6 +515,7 @@ class FakePad:
 
 
 RAW = {'name': 'Pro Controller', 'hidraw': '/dev/hidraw3', 'event': '/dev/input/event7', 'raw': True, 'reason': ''}
+RAW['others'] = []
 NOT_RAW = dict(RAW, raw=False, reason='this system gives no write access to /dev/hidraw3')
 
 
@@ -416,10 +536,13 @@ def _run_child(monkeypatch, steps, **kw):
                     parent.send(pickle.dumps(s))
                 time.sleep(0.01)
         parent.close()
-    t = threading.Thread(target=feed)
+    t = _feeder(feed)
     t.start()
-    sp._child_main(child, 0, **kw)
-    t.join()
+    try:
+        sp._child_main(child, 0, **kw)
+    finally:
+        child.close()                               # (a feed still sending ends instead of waiting)
+        t.join(5)
 
 
 S = ('s', ss.frame_of(sample(rpm=6000.0, throttle=1.0, max_rpm=8000.0, cylinders=4)))
@@ -590,10 +713,13 @@ def test_every_chosen_output_plays_and_each_is_lost_on_its_own(monkeypatch):
             parent.send(pickle.dumps(vary[int(time.monotonic() * 4) % 2]))     # a changing level: the pads keep being written
             time.sleep(0.01)
         parent.close()
-    t = threading.Thread(target=feed)
+    t = _feeder(feed)
     t.start()
-    sp._child_main(child, 0, opener=pad_opener, hd_opener=hd_opener, hd_finder=lambda device: RAW)
-    t.join()
+    try:
+        sp._child_main(child, 0, opener=pad_opener, hd_opener=hd_opener, hd_finder=lambda device: RAW)
+    finally:
+        child.close()                               # (a feed still sending ends instead of waiting)
+        t.join(5)
     assert len(opened) == 1 and opened[0].closed and len(opened[0].sets) > 40           # HD played all the way
     paths = [p.path for p in pads]
     assert paths.count('/dev/input/event28') == 1 and '/dev/input/event7' not in paths  # never the HD controller's node
@@ -685,3 +811,47 @@ def test_the_window_lists_one_checkbox_per_output_and_ticking_sets_the_set(monke
     assert dict(ui._seat_shaker_checks)['hd'] is checks['hd']                      # unchanged: not rebuilt
     GtkUi._fill_seat_shaker_outputs(ui, ('audio',))
     assert GtkUi._seat_shaker_chosen(ui) == ('audio',) and len(sets) == 1
+
+
+def test_a_raw_node_that_refuses_falls_back_at_once_and_raw_access_that_appears_is_taken_up(monkeypatch):
+    pads, opened, state = [], [], {'raw': False, 'refuse': True}
+
+    def pad_opener(path):
+        pads.append(FakePad(path))
+        return pads[-1]
+
+    def hd_opener(candidate, opener):
+        if state['refuse']:
+            raise PermissionError(13, 'Permission denied')
+        opened.append(FakeHd(candidate))
+        return opened[-1]
+    monkeypatch.setattr(sp, 'HD_REFUSED', 0.0)
+    began = time.monotonic()
+
+    def finder(device):
+        if time.monotonic() - began > 1.0:                                  # udev gives access a second later
+            state['raw'], state['refuse'] = True, False
+        return RAW if state['raw'] or state['refuse'] else NOT_RAW
+    _run_child(monkeypatch, [(3.6, HD_ON, S)], opener=pad_opener, hd_opener=hd_opener, hd_finder=finder)
+    assert pads and pads[0].path == '/dev/input/event7' and pads[0].uploads      # refused: its ordinary rumble, at once
+    assert len(opened) == 1 and opened[0].sets and opened[0].closed         # then the raw output, on the retry
+    assert all(p.closed for p in pads)                                      # and the fallback pad let go
+
+
+def test_the_older_device_setter_keeps_the_other_chosen_outputs(tmp_path):
+    from oversteer.model import Model
+    old = Model.shaker_store, Model.shaker_global
+    try:
+        Model.load_shaker_store(str(tmp_path / 'seat_shaker.ini'))
+        model = Model.__new__(Model)
+        model.data, model.ui = {'seat_shaker': None}, None
+        model.set_seat_shaker_outputs(['hd', 'pad:A', 'pad:B', 'audio'])
+        model.set_seat_shaker_device('C')                                   # names the first pad; the set stays
+        assert model.get_seat_shaker_outputs() == ('hd', 'pad:C', 'pad:B', 'audio')
+        model.set_seat_shaker_device('B')                                   # (one already chosen: once)
+        assert model.get_seat_shaker_outputs() == ('hd', 'pad:B', 'audio')
+        model.set_seat_shaker_outputs(['audio'])
+        model.set_seat_shaker_device('D')                                   # no pad chosen: none added
+        assert model.get_seat_shaker_outputs() == ('audio',)
+    finally:
+        Model.shaker_store, Model.shaker_global = old

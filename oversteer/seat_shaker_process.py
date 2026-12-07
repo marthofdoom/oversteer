@@ -139,7 +139,7 @@ def output_options(selected=(), pads=None, hds=None):
     for path, name in pads:
         if path not in taken and name not in names:
             names.append(name)
-            options.append(('pad:' + name, name, ''))
+            options.append(('pad:' + name, name, hd.PAD_HELD_NOTE))
     for item in selected:
         if item.startswith('pad:') and item not in [o[0] for o in options]:
             options.append((item, item[4:] + " (not connected)" if item[4:] else "The first controller with rumble", ''))
@@ -147,12 +147,16 @@ def output_options(selected=(), pads=None, hds=None):
 
 
 class PadOutput:
-    """One FF_RUMBLE effect on a real device, updated in place. magnitudes 0..1; set() returns whether it wrote."""
+    """One FF_RUMBLE effect on a real device, updated in place. magnitudes 0..1; set() returns whether it wrote.
+    The node is grabbed while it is open (seat_shaker_hd.grab: no other program reads the pad's buttons and sticks;
+    released when it closes), `grabbed` says whether that holds."""
 
     def __init__(self, path, opener=None):
         from evdev import InputDevice
+        from .seat_shaker_hd import grab
         self.dev = (opener or InputDevice)(path)
         self.path = path
+        self.grabbed = grab(self.dev)
         self.effect_id = -1
         self.last = (0, 0)
         self.sent_at = 0.0
@@ -399,7 +403,10 @@ def _child_entry(fd, parent):
 
 def _open_hd(candidate, opener):
     from .seat_shaker_hd import HdOutput
-    return HdOutput(candidate['hidraw'], candidate['event'], opener)
+    return HdOutput(candidate['hidraw'], candidate['event'], opener, others=candidate.get('others') or ())
+
+
+HD_REFUSED = 30.0              # s before a raw node that could not be opened (though sysfs said it could) is tried again
 
 
 def _hd_candidate(device):
@@ -420,6 +427,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     renderer = None                                   # the audio output's synth (48 kHz), made when audio is first used
     pads, failed = {}, {}                              # output id -> PadOutput ('hd': its fallback); -> when it failed
     hd, hd_mapper, hd_event, hd_logged = None, None, None, ('', 0.0)     # the Switch Pro Controller's raw output
+    hd_refused, hd_checked = {}, 0.0                   # raw node -> when its open failed; the fallback's last recheck
     audio, audio_for, audio_failed_at, audio_opened_at = None, None, 0.0, 0.0
     audio_delay, audio_unavailable, audio_logged = AUDIO_RETRY[0], False, ('', 0.0)
     enabled, device, output, audio_device, outputs = False, None, 'controller', None, ('pad:',)
@@ -510,32 +518,41 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             if not pad_ids and not use_hd and not pads and hd is None:
                 continue
             magnitudes = mapper.magnitudes(*mapper.feed(synth.render(n)))
-            if use_hd and hd is None and 'hd' not in pads and now - failed.get('hd', -1e9) > 2.0:
+            if use_hd and hd is None and now - (hd_checked if 'hd' in pads else failed.get('hd', -1e9)) > 2.0:
+                # (with the fallback pad playing this is the recheck: raw access that appears later is taken up)
                 candidate = (hd_finder or _hd_candidate)(None)
-                try:
-                    if candidate is None:
-                        hd_logged = _warn_limited(hd_logged, "no Switch Pro Controller found", now)
-                        failed['hd'] = now
-                    elif candidate['raw']:
-                        for pid in [i for i, p in pads.items() if p.path == candidate['event']]:
-                            pads.pop(pid).close()          # (its ordinary rumble would play over the raw packets)
+                hd_checked = now
+                raw = bool(candidate and candidate['raw'] and now - hd_refused.get(candidate['hidraw'], -1e9) > HD_REFUSED)
+                if raw:
+                    for pid in [i for i, p in pads.items() if p.path == candidate['event']]:
+                        pads.pop(pid).close()          # (its ordinary rumble would play over the raw packets)
+                    try:
                         hd = (hd_opener or _open_hd)(candidate, opener)
                         if hd_mapper is None:
                             from .seat_shaker_hd import HdMapper
                             hd_mapper = HdMapper()
                         hd_event = candidate['event']
                         logging.info("Seat shaker: HD rumble on %s (%s)", candidate['name'], candidate['hidraw'])
-                    elif candidate['event'] and candidate['event'] in [p.path for p in pads.values()]:
-                        failed['hd'] = now                 # (a chosen pad plays that controller already)
-                    elif candidate['event']:               # no raw access: the same controller as an ordinary rumble pad
+                    except OSError as e:               # sysfs said yes, the node said no: its ordinary rumble instead
+                        hd_refused[candidate['hidraw']] = now
+                        candidate = dict(candidate, raw=False, reason="{} could not be opened ({})".format(candidate['hidraw'], e))
+                if hd is not None or 'hd' in pads:
+                    pass
+                elif candidate is None:
+                    hd_logged = _warn_limited(hd_logged, "no Switch Pro Controller found", now)
+                    failed['hd'] = now
+                elif candidate['event'] and candidate['event'] in [p.path for p in pads.values()]:
+                    failed['hd'] = now                 # (a chosen pad plays that controller already)
+                elif candidate['event']:               # no raw access: the same controller as an ordinary rumble pad
+                    try:
                         pads['hd'] = PadOutput(candidate['event'], opener)
                         hd_logged = _warn_limited(hd_logged, "{}: no HD rumble, {}; playing its ordinary rumble"
                                                   .format(candidate['name'], candidate['reason']), now)
-                    else:
-                        hd_logged = _warn_limited(hd_logged, "{}: {}".format(candidate['name'], candidate['reason']), now)
+                    except OSError as e:
+                        hd_logged = _warn_limited(hd_logged, "cannot open the Switch Pro Controller: {}".format(e), now)
                         failed['hd'] = now
-                except OSError as e:
-                    hd_logged = _warn_limited(hd_logged, "cannot open the Switch Pro Controller: {}".format(e), now)
+                else:
+                    hd_logged = _warn_limited(hd_logged, "{}: {}".format(candidate['name'], candidate['reason']), now)
                     failed['hd'] = now
             if hd is not None and not use_hd:               # off or no longer chosen
                 hd.close()
@@ -575,7 +592,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
         pass
     finally:
         if hd is not None:
-            hd.close()
+            hd.close(wait=True)                         # (the silence goes out before the process ends)
         for pad in pads.values():
             pad.close()
         if audio is not None:
