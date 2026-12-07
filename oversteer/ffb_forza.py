@@ -514,9 +514,8 @@ def kingpin(fy, s, tp_scale=1.0, caster=CASTER, mu=None, use=None, peak=None, bl
 # coefficient `twist` (Nm at the kingpins) from here; never as a force from the telemetry's steer rate. ACR's tyres were checked for it (tyre_mz
 # of the front pair at v < 2.5 m/s over 23 captures, 7 cars; r2 of -A Fz tanh(rate / eps) exp(-v / v0) per car -0.05 .. 0.19, Mz median 0 at
 # any steer rate, where it is not 0 it is 1/5 of this law): its tyre has no twist torque, so the law is the real tyre's.
-# (b) Jacking: kingpin inclination and caster lift the front as it steers, a restoring torque, present at any speed (geometry, not speed: it is played at
-# every speed, only faded in after a start, a gap or a missing reading; the derived torque has no centring term of this geometry, its caster is a
-# lateral-force term). As given in Gillespie (Fundamentals of Vehicle Dynamics, the
+# (b) Jacking: kingpin inclination and caster lift the front as it steers, a restoring torque, present at any speed, so it fades only where
+# the derived torque (which has the aligning torque the speed brings) fades in. As given in Gillespie (Fundamentals of Vehicle Dynamics, the
 # steering system chapter; not re-checked against the book here) the vertical loads' moment about the steering axes is
 #   M = -(Fz_L + Fz_R) d sin(KPI) sin(delta) + (Fz_L - Fz_R) d sin(caster) cos(delta),
 # d the kingpin's lateral offset at the wheel (0.08 m: scrub radius ~0.02 m + wheel radius 0.3 m x tan KPI), so the kingpin term's lever is
@@ -532,7 +531,9 @@ SCRUB_SLEW = 4.0                         # rad/s of road wheel: the angle the ja
 SCRUB_GAP = 0.2                          # s: samples further apart than this restart the jacking's fade-in
 JACK_FADE_IN = 0.2                       # s: the jacking fades in over this after the first sample, a gap or a missing reading
 JACK_ARM = 0.08 * math.sin(math.radians(12.0))          # m: d sin(sigma), 0.017 (ASSUMED d, sigma)
-JACK_CASTER = 0.08 * math.sin(math.radians(5.0))        # m: d sin(caster), 0.007 (ASSUMED d, caster)
+JACK_CASTER = 0.0                        # m: the caster term's lever, off: two derivations disagree on its sign (Gillespie's +(FzL-FzR) d sin(caster) cos(delta), a virtual-work check
+                                         # -(FzL-FzR)(r_s sin(nu) + t sin(lambda)) cos(delta)); ACR's fitted levers -0.003..-0.008 (Fabia), ~0 (S4), +0.007 (Abarth). Unresolved
+JACK_FADE = (2.5, 5.0)                   # m/s: the jacking torque fades out over this speed (the derived torque comes in over it)
 
 
 def _ramp(x, lo, hi):
@@ -570,7 +571,7 @@ class LowSpeedTorque:
         e0 = math.exp(-SCRUB_END / SCRUB_V0)
         self.twist = SCRUB_K * max(mu, 0.0) * fz * a * max((math.exp(-max(speed, 0.0) / SCRUB_V0) - e0) / (1.0 - e0), 0.0)
         lift = -JACK_ARM * fz * math.sin(self.prev) + JACK_CASTER * (dfz if finite(dfz) else 0.0) * math.cos(self.prev)
-        self.jack = lift * self.fade_in          # (geometry: at every speed, only the fade-in after a start)
+        self.jack = lift * self.fade_in * (1.0 - _ramp(speed, *JACK_FADE))
         return self.jack
 
 

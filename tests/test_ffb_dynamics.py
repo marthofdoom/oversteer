@@ -426,6 +426,20 @@ def test_the_classic_mapping_stays_a_total():
     assert fd.column_targets(0.1, 3.5, own, damping_scale=0.1)[0] == round(0.1 * 848)
 
 
+def test_friction_scale_is_rho_in_the_knee_mapping_and_the_impedance_in_the_classic(tmp_path):
+    path = dyn_wheel(tmp_path)
+    engine, t = playing_engine(path)
+    seen = []
+    real = engine._dyn.column
+    engine._dyn.column = lambda *a, **k: (seen.append((a, k)), real(*a, **k))[1]
+    for mapping, want in (('knee', engine.model.rho()), ('classic', None)):
+        engine.model.mapping = mapping
+        seen.clear()
+        t = feed(engine, t, 0.5)
+        assert seen and all((a[-1] if len(a) > 7 else k.get('friction_scale')) == want for a, k in seen)
+    engine.stop()
+
+
 def test_the_slider_reaches_the_driver_on_top_of_the_calibrated_own(tmp_path):
     path = dyn_wheel(tmp_path)
     engine, t = playing_engine(path)
