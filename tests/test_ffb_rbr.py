@@ -2066,22 +2066,35 @@ def _derived_turn(rate, speed, seconds=0.5, hz=236.0, steer0=0.0):
     return rack, rim
 
 
-def test_derived_parking_speed_twist_opposes_the_steer_rate_standing_and_is_gone_by_2_5_ms():
-    left, rim_l = _derived_turn(0.5, 0.0)
-    right, rim_r = _derived_turn(-0.5, 0.0)
-    assert left.low_kp < 0.0 < right.low_kp and rim_l < 0.0 < rim_r          # the torque turns the wheel back, through the assist
-    assert abs(left.low_kp) > 50.0 and left.derived == 0.0                  # (the derived torque itself says nothing there)
-    mid, _ = _derived_turn(0.5, 1.0)
-    fast, rim_f = _derived_turn(0.5, 2.5)
-    assert abs(fast._low.scrub) == 0.0 < abs(mid._low.scrub) < abs(left._low.scrub)
+def test_derived_parking_speed_twist_is_friction_and_the_constant_force_is_jacking_only():
+    left, rim_l = _derived_turn(0.5, 0.0, steer0=0.3)
+    right, rim_r = _derived_turn(-0.5, 0.0, steer0=0.3)
+    held, rim_h = _derived_turn(0.0, 0.0, steer0=0.3)
+    assert left.low_kp < 0.0 and rim_l < 0.0 and left.derived == 0.0            # (the derived torque itself says nothing there)
+    assert left._low.twist > 50.0 and left.twist_hands() > 0.0
+    assert left._low.twist == pytest.approx(held._low.twist) == pytest.approx(right._low.twist)    # (no rate in it)
+    jack = lambda r: r.low_kp / math.sin(r._low.prev)
+    assert jack(left) == pytest.approx(jack(held), rel=1e-6) == pytest.approx(jack(right), rel=1e-6)    # (the constant force is the angle's alone, not the rate's)
+    mid, fast = _derived_turn(0.5, 1.0), _derived_turn(0.5, 2.5)
+    assert fast[0].twist_hands() == 0.0 < mid[0].twist_hands() < left.twist_hands()
     still, rim_s = _derived_turn(0.0, 0.0)
-    assert abs(still._low.scrub) < 1e-6 and still._low.jack == 0.0 and rim_s == pytest.approx(0.0, abs=1e-9)   # (no steer, no rate: nothing)
+    assert still.low_kp == 0.0 and rim_s == pytest.approx(0.0, abs=1e-9) and still.twist_hands() > 0.0   # (no angle, no jacking; the friction coefficient stands)
+
+
+def test_derived_jacking_uses_the_left_right_front_load_difference_for_the_caster_term():
+    even, uneven = derived_rack(), derived_rack()
+    for rack, load in ((even, (3000.0, 3000.0)), (uneven, (2500.0, 3500.0))):
+        for i in range(300):
+            s = physics_sample(i / 236.0, ay=0.0, speed=0.0, steer=0.3)
+            s.tyre_load = load + (3000.0, 3000.0)
+            rack.feed(i / 236.0, s, None)
+    assert uneven.low_kp < even.low_kp < 0.0                                    # (the right front carries more)
 
 
 def test_derived_parking_speed_torque_does_not_step_where_the_derived_torque_comes_in():
     prev = None
     for speed in [i * 0.05 for i in range(0, 120)]:
-        _rack, rim = _derived_turn(0.5, speed, seconds=0.3, steer0=0.1)
+        _rack, rim = _derived_turn(0.5, speed, seconds=0.5, steer0=0.1)
         if prev is not None:
             assert abs(rim - prev) < 0.25, speed
         prev = rim

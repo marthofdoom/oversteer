@@ -487,29 +487,33 @@ def kingpin(fy, s, tp_scale=1.0, caster=CASTER, mu=None, use=None, peak=None, bl
 
 
 # -- the front axle's torque at parking speed (RbrRack, ForzaRack: the games send nothing of it) --
-# A car's column carries two torques there that Newton's lateral force does not have. (a) The tyre's twist (scrub) torque: a contact patch
-# turned on the spot sticks and slides, Mz = (2/3) mu Fz a for a circular patch of radius a = sqrt(Fz / (pi p)) (p the contact pressure),
-# friction-like in the steer rate (tanh), gone within a few km/h of rolling (the rolling tyre turns the spin into slip: exp(-v / SCRUB_V0)).
-# ACR's tyres were checked for it (tyre_mz of the front pair at v < 2.5 m/s over 23 captures, 7 cars; r2 of -A Fz tanh(rate / eps) exp(-v / v0)
-# per car -0.05 .. 0.19, Mz median 0 at any steer rate, where it is not 0 it is 1/5 of this law): its tyre has no twist torque, so the
-# law is the real tyre's. (b) Jacking: kingpin inclination and caster lift the front as it steers, a restoring Fz J sin(delta), present at any
-# speed, so it fades only where the derived torque (which has the aligning torque the speed brings) fades in.
-# SOURCES: the (2/3) mu Fz a form is the textbook uniform-pressure circular patch (Pacejka, Tyre and Vehicle Dynamics, spin / turn slip);
-# p = 220 kPa is an ASSUMPTION (tyre inflation 200-250 kPa plus carcass stiffness), as are J = 0.037 m (KPI 12 deg x 0.08 m wheel offset
-# + caster 5 deg x 0.3 m tyre radius: 0.017 + 0.026 m, after Gillespie's KPI / caster moment forms; typical values, no car's own) and the
-# rate constants below (no measurement of the games' steer rate noise).
+# A car's column carries two torques there that Newton's lateral force does not have.
+# (a) The tyres' twist (scrub) torque: a contact patch turned on the spot sticks and slides, Mz = (2/3) mu Fz a for a circular patch of
+# radius a = sqrt(Fz / (pi p)) (p the contact pressure), friction-like (Coulomb: it opposes the motion, whatever the rate), gone within a few
+# km/h of rolling (the rolling tyre turns the spin into slip: exp(-v / SCRUB_V0)). It is played as the driver's own column FRICTION
+# (ffb_dyn_friction: the driver works it from the wheel's measured velocity, so it can only resist, never push a released wheel), its
+# coefficient `twist` (Nm at the kingpins) from here; never as a force from the telemetry's steer rate. ACR's tyres were checked for it (tyre_mz
+# of the front pair at v < 2.5 m/s over 23 captures, 7 cars; r2 of -A Fz tanh(rate / eps) exp(-v / v0) per car -0.05 .. 0.19, Mz median 0 at
+# any steer rate, where it is not 0 it is 1/5 of this law): its tyre has no twist torque, so the law is the real tyre's.
+# (b) Jacking: kingpin inclination and caster lift the front as it steers, a restoring torque, present at any speed, so it fades only where
+# the derived torque (which has the aligning torque the speed brings) fades in. Per wheel, steered by delta, the wheel centre (a lateral
+# distance d from the steering axis at its height) rises by d sin(sigma) (1 - cos delta), so the axle's two wheels give the restoring
+# torque Fz_axle d sin(sigma) sin(delta): J_KPI = d sin(sigma) with d = 0.08 m (scrub radius ~0.02 m + wheel radius 0.3 m x tan sigma at
+# the ground) and sigma = 12 deg, 0.017 m (Gillespie, Fundamentals of Vehicle Dynamics, ch. 7: the kingpin inclination moment). The caster
+# term is not a lever on the axle load: the outer wheel rises and the inner falls by R sin(tau) sin(delta) each, so it cancels on equal loads
+# and leaves (Fz_L - Fz_R) R sin(tau) sin(delta) with R = 0.3 m, tau = 5 deg (0.026 m): RBR's loads give it, FH6 sends none, so FH6 has the
+# kingpin term only.
+# ASSUMED: p = 220 kPa (inflation 200-250 kPa plus carcass), d, sigma, R, tau (typical values, no car's own).
 SCRUB_K = 2.0 / 3.0
 SCRUB_PRESSURE = 2.2e5                   # Pa: the contact patch's mean pressure (ASSUMED)
-SCRUB_RATE_EPS = 0.05                    # rad/s of road wheel: the steer rate at which the twist torque is tanh(1) of its saturation
 SCRUB_V0 = 0.5                           # m/s: the twist torque's fade with rolling speed
 SCRUB_END = 2.5                          # m/s: it is 0 from here (RbrRack's derived torque starts here: no step at the crossover)
-SCRUB_RATE_TAU = 0.1                     # s: the steer rate's low-pass (a packet's quantised steer difference)
-SCRUB_RATE_DEAD = 0.03                   # rad/s of road wheel: a rate under this is the steer reading's noise (RBR's steer steps 0.0005 rad at 236/s: 0.12 rad/s
-                                         # of rate, saturating the tanh; the replay played 20 Nm from a wheel held still), not a turning wheel
-SCRUB_SLEW = 4.0                         # rad/s of road wheel: the angle follows the wheel's at most this fast (a reset or a teleport is not steering;
-                                         # a hand's fastest is under 1: 600 deg/s over a ratio of 14)
-SCRUB_GAP = 0.2                          # s: samples further apart than this restart the rate
-JACK_ARM = 0.037                         # m: the jacking torque per N of axle load and sin of the road wheel angle (ASSUMED)
+SCRUB_SLEW = 4.0                         # rad/s of road wheel: the angle the jacking reads follows the wheel's at most this fast (a reset or a
+                                         # teleport is not steering; a hand's fastest is under 1: 600 deg/s over a ratio of 14)
+SCRUB_GAP = 0.2                          # s: samples further apart than this restart the jacking's fade-in
+JACK_FADE_IN = 0.2                       # s: the jacking fades in over this after the first sample, a gap or a missing reading
+JACK_ARM = 0.08 * math.sin(math.radians(12.0))          # m: d sin(sigma), 0.017 (ASSUMED d, sigma)
+JACK_CASTER = 0.3 * math.sin(math.radians(5.0))         # m: R sin(tau), 0.026 (ASSUMED R, tau)
 JACK_FADE = (2.5, 5.0)                   # m/s: the jacking torque fades out over this speed (the derived torque comes in over it)
 
 
@@ -518,40 +522,38 @@ def _ramp(x, lo, hi):
 
 
 class LowSpeedTorque:
-    """The front axle's kingpin torque (Nm, front_torque's sign: positive steer is left, the torques oppose it) at parking speed: the tyres'
-    twist torque against the steer rate and the jacking torque against the road wheel angle (see above). One instance per rack;
-    `step` once per telemetry sample."""
+    """The front axle's torque at parking speed (see above), one instance per rack, `step` once per telemetry sample. `twist` is the twist
+    torque's coefficient (Nm at the kingpins, >= 0: the driver's friction plays it); the return value is the jacking torque (Nm at the
+    kingpins, front_torque's sign: positive steer is left, it turns the wheel back), a force from the wheel's angle."""
 
     def __init__(self):
         self.reset()
 
     def reset(self):
         self.at = self.prev = None       # (the time of the last sample; the road wheel angle followed)
-        self.rate = 0.0                  # rad/s of road wheel, low-passed
-        self.scrub = self.jack = 0.0     # Nm at the kingpins
+        self.twist = self.jack = 0.0
+        self.fade_in = 0.0
 
-    def step(self, t, delta, speed, fz_axle, mu):
-        """The kingpin torque for the road wheel angle `delta` (rad), `speed` (m/s), the front axle's load `fz_axle` (N) and the grip `mu`."""
+    def step(self, t, delta, speed, fz_axle, mu, dfz=0.0):
+        """For the road wheel angle `delta` (rad), `speed` (m/s), the front axle's load `fz_axle` (N), the grip `mu` and the left-right load
+        difference `dfz` = Fz_L - Fz_R (N; 0 where the game sends none). No speed: nothing, and the fade-in starts again."""
         last, self.at = self.at, t
         if not (finite(delta) and finite(speed) and finite(fz_axle) and finite(mu)):
-            self.prev, self.rate, self.scrub, self.jack = None, 0.0, 0.0, 0.0
+            self.prev, self.twist, self.jack, self.fade_in = None, 0.0, 0.0, 0.0
             return 0.0
         dt = None if last is None or self.prev is None else t - last
         if dt is None or dt > SCRUB_GAP or dt < 0.0:
-            self.rate, self.prev = 0.0, delta
+            self.prev, self.fade_in = delta, 0.0
         elif dt > 0.0:
-            step = min(max(delta - self.prev, -SCRUB_SLEW * dt), SCRUB_SLEW * dt)
-            jump = abs(delta - self.prev) > SCRUB_SLEW * dt         # (faster than a hand: the game's, it turns nothing: no twist)
-            self.rate += min(dt / SCRUB_RATE_TAU, 1.0) * ((0.0 if jump else step / dt) - self.rate)
-            self.prev += step
-        delta = self.prev
+            self.prev += min(max(delta - self.prev, -SCRUB_SLEW * dt), SCRUB_SLEW * dt)
+            self.fade_in = min(self.fade_in + dt / JACK_FADE_IN, 1.0)
         fz = max(fz_axle, 0.0)
         a = math.sqrt(fz / 2.0 / (math.pi * SCRUB_PRESSURE))
         e0 = math.exp(-SCRUB_END / SCRUB_V0)
-        fade = max((math.exp(-max(speed, 0.0) / SCRUB_V0) - e0) / (1.0 - e0), 0.0)
-        self.scrub = -SCRUB_K * max(mu, 0.0) * fz * a * math.copysign(math.tanh(max(abs(self.rate) - SCRUB_RATE_DEAD, 0.0) / SCRUB_RATE_EPS), self.rate) * fade
-        self.jack = -JACK_ARM * fz * math.sin(delta) * (1.0 - _ramp(speed, *JACK_FADE))
-        return self.scrub + self.jack
+        self.twist = SCRUB_K * max(mu, 0.0) * fz * a * max((math.exp(-max(speed, 0.0) / SCRUB_V0) - e0) / (1.0 - e0), 0.0)
+        lift = -(JACK_ARM * fz - JACK_CASTER * (dfz if finite(dfz) else 0.0)) * math.sin(self.prev)
+        self.jack = lift * self.fade_in * (1.0 - _ramp(speed, *JACK_FADE))
+        return self.jack
 
 
 class LowPass:

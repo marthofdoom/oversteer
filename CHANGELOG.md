@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- RBR and Forza Horizon: steering torque at parking speed. The tyres' twist torque plays as the driver's column friction (resists the hands,
+  cannot drive a released wheel) and the kingpin inclination's jacking (plus RBR's caster term) turns the wheel back; both fade out by 2.5-5 m/s.
+  Forza's rack is ready standing still. See `docs/ffb-parking-speed.md`.
+
 ## 0.18.0-rc3 — 2026-11-08
 
 Prerelease. After installing, run **Calibrate wheel** again if you haven't since rc1.

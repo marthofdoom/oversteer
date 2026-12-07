@@ -1108,6 +1108,21 @@ class RackForce:
             return mz / ratio + self._boost * (full - mz / ratio)
         return ffb_carprops.driver_from_column(mz / ratio, speed, cls, hyd)
 
+    def _low_ratio(self):
+        return self.ratio
+
+    def twist_hands(self):
+        """The tyres' twist torque (ffb_forza.LowSpeedTorque.twist) as the driver's column FRICTION, Nm of Coulomb friction at the rim in hand force
+        (rho applied), through the same assist as the torque (0 with the rack's twist not known: the games that have none). The driver plays it from
+        the wheel's own measured velocity (ffb_dyn_friction, ffb_dynamics.column_targets `twist_nm`): it resists the hands and never drives a
+        released wheel."""
+        low = getattr(self, '_low', None)
+        if low is None or low.twist <= 0.0:
+            return 0.0
+        cls = 0.0 if ffb_carprops.power_settings()[0] == 'off' else self.assist * self.assist_level()
+        rim = ffb_carprops.driver_from_column(low.twist / self._low_ratio(), self._low_speed or 0.0, cls, not self.classic())
+        return rim * self.rho()
+
     def _game_torque(self, mz, cls, hyd, ratio, curve):
         """The driver's torque (Nm) for a kingpin torque `mz` where the game's force has the assist: the game's fitted gain
         curve scaled so the car's p99 lands where our class model puts it (rim_torque and align share it)."""
@@ -1689,7 +1704,8 @@ class RbrRack(RackForce):
         self._gate_at = None
         self._derived_fade = 0.0         # the speed fade
         self._low = ffb_forza.LowSpeedTorque()
-        self.low_kp = 0.0                # the parking-speed kingpin torque (Nm: twist and jacking, ffb_forza.LowSpeedTorque), added to the derived column
+        self.low_kp = 0.0                # the parking-speed jacking torque at the kingpins (Nm, ffb_forza.LowSpeedTorque), added to the derived column
+        self._low_speed = None           # (the speed it was for: twist_hands' assist)
         self._d_ay = self._d_rd = None   # the low-passes of a_y and of the yaw acceleration
         self._brake_pull = ffb_forza.BrakePull()        # Drive pull's Fx_FL - Fx_FR under braking (RBR sends no tyre forces)
         self.pull_dfx = 0.0              # ... its last value (N)
@@ -1949,12 +1965,14 @@ class RbrRack(RackForce):
         entry = car_data.entry(self.car)
         mass = (entry.get('mass_kg') if entry else None) or self.FLOOR_MASS
         load = getattr(sample, 'tyre_load', None)
+        dfz = 0.0
         if load is not None and len(load) > 1 and ffb_forza.finite(load[0]) and ffb_forza.finite(load[1]):
-            fz = load[0] + load[1]
+            fz, dfz = load[0] + load[1], load[0] - load[1]
         else:
             fz = ffb_forza.front_share(getattr(sample, 'drivetrain', None)) * mass * ffb_forza.G
         delta = steer * self.lock if ffb_forza.finite(steer) else math.nan
-        self.low_kp = self._low.step(t, delta, speed if speed is not None else math.nan, fz, self._mu_work())
+        self.low_kp = self._low.step(t, delta, speed if speed is not None else math.nan, fz, self._mu_work(), dfz)
+        self._low_speed = speed if ffb_forza.finite(speed) else None
 
     def _grip_trail(self, fy, fz, dt, speed, alpha=None, loaded=True):
         """The pneumatic trail at no slip (m), from the grip the fronts have shown, so nothing is told the surface: ffb_forza.trail_tp0(mu)
@@ -2107,6 +2125,9 @@ class RbrRack(RackForce):
         serves until the fit has enough), and the INI has not turned it off."""
         return bool(self.spring_on and self.ratio_known and self.lock_known and self.ready)
 
+    def _low_ratio(self):
+        return self.ratio if self.ratio_known else self.DERIVED_RATIO
+
     def power_steering(self):
         """'off' (the column torque) or 'model' (ours): the game's force carries no assist to follow."""
         return 'off' if ffb_carprops.power_settings()[0] == 'off' else 'model'
@@ -2116,7 +2137,7 @@ class RbrRack(RackForce):
         if self.source == 'derived':
             if self.derived is None:
                 return None
-            column = self.derived * self._fresh() + self.low_kp * self._fresh() / (self.ratio if self.ratio_known else self.DERIVED_RATIO)
+            column = self.derived * self._fresh() + self.low_kp * self._fresh() / self._low_ratio()
         elif self.column is None:
             return None
         speed = getattr(sample, 'speed', None)
@@ -2205,7 +2226,7 @@ class ForzaRack(RackForce):
         self._mass_saved = None
         self._brake_pull, self._wheel_loads, self.pull_dfx = ffb_forza.BrakePull(), ffb_forza.WheelLoads(), 0.0   # (Drive pull's brake side, per car)
         self.moving = False
-        self._low, self.low_kp = ffb_forza.LowSpeedTorque(), 0.0      # (the parking-speed kingpin torque, ffb_forza.LowSpeedTorque)
+        self._low, self.low_kp, self._low_speed = ffb_forza.LowSpeedTorque(), 0.0, None      # (the parking-speed jacking torque, ffb_forza.LowSpeedTorque)
         super().reset(car)
         self.ratio, self.assist = self._mapped_ratio(), self.ASSIST
         self.ratio_known = True
@@ -2376,9 +2397,9 @@ class ForzaRack(RackForce):
                                         1.0 if pud[0] else -1.0)
             torque -= scrub * self.pull_dfx       # the brakes' couple, -scrub (Fx_FL - Fx_FR) at the kingpins (_pull)
         # (Newton's torque is faded in over the speeds the rack was not played at: a car standing has its a_y and yaw from the game's resets,
-        # not from tyres; the parking-speed torque is added whole)
+        # not from tyres; no speed is none of it; the parking-speed jacking torque is added whole)
         speed = sample.speed
-        w = 1.0 if not ffb_forza.finite(speed) else min(max((speed - self.MOVING_OFF) / (self.MOVING_ON - self.MOVING_OFF), 0.0), 1.0)
+        w = 0.0 if not ffb_forza.finite(speed) else min(max((speed - self.MOVING_OFF) / (self.MOVING_ON - self.MOVING_OFF), 0.0), 1.0)
         return w * torque + self.low_kp
 
     def _lead_update(self, t, sample):
@@ -2556,8 +2577,10 @@ class ForzaRack(RackForce):
             self._align.add(self._sat(alpha), torque, dt)       # (the spring's stiffness, as RackForce.feed)
         steer = sample.steer
         mu = self._limit_grip.mu() or 1.0
-        self.low_kp = self._low.step(t, steer * self.lock if ffb_forza.finite(steer) else math.nan, speed,
+        # (the kingpin inclination's jacking only: FH6 sends no wheel loads, so the caster term's left-right difference is not known)
+        self.low_kp = self._low.step(t, steer * self.lock if ffb_forza.finite(steer) else math.nan, sample.speed,
                                      ffb_forza.front_share(sample.drivetrain) * self.mass * ffb_forza.G, mu)
+        self._low_speed = sample.speed if ffb_forza.finite(sample.speed) else None
         corr = self._corr
         self.fit = corr.r()
         self.refused = 'mismatch' if (self.moving_time >= self.MIN_TIME and corr.spread() >= self.MIN_SPREAD
@@ -3827,7 +3850,8 @@ class FfbEngine:
         model.align_on = want
         relief = self._fast_spin_relief and self._gear_drive == 'gear' and not model.classic()
         stage.column(t, model.impedance(), model.wheel_peak, model.rho() ** 2 if relief else model.damping_scale(),
-                     not model.classic() and not relief, ffb_carprops.rack_preload() * model.rho())
+                     not model.classic() and not relief, ffb_carprops.rack_preload() * model.rho(),
+                     model.twist_hands() if rbr or fz else 0.0)
 
     def _align_write(self, theta_a_deg, k_fs, tau_fs):
         """RackForce's spring to the driver (its k already carries the overall steering strength, like the rest of the
