@@ -40,6 +40,8 @@ import os
 import threading
 import time
 
+from .seat_shaker import CLUNK_HZ, SPLIT_HZ, lr_weights
+
 VENDOR, PRODUCT = 0x057E, 0x2009            # the Switch Pro Controller (Joy-Cons are Bluetooth only: not played raw)
 BUS_USB = 0x0003
 FF_RUMBLE = 0x50
@@ -60,11 +62,13 @@ STRONG_HZ = (RESONANCE[0] / 2 ** 0.5, RESONANCE[0] * 2 ** 0.5)     # the octave 
 BELIEVABLE = 20.0                            # Hz: a texture frequency under this (hardly any sliding speed) is not used
 STRONG = 0.3                                 # traction amplitude from which an event takes both bands and mutes the engine
 ENGINE_BOOST = 0.0                           # 0..1: the engine also at the high band's resonance, this share of its amplitude
-# Where each actuator first FEELS a sine of that frequency on the seat (amplitude 0..1), at a few frequencies across the
-# bands; between them it is interpolated over log frequency, outside held. NOT MEASURED YET: 0.5 everywhere is a
-# conservative default until scripts/hd-feel-ladder.py has been run on the chair with the user's Switch Pro (it prints
-# the steps; the first step felt per frequency / 10 is the value). The same kind of table as the G29's force LUT.
-FEEL_FLOOR = ((40.0, 0.5), (80.0, 0.5), (160.0, 0.5), (320.0, 0.5))
+# Where each actuator first FEELS a sine of that frequency on the seat (amplitude 0..1), per band, at a few frequencies
+# across the band; between them it is interpolated over log frequency, outside held. NOT MEASURED YET: 0.5 everywhere is
+# a conservative default until scripts/hd-feel-ladder.py has been run on the chair with the user's Switch Pro (it plays
+# both bands and prints the steps; the first step felt per band and frequency / 10 is the value). The same kind of table
+# as the G29's force LUT. Applied by HdMapper(compensate=True) (the shaker process), never to the audio output.
+FEEL_FLOOR = {'low': ((40.0, 0.5), (80.0, 0.5), (160.0, 0.5), (320.0, 0.5)),
+              'high': ((160.0, 0.5), (320.0, 0.5), (640.0, 0.5))}
 
 # amplitude x 1000 of each step 0..100 (the kernel's joycon_rumble_amplitudes)
 AMPLITUDES = (0, 10, 12, 14, 17, 20, 24, 28, 33, 40, 47, 56, 67, 80, 95, 112, 117, 123, 128, 134, 140, 146, 152, 159, 166,
@@ -110,9 +114,10 @@ def amp_step(amplitude):
     return lo - 1 if lo > 1 and a - AMPLITUDES[lo - 1] < AMPLITUDES[lo] - a else lo
 
 
-def feel_floor(hz, table=None):
-    """The amplitude at which a sine of `hz` is first felt (FEEL_FLOOR, linear in log frequency between its points)."""
-    table = FEEL_FLOOR if table is None else table
+def feel_floor(hz, table=None, band='low'):
+    """The amplitude at which a sine of `hz` on `band` is first felt (FEEL_FLOOR, linear in log frequency between its
+    points)."""
+    table = FEEL_FLOOR[band] if table is None else table
     if hz <= table[0][0]:
         return table[0][1]
     for (f0, a0), (f1, a1) in zip(table, table[1:]):
@@ -121,22 +126,15 @@ def feel_floor(hz, table=None):
     return table[-1][1]
 
 
-def feel(hz, amplitude, table=None):
-    """A requested amplitude to the one that is felt: 0 stays 0 (silence stays silence), a > 0 maps to
-    floor(hz) + (1 - floor(hz)) x a, so the smallest sound the synth asks for is just above the feel threshold and
-    full stays full. Frequencies and the amplitudes' order are unchanged."""
-    if not amplitude > 0.0:
+def feel(hz, amplitude, table=None, band='low'):
+    """A requested amplitude to the one that is felt: 0 stays 0, and so does anything the device would encode as 0
+    anyway (amp_step; no step up to the floor out of nothing), a > 0 maps to floor(hz) + (1 - floor(hz)) x a, so the
+    smallest sound the synth asks for is just above the feel threshold and full stays full. Frequencies and the
+    amplitudes' order are unchanged."""
+    if not amp_step(amplitude) > 0:
         return 0.0
-    floor = feel_floor(hz, table)
+    floor = feel_floor(hz, table, band)
     return floor + (1.0 - floor) * min(amplitude, 1.0)
-
-
-def compensate_side(side, table=None):
-    """One actuator's (low Hz, low amp, high Hz, high amp) with each amplitude through feel(); None stays None."""
-    if side is None:
-        return None
-    low_hz, low, high_hz, high = side
-    return low_hz, feel(low_hz, low, table), high_hz, feel(high_hz, high, table)
 
 
 def encode_side(low_hz, low_amp, high_hz, high_amp):
@@ -183,7 +181,8 @@ class HdMapper:
     plays an octave above on the high band, and the two are weighted (`weights`) so that the one that enters or
     leaves at an edge of the two-octave span does so at zero, while the 226 Hz one that changes band is at full."""
 
-    def __init__(self, boost=None):
+    def __init__(self, boost=None, compensate=False):
+        self.compensate = compensate                 # amplitudes through feel(): once per event, before the octave shares
         self.boost = ENGINE_BOOST if boost is None else min(max(float(boost), 0.0), 1.0)
         self._noise = 0x1F123BB5
         self._chatter, self._last = 0.0, None        # the pulse's phase (cycles) and when it was last moved on
@@ -219,14 +218,20 @@ class HdMapper:
         return x / 4294967296.0
 
     @staticmethod
-    def engine(parts):
-        """The low band (Hz, amplitude); None where the engine is silent."""
-        hz, amp = parts.get('hz') or 0.0, (parts.get('engine') or 0.0) + (parts.get('thump') or 0.0)
-        if hz < 1.0 or amp < FLOOR:
+    def engine(parts, route='full', split=SPLIT_HZ):
+        """The low band (Hz, amplitude); None where the engine is silent. route 'high': this controller reproduces what
+        is above the crossover only (another output has the low end): the firing frequency's amplitude and the
+        gear thump's (CLUNK_HZ) are weighted by the crossover's high share."""
+        hz, engine, thump = parts.get('hz') or 0.0, parts.get('engine') or 0.0, parts.get('thump') or 0.0
+        if hz < 1.0 or engine + thump < FLOOR:
             return None
         while hz > ENGINE_HZ[1]:
             hz *= 0.5
-        return max(hz, ENGINE_HZ[0]), min(amp, 1.0)
+        hz = max(hz, ENGINE_HZ[0])
+        if route == 'high':
+            engine, thump = engine * lr_weights(hz, split)[1], thump * lr_weights(CLUNK_HZ, split)[1]
+        amp = engine + thump
+        return (hz, min(amp, 1.0)) if amp >= FLOOR else None
 
     def traction(self, parts, now):
         """(the pulse's amplitude now, the event's strength, the low band's carrier Hz or None for the resonance);
@@ -246,21 +251,26 @@ class HdMapper:
             return (strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spinning'))
         return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, None
 
-    def bands(self, parts, now=0.0):
-        """(left, right), each (low Hz, low amplitude, high Hz, high amplitude), the two the same; None for silence."""
-        engine, traction = self.engine(parts), self.traction(parts, now)
+    def bands(self, parts, now=0.0, route='full', split=SPLIT_HZ):
+        """(left, right), each (low Hz, low amplitude, high Hz, high amplitude), the two the same; None for silence.
+        route 'high': another output reproduces the low end (see engine); traction is above the crossover already."""
+        engine, traction = self.engine(parts, route, split), self.traction(parts, now)
         if engine is None and traction is None:
             return None, None
         low_hz, low = engine or (RESONANCE[0], 0.0)
         high_hz, high = RESONANCE[1], low * self.boost
+        comp = self.compensate
+        if comp:
+            low, high = feel(low_hz, low), feel(high_hz, high, band='high')
         if traction is not None:
             pulse, strength, carrier = traction
-            high = pulse
+            high = feel(high_hz, pulse, band='high') if comp else pulse
             if strength >= STRONG:                      # both bands around resonance, nothing between the pulses
-                low_hz, low = RESONANCE[0], pulse
+                low_hz, low = RESONANCE[0], feel(RESONANCE[0], pulse) if comp else pulse
                 if carrier is not None:
                     share = self.weights(carrier)
-                    low_hz, low, high_hz, high = carrier, pulse * share[0], 2.0 * carrier, pulse * share[1]
+                    level = feel(carrier, pulse) if comp else pulse     # (the event's level, felt: once, then shared)
+                    low_hz, low, high_hz, high = carrier, level * share[0], 2.0 * carrier, level * share[1]
         side = (low_hz, low, high_hz, high)
         return side, side
 
@@ -399,9 +409,8 @@ class HdOutput:
 
     JOIN = 0.5                                         # s close(wait=True) gives the thread to finish
 
-    def __init__(self, hidraw, event, opener=None, raw_opener=None, sleep=None, others=(), writer=None, compensate=True):
+    def __init__(self, hidraw, event, opener=None, raw_opener=None, sleep=None, others=(), writer=None):
         self.path = hidraw
-        self.compensate = compensate                   # amplitudes through feel() (the ladder script plays them as asked)
         self.counter = 0
         self.sent_at = -1e9
         self.zeros = 0                                 # neutral packets still to send
@@ -469,8 +478,6 @@ class HdOutput:
         self.guard_id = -1
 
     def _write(self, left, right):
-        if self.compensate:
-            left, right = compensate_side(left), compensate_side(right)
         data = packet(self.counter, left, right)
         self.counter = (self.counter + 1) & 0x0F
         if self._write_raw(self.fd, data) != len(data):

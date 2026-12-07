@@ -896,6 +896,20 @@ class _Biquad:
         return y
 
 
+def lr_weights(hz, split=SPLIT_HZ):
+    """(low, high) amplitude shares 0..1 of a component at `hz` through a Linkwitz-Riley 4th-order crossover at `split`
+    (ErmMapper's own split): 1 / (1 + x^4) and x^4 / (1 + x^4) with x = hz / split, -6 dB each at the split, flat sum."""
+    x4 = (max(hz, 0.0) / split) ** 4
+    return 1.0 / (1.0 + x4), x4 / (1.0 + x4)
+
+
+def route_magnitudes(magnitudes, route='full'):
+    """An ERM pad's (strong, weak) magnitudes for its place among the outputs: 'full' unchanged, 'low' only the strong
+    (heavy, slow) motor, which reproduces the content under the crossover, 'high' only the weak one."""
+    strong, weak = magnitudes
+    return (strong, 0.0) if route == 'low' else (0.0, weak) if route == 'high' else (strong, weak)
+
+
 class ErmMapper:
     """The waveform to an ERM pad's two motors, magnitude only: strong (heavy rotor: slow) below SPLIT_HZ, weak
     (light rotor: fast) above, by a Linkwitz-Riley 4th-order split (two cascaded Butterworth sections each side: -6 dB

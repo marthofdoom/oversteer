@@ -287,3 +287,14 @@ def test_the_outputs_payload_carries_each_lights_colour_and_reason(rig):  # noqa
     rig.controller.seat_shaker_lights = lambda chosen=None: 1 / 0               # a failing read leaves the page without lights
     rig.bridge.refresh()
     assert rig.state()['settings']['seat_shaker_outputs']['lights'] == {}
+
+
+def test_the_crossover_is_a_validated_web_setting_shown_with_its_range(rig):  # noqa: F811
+    rig.device.is_ready = lambda: False
+    rig.bridge.refresh()
+    entry = rig.state()['settings']['seat_shaker_crossover']
+    assert entry['value'] == 80 and entry['min'] == 40 and entry['max'] == 200
+    assert set_(rig, seat_shaker_crossover=120)[0] == 200 and rig.model.get_seat_shaker_crossover() == 120
+    assert rig.state()['settings']['seat_shaker_crossover']['value'] == 120
+    for bad in ('x', True, 1.5):
+        assert set_(rig, seat_shaker_crossover=bad)[0] == 400

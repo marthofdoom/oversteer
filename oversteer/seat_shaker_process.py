@@ -344,6 +344,7 @@ class ShakerProcess:
         # enabled, pad name, engine %, traction %, output (the older single choice), sink, the output set
         self._cfg = (False, None, 100, 100, 'controller', None, ('pad:',))
         self._channels = clean_channels()
+        self._crossover = ss.SPLIT_HZ
         self._sock = None
         self._proc = None
         self._executable = executable or sys.executable
@@ -381,6 +382,13 @@ class ShakerProcess:
         with self._lock:
             self._channels = channels
             self._send(('chan', channels))
+
+    def set_crossover(self, hz):
+        """The crossover (Hz) between a rumble pad and the Switch controller where both play: live, no restart."""
+        hz = clean_crossover(hz)
+        with self._lock:
+            self._crossover = hz
+            self._send(('xo', hz))
 
     def test_channel(self, channel):
         """Play the identifiable test signal on one audio channel (0 left, 1 right) and nothing else: through the process's
@@ -516,6 +524,7 @@ class ShakerProcess:
             self._proc, self._sock = proc, parent
             self._send(('cfg',) + self._cfg)
             self._send(('chan', self._channels))
+            self._send(('xo', self._crossover))
         self.status = 'on'
         logging.info("Seat shaker: process %d started", proc.pid)
 
@@ -595,6 +604,24 @@ def _audio_max():
     return MAX_BLOCK
 
 
+CROSSOVER_RANGE = (40.0, 200.0)       # Hz (the model's setting range)
+
+
+def clean_crossover(hz):
+    """The crossover in Hz, clamped to CROSSOVER_RANGE; the default (ss.SPLIT_HZ) where it is not a number."""
+    try:
+        return min(max(float(hz), CROSSOVER_RANGE[0]), CROSSOVER_RANGE[1])
+    except (TypeError, ValueError):
+        return ss.SPLIT_HZ
+
+
+def route_outputs(erm_open, hd_open):
+    """(the ERM pads' route, the Switch controller's) from which of the two kinds are open now: with both, the pads
+    reproduce the content under the crossover and the Switch controller the content above it ('low', 'high');
+    otherwise each plays the full mix, as does the audio output always. Several pads of one kind all play the same."""
+    return ('low', 'high') if erm_open and hd_open else ('full', 'full')
+
+
 def _child_entry(fd, parent):
     sock = socket.socket(fileno=fd)
     _child_main(sock, parent)
@@ -630,6 +657,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     audio, audio_for, audio_failed_at, audio_opened_at = None, None, 0.0, 0.0
     audio_delay, audio_unavailable, audio_logged = AUDIO_RETRY[0], False, ('', 0.0)
     channels = clean_channels()                       # the audio output's left and right (zone, strength)
+    crossover, xo_mapper = ss.SPLIT_HZ, None          # the pad/Switch crossover (Hz) and the pad mapper split there
     enabled, device, output, audio_device, outputs = False, None, 'controller', None, ('pad:',)
     engine = traction = 100
     reasons = {}                                    # output id -> why it is not open (the lights' tooltip)
@@ -665,6 +693,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     if renderer is not None:
                         renderer.update(frame)
                     last_sample = clock()
+                elif message[0] == 'xo':
+                    crossover, xo_mapper = clean_crossover(message[1]), None
                 elif message[0] == 'chan':
                     channels = message[1]
                     if renderer is not None:
@@ -752,7 +782,13 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             last_pass += n / ss.RATE
             if not pad_ids and not use_hd and not pads and hd is None:
                 continue
-            magnitudes = mapper.magnitudes(*mapper.feed(synth.render(n)))
+            erm_route, hd_route = route_outputs(any(i != 'hd' for i in pads), hd is not None or 'hd' in pads)
+            if erm_route == 'low':                          # a pad beside the Switch controller: its motors split at the crossover
+                if xo_mapper is None:
+                    xo_mapper = ss.ErmMapper(split=crossover)
+                magnitudes = xo_mapper.magnitudes(*xo_mapper.feed(synth.render(n)))
+            else:
+                magnitudes = mapper.magnitudes(*mapper.feed(synth.render(n)))
             if use_hd and hd is None and now - (hd_checked if 'hd' in pads else failed.get('hd', -1e9)) > 2.0:
                 # (with the fallback pad playing this is the recheck: raw access that appears later is taken up)
                 candidate = (hd_finder or _hd_candidate)(None)
@@ -765,7 +801,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         hd = (hd_opener or _open_hd)(candidate, opener)
                         if hd_mapper is None:
                             from .seat_shaker_hd import HdMapper
-                            hd_mapper = HdMapper()
+                            hd_mapper = HdMapper(compensate=True)
                         hd_event = candidate['event']
                         reasons.pop('hd', None)
                         logging.info("Seat shaker: HD rumble on %s (%s)", candidate['name'], candidate['hidraw'])
@@ -801,7 +837,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 hd = None
             if hd is not None:
                 try:
-                    hd.set(*hd_mapper.bands(synth.parts, now), now)
+                    hd.set(*hd_mapper.bands(synth.parts, now, hd_route, crossover), now)
                 except OSError as e:                  # unplugged: the other outputs play on
                     logging.warning("Seat shaker: the Switch Pro Controller is lost: %s", e)
                     hd.close()
@@ -828,7 +864,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 pads.pop(pid).close()
             for pid, pad in list(pads.items()):
                 try:
-                    pad.set(magnitudes[0], magnitudes[1], now)
+                    m = ss.route_magnitudes(magnitudes, hd_route if pid == 'hd' else erm_route)   # ('hd': the Switch as a plain pad)
+                    pad.set(m[0], m[1], now)
                 except OSError as e:                  # unplugged: the other outputs play on
                     logging.warning("Seat shaker: %s lost: %s", pad.path, e)
                     pad.close()

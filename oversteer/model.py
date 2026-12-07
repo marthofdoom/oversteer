@@ -106,6 +106,7 @@ class Model:
         'seat_shaker_traction': None,
         'seat_shaker_left_zone': None,
         'seat_shaker_left_level': None,
+        'seat_shaker_crossover': None,
         'seat_shaker_right_zone': None,
         'seat_shaker_right_level': None,
         'countersteer_gear_guard': None,
@@ -189,6 +190,7 @@ class Model:
         'seat_shaker_traction': 'integer',
         'seat_shaker_left_zone': 'string',
         'seat_shaker_left_level': 'integer',
+        'seat_shaker_crossover': 'integer',
         'seat_shaker_right_zone': 'string',
         'seat_shaker_right_level': 'integer',
         'countersteer_gear_guard': 'boolean',
@@ -1058,7 +1060,8 @@ class Model:
     SHAKER_LEVEL = 100
     SHAKER_KEYS = ('seat_shaker', 'seat_shaker_device', 'seat_shaker_engine', 'seat_shaker_traction', 'seat_shaker_output',
                    'seat_shaker_audio_device', 'seat_shaker_outputs', 'seat_shaker_left_zone', 'seat_shaker_left_level',
-                   'seat_shaker_right_zone', 'seat_shaker_right_level')
+                   'seat_shaker_right_zone', 'seat_shaker_right_level', 'seat_shaker_crossover')
+    SHAKER_CROSSOVER = (80, 40, 200)      # Hz: default, lowest, highest (seat_shaker.SPLIT_HZ: the Linkwitz-Riley split between a pad and the Switch controller)
     SHAKER_ZONES = ('both', 'seat', 'pedals', 'off')      # what an audio channel plays (seat_shaker.ZONES, the mono mix, nothing)
     SHAKER_OUTPUTS = ('controller', 'audio', 'hd')
     shaker_store = None             # the app-wide copy's file (set by the Gui): a profile that does not carry the keys
@@ -1083,7 +1086,7 @@ class Model:
             for key in ('seat_shaker_left_zone', 'seat_shaker_right_zone'):
                 if key in section:
                     cls.shaker_global[key] = section[key]
-            for key in ('seat_shaker_left_level', 'seat_shaker_right_level'):
+            for key in ('seat_shaker_left_level', 'seat_shaker_right_level', 'seat_shaker_crossover'):
                 if key in section:
                     cls.shaker_global[key] = int(section[key])
         except (OSError, ValueError, configparser.Error) as e:
@@ -1246,6 +1249,18 @@ class Model:
         if self.ui is not None:
             self.ui.set_seat_shaker_channels(self.get_seat_shaker_channels())      # (or the controls write the old values back)
             self.ui.controller.apply_seat_shaker()
+
+    def set_seat_shaker_crossover(self, value):
+        """The crossover (Hz, 40 to 200) between the outputs that reproduce the low end (a rumble pad) and the high end
+        (the Switch controller), Linkwitz-Riley 4th order; used only where both play."""
+        default, low, high = self.SHAKER_CROSSOVER
+        if self._set_shaker('seat_shaker_crossover', min(max(int(value), low), high)) and self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker_crossover(self):
+        default, low, high = self.SHAKER_CROSSOVER
+        value = self._shaker_value('seat_shaker_crossover')
+        return default if value is None else min(max(int(value), low), high)
 
     def get_seat_shaker_channels(self):
         """(left zone, left strength, right zone, right strength): both channels the mono mix at 100 % until set."""
@@ -1608,7 +1623,7 @@ class Model:
         self.ui.set_seat_shaker(self.get_seat_shaker(), self.get_seat_shaker_device(), self.get_seat_shaker_engine(),
                                 self.get_seat_shaker_traction(), self.get_seat_shaker_output(),
                                 self.get_seat_shaker_audio_device(), self.get_seat_shaker_outputs(),
-                                self.get_seat_shaker_channels())
+                                self.get_seat_shaker_channels(), self.get_seat_shaker_crossover())
         self.ui.set_countersteer_gear_guard(data['countersteer_gear_guard'], data['countersteer_gear_guard_level'])
         self.ui.set_countersteer_gear_flip(data['countersteer_gear_flip'])
         self.ui.set_countersteer_texture(data['countersteer_texture'],

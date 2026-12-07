@@ -125,14 +125,19 @@ says why.
   and it holds an endless zero FF_RUMBLE effect on the controller's event node, which the kernel stops when the process
   ends in any way (kill -9 too), making the driver send silence itself. Without that node the raw path is not used.
 
-Device response compensation: after the mapper and before the packet, `HdOutput` maps every requested amplitude a > 0 on
-a band at frequency f to floor(f) + (1 - floor(f)) x a (`feel`, `FEEL_FLOOR`: the amplitude where the actuator is first
-felt on the seat, a few points across 40 to 320 Hz, interpolated over log frequency), so what the data says is happening
-is above the feel threshold; 0 stays 0 (no hum), and the frequencies, timing and relative sizes are the synth's. (The ERM
-pads' equivalent is `ERM_START`.) The table is **not measured yet**: 0.5 at every point is a conservative default. To
-measure it, with no game or shaker playing, run `python3 scripts/hd-feel-ladder.py /dev/hidrawN` (the Switch Pro's node:
-`grep -l 057E /sys/class/hidraw/*/device/uevent`): it plays 40, 80, 160 and 320 Hz at amplitudes 0.1 to 1.0 (uncompensated),
-announcing each step, log `~/.cache/hd-feel-ladder/latest.log`; the first step felt at each frequency / 10 is its floor.
+Device response compensation: `HdMapper(compensate=True)` (the shaker process's; never the audio output) maps each
+event's level a > 0 to floor(f) + (1 - floor(f)) x a (`feel`; `FEEL_FLOOR['low']` and `['high']`: the amplitude where
+that band is first felt on the seat, a few frequencies across its range, interpolated over log frequency), so what the
+data says is happening is above the feel threshold. 0 stays 0 (no hum), and so does anything under the device's own
+quantum (`amp_step` 0); the engine is lifted at its firing frequency, a traction event once at its carrier before the
+octave shares are applied (so the tone entering at the fold still enters at zero), and the amplitudes played are the
+ones `set()` checks for silence. Frequencies, timing and relative sizes are the synth's. Routing (below) comes first, the
+compensation is per device after it. (The ERM pads' equivalent is `ERM_START`.) The tables are **not measured yet**: 0.5
+everywhere is a conservative default. To measure them, with no game or shaker playing, run
+`python3 scripts/hd-feel-ladder.py /dev/hidrawN` (the Switch Pro's node: `grep -l 057E /sys/class/hidraw/*/device/uevent`):
+it plays, uncompensated, the low band at 40, 80, 160 and 320 Hz, then the high band at 160, 320 and 640 Hz, at amplitudes
+0.1 to 1.0, announcing each step, log `~/.cache/hd-feel-ladder/latest.log`; the first step felt per band and frequency
+/ 10 is that point's floor.
 
 Traction frequencies (`HdMapper`; the speeds are `Synth.motion`, from the same telemetry channels as the amplitudes).
 A carrier is physical only where one frequency is believable, and that is a tyre that rolls: its tread blocks enter the
@@ -189,3 +194,25 @@ What stays visible, and why:
 
 Mounting: clamp each controller firmly to the chair's frame tube with a layer of rubber or cloth between, so nothing
 rattles or buzzes loose. A controller that only lies on the seat loses most of its force.
+
+## Recommended controllers
+
+A DualShock 4 (Sony 054c:05c4 / 09cc; any rumble pad works: Xbox-style, any FF_RUMBLE device that is not a wheel) for the
+low end plus a Switch Pro Controller on its USB cable for the higher frequencies. Each kind has a reproduction range: an
+ERM pad's heavy (strong) motor reproduces what is low (the gear change's 32 Hz clunk, the engine's firing frequency at low
+rpm), its light motor is a rough band above; the Switch Pro's LRAs reproduce around and above 80 Hz (resonance 160 and
+320 Hz; a 32 Hz clunk cannot be felt there, confirmed on the chair); the audio output reproduces everything.
+
+With an ERM pad and the Switch Pro both open, the synth's content is routed by frequency through a Linkwitz-Riley
+4th-order crossover (24 dB per octave: each side is -6 dB at the crossover and the two sum flat), 80 Hz by default, set
+between 40 and 200 Hz (`seat_shaker_crossover`, app-wide with the other keys; a "Crossover" row in the window and on the web page,
+shown only while a pad and the Switch controller are both ticked; it takes effect live, over the same socket as the other
+settings, the pad's motor split moving with it) (`ErmMapper(split=...)`, `lr_weights`; `route_outputs`, from which outputs are open now): the pad plays the part under
+it (its strong motor only; `route_magnitudes`), the Switch controller the part above it (`HdMapper.bands(..., route='high')`:
+the engine's firing frequency and the gear thump weighted by the high share at their frequencies, and all traction, whose
+carriers are above the crossover). The two cover the whole range, so nothing falls to the closest device; if one is lost
+the other plays the full mix again at once. A single output, or several of one kind (two pads), keeps the full mix, and the
+audio output always gets the full mix. Nothing is invented: timing, size and frequency are the synth's, only which device
+plays which part. What each alone does: the pad alone plays everything its two motors can (no pitch, no content over ~80 Hz
+but as power in the weak motor); the Switch Pro alone plays the engine and traction well and the clunk and low firing
+frequencies only faintly.

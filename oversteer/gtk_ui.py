@@ -1556,6 +1556,14 @@ class GtkUi:
                                                        (self.seat_shaker_audio_device,))
         shaker.add(self.seat_shaker_audio_row)
         self._build_seat_shaker_channels(shaker)
+        self.seat_shaker_crossover = Gtk.SpinButton.new_with_range(*self.SEAT_SHAKER_CROSSOVER_RANGE, 1)
+        self.seat_shaker_crossover.set_value(80)
+        self._seat_shaker_filling_xo = False
+        self.seat_shaker_crossover.connect('value-changed', lambda w: None if self._seat_shaker_filling_xo else
+                                           self.controller.model.set_seat_shaker_crossover(int(w.get_value())))
+        self.seat_shaker_crossover_row = self._setting_row(_("Crossover"), None, _(self.SEAT_SHAKER_CROSSOVER_TOOLTIP),
+                                                           (self.seat_shaker_crossover, Gtk.Label(label=_("Hz"))))
+        shaker.add(self.seat_shaker_crossover_row)
         self.seat_shaker_advice_row = self._setting_row(_("A dedicated seat shaker"), _(self.SEAT_SHAKER_ADVICE))
         shaker.add(self.seat_shaker_advice_row)
         self.seat_shaker_hd_status = self._status_label()
@@ -1728,6 +1736,10 @@ class GtkUi:
             self.countersteer_kick_level.set_value(int(level))
 
     SEAT_SHAKER_ZONE_NAMES = (('both', "Seat and pedals (mono mix)"), ('seat', "Seat"), ('pedals', "Pedals"), ('off', "Off"))
+    SEAT_SHAKER_CROSSOVER_RANGE = (40, 200)
+    SEAT_SHAKER_CROSSOVER_TOOLTIP = ("Where the vibration is split between a rumble pad and the Switch Pro Controller when both are ticked: the pad plays "
+                                     "what is below this frequency (its heavy motor), the Switch controller what is above (24 dB per octave, the two "
+                                     "add up flat). 80 Hz by default. The sound output always plays everything.")
     SEAT_SHAKER_CHANNEL_TOOLTIP = ("What this channel of the sound output plays: the seat's share of the vibration, the pedals' share "
                                      "(brake pulses, engine and clunks through the floor), both as one mix (the default) or nothing. "
                                      "Strength is applied after the engine and traction levels. Test plays a short signal on this "
@@ -1904,7 +1916,8 @@ class GtkUi:
             except Exception:
                 logging.exception("seat shaker: looking for a Switch Pro Controller")
         for row, visible in [(self.seat_shaker_audio_row, audio), (self.seat_shaker_advice_row, (pad or hd) and not audio),
-                             (hd_row, hd), (getattr(self, 'seat_shaker_swap_row', None), audio)] \
+                             (hd_row, hd), (getattr(self, 'seat_shaker_crossover_row', None), pad and hd),
+                             (getattr(self, 'seat_shaker_swap_row', None), audio)] \
                 + [(r, audio) for r in getattr(self, 'seat_shaker_channel_rows', ())]:
             if row is None:
                 continue
@@ -1914,7 +1927,7 @@ class GtkUi:
                 row.show_all()
 
     def set_seat_shaker(self, value, device, engine, traction, output='controller', audio_device=None, outputs=None,
-                        channels=None):
+                        channels=None, crossover=None):
         """The seat shaker's switch, levels 0..100, the set of outputs (None: the older single `output` and `device`)
         and the sound output (None: default)."""
         if not hasattr(self, 'seat_shaker'):
@@ -1925,6 +1938,10 @@ class GtkUi:
         self._fill_seat_shaker_outputs(outputs)
         self._show_seat_shaker_outputs(tuple(outputs))
         self.set_seat_shaker_channels(channels)
+        if crossover is not None and int(self.seat_shaker_crossover.get_value()) != int(crossover):
+            self._seat_shaker_filling_xo = True
+            self.seat_shaker_crossover.set_value(int(crossover))
+            self._seat_shaker_filling_xo = False
         if (self.seat_shaker_audio_device.get_active_id() or None) != audio_device:
             self._fill_seat_shaker_sinks(audio_device, scan=False)
         if self.seat_shaker.get_active() != bool(value):
