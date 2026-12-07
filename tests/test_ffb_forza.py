@@ -1320,3 +1320,13 @@ def test_both_pull_flags_are_off_by_default():
     assert rack._front(s, None, rack.pull_scrub()) == pytest.approx(rack._front(s, None, 0.0))
     bp = fz.BrakePull()
     assert bp.step(0.0, (3.0, 0.0, 0.0), 25.0, (4500.0, 400.0, 3000.0, 3000.0), 0.0, throttle=0.9, drive=1.0) == 0.0
+
+
+def test_trail_past_the_peak_follows_published_tyres():
+    """Near and past the peak the trail sits in the measured spread (Magic Formula passenger tyre 0.07-0.17 of the no-slip trail at the
+    peak's grip use; about 0 at the peak force per Milliken), not ACR's 0.225, and never goes negative."""
+    assert 0.07 <= fz.interp(fz.AXLE_TP_PAST, 1.075) <= 0.17
+    assert fz.interp(fz.AXLE_TP_PAST, 1.4) == 0.0 and fz.interp(fz.AXLE_TP_PAST, 3.0) == 0.0
+    xs = [0.6 + 0.01 * i for i in range(120)]
+    ys = [fz.interp(fz.AXLE_TP_PAST, x) for x in xs]
+    assert all(b <= a for a, b in zip(ys, ys[1:])) and min(ys) >= 0.0

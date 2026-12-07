@@ -54,8 +54,13 @@ TP_N = 4.0
 # kink); never above USE(u). One function, axle_fade, for ForzaRack, RbrRack's trail and its aligning spring (tables read as (x, y), held at the ends).
 AXLE_TP_USE = ((0.0, 1.0), (0.25, 1.0), (0.575, 0.829), (0.725, 0.718), (0.85, 0.592), (0.95, 0.474))
 AXLE_X_BLEND = (0.5, 0.7)
-# (x past 1.6: the fitted cells are 0.03, -0.05, -0.06 with a spread of about 0.03 each: no trail resolved from zero, held at 0, never negative)
-AXLE_TP_PAST = ((0.6, 0.610), (0.775, 0.485), (0.925, 0.310), (1.075, 0.225), (1.225, 0.108), (1.4, 0.041), (1.6, 0.0))
+# PAST the peak the curve is PHYSICS, not ACR's fit (scripts/ffb-new-game.py --refit only prints ACR's cells): ACR's cells kept 0.31 / 0.225 of the
+# no-slip trail at x 0.925 / 1.075 (its 97 %-of-top point), where published tyres keep 0.07-0.17 at that grip use (Magic Formula passenger tyre,
+# MathWorks combinedslipwheelsti default 235/45R18: the trail reaches 0 at 7-8 deg, before the force's 8.7-9.1 deg peak; Pacejka, Tyre and Vehicle
+# Dynamics ch. 3-4; Milliken RCVD: about 0 at the peak force) and the brush model 0.06. Moved to the middle of the measured spread, so the wheel
+# lightens before the grip runs out as a real tyre does; held at 0 past 1.4, never negative (only one fitted curve shows negative trail).
+# (ACR's own cells: 0.610 0.485 0.310 0.225 0.108 0.041 0.0; past 1.6: 0.03, -0.05, -0.06.) Before the peak (x <= 0.775) the fit is inside the spread.
+AXLE_TP_PAST = ((0.6, 0.610), (0.775, 0.450), (0.925, 0.200), (1.075, 0.120), (1.225, 0.040), (1.4, 0.0), (1.6, 0.0))
 # the grip in use at the slip over the peak slip (the same stretches' median u by x): what the aligning spring's shape takes for u
 AXLE_U_OF_X = ((0.0, 0.0), (0.1, 0.177), (0.3, 0.458), (0.5, 0.673), (0.7, 0.797), (0.9, 0.881), (1.15, 0.913), (1.65, 0.953))
 
