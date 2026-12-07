@@ -137,10 +137,11 @@ def load_capture(path):
     from oversteer.telemetry_formats import decode_sample
     meta, records = read_capture(path)
     items = []
-    for t, _addr, data in records:
-        s = decode_sample(data)
-        if s is not None and s.game_ffb is not None:
-            items.append((t, s))
+    with _sandbox():             # (RBR's decoder reads the install's Cars.ini and the car store: a replay's samples must not depend on a thread's clock)
+        for t, _addr, data in records:
+            s = decode_sample(data)
+            if s is not None and s.game_ffb is not None:
+                items.append((t, s))
     notes = []
     if not meta.get('ffb_tuning'):
         notes.append("capture header is not ffb_tuning: probably thinned, rate-bound metrics may be skipped")
