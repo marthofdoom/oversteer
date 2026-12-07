@@ -8,7 +8,6 @@ The channel, SOCKET (SOCK_SEQPACKET, one JSON object per message; an "id" in a r
 
     {"op": "list"}                               -> {"ok": true, "nodes": ["/dev/hidraw22", "/dev/input/event264", ...]}
     {"op": "open", "node": "/dev/input/event264"} -> {"ok": true} with a descriptor, or {"ok": false, "error": "..."}
-    {"op": "lights", "node": N, "on": true}      -> {"ok": true, "leds": 5}
 
 What "open" gives:
 - An event node: the node itself, opened write-only, handed over (SCM_RIGHTS). The shaker uploads and plays its
@@ -21,28 +20,30 @@ What "open" gives:
   one end of a socket pair instead: each datagram written to it is checked to be one HD rumble report
   (hd_packet_ok: report 0x10, 49 bytes, nothing after the two actuators' eight bytes) and written to the node by a
   thread of that relay, the newest one only. About 0.1 ms on top of a 12.5 ms packet period. When the node fails
-  the daemon closes its end, so the shaker's next write fails as a write to an unplugged controller would.
+  the daemon closes its end, so the shaker's next write fails as a write to an unplugged controller would. A
+  connection has one relay per node (a new one replaces it) and the daemon MAX_RELAYS in all.
 - Any other raw HID node: refused.
 
 What limits it:
 - Who: the socket is mode 0600 and owned by the user who installed the service (calibration.UID_FILE); each
   connection's SO_PEERCRED uid is checked against root and that user as well. Another user gets nothing.
-- What: only a real HID controller (USB, or Bluetooth where the kernel's own driver makes the device) matching a
-  source of an enabled 'shaker' spec, found by the daemon in sysfs. Nothing under /sys/devices/virtual is ever a
-  controller here: a uinput or uhid device can carry any vendor, product and name, and a user program may create
-  one. The client's "node" is only looked up in the daemon's list; the path opened is the daemon's own, without
+- What: only a real HID controller matching a source of an enabled 'shaker' spec, found by the daemon in sysfs
+  (hid_base): a HID device on USB, on Bluetooth through the kernel's own driver, or on Bluetooth through BlueZ's
+  userspace HID (UserspaceHID=true: bus 0005, directly under /sys/devices/virtual/misc/uhid). Nothing else
+  under /sys/devices/virtual is ever a controller here: a uinput device can carry any vendor, product, name and
+  uniq, and Steam's rules let a user program create one. /dev/uhid is root's; and were a user able to make a uhid
+  device with a shaker's identity, each controller is its own HID directory and a descriptor is only given to a
+  node under that directory, so all they would be handed is the device they made themselves.
+  The client's "node" is only looked up in the daemon's list; the path opened is the daemon's own, without
   following a link, and after the open the descriptor must be a character device that sysfs (/sys/dev/char/M:m)
   places under that controller's own HID directory, so a node number reused by another device is refused.
-- Lights are never handed over: the daemon writes the LED class files itself, for a device of that list only,
-  and only the known layouts (LIGHTS_ON).
+- Lights are not the daemon's: its /sys is read-only (ProtectKernelTunables). A udev rule of the same generated
+  set (manager.hide_rules) puts each LED of a shaker controller out when it appears and gives its brightness file
+  to the installing user; the shaker process writes it (seat_shaker_gate.py).
 
 What it is not: a wall against a program of the same user that sets out to speak this protocol. Such a program
 could also ptrace the app. The devices are hidden from everything that looks for controllers (/dev/input,
 /dev/hidraw, udev, the desktop's libinput), which is what a game, Steam, SDL and Wine do.
-
-Lights: a controller's lights are off unless a connected client asked for them. They are put out when the daemon
-first sees the controller (start, hot-plug: the driver lights them at probe), when the client says so, when the
-client's connection ends (exit, crash) and when the daemon stops.
 
 The list of controllers is kept (sweep): read from sysfs at start, after a udev event (poke), every SWEEP_EVERY and
 when a request names a node that is not in it. A request is answered from the list, without a scan.
@@ -71,6 +72,7 @@ HD_REPORT, HD_PACKET_LEN = 0x10, 49          # (seat_shaker_hd.REPORT_RUMBLE, PA
 # hid-playstation's light bar ("input12:red", ":green", ":blue", ":global"): the blue it starts with.
 # hid-nintendo's player LEDs ("0003:057E:2009.0005:green:player-1" .. ":blue:player-5"): player 1.
 LIGHTS_ON = ({'red': 0, 'green': 0, 'blue': 64, 'global': 1}, {'green:player-1': 1})
+MAX_RELAYS = 4                  # HD relays alive at once, over all connections
 _LED_PREFIX = re.compile(r'^(?:input\d+|[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}\.[0-9A-Fa-f]+):(.*)$')
 # A HID device's directory name: bus (USB 0003, Bluetooth 0005), vendor, product, instance
 _HID_DIR = re.compile(r'^(0003|0005):([0-9A-F]{4}):([0-9A-F]{4})\.[0-9A-F]{4,}$')
@@ -129,8 +131,8 @@ class Device:
         its uniq where it has one (that controller and no other of the model)."""
         if source.vendor != self.vendor or source.product != self.product:
             return False
-        if getattr(source, 'uniq', None) is not None and source.uniq not in self.uniqs:
-            return False
+        if getattr(source, 'uniq', None) is not None and source.uniq.lower() not in {u.lower() for u in self.uniqs}:
+            return False                # (a driver may spell the address in either case, USB against Bluetooth)
         if source.name is None:
             return True
         try:
@@ -141,20 +143,26 @@ class Device:
 
 def hid_base(base, sysroot='/sys'):
     """(vendor, product) where `base` is a real HID controller's directory, else None: named as the kernel names a
-    USB or Bluetooth HID device, saying the same in its uevent, and not under /sys/devices/virtual (uinput, uhid:
-    devices any program with access to those can make, with any identity)."""
+    USB or Bluetooth HID device, saying the same in its uevent, and either outside /sys/devices/virtual or a
+    Bluetooth one directly under /sys/devices/virtual/misc/uhid (BlueZ's userspace HID; only root opens /dev/uhid).
+    Never a uinput device (/sys/devices/virtual/input): any program with access to /dev/uinput can make one, with
+    any identity."""
     match = _HID_DIR.match(os.path.basename(base))
-    if not match or _under(base, os.path.realpath(os.path.join(sysroot, 'devices', 'virtual'))):
+    if not match:
         return None
     if not _under(base, os.path.realpath(os.path.join(sysroot, 'devices'))):
         return None
+    if _under(base, os.path.realpath(os.path.join(sysroot, 'devices', 'virtual'))):
+        uhid = os.path.realpath(os.path.join(sysroot, 'devices', 'virtual', 'misc', 'uhid'))
+        if match.group(1) != '0005' or os.path.dirname(base) != uhid:
+            return None
     vendor, product = int(match.group(2), 16), int(match.group(3), 16)
     ids = ''
     for line in _read(os.path.join(base, 'uevent')).splitlines():
         if line.startswith('HID_ID='):
             ids = line[7:]
     parts = ids.split(':')
-    if len(parts) != 3 or (_hex(parts[1]), _hex(parts[2])) != (vendor, product):
+    if len(parts) != 3 or (_hex(parts[0]), _hex(parts[1]), _hex(parts[2])) != (int(match.group(1), 16), vendor, product):
         return None
     return vendor, product
 
@@ -217,21 +225,25 @@ def scan(sources, sysroot='/sys', devroot='/dev'):
     return found
 
 
+def device_of(node, sysroot='/sys', devroot='/dev'):
+    """The real HID controller a device node (/dev/input/eventN, /dev/hidrawN) belongs to, from sysfs, or None."""
+    name = os.path.basename(node)
+    if re.match(r'^hidraw\d+$', name):
+        base = os.path.realpath(os.path.join(sysroot, 'class', 'hidraw', name, 'device'))
+    elif re.match(r'^event\d+$', name):
+        base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(os.path.join(sysroot, 'class', 'input', name)))))
+    else:
+        return None
+    ids = hid_base(base, sysroot)
+    return _device(base, devroot, ids) if ids is not None else None
+
+
 def lights_values(dev, on):
     """{brightness file: value} for the device's lights on or off; {} where its LEDs are no known layout (left alone)."""
     layout = next((l for l in LIGHTS_ON if all(k in dev.leds for k in l)), None)
     if layout is None:
         return {}
     return {path: (min(layout.get(name, 0), maximum) if on else 0) for name, (path, maximum) in dev.leds.items()}
-
-
-def write_lights(dev, on):
-    """The number of LED files written. OSError where one refuses (the controller gone, /sys read-only)."""
-    values = lights_values(dev, on)
-    for path, value in values.items():
-        with open(path, 'w') as f:
-            f.write(str(value))
-    return len(values)
 
 
 def _open_checked(node, base, sysroot='/sys'):
@@ -261,8 +273,8 @@ class HdRelay:
     that is late is replaced, as the shaker's own writer does). Ends when the shaker closes its end or the node fails;
     closing this end is how the shaker learns of the latter."""
 
-    def __init__(self, fd, node, writer=os.write):
-        self.fd, self.node, self._writer = fd, node, writer
+    def __init__(self, fd, node, writer=os.write, conn=None):
+        self.fd, self.node, self._writer, self.conn = fd, node, writer, conn
         self.ours, self.theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.sent = self.refused = 0
         self.done = False
@@ -333,8 +345,7 @@ class ShakerBroker:
         self._opener, self._peer_uid = opener, peer_uid
         self._listener = None
         self._wake_r, self._wake_w = socket.socketpair()
-        self._clients = {}              # connection -> the device directories it has lit
-        self._seen = {}                 # device directory -> whether its lights are on
+        self._clients = set()
         self._known = []                # the last look (sweep): what requests are answered from
         self._relays = []
         self._sweeps = []               # monotonic times of the looks still to come
@@ -371,12 +382,10 @@ class ShakerBroker:
         if self._thread is not None:
             self._thread.join(2.0)
         for conn in list(self._clients):
-            self._drop(conn, lights=False)
+            self._drop(conn)
         for relay in self._relays:
             relay.stop()
         self._relays = []
-        for dev in self.sweep():            # the daemon goes: every light off
-            self._lights(dev, False)
         if self._listener is not None:
             self._listener.close()
             try:
@@ -395,7 +404,7 @@ class ShakerBroker:
         with self._lock:
             return {'socket': self.path,
                     'devices': [{'name': dev.name, 'id': '{:04x}:{:04x}'.format(dev.vendor, dev.product),
-                                 'nodes': sorted(dev.nodes), 'lit': bool(self._seen.get(dev.base))}
+                                 'nodes': sorted(dev.nodes)}
                                 for dev in self._known]}
 
     # -- inside --
@@ -407,34 +416,14 @@ class ShakerBroker:
             pass
 
     def sweep(self):
-        """Look at what is here: a controller seen for the first time gets its lights put out (nobody plays on it
-        yet); one that left is forgotten. Returns the devices."""
+        """Look at what is here and keep it. Returns the devices."""
         devices = scan(self.sources(), self.sysroot, self.devroot)
         with self._lock:
             before = [(dev.base, sorted(dev.nodes)) for dev in self._known]
             self._known = devices
-            gone = [base for base in self._seen if base not in {dev.base for dev in devices}]
-            for base in gone:
-                del self._seen[base]
-            new = [dev for dev in devices if dev.base not in self._seen]
-        for dev in new:
-            self._lights(dev, False)
         if before != [(dev.base, sorted(dev.nodes)) for dev in devices] and self.on_change is not None:
             self.on_change()
         return devices
-
-    def _lights(self, dev, on):
-        try:
-            count = write_lights(dev, on)
-        except OSError as e:
-            logging.warning("seat shaker: the lights of %s: %s", dev.name, e)
-            count = 0
-        with self._lock:
-            changed = self._seen.get(dev.base) != bool(on)
-            self._seen[dev.base] = bool(on)
-        if changed and self.on_change is not None:
-            self.on_change()
-        return count
 
     def _run(self):
         next_sweep = time.monotonic() + SWEEP_EVERY
@@ -478,22 +467,17 @@ class ShakerBroker:
             conn.close()
             return
         conn.settimeout(SEND_TIMEOUT)
-        self._clients[conn] = set()
+        self._clients.add(conn)
 
-    def _drop(self, conn, lights=True):
-        lit = self._clients.pop(conn, set())
+    def _drop(self, conn):
+        self._clients.discard(conn)
         try:
             conn.close()
         except OSError:
             pass
-        if not lights:
-            return
-        others = set().union(*self._clients.values()) if self._clients else set()
-        with self._lock:
-            known = list(self._known)
-        for dev in known:
-            if dev.base in lit and dev.base not in others:
-                self._lights(dev, False)
+        for relay in [r for r in self._relays if r.conn is conn]:      # its relays go with it
+            relay.stop()
+        self._relays = [r for r in self._relays if not r.done]
 
     def _serve(self, conn):
         try:
@@ -555,33 +539,29 @@ class ShakerBroker:
         if op == 'list':
             with self._lock:
                 return {'ok': True, 'nodes': sorted(n for dev in self._known for n in dev.nodes)}, None
-        if op not in ('open', 'lights'):
+        if op != 'open':
             return {'ok': False, 'error': "unknown request"}, None
         dev = self._find(request.get('node'))
         if dev is None:
             return {'ok': False, 'error': "not a seat-shaker device"}, None
-        if op == 'open':
-            node = request['node']
-            raw = dev.nodes[node] == 'hidraw'
-            if raw and (dev.vendor, dev.product) != HD_ID:
-                return {'ok': False, 'error': "a raw HID node is not handed over"}, None
-            try:
-                fd = self._opener(node, dev.base, self.sysroot)
-            except OSError as e:
-                return {'ok': False, 'error': "cannot open: {}".format(e.strerror or e)}, None
-            if not raw:
-                logging.info("seat shaker: %s handed to the shaker process", node)
-                return {'ok': True}, fd
+        node = request['node']
+        raw = dev.nodes[node] == 'hidraw'
+        if raw and (dev.vendor, dev.product) != HD_ID:
+            return {'ok': False, 'error': "a raw HID node is not handed over"}, None
+        if raw:
+            for old in [r for r in self._relays if r.conn is conn and r.node == node]:
+                old.stop()                  # one relay per node and connection: a new one replaces it
             self._relays = [r for r in self._relays if not r.done]
-            relay = HdRelay(fd, node)
-            self._relays.append(relay)
-            logging.info("seat shaker: HD rumble relayed to %s", node)
-            return {'ok': True, 'relay': True}, relay
-        on = request.get('on') is True
-        if on:
-            self._clients[conn].add(dev.base)
-        else:
-            self._clients[conn].discard(dev.base)
-            if any(dev.base in lit for lit in self._clients.values()):
-                return {'ok': True, 'leds': 0}, None          # (another client still plays on it)
-        return {'ok': True, 'leds': self._lights(dev, on)}, None
+            if len(self._relays) >= MAX_RELAYS:
+                return {'ok': False, 'error': "too many relays"}, None
+        try:
+            fd = self._opener(node, dev.base, self.sysroot)
+        except OSError as e:
+            return {'ok': False, 'error': "cannot open: {}".format(e.strerror or e)}, None
+        if not raw:
+            logging.info("seat shaker: %s handed to the shaker process", node)
+            return {'ok': True}, fd
+        relay = HdRelay(fd, node, conn=conn)
+        self._relays.append(relay)
+        logging.info("seat shaker: HD rumble relayed to %s", node)
+        return {'ok': True, 'relay': True}, relay

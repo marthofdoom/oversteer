@@ -46,6 +46,7 @@ def main():
     with open(LOG, 'w') as log:
         from oversteer.seat_shaker_gate import Gate
         gate = Gate()                                   # (a hidden controller is opened through the proxy daemon)
+        gate.fetch([cand['event']] + list(cand.get('others') or ()), [cand['hidraw']])
         out = hd.HdOutput(cand['hidraw'], cand['event'], gate.open_event, gate.open_raw, others=cand.get('others') or ())
         try:
             say("Hold the controller as on the chair. Note the first step you feel per band and frequency.", log)

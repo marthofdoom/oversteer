@@ -1,36 +1,46 @@
 """The shaker process's way to a controller: through the proxy daemon where it hides the controller, directly otherwise.
 
-A controller ticked by name (and the Switch Pro) is hidden from games: its nodes are root-only, and the daemon hands
-this process a write-only descriptor to its event nodes and a relay for the Switch Pro's rumble packets
-(proxy/shaker_broker.py has the channel and its limits). `Gate` asks the
-daemon first and opens the node itself where the daemon does not have it:
+A ticked controller is hidden from games: its nodes are root-only, and the daemon hands this process a write-only
+descriptor to its event nodes and a relay for the Switch Pro's rumble packets (proxy/shaker_broker.py has the channel
+and its limits). `Gate` asks the daemon first and opens the node itself where the daemon does not have it:
 
 - no daemon (not installed, a Flatpak without the host service): the direct open, as before; the output's light says
   NOTE_DOWN, since a node this process can open a game can open too;
-- a daemon that is there and does not answer in time: the same, with NOTE_SLOW; the connection is kept (its lights
-  stay as they are) unless it stays silent;
+- a daemon that is there and does not answer in time: the same, with NOTE_SLOW;
 - a daemon that does not list the device (the install was not confirmed yet, or waits for a game to exit): the direct
   open and NOTE_PENDING, until the daemon lists it.
 
-The controllers' lights go through the same connection (`sync_lights`): the daemon writes them, and puts them out when
-the connection ends. Requests are rare (an output opened, a light changed, the list every LIST_TTL while something is
-visible) and the daemon answers from a list it keeps, so TIMEOUT is only reached by a daemon in trouble; one that
-did not answer, or is not there, is asked again every RETRY only, so the shaker's loop is not held up each pass.
-The Switch Pro's raw node is not handed over: `open_raw` gets a socket to the daemon's relay, written like the node."""
+The shaker's loop never waits for the daemon. Everything that can block (the connection, a request and its answer,
+a LED write) is done by a thread of the gate, one job at a time; the loop only hands jobs over and looks at what
+came back:
+
+    want(events, raws)   -> True once every node has an answer (a descriptor, or "open it yourself"); until then
+                            the output is not opened and the loop asks again on a later pass
+    open_event / open_raw -> take that answer: the daemon's descriptor, else the direct open (a plain open(2))
+    note(node)            -> from what the thread last learnt; a stale list is asked for again in the background
+    sync_lights(wanted)   -> each change becomes a job
+
+The controllers' lights are this process's own: the hide rules give the LED brightness files of a seat-shaker
+controller to the user (and put them out when the controller appears), and the thread writes them. `close()` puts out
+what was lit; the window does the same when the process died without doing it (lights_out)."""
 import json
+import logging
 import os
-import select
+import queue
 import socket
 import struct
+import threading
 import time
 
-from .proxy.shaker_broker import SOCKET, MAX_MESSAGE
+from .proxy.shaker_broker import SOCKET, MAX_MESSAGE, device_of, lights_values
 
 STATUS_FILE = '/run/oversteer/proxies.json'
-TIMEOUT = 1.0                   # s a request waits for the daemon's answer
+TIMEOUT = 1.0                   # s the gate's thread waits for the daemon's answer (the shaker's loop does not wait)
 SILENT_MAX = 3                  # requests in a row without an answer before the connection is given up
 RETRY = 2.0                     # s between tries to reach a daemon that did not answer
 LIST_TTL = 2.0                  # s the daemon's list of nodes is kept
+ANSWER_TTL = 5.0                # s an answer waits to be taken (a descriptor nobody took is closed)
+SYSROOT, DEVROOT = '/sys', '/dev'      # (the tests point these at a tree of their own)
 NOTE_DOWN = "visible to games: proxy daemon not running"
 NOTE_SLOW = "visible to games: proxy daemon not answering"
 NOTE_PENDING = "visible to games: not hidden yet (confirm the install; it waits while a game runs)"
@@ -96,26 +106,243 @@ def fd_input_device(path, fd):
         raise
 
 
+def lights_out(sysroot=None):
+    """Put out every LED whose brightness file is this user's: only the seat-shaker controllers' are (the hide
+    rules give them to the user). For the window, when the shaker process ended without doing it. Returns the count."""
+    uid, count = os.getuid(), 0
+    if uid == 0:
+        return 0
+    folder = os.path.join(sysroot or SYSROOT, 'class', 'leds')
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return 0
+    for name in names:
+        path = os.path.join(folder, name, 'brightness')
+        try:
+            if os.stat(path).st_uid != uid:
+                continue
+            with open(path, 'w') as f:
+                f.write('0')
+            count += 1
+        except OSError:
+            continue
+    return count
+
+
 class Gate:
-    """One connection to the daemon, made when first needed and again after it was lost.
+    """The shaker's side of the channel, and its lights; see the module's text. `path`: the daemon's socket.
+    The rest are the tests' seams."""
 
-    open_event(node) / open_raw(node): the shaker's openers (PadOutput's and HdOutput's `opener`, `raw_opener`).
-    note(node): '' where the node is hidden, else why it is visible to games (the output light's amber reason).
-    sync_lights({node: playing}): each open output's light, sent when it changes and again to a new daemon."""
-
-    def __init__(self, path=None, clock=time.monotonic, direct_event=None, direct_raw=None, wrap=fd_input_device):
+    def __init__(self, path=None, clock=time.monotonic, direct_event=None, direct_raw=None, wrap=fd_input_device,
+                 sysroot=None, devroot=None):
         self.path = path
         self.clock = clock
         self._direct_event, self._direct_raw, self._wrap = direct_event, direct_raw, wrap
+        self.sysroot, self.devroot = sysroot or SYSROOT, devroot or DEVROOT
+        self._lock = threading.Lock()
+        self._jobs = queue.Queue()
+        self._thread = None
+        self._closed = False
+        # shared with the thread, under the lock
+        self._answers = {}              # node -> (descriptor or None, when): what an open request came back with
+        self._asked = set()             # nodes with an open request under way
+        self._how = {}                  # node -> 'hidden' (the daemon's descriptor or relay) or 'visible' (opened here)
+        self._nodes, self._nodes_at, self._listing = frozenset(), -1e9, False
+        self._up, self._slow = False, False
+        self._lit = {}                  # node -> the state last asked for
+        self._light_logged = False
+        # the thread's own
         self._sock = None
         self._tried_at = -1e9
         self._seq = 0
-        self._silent, self._quiet_until = 0, -1e9      # requests unanswered in a row; no request before this time
-        self._how = {}                  # node -> 'hidden' (the daemon's descriptor or relay) or 'visible' (opened here)
-        self._nodes, self._nodes_at = frozenset(), -1e9
-        self._lights = {}               # node -> the state the daemon was last told
+        self._silent, self._quiet_until = 0, -1e9
 
-    # -- the connection --
+    # -- the shaker's loop: nothing here waits --
+
+    def _post(self, job):
+        if self._closed:
+            return
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name='seat-shaker-gate', daemon=True)
+            self._thread.start()
+        self._jobs.put(job)
+
+    def want(self, events=(), raws=()):
+        """Ask for these nodes and say whether every one has its answer. False: not yet, ask again on a later pass."""
+        now = self.clock()
+        ready = True
+        with self._lock:
+            for node, (fd, at) in list(self._answers.items()):
+                if now - at > ANSWER_TTL:           # nobody took it: closed, and asked for afresh if wanted again
+                    del self._answers[node]
+                    if fd is not None:
+                        os.close(fd)
+            missing = [n for n in tuple(events) + tuple(raws) if n not in self._answers]
+            new = [n for n in missing if n not in self._asked]
+            self._asked.update(new)
+            ready = not missing
+        for node in new:
+            self._post(('open', node))
+        return ready
+
+    def fetch(self, events=(), raws=(), timeout=None):
+        """`want`, waited for: for a script that opens one output and has nothing else to do meanwhile (never the
+        shaker's loop). Returns whether the answers came."""
+        end = time.monotonic() + (TIMEOUT + 0.5 if timeout is None else timeout)
+        while not self.want(events, raws):
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.01)
+        return True
+
+    def _take(self, node):
+        with self._lock:
+            fd, _at = self._answers.pop(node, (None, 0.0))
+            if fd is None:
+                self._how.setdefault(node, 'visible')
+            return fd
+
+    def open_event(self, node):
+        fd = self._take(node)
+        if fd is not None:
+            return self._wrap(node, fd)
+        if self._direct_event is not None:
+            return self._direct_event(node)
+        from evdev import InputDevice
+        return InputDevice(node)
+
+    def open_raw(self, node):
+        """A descriptor to write HD packets to: the daemon's relay to the Switch Pro's hidden raw node (a socket; a
+        write to it fails once the controller is gone), else the node itself."""
+        fd = self._take(node)
+        if fd is not None:
+            return fd
+        if self._direct_raw is not None:
+            return self._direct_raw(node)
+        return os.open(node, os.O_WRONLY | os.O_CLOEXEC)
+
+    def connected(self):
+        return self._up
+
+    def slow(self):
+        """The daemon is connected and did not answer the last request."""
+        return self._up and self._slow
+
+    def serves(self, node):
+        """Whether the daemon holds this node for the shaker, as last heard; a list older than LIST_TTL is asked for
+        again in the background."""
+        with self._lock:
+            stale = self.clock() - self._nodes_at >= LIST_TTL and not self._listing
+            if stale:
+                self._listing = True
+            known = node in self._nodes
+        if stale:
+            self._post(('list',))
+        return known
+
+    def note(self, node):
+        with self._lock:
+            how = self._how.get(node)
+        if how in (None, 'hidden'):
+            return ''
+        if self.serves(node):           # hidden since it was opened here (the install went through): no longer visible
+            with self._lock:
+                self._how[node] = 'hidden'
+            return ''
+        return NOTE_DOWN if not self._up else NOTE_SLOW if self._slow else NOTE_PENDING
+
+    def sync_lights(self, wanted):
+        """`wanted`: {device node of an open output: whether it plays now}. A node that dropped out of it (the output
+        closed, the shaker off) is put out. Only a change becomes a job."""
+        for node in [n for n in self._lit if n not in wanted]:
+            if self._lit.pop(node):
+                self._post(('light', node, False))
+        for node, on in wanted.items():
+            on = bool(on)
+            if self._lit.get(node) != on:
+                self._lit[node] = on
+                self._post(('light', node, on))
+
+    def flush(self, timeout=2.0):
+        """Wait until the thread has done what it was handed (the tests; the shaker's loop never waits)."""
+        done = threading.Event()
+        if self._thread is None or self._closed:
+            return True
+        self._jobs.put(('mark', done))
+        return done.wait(timeout)
+
+    def close(self, wait=0.5):
+        """The process ends: what was lit is put out, the connection closed; `wait` s for the thread at most."""
+        for node, on in list(self._lit.items()):
+            if on:
+                self._post(('light', node, False))
+        self._lit = {}
+        thread, self._closed = self._thread, True
+        self._jobs.put(None)
+        if thread is not None:
+            thread.join(wait)
+        with self._lock:
+            answers, self._answers = self._answers, {}
+        for fd, _at in answers.values():
+            if fd is not None:
+                os.close(fd)
+
+    # -- the gate's thread: everything that can block --
+
+    def _run(self):
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                break
+            try:
+                if job[0] == 'open':
+                    self._do_open(job[1])
+                elif job[0] == 'list':
+                    self._do_list()
+                elif job[0] == 'light':
+                    self._do_light(job[1], job[2])
+                elif job[0] == 'mark':
+                    job[1].set()
+            except Exception:
+                logging.exception("Seat shaker: the gate's thread")
+        self._disconnect()
+
+    def _do_open(self, node):
+        answer, fd = self._call({'op': 'open', 'node': node})
+        with self._lock:
+            self._asked.discard(node)
+            if self._closed:
+                if fd is not None:
+                    os.close(fd)
+                return
+            old = self._answers.pop(node, (None, 0.0))[0]
+            if old is not None:
+                os.close(old)
+            self._answers[node] = (fd, self.clock())
+            if fd is not None:
+                self._how[node] = 'hidden'
+            else:
+                self._how[node] = 'visible'
+
+    def _do_list(self):
+        answer, _fd = self._call({'op': 'list'})
+        with self._lock:
+            self._nodes = frozenset(answer.get('nodes') or ()) if answer and answer.get('ok') else frozenset()
+            self._nodes_at, self._listing = self.clock(), False
+
+    def _do_light(self, node, on):
+        """The controller's LEDs, through the LED class files the hide rules gave this user. Without the rules they
+        are root's: said once, then left alone."""
+        try:
+            dev = device_of(node, self.sysroot, self.devroot)
+            for path, value in (lights_values(dev, on) if dev is not None else {}).items():
+                with open(path, 'w') as f:
+                    f.write(str(value))
+        except OSError as e:
+            if not self._light_logged:
+                self._light_logged = True
+                logging.info("Seat shaker: the lights of %s are not written (%s)", node, e.strerror or e)
 
     def _connect(self):
         now = self.clock()
@@ -133,7 +360,7 @@ class Gate:
             return False
         self._sock = sock
         self._silent, self._quiet_until = 0, -1e9
-        self._nodes_at = -1e9
+        self._up, self._slow = True, False
         return True
 
     def _disconnect(self):
@@ -143,20 +370,14 @@ class Gate:
             except OSError:
                 pass
         self._sock = None
-        self._nodes, self._nodes_at = frozenset(), -1e9
-        self._lights = {}               # (the daemon put them out with the connection: told again to the next one)
-
-    def connected(self):
-        return self._sock is not None
-
-    def slow(self):
-        """The daemon is connected and did not answer the last request."""
-        return self._sock is not None and self._silent > 0
+        self._up, self._slow = False, False
+        with self._lock:
+            self._nodes = frozenset()
 
     def _call(self, request):
         """(the daemon's answer, a descriptor or None); (None, None) where there is no daemon or it did not answer in
-        TIMEOUT. A late answer is told from the next request's by its id and dropped, so the connection (and with it
-        the lights) is kept through a slow moment; after SILENT_MAX in a row it is given up."""
+        TIMEOUT. A late answer is told from the next request's by its id and dropped; after SILENT_MAX requests in a
+        row without one the connection is given up. A daemon that did not answer is not asked again for RETRY."""
         if not self._connect() or self.clock() < self._quiet_until:
             return None, None
         self._seq += 1
@@ -173,6 +394,7 @@ class Gate:
                     os.close(fd)
         except socket.timeout:
             self._silent += 1
+            self._slow = True
             self._quiet_until = self.clock() + RETRY
             if self._silent >= SILENT_MAX:
                 self._disconnect()
@@ -180,7 +402,7 @@ class Gate:
         except (OSError, ValueError, UnicodeDecodeError):
             self._disconnect()
             return None, None
-        self._silent = 0
+        self._silent, self._slow = 0, False
         for fd in fds[1:]:
             os.close(fd)
         if fds and not answer.get('ok'):
@@ -205,85 +427,3 @@ class Gate:
                 os.close(fd)
             raise
         return answer, fds
-
-    def _check(self):
-        """Notice a daemon that went away (restarted by an install): its end of the socket reads as closed."""
-        if self._sock is None:
-            return
-        try:
-            if select.select([self._sock], [], [], 0)[0] and not self._sock.recv(MAX_MESSAGE, socket.MSG_DONTWAIT | socket.MSG_PEEK):
-                self._disconnect()                  # (a late answer waiting there is not an end: _call drops it by its id)
-        except (BlockingIOError, InterruptedError):
-            pass
-        except (OSError, ValueError):
-            self._disconnect()
-
-    # -- the openers --
-
-    def _open(self, node):
-        answer, fd = self._call({'op': 'open', 'node': node})
-        if fd is not None:
-            self._how[node] = 'hidden'
-            return fd
-        self._how[node] = 'visible'
-        return None
-
-    def open_event(self, node):
-        fd = self._open(node)
-        if fd is not None:
-            return self._wrap(node, fd)
-        if self._direct_event is not None:
-            return self._direct_event(node)
-        from evdev import InputDevice
-        return InputDevice(node)
-
-    def open_raw(self, node):
-        """A descriptor to write HD packets to: the daemon's relay to the Switch Pro's hidden raw node (a socket; a
-        write to it fails once the controller is gone), else the node itself."""
-        fd = self._open(node)
-        if fd is not None:
-            return fd
-        if self._direct_raw is not None:
-            return self._direct_raw(node)
-        return os.open(node, os.O_WRONLY | os.O_CLOEXEC)
-
-    def serves(self, node):
-        """Whether the daemon holds this node for the shaker now (its list, kept LIST_TTL)."""
-        now = self.clock()
-        if now - self._nodes_at >= LIST_TTL:
-            self._nodes_at = now
-            answer, _fd = self._call({'op': 'list'})
-            self._nodes = frozenset(answer.get('nodes') or ()) if answer and answer.get('ok') else frozenset()
-            self._nodes_at = now
-        return node in self._nodes
-
-    def note(self, node):
-        how = self._how.get(node)
-        if how in (None, 'hidden'):
-            return ''
-        if self.serves(node):           # hidden since it was opened here (the install went through): no longer visible
-            self._how[node] = 'hidden'
-            return ''
-        return NOTE_DOWN if not self.connected() else NOTE_SLOW if self.slow() else NOTE_PENDING
-
-    # -- the lights --
-
-    def sync_lights(self, wanted):
-        """`wanted`: {device node of an open output: whether it plays now}. A node that dropped out of it (the output
-        closed, the shaker off) is put out. Sent only on a change; a daemon that is not there is not waited for."""
-        self._check()
-        for node in [n for n in self._lights if n not in wanted]:
-            if self._lights.pop(node) and self._sock is not None:
-                self._call({'op': 'lights', 'node': node, 'on': False})     # (a daemon that went has put it out itself)
-        for node, on in wanted.items():
-            on = bool(on)
-            if self._lights.get(node) == on or (not on and node not in self._lights and self._sock is None):
-                continue
-            answer, _fd = self._call({'op': 'lights', 'node': node, 'on': on})
-            if answer is not None:      # (also where it refused: not asked again until something changes)
-                self._lights[node] = on
-
-    def close(self):
-        """The process ends: the daemon puts every light out when the connection closes."""
-        self._disconnect()
-        self._lights = {}

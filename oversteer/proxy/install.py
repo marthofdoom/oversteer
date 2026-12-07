@@ -40,13 +40,10 @@ Restart=on-failure
 RestartSec=3s
 StandardOutput=journal
 StandardError=journal
-# The daemon needs /dev/input and /dev/uinput; for the hidden seat-shaker
-# controllers also /dev/hidraw* (it relays the Switch Pro's rumble packets) and
-# their LED brightness files. Those sit under /sys/devices, in a directory
-# that changes with every plug (/sys/class/leds only holds links to them, so
-# allowing that path would change nothing): /sys stays read-only
-# (ProtectKernelTunables) but for /sys/devices, without its system and
-# virtual subtrees (CPU hot-plug, the virtual devices).
+# The daemon needs /dev/input and /dev/uinput, and /dev/hidraw* for the hidden
+# seat-shaker controllers (it relays the Switch Pro's rumble packets). It
+# writes nothing under /sys: the controllers' lights are the shaker process's,
+# through a udev rule of the hide rules.
 # Capabilities: every file it opens is root's; it gives its socket to the
 # installing user (CAP_CHOWN) and may meet a device node a distribution's rule
 # gave another owner (CAP_DAC_OVERRIDE). Nothing else: no module loading, no
@@ -56,8 +53,6 @@ ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
 ProtectKernelTunables=yes
-ReadWritePaths=/sys/devices
-ReadOnlyPaths=-/sys/devices/system -/sys/devices/virtual
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE
 ProtectKernelModules=yes
 ProtectControlGroups=yes
@@ -157,6 +152,8 @@ def _reapply_permissions(specs):
     """Apply the new rules to devices that are already plugged in."""
     _run(['udevadm', 'control', '--reload-rules'])
     _run(['udevadm', 'trigger', '--subsystem-match=input', '--subsystem-match=hidraw', '--action=change'])
+    if any(s.enabled and s.kind == KIND_SHAKER for s in specs.values()):
+        _run(['udevadm', 'trigger', '--subsystem-match=leds', '--action=change'])     # (the lights' owner)
     _run(['udevadm', 'settle', '--timeout=5'])
     # logind's uaccess ACLs are not removed by a re-trigger; drop them by hand.
     try:
@@ -169,15 +166,25 @@ def _reapply_permissions(specs):
                 if not node:
                     continue
                 usb = dev.find_parent('usb', 'usb_device')
-                if usb is None:
+                hid = dev.find_parent('hid')
+                if usb is not None:
+                    key = (usb.attributes.asstring('idVendor'), usb.attributes.asstring('idProduct'))
+                elif hid is not None and len(hid.sys_name.split(':')) == 3:       # Bluetooth: "0005:054C:05C4.0012"
+                    key = (hid.sys_name.split(':')[1].lower(), hid.sys_name.split(':')[2].split('.')[0].lower())
+                    if key not in hidden or not _shaker_model(specs, key):
+                        continue                    # (a proxy's source is hidden on USB only, as its rules say)
+                else:
                     continue
-                key = (usb.attributes.asstring('idVendor'), usb.attributes.asstring('idProduct'))
                 if key in hidden and _unit_hidden(dev, subsystem, hidden[key]):
                     _run(['setfacl', '-b', node])
                     os.chmod(node, 0o600)
                     os.chown(node, 0, 0)
     except Exception as e:  # best effort; a replug applies the rule anyway
         print("note: could not re-apply permissions to plugged devices: {}".format(e), file=sys.stderr)
+
+
+def _shaker_model(specs, key):
+    return any((('{:04x}'.format(v), '{:04x}'.format(p)) == key and kind == KIND_SHAKER) for v, p, _l, kind, _u in hidden_sources(specs))
 
 
 def _unit_hidden(dev, subsystem, uniqs):
@@ -187,7 +194,7 @@ def _unit_hidden(dev, subsystem, uniqs):
         return True
     parent = dev.find_parent('input')
     try:
-        return parent is not None and parent.attributes.asstring('uniq') in uniqs
+        return parent is not None and parent.attributes.asstring('uniq').lower() in {u.lower() for u in uniqs}
     except (KeyError, UnicodeDecodeError):
         return False
 
@@ -233,8 +240,13 @@ def install(spec_dirs=None):
     os.chmod(manifest, 0o644)
 
     rules = _rules_for(specs)
+    # The user who asked for the install (pkexec / sudo say who; else the one recorded before): calibration.py, the
+    # seat shaker's socket and the shaker controllers' lights are theirs.
+    uid = os.environ.get('PKEXEC_UID') or os.environ.get('SUDO_UID')
+    uid = int(uid) if uid and uid.isdigit() and int(uid) > 0 else None
+    owner = uid if uid is not None else next((u for u in sorted(calibration.allowed_uids()) if u > 0), None)
     for path, text in ((HIDE_RULES_FILE, rules),
-                       (HIDE_TAG_RULES_FILE, hide_rules(specs, 'TAG-="uaccess"', desktop=True) if rules else None)):
+                       (HIDE_TAG_RULES_FILE, hide_rules(specs, 'TAG-="uaccess"', desktop=True, owner=owner) if rules else None)):
         if text:
             with open(path, 'w') as f:
                 f.write(text)
@@ -245,11 +257,9 @@ def install(spec_dirs=None):
         if os.path.exists(stale):
             os.remove(stale)
 
-    # The user who asked for the install (pkexec / sudo say who), for calibration.py
-    uid = os.environ.get('PKEXEC_UID') or os.environ.get('SUDO_UID')
-    if uid and uid.isdigit() and int(uid) > 0:
+    if uid is not None:
         with open(calibration.UID_FILE, 'w') as f:
-            f.write(uid + "\n")
+            f.write("{}\n".format(uid))
         os.chmod(calibration.UID_FILE, 0o644)
     with open(UNIT_FILE, 'w') as f:
         f.write(UNIT_TEMPLATE.format(daemon_dir=DAEMON_DIR, python=HOST_PYTHON))

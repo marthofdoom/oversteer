@@ -1268,7 +1268,7 @@ class GtkUi:
                                   "engine's real frequency, and a Nintendo Switch Pro Controller's HD rumble, which plays "
                                   "the engine's frequency too (on its USB cable; no setup). One that is unplugged does "
                                   "not stop the others. A ticked controller is the shaker's alone: with the proxy service it is "
-                                  "hidden from games, Steam and the desktop; without it, programs reading /dev/input "
+                                  "hidden from games, Steam and the desktop, on its cable or over Bluetooth; without it, programs reading /dev/input "
                                   "get no buttons or sticks from it (each checkbox's tooltip says which). The first "
                                   "controller with rumble is taken by name once the shaker is on. Mounting: clamp each controller firmly to the chair's frame "
                                   "tube with a layer of rubber or cloth between, so nothing rattles or buzzes loose.")

@@ -516,6 +516,7 @@ class ShakerProcess:
         if self._thread is not None:
             self._thread.join(timeout)
         self._reap(timeout)
+        self._lights_out()
 
     def _supervise(self):
         try:
@@ -581,6 +582,16 @@ class ShakerProcess:
         self._proc = None
         self._out_state = {}
         self.status = 'restart'
+        self._lights_out()
+
+    @staticmethod
+    def _lights_out():
+        """The controllers' lights are the process's to put out; one that was killed could not."""
+        try:
+            from . import seat_shaker_gate
+            seat_shaker_gate.lights_out()
+        except Exception:
+            logging.exception("Seat shaker: putting the controllers' lights out")
 
     def _close_sock(self):
         with self._lock:
@@ -691,6 +702,7 @@ def _open_hd(candidate, opener, raw_opener=None):
     return HdOutput(candidate['hidraw'], candidate['event'], opener, raw_opener, others=candidate.get('others') or ())
 
 
+GATE_WAIT = 0.05               # s before an output whose descriptor the gate is still fetching is looked at again
 HD_REFUSED = 30.0              # s before a raw node that could not be opened (though sysfs said it could) is tried again
 
 
@@ -703,8 +715,9 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 gate=None):
     """The child's loop until EOF, SIGTERM or the GUI's death; the motors are stopped on the way out.
     Devices are opened through `gate` (seat_shaker_gate.Gate: the proxy daemon's descriptor where it hides the
-    controller, the node itself otherwise), which also carries the controllers' lights; `opener` (the tests') opens
-    them instead, and then there is no gate unless one is given."""
+    controller, the node itself otherwise), which also writes the controllers' lights. The loop never waits for the
+    daemon: an output is opened on the pass after the gate has its answer (`want`), tried again GATE_WAIT later until
+    then. `opener` (the tests') opens them instead, and then there is no gate unless one is given."""
     _prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
     _prctl(PR_SET_NAME, b'countersteer-shaker')
     if parent and os.getppid() != parent:
@@ -729,6 +742,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
         from .seat_shaker_gate import Gate
         gate = Gate()
     raw_opener = gate.open_raw if gate is not None and opener is None else None
+    want = gate.want if gate is not None and opener is None else (lambda events=(), raws=(): True)
     opener = opener or gate.open_event
     last_frame, running = -1e9, True                # when the newest real sample came, and whether its game is running
     gate_logged, note_logged = False, {}
@@ -886,6 +900,15 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 candidate = (hd_finder or _hd_candidate)(None)
                 hd_checked = now
                 raw = bool(candidate and candidate['raw'] and now - hd_refused.get(candidate['hidraw'], -1e9) > HD_REFUSED)
+                waiting = bool(candidate and candidate['event'] and (raw or 'hd' not in pads) and not want(
+                    [candidate['event']] + list(candidate.get('others') or ()), [candidate['hidraw']] if raw else []))
+                if waiting:                            # (not a failure: looked at again shortly)
+                    if 'hd' in pads:
+                        hd_checked = now - 2.0 + GATE_WAIT
+                    else:
+                        reasons['hd'] = "Opening (waiting for the proxy daemon)."
+                        failed['hd'] = now - 2.0 + GATE_WAIT
+                    candidate = raw = None
                 if raw:
                     for pid in [i for i, p in pads.items() if p.path == candidate['event']]:
                         pads.pop(pid).close()          # (its ordinary rumble would play over the raw packets)
@@ -901,7 +924,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         hd_refused[candidate['hidraw']] = now
                         reasons['hd'] = "{} could not be opened ({}).".format(candidate['hidraw'], e)
                         candidate = dict(candidate, raw=False, reason="{} could not be opened ({})".format(candidate['hidraw'], e))
-                if hd is not None or 'hd' in pads:
+                if hd is not None or 'hd' in pads or waiting:
                     pass
                 elif candidate is None:
                     hd_logged = _warn_limited(hd_logged, "no Switch Pro Controller found", now)
@@ -943,6 +966,10 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 if path is None:
                     reasons[pid] = "Not connected, or another output plays it."
                     failed[pid] = now
+                    continue
+                if not want([path]):
+                    reasons[pid] = "Opening (waiting for the proxy daemon)."
+                    failed[pid] = now - 2.0 + GATE_WAIT        # (not a failure: looked at again shortly)
                     continue
                 try:
                     pads[pid] = PadOutput(path, opener, hold=bool(pid[4:]))     # (the unnamed first pad is never held)

@@ -199,9 +199,11 @@ cannot be told apart by file permissions, so root has to hold the device: the pr
 What is hidden: the Switch Pro (`hd`) and every pad output, each by name (`pad:NAME`; the default `pad:` is turned
 into one as above), ticked being enough, whether the shaker's switch is on or off
 (`equipment.hidden_shaker_outputs`). A hidden controller is also never combined into the virtual wheel. Only a real
-HID controller can be hidden and served (USB, or Bluetooth where the kernel's own driver makes the HID device): an
-xpad-type pad without a HID device, or a controller that reaches the kernel through uhid, is left visible
-(`seat_shaker_process.node_ids`) and keeps the fallback above.
+HID controller can be hidden and served, on USB or over Bluetooth (through the kernel's own driver, or through
+BlueZ's userspace HID, `UserspaceHID=true`, where the pad is a uhid device: see the channel below). An xpad-type pad
+without a HID device is left visible (`seat_shaker_process.node_ids`) and keeps the fallback above. A pad named on
+its cable is the same unit over Bluetooth: the rules match its address in both cases, since a driver may spell it
+differently there.
 
 How (decisions):
 - **A spec of kind `shaker`** (`~/.config/oversteer/proxies/seat-shaker.json`, installed to
@@ -239,8 +241,16 @@ How (decisions):
   - Who may connect: the socket is `0600` and owned by the user who installed the service
     (`/etc/oversteer/calibration.uid`), and each connection's SO_PEERCRED uid is checked against that user and root.
   - What it may ask for: only a node of a real HID controller matching the installed `shaker` spec, found by the
-    daemon in sysfs and kept under that controller's own HID directory. Nothing under `/sys/devices/virtual` is ever
-    one: a uinput device can carry any vendor, product, name and uniq, and Steam's rules let the user create them.
+    daemon in sysfs and kept under that controller's own HID directory (`shaker_broker.hid_base`). Under
+    `/sys/devices/virtual` only one kind is a controller: a Bluetooth HID directory (bus `0005`) directly under
+    `/sys/devices/virtual/misc/uhid`, which is where BlueZ's userspace HID puts a Bluetooth pad (the rig's BlueZ
+    5.82 does). A uinput device never is: it can carry any vendor, product, name and uniq, and Steam's rules let
+    the user create them. Why uhid does not bring that back: `/dev/uhid` is root's (`0600`, no `uaccess`); and a
+    user who could make a uhid device with a shaker's identity would be handed descriptors to that device only,
+    because every controller is keyed by its own HID directory and a descriptor is checked to lie under it (the
+    earlier hole was all virtual devices sharing one directory, so the fake dragged the proxy's virtual wheel and
+    keyboards in). The hide rules would also only hide their own fake. A uhid device on another bus, deeper, or
+    beside that folder is refused.
     The node the client names is only looked up in that list; the daemon opens its own path without following links
     and, after the open, requires the descriptor to be a character device that `/sys/dev/char/M:m` places under that
     controller's directory (a node number reused by another device in between is refused).
@@ -254,28 +264,40 @@ How (decisions):
     (0x10, 49 bytes, zeros after the two actuators' bytes) and is written to the node by a thread of that relay,
     the newest only. Measured through the relay with a stand-in writer: median 0.07 ms, maximum 0.12 ms per packet,
     against a 12.5 ms period. `HdOutput` writes to the socket as it wrote to the node; when the node fails the
-    daemon closes its end and the next write fails as on an unplugged controller.
+    daemon closes its end and the next write fails as on an unplugged controller. A connection has one relay per
+    node (asking again replaces it) and the daemon four in all; a relay ends with its connection.
   - Does handing a descriptor to a user process break the hiding? No: it stays inside the shaker process (it
     starts no other program), and a game finds controllers by scanning nodes, which it cannot open. It is not a
     wall against a program of the same user written to speak this protocol; such a program could equally ptrace
     the app. Hiding is from everything that looks for controllers, not from an attacker with the user's rights.
   - Requests are answered from a list the daemon keeps (sysfs is read at start, after a udev add or remove, every
-    30 s and when a request names an unknown node), so an answer takes well under a millisecond. The client waits
-    1 s; a daemon that does not answer is asked again only every 2 s, its connection (and so the lights) is kept
-    for three tries, and the output's note says "proxy daemon not answering", not "not running".
-- **Lights** (marth: on while the shaker actually plays on the controller, off otherwise): the daemon writes the LED
-  class files itself (`/sys/.../leds/*/brightness`; a brightness file is never handed over). The shaker process asks
-  `lights` on or off per output: on while the output is open, the shaker on and telemetry live (a sample within 0.5 s
-  from a game that says it is running). The daemon puts a controller's lights out when it first sees it (its start,
-  a hot-plug: the driver lights them at probe), when the client says so or disconnects (exit, crash), and when it
-  stops. On is the DualShock's blue light bar (`blue` 64, `global` 1) or the Switch's player 1 LED; other LED
-  layouts are left alone. The unit keeps `ProtectKernelTunables=yes` (`/sys` read-only) and opens
-  `ReadWritePaths=/sys/devices` minus `/sys/devices/system` and `/sys/devices/virtual`: a LED's brightness file lives
-  in the controller's own directory there, which changes with every plug, and `/sys/class/leds` holds only links
-  into it, so no narrower static path exists. `/sys/bus`, `/sys/class`, `/sys/module` and the rest stay read-only.
+    30 s and when a request names an unknown node), so an answer takes well under a millisecond.
+  - **The shaker's loop never waits for the daemon** (`seat_shaker_gate.Gate`): the connection, each request and
+    its answer, and the LED writes are done by a thread of the gate. The loop asks (`want`), goes on playing its
+    other outputs, and opens the output on the pass after the answer is there (it looks again every 50 ms; the
+    output's light says "Opening (waiting for the proxy daemon)" meanwhile). That thread waits 1 s for an answer;
+    a daemon that does not answer is asked again only every 2 s, its connection is kept for three tries, the
+    output is then opened directly and its note says "proxy daemon not answering", not "not running". A
+    descriptor nobody took within 5 s is closed.
+- **Lights** (marth: on while the shaker actually plays on the controller, off otherwise): the shaker process writes
+  them itself, and the daemon writes nothing under `/sys`. The generated tag file carries two lines per shaker model
+  (`manager.hide_rules(owner=…)`; the owner is the installing user's uid, never root and only ever a number):
+  `SUBSYSTEM=="leds", ACTION=="add", KERNELS=="*:054C:05C4.*", ATTR{brightness}="0"` puts each LED out when it
+  appears (the driver lights them at probe), and `… ACTION!="remove", … RUN+="/bin/chown UID /sys$devpath/brightness"`
+  gives that one file to the user. Only the LED devices under a shaker model's HID device are matched, by model as
+  for the raw node (a LED device carries no address), and only `brightness`: lights are not sensitive, and nothing
+  else under `/sys` changes hands. The gate's thread writes the files (`/sys/…/<HID device>/leds/*/brightness`, found
+  from the output's node; a known layout only: the DualShock's blue light bar, `blue` 64 and `global` 1, or the
+  Switch's player 1 LED): on while the output is open, the shaker on and telemetry live (a sample within 0.5 s from
+  a game that says it is running), off otherwise, and off when the process ends. A process that was killed cannot:
+  the window then puts out every LED whose brightness file is the user's (`seat_shaker_gate.lights_out`; only these
+  rules make one so), and a replug does it through udev. Without the rules (before the first install, another
+  user) the files are root's: the shaker says so once in its log and leaves the lights alone.
+  The unit keeps `ProtectKernelTunables=yes` with no write path into `/sys` at all, plus
   `CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE` (the socket's owner; a device node a distribution's rule gave
-  another owner) and `DeviceAllow=char-hidraw rw` are added. To check on the rig after the install:
-  `systemd-analyze security oversteer-proxy`, and that a controller's lights go out when the service starts.
+  another owner) and `DeviceAllow=char-hidraw rw`. `systemd-analyze verify` and `udevadm verify` pass on the
+  generated unit and rules. To check on the rig after the install: `systemd-analyze security oversteer-proxy`,
+  that a controller's lights go out when it is plugged in, and `ls -l /sys/class/leds/*/brightness`.
 - **Devices tab**: "Used as a seat shaker (hidden from games)", with what the rules do to the model (above);
   "(visible to games: proxy daemon not running)" or "(visible to games: not hidden yet)" where it should be hidden
   and is not.
@@ -294,20 +316,23 @@ Order of operations and the races:
   install (the app says so). From then on every plug is hidden from the start: udev sets the final mode in the same
   pass that creates the node, before anything is told about the device.
 - **The shaker was already playing** when the install ran: its descriptors stay valid; its lights begin to follow
-  as soon as it reaches the new daemon (it retries every 2 s), and its amber note clears when the daemon lists the
-  node.
-- **The daemon starts before the app** (boot): it puts the lights out and waits; the shaker connects when it starts.
-  **The app starts first**, or the daemon is restarted by an install: the shaker's connection is retried every 2 s,
-  lights are told again to the new daemon, and an output it had to open directly is opened that way.
+  once the install's `change` on the LED devices has given it their files, and its amber note clears when the
+  daemon lists the node.
+- **The daemon starts before the app** (boot): it waits; the shaker connects when it starts. **The app starts
+  first**, or the daemon is restarted by an install: the shaker's connection is retried every 2 s and an output it
+  had to open directly is opened that way. The lights do not depend on the daemon either way.
 - **Hot-plug**: a write to an unplugged controller fails, the output closes and is reopened through the daemon every
-  2 s, which rescans sysfs on each request; the daemon's udev monitor makes it put the new device's lights out.
+  2 s (the daemon's udev monitor refreshes its list); udev puts the new device's lights out and the shaker lights
+  them again when it plays.
 - **No daemon** (not installed, a Flatpak without the host service): the shaker opens the node directly as before,
   logs it, and the output's light is amber while it plays: "visible to games: proxy daemon not running"
   ("…not hidden yet" where a daemon runs but the install has not gone through, "…proxy daemon not answering"
-  where it is there and silent). Lights are not driven then.
+  where it is there and silent). The lights still follow where the rules are installed; in a Flatpak (`/sys` is
+  read-only there) and before the first install they are left as the driver set them.
 
 Limits: a second controller of the same model loses its raw HID node (and everything, where the unit has no
-uniq). Only real HID controllers are hidden. Unticking an output gives the controller back through another install;
+uniq), and its lights are put out when it is plugged in (the LED rule is by model). Only real HID controllers are
+hidden. Unticking an output gives the controller back through another install;
 the desktop takes it back at the next replug.
 
 Mounting: clamp each controller firmly to the chair's frame tube with a layer of rubber or cloth between, so nothing
