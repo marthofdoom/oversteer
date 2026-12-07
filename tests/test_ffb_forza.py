@@ -165,7 +165,7 @@ def test_the_constants_ratio_14_wheel_375_assist_1_model():
 
 # -- the mass --
 
-def pulls(learner, mass=1300.0, seconds=60.0, hz=60.0, c0=250.0, c2=0.4, j=0.3, t0=0.0, eta=0.90, **gate):
+def pulls(learner, mass=1300.0, seconds=60.0, hz=60.0, c0=250.0, c2=0.4, j=0.3, t0=0.0, eta=0.90, noise=0.0, **gate):
     """A drive under power with the car's acceleration swinging +-2 m/s^2: the power it takes is m a + c0 + c2 v^2 at the wheels
     plus the engine's inertia, all over the driveline's efficiency (the power the game sends is the engine's)."""
     t, v, n = t0, 22.0, int(seconds * hz)
@@ -174,7 +174,7 @@ def pulls(learner, mass=1300.0, seconds=60.0, hz=60.0, c0=250.0, c2=0.4, j=0.3, 
         v += a / hz
         omega = 3000.0 * math.pi / 30.0 * (v / 22.0)
         force = mass * a + c0 + c2 * v * v + j * (omega / v) ** 2 * a
-        s = fsample(t, speed=v, power=force * v / eta, rpm=3000.0 * v / 22.0)
+        s = fsample(t, speed=v, power=force * v / eta * (1.0 + (random.gauss(0.0, noise) if noise else 0.0)), rpm=3000.0 * v / 22.0)
         s.pos = (0.0, 0.0, 0.0)
         for k, val in gate.items():
             setattr(s, k, val)
@@ -304,14 +304,14 @@ def test_the_mass_is_kept_per_tune_with_the_car_as_the_fallback(tmp_path):
         assert store.get_mass(CAR, 884) == 1200.0 and store.get_mass(CAR) == 1200.0
         store.set_mass(CAR, 1500.0, 884)
         store.put(CAR, 0.027, 0.0155, force=True)                       # (the write is throttled)
-        assert store.get_mass(CAR, 884) == 1500.0 and store.get_mass(CAR, 700) == 1200.0 and store.get_mass(CAR) == 1200.0
+        assert store.get_mass(CAR, 884) == 1500.0 and store.get_mass(CAR, 700) == 1500.0 and store.get_mass(CAR) == 1500.0
         store.use(str(tmp_path / 'props.json'))                       # read back from the file
-        assert store.get_mass(CAR, 884) == 1500.0 and store.get_mass(CAR, 700) == 1200.0
+        assert store.get_mass(CAR, 884) == 1500.0 and store.get_mass(CAR, 700) == 1500.0     # (the latest live one comes before the old car-wide entry)
         rack = fe.ForzaRack()
         rack.feed(0.0, pi_sample(CAR, 884), None)
         assert rack.mass == 1500.0 and rack.mass_l.known
         rack.feed(0.02, pi_sample(CAR, 700, 0.02), None)               # a tune edit: the other tune's mass, the car's until it has one (the played one slews there)
-        assert rack.mass_l.target == 1200.0 and rack.mass == 1500.0
+        assert rack.mass_l.target == 1500.0 and rack.mass == 1500.0
         rack.feed(0.04, pi_sample(CAR, 884, 0.04), None)
         assert rack.mass_l.target == 1500.0
     finally:
@@ -415,7 +415,10 @@ def test_a_fingerprint_change_touches_only_what_it_can_change(store, tmp_path):
         assert rack._fp_state == ('ok' if why is None else 'changed'), name
         assert rack.mass_l.target == 900.0 and rack.mass_l.mass == 900.0, name         # the car's own mass stays the prior, never the generic one
         assert (rack.mass_l.prior_sd > fz.MassLearner.PRIOR_SD_OWN) == widened, name
-        assert (rack.lock_prior is None and rack.lock_target == rack.ALIGN_LOCK) == lock_dropped, name
+        if lock_dropped:
+            assert rack.lock_prior is None and rack.lock_target == rack.ALIGN_LOCK, name
+        else:
+            assert rack.lock_prior == 0.6 and rack.lock_target == 0.6 and rack.lock == 0.6, name       # (a gearing or tyre change leaves the lock alone)
 
 
 def test_a_tune_that_changes_mid_drive_does_not_step_the_mass_or_the_lock(store):
@@ -508,8 +511,18 @@ def test_the_old_ratio_learners_lock_is_not_a_prior_on_forza(store, tmp_path):
 def test_a_biased_stretch_moves_a_known_mass_by_a_fraction_not_all_the_way():
     learner = pulls(fz.MassLearner(900.0), mass=900.0, seconds=120.0)       # the car's own mass confirmed
     assert learner.mass == pytest.approx(900.0, rel=0.06)
-    drafted = pulls(learner, mass=1500.0, seconds=60.0, t0=130.0)           # 60 s that look like a 1500 kg car
-    assert drafted.target < 900.0 * 1.45                                    # a wrong prior is not held for ever, a stretch does not take all of it
+    drafted = pulls(learner, mass=1500.0, seconds=20.0, t0=130.0)           # 20 s that look like a 1500 kg car (a longer one is a real change: next test)
+    assert drafted.target < 900.0 * 1.3                                     # a stretch does not take all of it
+
+
+@pytest.mark.parametrize('noise', [0.0, 0.05])
+def test_a_real_mass_change_is_followed_not_trimmed_away(noise):
+    learner = pulls(fz.MassLearner(900.0), mass=900.0, seconds=100.0, noise=noise)
+    assert learner.target == pytest.approx(900.0, rel=0.1)
+    t0 = 100.5
+    pulls(learner, mass=1500.0, seconds=60.0, t0=t0, noise=noise)
+    pulls(learner, mass=1500.0, seconds=120.0, t0=t0 + 60.5, noise=noise)
+    assert learner.target == pytest.approx(1500.0, rel=0.1), (learner.target, learner.trimmed)
 
 
 def test_a_contact_leaves_its_stretch_out():

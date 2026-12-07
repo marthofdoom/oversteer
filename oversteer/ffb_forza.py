@@ -749,6 +749,7 @@ class MassLearner:
     PRIOR_SD_OWN, PRIOR_SD_GENERIC, PRIOR_SD_SWAP = 0.20, 0.50, 0.35     # relative sd of the prior: this car's own live mass, the generic one, after a swap
     PRIOR_SD_GROW_S = 90.0               # s of qualified time over which the prior's sd doubles
     MODEL_SD = 0.08                      # relative: what the regression's own residuals do not show (a draft, a push, a bias)
+    TRIM_WINDOW_S, TRIM_MIN_S = 30.0, 10.0   # the window over which the cut share is judged, and the least seen before it is
     TRIM_SD = 5.0                        # a sample this many residual rms from the last fit is left out
     JUMP_A, JUMP_YAW, CONTACT_S = 6.0, 1.5, 0.5     # m/s^2 per packet, rad/s per packet, s left out after: a contact, not the road
     TAU = 120.0                          # s: the moments' memory
@@ -781,7 +782,7 @@ class MassLearner:
         self.qualified = 0.0             # s of qualifying samples seen (not decayed)
         self.conf = 0.0                  # the evidence's weight in the last posterior (0..1)
         self.trimmed = 0                 # samples left out as outliers of the fit
-        self._seen = self._cut = 0       # samples checked / left out since the last solve
+        self._seen = self._cut = 0.0     # s checked / left out, over the last TRIM_WINDOW_S
         self._fit = None                 # (coefficients on a, 1, v^2 / 1000, rms) of the last solve, for the trimming
         self._contact_until = None
         self._last_motion = None
@@ -894,10 +895,16 @@ class MassLearner:
     def _moments(self, gt, dt, z):
         if self._fit is not None:
             c, rms = self._fit
-            self._seen += 1
-            if abs(z[3] - c[0] * z[0] - c[1] - c[2] * z[2]) > self.TRIM_SD * rms:
+            decay = math.exp(-dt / self.TRIM_WINDOW_S)
+            out = abs(z[3] - c[0] * z[0] - c[1] - c[2] * z[2]) > self.TRIM_SD * rms
+            self._seen, self._cut = self._seen * decay + dt, self._cut * decay + (dt if out else 0.0)
+            if self._seen >= self.TRIM_MIN_S and self._cut > TRIM_MAX_SHARE * self._seen:
+                # a quarter of the last TRIM_WINDOW_S far from the fit: the fit is old (the car changed), not the data. Start again from all samples.
+                self._fit, self._seen, self._cut = None, 0.0, 0.0
+                self._s = [[0.0] * 4 for _ in range(4)]
+                self._w, self.qualified = 0.0, 0.0
+            elif out:
                 self.trimmed += 1
-                self._cut += 1
                 return
         last, self._moment_t = self._moment_t, gt
         decay = math.exp(-min(max(gt - last, 0.0), 1.0) / self.TAU) if last is not None else 1.0
@@ -953,9 +960,6 @@ class MassLearner:
         self.m_ols, self.m_rev = say / saa, syy / say if say else None
         if not (self.m_ols > 0.0 and self.m_rev and self.m_rev > 0.0):
             return
-        if self._cut > TRIM_MAX_SHARE * self._seen:      # most of the data far from the fit: the fit is wrong, not the data
-            self._fit = None
-        self._seen = self._cut = 0
         fit = self._regress() if self.r >= TRIM_R_MIN and self.qualified >= self.QUALIFY_S else None
         if fit is not None and fit[1] > 0.0:
             self._fit = fit

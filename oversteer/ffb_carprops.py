@@ -231,7 +231,7 @@ class Store:
                 return self._pi_mass[car][pi]
             if exact and pi is not None:
                 return None
-            return self._mass.get(car) or self._last_mass.get(car)
+            return self._last_mass.get(car) or self._mass.get(car)
 
     def set_mass(self, car, mass, pi=None):
         """Keeps a learnt mass (per tune when `pi` is given, else the car's); written (with the car's other values) when it moved

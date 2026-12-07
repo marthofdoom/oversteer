@@ -2381,8 +2381,6 @@ class ForzaRack(RackForce):
                         logging.info("Countersteer FFB: %s lock %.2f rad (stored %.2f): the live one plays", self.car, learnt, self.lock_prior)
                 self.lock_target = learnt
                 ffb_carprops.STORE.set_flock(self.car, learnt)
-            elif self._fp_state == 'changed' and not self.lock_live:
-                self.lock_target = self.ALIGN_LOCK        # (the stored lock is another tune's)
         self.lock += min(max(self.lock_target - self.lock, -self.LOCK_SLEW * dt), self.LOCK_SLEW * dt)
         self.ratio = self._mapped_ratio()          # the wheel's range can arrive or change after the reset
 
