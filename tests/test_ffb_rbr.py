@@ -1831,12 +1831,12 @@ def test_trail_past_the_peak_factor():
     for use in (0.7, 0.85, 0.95):
         r = trail_rack(1.0, use)
         base = r._tp0()
-        # well before the peak the use table alone, past the blend the absolute past table whatever the grip in use
+        # well before the peak the use table alone, past the blend the (u, x) past table
         assert r._grip_trail(use, 1.0, 0.0, 20.0, 0.5 * lo * r.slip_peak) == pytest.approx(base * fz.interp(fz.AXLE_TP_USE, use))
         for x in (hi, 1.0, 1.3, 2.0):
             assert r._grip_trail(use, 1.0, 0.0, 20.0, x * r.slip_peak) == pytest.approx(
-                base * min(fz.interp(fz.AXLE_TP_PAST, x), fz.interp(fz.AXLE_TP_USE, use)))
-        assert r._grip_trail(use, 1.0, 0.0, 20.0, 1.3 * r.slip_peak) == pytest.approx(base * fz.interp(fz.AXLE_TP_PAST, 1.3))      # u-free past the peak
+                base * min(fz.past_at(fz.AXLE_TP_PAST, use, x), fz.interp(fz.AXLE_TP_USE, use)))
+        assert r._grip_trail(use, 1.0, 0.0, 20.0, 1.3 * r.slip_peak) == pytest.approx(base * fz.past_at(fz.AXLE_TP_PAST, use, 1.3))
         # no step: under 0.02 of the trail per 0.01 of x, never over the use table
         tp = [r._grip_trail(use, 1.0, 0.0, 20.0, 0.01 * k * r.slip_peak) for k in range(300)]
         assert max(abs(b - a) for a, b in zip(tp, tp[1:])) < 0.02 * base

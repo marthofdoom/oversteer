@@ -3,6 +3,7 @@ import os
 import sys
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
 import ffb_laws as laws_mod  # noqa: E402
@@ -203,3 +204,11 @@ def test_car_per_sample_follows_the_car_named_at_each_time():
     items = [(0.0, S(None)), (1.0, S('A')), (2.0, S('A')), (3.0, S('B')), (4.0, S(None))]
     got = mod._car_per_sample(items, [0.0, 1.5, 2.9, 3.0, 9.0], 'Z')
     assert list(got) == ['A', 'A', 'A', 'B', 'B']
+
+
+def test_law_past_the_peak_reads_the_cell_at_each_samples_own_u():
+    laws = {'tp0': [0.02, 0.0], 'mu_range': [0.8, 1.4], 'cells': {'x 1.0-1.3': 0.2},
+            'form': {'ux': {'u 0.65-0.80 x 1.0-1.3': 0.28, 'u 0.90-1.00 x 1.0-1.3': 0.17}}}
+    got = laws_mod.law_tp(laws, np.array([1.0] * 3), np.array([0.7, 0.95, 0.85]), np.array([1.1] * 3))
+    assert got[0] == pytest.approx(0.02 * 0.28) and got[1] == pytest.approx(0.02 * 0.17)
+    assert got[2] == pytest.approx(0.02 * 0.2)              # no (u, x) cell for that u: the pooled cell
