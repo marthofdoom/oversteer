@@ -15,6 +15,7 @@
 - Tyre trail past the peak follows ACR's table per grip: the trail fades with the grip in use, then with slip past the peak. ACR cars play their own learnt scrub.
 - Parking speed (RBR, FH6): the weight at the wheel is played as friction from the tyres' twist, plus the kingpin's centring; both fade out by 2.5-5 m/s. Column friction is scaled like the torque, so only what your wheel lacks is added. Forza's rack is ready standing still. See `docs/ffb-parking-speed.md`.
 - RBR: road texture comes from the struts' loads.
+- FH6: the front lock-up cue (a 40 Hz buzz while the fronts lock under braking) now plays, from the wheels' rotation against the car's speed.
 - The power steering assist fades out with the engine off without a step.
 
 ### Telemetry

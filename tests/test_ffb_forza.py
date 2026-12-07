@@ -448,11 +448,63 @@ def tex(**parts):
     return tx
 
 
-def test_forza_is_in_the_texture_games_and_has_no_lock_part():
-    assert 'forza-fh' in ft.TEXTURE_GAMES and 'forza-fh' in ft.NO_LOCK_GAMES
-    tx = tex(lock=True)
-    out = run_texture(tx, lambda t, n: fsample(t, brake=1.0, wheel_speed=(2.0, 2.0, 20.0, 20.0), vel=(20.0, 0, 0)))
+def test_forza_is_in_the_texture_games_and_has_a_lock_part():
+    assert 'forza-fh' in ft.TEXTURE_GAMES and 'forza-fh' not in ft.NO_LOCK_GAMES
+
+
+def lock_run(seconds, brake_at, rot=None, speed=25.0, radius=0.32, cues=None):
+    """ForzaCues' lock part over `seconds`, 60 samples a second, 1 ms passes. The fronts roll at speed / radius until
+    `brake_at` (s), then lock (rot given by the caller's function of t)."""
+    cues = cues or ft.ForzaCues()
+    out = []
+    for n in range(int(seconds * 60)):
+        t = n / 60.0
+        braking = t >= brake_at
+        w = (rot(t) if rot and braking else speed / radius)
+        sample = fsample(t, speed=speed, brake=1.0 if braking else 0.0, wheel_rot=(w, w, speed / radius, speed / radius))
+        for i in range(16 if n % 3 == 0 else 17):
+            out.append(cues.step(t + i * 0.001, 0.001, sample)[2])
+    return cues, out
+
+
+def test_forza_lock_learns_the_radius_from_the_wheel_rotation_and_fires_on_the_brake():
+    cues, out = lock_run(4.0, 3.0, rot=lambda t: 0.2 * 25.0 / 0.32)
+    assert cues.lock.radius == pytest.approx(0.32, rel=0.02)
+    before, after = out[:2900], out[3300:]
+    assert all(v == 0.0 for v in before)                            # rolling free, off the brake
+    assert 0.02 * FULL < max(after) <= ft.LockCue.CAP * FULL + 1e-6 and min(after) < -0.02 * FULL
+    crossings = sum(1 for a, b in zip(after, after[1:]) if a * b < 0) / (len(after) / 1000.0)
+    assert crossings == pytest.approx(2 * ft.LockCue.FREQ, rel=0.1)
+
+
+def test_forza_lock_is_silent_off_the_brake_and_rolling_and_ignores_the_normalised_slip_ratio():
+    cues, out = lock_run(3.0, 99.0)
     assert all(v == 0.0 for v in out)
+    # the game's slip ratio is not a ratio: with no radius learnt it is not read, and the fronts locked from the start say nothing
+    cues = ft.ForzaCues()
+    for n in range(120):
+        sample = fsample(n / 60.0, brake=1.0, wheel_rot=(0.0, 0.0, 0.0, 0.0), slip_ratio=(1.0,) * 4)
+        assert cues.step(n / 60.0, 0.001, sample)[2] == 0.0
+    assert cues.lock.radius is None
+
+
+def test_forza_lock_is_made_every_pass_without_60_hz_steps_and_learns_once_per_sample():
+    cues, out = lock_run(4.0, 3.0, rot=lambda t: 0.0)
+    after = out[3300:]
+    # a 40 Hz sine at 1 ms steps moves at most CAP * FULL * 2 pi f dt per pass (a sample's change would be many times that)
+    assert max(abs(b - a) for a, b in zip(after, after[1:])) <= ft.LockCue.CAP * FULL * 2 * math.pi * 40.0 * 0.001 * 1.05
+    # the radius learns by the samples' dt: 3 s of rolling at 60/s is 3 s of it, not 3 s of passes
+    assert cues.lock._learnt == pytest.approx(3.0, abs=0.1)
+
+
+def test_texture_forza_lock_part_follows_the_lock_switch():
+    def run(on):
+        tx = tex(lock=on)
+        tx.level = 1.0
+        return run_texture(tx, lambda t, n: fsample(t, brake=1.0 if t > 2.0 else 0.0, wheel_rot=(0.0 if t > 2.0 else 78.0,) * 2 + (78.0,) * 2),
+                           seconds=4.0)
+    assert max(abs(v) for v in run(True)[3000:]) > 0.0
+    assert all(v == 0.0 for v in run(False))
 
 
 def test_the_road_is_the_travel_rate_band_passed_4_to_20_hz():
