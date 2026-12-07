@@ -16,6 +16,7 @@
 - Tyre trail past the peak follows ACR's table per grip: the trail fades with the grip in use, then with slip past the peak. ACR cars play their own learnt scrub.
 - Parking speed (RBR, FH6): the weight at the wheel is played as friction from the tyres' twist, plus the kingpin's centring; both fade out by 2.5-5 m/s. Column friction is scaled like the torque, so only what your wheel lacks is added. Forza's rack is ready standing still. See `docs/ffb-parking-speed.md`.
 - RBR: road texture comes from the struts' loads.
+- Lock stop (ACR, RBR, FH6): as strong as the wheel can safely be (0.92 of full scale, 2.83 Nm on a G29, was 1.85 Nm), reached over 18 degrees past the lock instead of 8; the stop's stiffness and damping are set from a closed-loop simulation of the calibrated wheel so a hand pressed on it does not chatter.
 - The power steering assist fades out with the engine off without a step.
 - ACR: two one-sample steps in the force are gone. The trail clamp no longer switches on as the front lateral force crosses 500 N (it cut the kingpin torque by up to 6 Nm at once; a tyre torque out of line with a small lateral force is now bounded at speed too, and left alone below 2.5 m/s where it is the tyres' twist), and the reversing bound comes in between 1.5 and 2.5 m/s backwards instead of at 1.5 (a 0.7 Nm step at the rim).
 

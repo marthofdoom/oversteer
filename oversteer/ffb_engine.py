@@ -3020,10 +3020,15 @@ class LockStop:
     degrees from the centre (positive toward increasing ABS_X)."""
 
     ONSET = 3.0                          # degrees past the lock over which the spring comes in
-    K = 0.075                            # share of full scale per degree past the lock (0.6 at 8 degrees)
-    DAMP = 0.005                         # share of full scale per degree/s (about critical for a light wheel: the driver's
-                                         # default inertia 670 gives 0.0045); applied both ways, the sum never pulls outward
-    MAX = 0.6                            # share of full scale: the most it pushes
+    K = 0.05                             # share of full scale per degree past the lock: MAX at 18 degrees. A stiffer ramp
+                                         # chatters against the wheel's 12 ms loop at 60 Hz samples (a hand pressed on the stop
+                                         # at 1.5 Nm: 8 degrees of limit cycle at 0.075, none at 0.05; a simulation of the
+                                         # calibrated G29, J 0.0103 kg m2, own damping 0.16 Nm s/rad, friction 0.2 Nm)
+    DAMP = 0.0015                        # share of full scale per degree/s (B T / J about 0.4 at the 25 ms loop, so the damping
+                                         # itself is stable; 30 % rebound loss at 600 degrees/s); applied both ways, the sum never
+                                         # pulls outward
+    MAX = wheel_torque.TOP               # share of full scale: the most it pushes, the top the rim mapping uses (measured: the
+                                         # wheel's 3.08 Nm lies at 0.92); a real lock is as hard as the hardware can safely be
     VEL_TAU = 0.015                      # s: the speed's low-pass
     GAP = 0.1                            # s between samples past which the speed starts again
 

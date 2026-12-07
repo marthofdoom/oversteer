@@ -339,11 +339,11 @@ def test_the_lock_stop_pushes_back_past_the_lock_and_not_inside_it():
     for i, pos in enumerate([0.0, 100.0, -200.0, 269.9, -269.9, 270.0]):
         assert _hold(stop, i, pos)[0] == 0
     forces, t = [], 10.0
-    for depth in range(0, 10):
+    for depth in range(0, 20):
         f, t = _hold(stop, t, 270.0 + depth)
         forces.append(f)
     assert all(a <= b for a, b in zip(forces, forces[1:]))              # smooth onset, growing with the depth
-    assert forces[0] == 0 and 0 < forces[1] < 0.04 and forces[-1] >= 0.5
+    assert forces[0] == 0 and 0 < forces[1] < 0.04 and forces[-1] >= 0.9
     assert max(forces) <= fe.LockStop.MAX + 1e-9
     # the other side pushes the other way (positive ext_force: toward decreasing ABS_X, back from the high side)
     assert _hold(fe.LockStop(), 0.0, -280.0)[0] < 0 < _hold(fe.LockStop(), 0.0, 280.0)[0]
