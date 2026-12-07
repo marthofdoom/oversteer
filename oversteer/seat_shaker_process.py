@@ -42,6 +42,9 @@ STALE = 0.5                     # s without a sample: silence
 KEEPALIVE = 20.0                # s: the effect's length is 65 s; sent again before it runs out
 EFFECT_MS = 0xFFFF
 MAX_MESSAGE = 1 << 16
+TEST_REASONS = {'off': "Turn the shaker on and choose the sound output first.", 'stopped': "The shaker is not running yet.",
+                'silent': "The shaker did not answer.", 'closed': "The audio output is not open."}      # (the web page's wording)
+TEST_ANSWER_S = 0.5                                # s the Test button waits for the process to say whether it plays
 RESTART_DELAYS = (1.0, 5.0, 30.0)
 HEALTHY = 60.0                  # s a child lives before the restart count starts again
 PR_SET_PDEATHSIG = 1
@@ -124,6 +127,22 @@ def clean_outputs(outputs):
     return tuple(out)
 
 
+CHANNEL_ZONES = ('both', 'seat', 'pedals', 'off')      # what an audio channel plays: the mono mix, a zone, nothing
+
+
+def clean_channels(left_zone='both', left_level=100, right_zone='both', right_level=100):
+    """((zone, strength 0..1), (zone, strength 0..1)) for the left and right audio channels; anything invalid reads as the
+    mono mix at 100 %."""
+    out = []
+    for zone, level in ((left_zone, left_level), (right_zone, right_level)):
+        try:
+            level = min(max(float(level), 0.0), 100.0) / 100.0
+        except (TypeError, ValueError):
+            level = 1.0
+        out.append((zone if zone in CHANNEL_ZONES else 'both', level))
+    return tuple(out)
+
+
 def output_options(selected=(), pads=None, hds=None):
     """[(id, label, note)] for the window and the web page: one entry per output found here (sysfs only, nothing is
     opened) and per chosen one that is not here now. The Switch Pro Controller is listed once, as its HD rumble."""
@@ -149,6 +168,105 @@ def output_options(selected=(), pads=None, hds=None):
                 name = next((n for path, n in pads if path == first), None)
                 options.append((item, "The first controller with rumble ({})".format(name or "none connected"), hd.FIRST_PAD_NOTE))
     return options
+
+
+SYSFS_SOUND = '/sys/class/sound'
+REPORT_RETRY = 0.5              # s between tries to send a report the socket would not take
+LIGHT_POLL_MS = 1500            # the window's poll of the lights (sysfs reads only)
+
+
+def sound_present(root=SYSFS_SOUND):
+    """Whether the machine has a sound card (sysfs: nothing is opened; a USB sound card appears and goes with its node)."""
+    try:
+        return any(n.startswith('card') and n[4:].isdigit() for n in os.listdir(root))
+    except OSError:
+        return False
+
+
+def output_light(detected, is_open, why=''):
+    """(colour, tooltip) of one output's light: green where it is detected and open, amber where it is detected but
+    not open (`why`: the reason), grey where it is not detected."""
+    if is_open:
+        return 'green', "Playing."
+    if not detected:
+        return 'grey', "Not connected."
+    return 'amber', why or "Connected, not open."
+
+
+ROW_HOLD_S = 10.0               # s a row stays listed after its device disappears (a flapping cable changes the light only)
+
+
+class RowKeeper:
+    """The window's list of outputs through a flapping device: a row that was listed stays for ROW_HOLD_S after it
+    disappears (its light grey), and rows keep their first-seen order, so a flap rebuilds nothing."""
+
+    def __init__(self, hold=ROW_HOLD_S):
+        self.hold = hold
+        self._seen = {}                                  # id -> (option, last time listed)
+        self._order = []
+
+    def merge(self, options, now):
+        for option in options:
+            self._seen[option[0]] = (option, now)
+            if option[0] not in self._order:
+                self._order.append(option[0])
+        for ident in [i for i, (_o, t) in self._seen.items() if now - t > self.hold]:
+            del self._seen[ident]
+            self._order.remove(ident)
+        return [self._seen[i][0] for i in self._order]
+
+
+def output_scan(selected, enabled, states, pads=None, hds=None, sound_root=SYSFS_SOUND, keeper=None, now=0.0):
+    """(options, lights) from one sysfs scan: output_options' entries (through `keeper`, a RowKeeper, if given) and
+    {id: (colour, tooltip)} for each. `states`: what the process reported, {id: (open, why)} (empty where it is not
+    running). Detection is sysfs only: a rumble pad (capabilities/ff), the Switch controller (hidraw uevent), a sound
+    card; a reported open output is detected whatever sysfs says."""
+    from . import seat_shaker_hd as hd
+    hds = hd.hd_candidates() if hds is None else hds
+    pads = pad_candidates() if pads is None else pads
+    taken = {c['event'] for c in hds}
+    names = {name for path, name in pads if path not in taken}
+    selected = tuple(selected)
+    options = output_options(selected, pads, hds)
+    if keeper is not None:
+        options = keeper.merge(options, now)
+    sound = None
+    out = {}
+    for ident, _label, _note in options:
+        if ident == 'audio':
+            if sound is None:
+                sound = sound_present(sound_root)
+            detected = sound
+        elif ident == 'hd':
+            detected = bool(hds)
+        else:
+            detected = bool(names) if not ident[4:] else ident[4:] in names
+        is_open, why = states.get(ident, (False, ''))
+        if not is_open and not why:
+            why = ("Not ticked." if ident not in selected else "The shaker is off." if not enabled
+                   else "Opening (tried every 2 s).")
+        out[ident] = output_light(detected or is_open, is_open, why)
+    return options, out
+
+
+def output_lights(selected, enabled, states, pads=None, hds=None, sound_root=SYSFS_SOUND):
+    """{id: (colour, tooltip)} for every output output_options lists (output_scan's second part)."""
+    return output_scan(selected, enabled, states, pads, hds, sound_root)[1]
+
+
+class OutputReporter:
+    """The child's side of the lights: each output's open state, sent to the parent only when it changed."""
+
+    def __init__(self):
+        self._last = None
+
+    def message(self, enabled, outputs, open_ids, why):
+        """The message to send ('out', {id: (open, why)}), or None where nothing changed since the last one."""
+        state = {i: (i in open_ids, '' if i in open_ids else why.get(i, '')) for i in outputs} if enabled else {}
+        if state == self._last:
+            return None
+        self._last = state
+        return ('out', state)
 
 
 class PadOutput:
@@ -222,8 +340,12 @@ class ShakerProcess:
 
     def __init__(self, executable=None):
         self._lock = threading.Lock()
+        self._test_lock, self._test_id = threading.Lock(), 0       # one Test at a time; its request number
         # enabled, pad name, engine %, traction %, output (the older single choice), sink, the output set
         self._cfg = (False, None, 100, 100, 'controller', None, ('pad:',))
+        self._channels = clean_channels()
+        self._crossover = ss.SPLIT_HZ
+        self._strengths = {}
         self._sock = None
         self._proc = None
         self._executable = executable or sys.executable
@@ -234,6 +356,7 @@ class ShakerProcess:
         self._started_at = 0.0
         self.dropped = 0
         self.status = 'off'
+        self._out_state = {}                              # {output id: (open, why)} as the process last reported
 
     @property
     def enabled(self):
@@ -253,6 +376,82 @@ class ShakerProcess:
             self._cfg = cfg
             self._send(('cfg',) + cfg)
         self._wake.set()
+
+    def set_channels(self, left_zone='both', left_level=100, right_zone='both', right_level=100):
+        """The audio output's two channels: each a zone (seat, pedals, both: the mono mix, off) and a strength in %."""
+        channels = clean_channels(left_zone, left_level, right_zone, right_level)
+        with self._lock:
+            self._channels = channels
+            self._send(('chan', channels))
+
+    def set_crossover(self, hz):
+        """The crossover (Hz) between a rumble pad and the Switch controller where both play: live, no restart."""
+        hz = clean_crossover(hz)
+        with self._lock:
+            if hz == self._crossover:
+                return                                  # (apply_seat_shaker runs for every setting: send only a change)
+            self._crossover = hz
+            self._send(('xo', hz))
+
+    def set_strengths(self, strengths):
+        """Each pad and Switch output's strength ({output id: 0..1 or 0..100 %}): live, no restart."""
+        strengths = clean_strengths(strengths)
+        with self._lock:
+            if strengths == self._strengths:
+                return
+            self._strengths = strengths
+            self._send(('str', strengths))
+
+    def test_channel(self, channel):
+        """Play the identifiable test signal on one audio channel (0 left, 1 right) and nothing else: through the process's
+        audio output only (never a pad or the Switch HD rumble), where the shaker is on with Audio chosen. (True, None)
+        where the process started it; (False, reason) where it did not: a key of TEST_REASONS (the process answers whether
+        its audio output is open). Waits for the answer outside the lock."""
+        if channel not in (0, 1) or not self._cfg[0] or 'audio' not in self._cfg[6]:
+            return False, 'off'
+        self.output_states()                                  # (reports waiting first: a Test answer never queues behind a backlog)
+        with self._test_lock:                                 # one Test at a time (the window's and the web page's)
+            with self._lock:
+                sock = self._sock
+                if sock is None:
+                    return False, 'stopped'
+                self._test_id += 1
+                ident = self._test_id
+                self._send(('test', channel, ident))
+            end = time.monotonic() + TEST_ANSWER_S
+            try:
+                while True:                                    # (an answer to an earlier, timed-out test is skipped by its id)
+                    left = end - time.monotonic()
+                    if left <= 0 or not select.select([sock], [], [], left)[0]:
+                        return False, 'silent'
+                    answer = pickle.loads(sock.recv(MAX_MESSAGE, socket.MSG_DONTWAIT))
+                    self._take_report(answer)
+                    if len(answer) > 2 and answer[2] == ident:
+                        return (True, None) if answer[1] is None else (False, answer[1])
+            except (OSError, ValueError, pickle.UnpicklingError, EOFError):
+                return False, 'silent'
+
+    def output_states(self):
+        """{output id: (open, why)} as the child last reported (empty while it is not running). Reads what is waiting on
+        the socket without blocking; where a Test is waiting for its answer, that reads the reports itself."""
+        if self._test_lock.acquire(blocking=False):
+            try:
+                sock = self._sock
+                while sock is not None:
+                    try:
+                        answer = pickle.loads(sock.recv(MAX_MESSAGE, socket.MSG_DONTWAIT))
+                    except (BlockingIOError, InterruptedError):
+                        break
+                    except (OSError, ValueError, pickle.UnpicklingError, EOFError):
+                        break
+                    self._take_report(answer)
+            finally:
+                self._test_lock.release()
+        return dict(self._out_state) if self._sock is not None else {}
+
+    def _take_report(self, message):
+        if isinstance(message, tuple) and len(message) == 2 and message[0] == 'out' and isinstance(message[1], dict):
+            self._out_state = message[1]
 
     def offer(self, now, sample):
         """The listener thread: the sample's fields to the child, or dropped. Never waits."""
@@ -336,6 +535,9 @@ class ShakerProcess:
         with self._lock:
             self._proc, self._sock = proc, parent
             self._send(('cfg',) + self._cfg)
+            self._send(('chan', self._channels))
+            self._send(('xo', self._crossover))
+            self._send(('str', self._strengths))
         self.status = 'on'
         logging.info("Seat shaker: process %d started", proc.pid)
 
@@ -346,6 +548,7 @@ class ShakerProcess:
         logging.warning("Seat shaker: the process %s ended (code %s)", getattr(proc, 'pid', '?'), getattr(proc, 'returncode', '?'))
         self._close_sock()
         self._proc = None
+        self._out_state = {}
         self.status = 'restart'
 
     def _close_sock(self):
@@ -361,6 +564,7 @@ class ShakerProcess:
         proc = self._proc
         self._close_sock()
         self._proc = None
+        self._out_state = {}
         if proc is None:
             return
         try:
@@ -413,6 +617,39 @@ def _audio_max():
     return MAX_BLOCK
 
 
+CROSSOVER_RANGE = (40.0, 200.0)       # Hz (the model's setting range)
+
+
+def clean_crossover(hz):
+    """The crossover in Hz, clamped to CROSSOVER_RANGE; the default (ss.SPLIT_HZ) where it is not a number."""
+    try:
+        return min(max(float(hz), CROSSOVER_RANGE[0]), CROSSOVER_RANGE[1])
+    except (TypeError, ValueError):
+        return ss.SPLIT_HZ
+
+
+def clean_strengths(strengths):
+    """{output id: share 0..1} from {output id: percent 0..100} for the pad and Switch outputs (never audio: it has its
+    channels); others are dropped. Percent only: 1 is 1 %."""
+    out = {}
+    for ident, value in (strengths or {}).items():
+        if not isinstance(ident, str) or ident == 'audio' or not (ident == 'hd' or ident.startswith('pad:')):
+            continue
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            continue
+        out[ident] = min(max(value / 100.0, 0.0), 1.0)
+    return out
+
+
+def route_outputs(erm_open, hd_open):
+    """(the ERM pads' route, the Switch controller's) from which of the two kinds are open now: with both, the pads
+    reproduce the content under the crossover and the Switch controller the content above it ('low', 'high');
+    otherwise each plays the full mix, as does the audio output always. Several pads of one kind all play the same."""
+    return ('low', 'high') if erm_open and hd_open else ('full', 'full')
+
+
 def _child_entry(fd, parent):
     sock = socket.socket(fileno=fd)
     _child_main(sock, parent)
@@ -447,8 +684,14 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     hd_refused, hd_checked = {}, 0.0                   # raw node -> when its open failed; the fallback's last recheck
     audio, audio_for, audio_failed_at, audio_opened_at = None, None, 0.0, 0.0
     audio_delay, audio_unavailable, audio_logged = AUDIO_RETRY[0], False, ('', 0.0)
+    channels = clean_channels()                       # the audio output's left and right (zone, strength)
+    strengths, pad_on = {}, {}                        # each output's strength 0..1 (id -> share), the pads' motors' hysteresis
+    crossover, split_now, xo_mapper = ss.SPLIT_HZ, ss.SPLIT_HZ, None          # the pad/Switch crossover (Hz) and the pad mapper split there
     enabled, device, output, audio_device, outputs = False, None, 'controller', None, ('pad:',)
     engine = traction = 100
+    reasons = {}                                    # output id -> why it is not open (the lights' tooltip)
+    reporter = OutputReporter()
+    pending, report_retry_at = None, 0.0               # the latest report not sent yet (only the newest is kept)
     last_sample = 0.0
     last_pass = clock()
     try:
@@ -479,6 +722,26 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     if renderer is not None:
                         renderer.update(frame)
                     last_sample = clock()
+                elif message[0] == 'str':
+                    strengths = {k: min(max(float(v), 0.0), 1.0) for k, v in dict(message[1]).items()}     # (shares)
+                elif message[0] == 'xo':
+                    crossover = clean_crossover(message[1])      # (the split glides to it, the filters' state kept: no dropout)
+                elif message[0] == 'chan':
+                    channels = message[1]
+                    if renderer is not None:
+                        renderer.set_channels(channels)
+                elif message[0] == 'test':
+                    why = None
+                    if not enabled or 'audio' not in outputs:
+                        why = 'off'
+                    elif audio is None or renderer is None:
+                        why = 'closed'
+                    else:
+                        renderer.start_test(message[1])
+                    try:
+                        sock.send(pickle.dumps(('test', why, message[2] if len(message) > 2 else None), pickle.HIGHEST_PROTOCOL), socket.MSG_DONTWAIT)
+                    except OSError:
+                        pass
                 elif message[0] == 'cfg':
                     _, enabled, device, engine, traction, *more = message
                     output, audio_device, outputs = (more + ['controller', None, None][len(more):])[:3]
@@ -490,6 +753,18 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             if eof:
                 return
             now = clock()
+            report = reporter.message(enabled, outputs, set(pads) | ({'hd'} if hd is not None else set())
+                                      | ({'audio'} if audio is not None else set()), reasons)
+            if report is not None:                         # (only on a change; a newer state replaces one not yet sent)
+                pending = pickle.dumps(report, pickle.HIGHEST_PROTOCOL)
+            if pending is not None and now >= report_retry_at:
+                try:
+                    sock.send(pending, socket.MSG_DONTWAIT)
+                    pending = None
+                except (BlockingIOError, InterruptedError):
+                    report_retry_at = now + REPORT_RETRY        # nobody reads: look again in a while, nothing re-pickled
+                except OSError:
+                    pending = None
             wanted = set(outputs) if enabled else set()
             use_audio, use_hd = 'audio' in wanted, 'hd' in wanted
             pad_ids = [i for i in outputs if i.startswith('pad:')] if enabled else []
@@ -497,6 +772,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 from .seat_shaker_audio import AudioRenderer
                 renderer = AudioRenderer()
                 renderer.set_levels(engine / 100.0, traction / 100.0)
+                renderer.set_channels(channels)
             if now - last_sample > STALE:
                 synth.update(None)
                 if renderer is not None:
@@ -512,13 +788,16 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 try:
                     audio = (audio_opener or _open_audio)(audio_device)
                     audio_for, audio_opened_at = audio_device, now
+                    reasons.pop('audio', None)
                     renderer.fade_in()
                     logging.info("Seat shaker: playing on sound output %s", audio_device or 'default')
                 except (ImportError, ValueError) as e:     # no gi or GStreamer here: not worth trying again
                     audio_unavailable = True
+                    reasons['audio'] = "No GStreamer here."
                     logging.warning("Seat shaker: no GStreamer, the audio output is unavailable: %s", e)
                 except Exception as e:                      # no sound server, no such sink
                     audio_logged = _warn_limited(audio_logged, "cannot open the sound output: {}".format(e), now)
+                    reasons['audio'] = "Cannot open the sound output: {}".format(e)
                     audio_delay = min(audio_delay * 2.0, AUDIO_RETRY[1])
                     audio_failed_at = now
             if audio is not None and (not use_audio or audio_device != audio_for):
@@ -534,7 +813,23 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             last_pass += n / ss.RATE
             if not pad_ids and not use_hd and not pads and hd is None:
                 continue
-            magnitudes = mapper.magnitudes(*mapper.feed(synth.render(n)))
+            erm_route, hd_route = route_outputs(any(i != 'hd' for i in pads), hd is not None or 'hd' in pads)
+            split_now = ss.glide_split(split_now, crossover, n / ss.RATE, ss.ErmMapper.GLIDE_OCTAVES_PER_S)    # (an octave per 0.5 s)
+            if xo_mapper is not None and xo_mapper.split != split_now:
+                xo_mapper.set_split(split_now)
+            if erm_route == 'low':                          # a pad beside the Switch controller: its motors split at the crossover
+                if xo_mapper is None:
+                    xo_mapper = ss.ErmMapper(split=split_now)
+                waves = synth.render_parts(n)                  # each part, at its own frequency's share and fade (part_gains)
+                gains = ss.part_gains(synth.parts, split_now)
+                rows = range(n)
+                engine_low = [sum(gains[p][0] * waves[p][i] for p in ss.ENGINE_PARTS) for i in rows]
+                engine_high = [sum(gains[p][1] * waves[p][i] for p in ss.ENGINE_PARTS) for i in rows]
+                traction_low = [sum(gains[p][0] * waves[p][i] for p in ss.TRACTION_PARTS) for i in rows]
+                traction_high = [sum(gains[p][1] * waves[p][i] for p in ss.TRACTION_PARTS) for i in rows]
+                amplitudes = xo_mapper.feed_split(engine_low, engine_high, traction_low, traction_high)
+            else:
+                amplitudes = mapper.feed(synth.render(n))
             if use_hd and hd is None and now - (hd_checked if 'hd' in pads else failed.get('hd', -1e9)) > 2.0:
                 # (with the fallback pad playing this is the recheck: raw access that appears later is taken up)
                 candidate = (hd_finder or _hd_candidate)(None)
@@ -547,64 +842,80 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         hd = (hd_opener or _open_hd)(candidate, opener)
                         if hd_mapper is None:
                             from .seat_shaker_hd import HdMapper
-                            hd_mapper = HdMapper()
+                            hd_mapper = HdMapper(compensate=True)
                         hd_event = candidate['event']
+                        reasons.pop('hd', None)
                         logging.info("Seat shaker: HD rumble on %s (%s)", candidate['name'], candidate['hidraw'])
                     except OSError as e:               # sysfs said yes, the node said no: its ordinary rumble instead
                         hd_refused[candidate['hidraw']] = now
+                        reasons['hd'] = "{} could not be opened ({}).".format(candidate['hidraw'], e)
                         candidate = dict(candidate, raw=False, reason="{} could not be opened ({})".format(candidate['hidraw'], e))
                 if hd is not None or 'hd' in pads:
                     pass
                 elif candidate is None:
                     hd_logged = _warn_limited(hd_logged, "no Switch Pro Controller found", now)
+                    reasons['hd'] = "No Switch Pro Controller found."
                     failed['hd'] = now
                 elif candidate['event'] and candidate['event'] in [p.path for p in pads.values()]:
+                    reasons['hd'] = "A ticked controller plays it already."
                     failed['hd'] = now                 # (a chosen pad plays that controller already)
                 elif candidate['event']:               # no raw access: the same controller as an ordinary rumble pad
                     try:
                         pads['hd'] = PadOutput(candidate['event'], opener, hold=True, others=candidate.get('others'))
+                        reasons.pop('hd', None)
                         hd_logged = _warn_limited(hd_logged, "{}: no HD rumble, {}; playing its ordinary rumble"
                                                   .format(candidate['name'], candidate['reason']), now)
                     except OSError as e:
                         hd_logged = _warn_limited(hd_logged, "cannot open the Switch Pro Controller: {}".format(e), now)
+                        reasons['hd'] = "Cannot open the Switch Pro Controller: {}.".format(e)
                         failed['hd'] = now
                 else:
                     hd_logged = _warn_limited(hd_logged, "{}: {}".format(candidate['name'], candidate['reason']), now)
+                    reasons['hd'] = "{}: {}.".format(candidate['name'], candidate['reason'])
                     failed['hd'] = now
             if hd is not None and not use_hd:               # off or no longer chosen
                 hd.close()
                 hd = None
             if hd is not None:
                 try:
-                    hd.set(*hd_mapper.bands(synth.parts, now), now)
+                    hd.set(*hd_mapper.bands(synth.parts, now, hd_route, split_now, strengths.get('hd', 1.0)), now)
                 except OSError as e:                  # unplugged: the other outputs play on
                     logging.warning("Seat shaker: the Switch Pro Controller is lost: %s", e)
                     hd.close()
                     hd, failed['hd'] = None, now
+                    reasons['hd'] = "Lost: {}.".format(e.strerror or e)
             for pid in pad_ids:
                 if pid in pads or now - failed.get(pid, -1e9) <= 2.0:
                     continue
                 busy = {p.path for p in pads.values()} | ({hd_event} if hd is not None else set())
                 path = pick_pad([c for c in pad_candidates() if c[0] not in busy], pid[4:] or None)
                 if path is None:
+                    reasons[pid] = "Not connected, or another output plays it."
                     failed[pid] = now
                     continue
                 try:
                     pads[pid] = PadOutput(path, opener, hold=bool(pid[4:]))     # (the unnamed first pad is never held)
+                    reasons.pop(pid, None)
                     logging.info("Seat shaker: playing on %s", path)
                 except OSError as e:
                     logging.warning("Seat shaker: cannot open %s: %s", path, e)
+                    reasons[pid] = "Cannot open {}: {}.".format(path, e.strerror or e)
                     failed[pid] = now
             for pid in [i for i in pads if i not in wanted]:        # no longer chosen, or off: let it go
                 pads.pop(pid).close()
             for pid, pad in list(pads.items()):
                 try:
-                    pad.set(magnitudes[0], magnitudes[1], now)
+                    a = ss.route_magnitudes(amplitudes, hd_route if pid == 'hd' else erm_route)   # ('hd': the Switch as a plain pad)
+                    scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
+                    m = [ss.ErmMapper.magnitude(a[i] * scale, on[i]) for i in (0, 1)]
+                    on[:] = [v > 0.0 for v in m]
+                    pad.set(m[0], m[1], now)
                 except OSError as e:                  # unplugged: the other outputs play on
                     logging.warning("Seat shaker: %s lost: %s", pad.path, e)
                     pad.close()
                     del pads[pid]
                     failed[pid] = now
+                    reasons[pid] = "Lost: {}.".format(e.strerror or e)
     except (SystemExit, KeyboardInterrupt):
         pass
     finally:

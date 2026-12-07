@@ -1544,6 +1544,8 @@ class GtkUi:
         self.seat_shaker_outputs_box.connect('map', lambda w: self._fill_seat_shaker_outputs(self._seat_shaker_chosen()))
         shaker.add(self._setting_row(_("Outputs"), None, _(self.SEAT_SHAKER_OUTPUT_TOOLTIP), (self.seat_shaker_outputs_box,)))
         self._fill_seat_shaker_outputs(('pad:',))
+        from .seat_shaker_process import LIGHT_POLL_MS
+        GLib.timeout_add(LIGHT_POLL_MS, self._poll_seat_shaker_lights)
         self.seat_shaker_audio_device = Gtk.ComboBoxText()
         self.seat_shaker_audio_device.set_size_request(220, -1)
         self._fill_seat_shaker_sinks(None, scan=False)         # (the list is read when the dropdown opens, not at build)
@@ -1553,6 +1555,15 @@ class GtkUi:
         self.seat_shaker_audio_row = self._setting_row(_("Sound output"), None, _(self.SEAT_SHAKER_AUDIO_TOOLTIP),
                                                        (self.seat_shaker_audio_device,))
         shaker.add(self.seat_shaker_audio_row)
+        self._build_seat_shaker_channels(shaker)
+        self.seat_shaker_crossover = Gtk.SpinButton.new_with_range(*self.SEAT_SHAKER_CROSSOVER_RANGE, 1)
+        self.seat_shaker_crossover.set_value(80)
+        self._seat_shaker_filling_xo = False
+        self.seat_shaker_crossover.connect('value-changed', lambda w: None if self._seat_shaker_filling_xo else
+                                           self.controller.model.set_seat_shaker_crossover(int(w.get_value())))
+        self.seat_shaker_crossover_row = self._setting_row(_("Crossover"), None, _(self.SEAT_SHAKER_CROSSOVER_TOOLTIP),
+                                                           (self.seat_shaker_crossover, Gtk.Label(label=_("Hz"))))
+        shaker.add(self.seat_shaker_crossover_row)
         self.seat_shaker_advice_row = self._setting_row(_("A dedicated seat shaker"), _(self.SEAT_SHAKER_ADVICE))
         shaker.add(self.seat_shaker_advice_row)
         self.seat_shaker_hd_status = self._status_label()
@@ -1724,17 +1735,90 @@ class GtkUi:
         if level is not None and int(self.countersteer_kick_level.get_value()) != int(level):
             self.countersteer_kick_level.set_value(int(level))
 
+    SEAT_SHAKER_ZONE_NAMES = (('both', "Seat and pedals (mono mix)"), ('seat', "Seat"), ('pedals', "Pedals"), ('off', "Off"))
+    SEAT_SHAKER_CROSSOVER_RANGE = (40, 200)
+    SEAT_SHAKER_CROSSOVER_TOOLTIP = ("Where the vibration is split between a rumble pad and the Switch Pro Controller when both are ticked: the pad plays "
+                                     "what is below this frequency (its heavy motor), the Switch controller what is above (24 dB per octave, the two "
+                                     "add up flat). 80 Hz by default. The sound output always plays everything.")
+    SEAT_SHAKER_CHANNEL_TOOLTIP = ("What this channel of the sound output plays: the seat's share of the vibration, the pedals' share "
+                                     "(brake pulses, engine and clunks through the floor), both as one mix (the default) or nothing. "
+                                     "Strength is applied after the engine and traction levels. Test plays a short signal on this "
+                                     "channel alone (left: two pulses, right: three) at its strength; it needs the shaker on with the "
+                                     "sound output chosen, and never plays on a controller.")
+
+    def _build_seat_shaker_channels(self, shaker):
+        """A row per audio channel (left, right): zone, strength and a Test button; a Swap row."""
+        self.seat_shaker_channel_zone, self.seat_shaker_channel_level, self.seat_shaker_channel_rows = [], [], []
+        self.seat_shaker_channel_status = []
+        self._seat_shaker_channels_filling = False
+        for side, title in (('left', _("Left channel")), ('right', _("Right channel"))):
+            index = len(self.seat_shaker_channel_zone)
+            combo = Gtk.ComboBoxText()
+            for ident, name in self.SEAT_SHAKER_ZONE_NAMES:
+                combo.append(ident, _(name))
+            combo.set_active_id('both')
+            combo.connect('changed', lambda w, side=side: self._on_seat_shaker_channel(side))
+            scale = self._response_scale(0, 100, 5)
+            scale.set_size_request(120, -1)
+            scale.set_value(100)
+            scale.connect('value-changed', lambda w, side=side: self._on_seat_shaker_channel(side))
+            test = Gtk.Button(label=_("Test"))
+            test.connect('clicked', lambda w, index=index: self._on_seat_shaker_test(index))
+            status = self._status_label()
+            row = self._setting_row(title, None, _(self.SEAT_SHAKER_CHANNEL_TOOLTIP), (combo, self._response_row(scale), test),
+                                    status=status)
+            self.seat_shaker_channel_status.append(status)
+            shaker.add(row)
+            self.seat_shaker_channel_zone.append(combo)
+            self.seat_shaker_channel_level.append(scale)
+            self.seat_shaker_channel_rows.append(row)
+        swap = Gtk.Button(label=_("Swap"))
+        swap.connect('clicked', lambda w: self.controller.model.swap_seat_shaker_channels())      # (the model refreshes the rows)
+        self.seat_shaker_swap_row = self._setting_row(_("Swap channels"), None, _("Left and right trade their zone and strength."),
+                                                      (swap,))
+        shaker.add(self.seat_shaker_swap_row)
+
+    def _on_seat_shaker_channel(self, side):
+        if self._seat_shaker_channels_filling:
+            return
+        index = 0 if side == 'left' else 1
+        self.controller.model.set_seat_shaker_channel(side, self.seat_shaker_channel_zone[index].get_active_id() or 'both',
+                                                      int(self.seat_shaker_channel_level[index].get_value()))
+
+    def _on_seat_shaker_test(self, index):
+        """Test signal on one channel through the shaker process's audio path (nothing is started or restarted)."""
+        sent, why = self.controller.seat_shaker_test(index)
+        reasons = {'off': _("Turn the shaker on and choose the sound output first."), 'stopped': _("The shaker is not running yet."),
+                   'silent': _("The shaker did not answer."), 'closed': _("The audio output is not open.")}
+        self.seat_shaker_channel_status[index].set_text("" if sent else reasons.get(why, ""))
+
+    def set_seat_shaker_channels(self, channels):
+        """(left zone, left strength, right zone, right strength) from the model into the rows."""
+        if not hasattr(self, 'seat_shaker_channel_zone') or channels is None:
+            return
+        self._seat_shaker_channels_filling = True
+        try:
+            for index in (0, 1):
+                zone, level = channels[2 * index], channels[2 * index + 1]
+                if self.seat_shaker_channel_zone[index].get_active_id() != zone:
+                    self.seat_shaker_channel_zone[index].set_active_id(zone)
+                if int(self.seat_shaker_channel_level[index].get_value()) != int(level):
+                    self.seat_shaker_channel_level[index].set_value(int(level))
+        finally:
+            self._seat_shaker_channels_filling = False
+
     def _seat_shaker_chosen(self):
         """The ids of the ticked outputs, in the list's order."""
         return tuple(i for i, check in getattr(self, '_seat_shaker_checks', ()) if check.get_active())
 
-    def _fill_seat_shaker_outputs(self, chosen):
+    def _fill_seat_shaker_outputs(self, chosen, options=None):
         """One checkbox per output found now (and per chosen one that is not connected), `chosen` ticked. Read from
         sysfs when the list is shown or set; nothing is opened."""
         from .seat_shaker_process import output_options
         chosen = tuple(chosen or ())
         try:
-            options = output_options(chosen)
+            if options is None:
+                options = output_options(chosen)
         except Exception:
             logging.exception("seat shaker: listing the outputs")
             options = [(i, i, '') for i in chosen]
@@ -1747,17 +1831,73 @@ class GtkUi:
             for child in box.get_children():
                 box.remove(child)
             self._seat_shaker_checks = []
+            self._seat_shaker_lamps = {}
+            self._seat_shaker_scales = {}
             for ident, label, note in options:
                 check = Gtk.CheckButton(label=label)
                 check.set_active(ident in chosen)
                 if note:
                     check.set_tooltip_text(note)
                 check.connect('toggled', lambda w: self._on_seat_shaker_outputs())
-                box.pack_start(check, False, False, 0)
+                lamp = Gtk.Label()
+                self._seat_shaker_lamps[ident] = lamp
+                line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                line.pack_start(lamp, False, False, 0)
+                line.pack_start(check, False, False, 0)
+                if ident != 'audio':                         # a pad's or the Switch controller's own strength (the sound output has its channels')
+                    scale = self._response_scale(0, 100, 5)
+                    scale.set_size_request(110, -1)
+                    scale.set_tooltip_text(_(self.SEAT_SHAKER_STRENGTH_TOOLTIP))
+                    scale.connect('value-changed', lambda w, ident=ident: self._on_seat_shaker_strength(ident, w))
+                    self._seat_shaker_scales[ident] = scale
+                    line.pack_end(self._response_row(scale), False, False, 0)
+                box.pack_start(line, False, False, 0)
                 self._seat_shaker_checks.append((ident, check))
             box.show_all()
         finally:
             self._seat_shaker_filling = False
+        self._sync_seat_shaker_strengths()
+
+    SEAT_SHAKER_STRENGTH_TOOLTIP = ("This output's strength, 0 to 100 %, on top of the engine and traction levels: the level match between "
+                                    "a pad and the Switch controller. 0 is silent; anything above it is still felt.")
+
+    def _sync_seat_shaker_strengths(self):
+        """The per-output strength scales from the model."""
+        try:
+            strengths = self.controller.model.get_seat_shaker_output_strengths()
+        except Exception:
+            strengths = {}
+        self._seat_shaker_filling_strength = True
+        try:
+            for ident, scale in getattr(self, '_seat_shaker_scales', {}).items():
+                value = strengths.get(ident, 100)
+                if int(scale.get_value()) != value:
+                    scale.set_value(value)
+        finally:
+            self._seat_shaker_filling_strength = False
+
+    def _on_seat_shaker_strength(self, ident, scale):
+        if not getattr(self, '_seat_shaker_filling_strength', False):
+            self.controller.model.set_seat_shaker_output_strengths({ident: int(scale.get_value())})
+
+    SEAT_SHAKER_LIGHTS = {'green': '#2ea043', 'amber': '#d29922', 'grey': '#8b949e'}
+
+    def _poll_seat_shaker_lights(self):
+        """Every LIGHT_POLL_MS while the list is shown: refill it where an output appeared or went, and set each
+        light (sysfs reads and the process's reports; no device is opened)."""
+        if self.seat_shaker_outputs_box.get_mapped():
+            chosen = self._seat_shaker_chosen()
+            if getattr(self, '_seat_shaker_keeper', None) is None:
+                from .seat_shaker_process import RowKeeper
+                self._seat_shaker_keeper = RowKeeper()         # (a flapping device changes its light, not the list)
+            options, lights = self.controller.seat_shaker_scan(chosen, self._seat_shaker_keeper)
+            if options:
+                self._fill_seat_shaker_outputs(chosen, options)
+            for ident, lamp in getattr(self, '_seat_shaker_lamps', {}).items():
+                colour, why = lights.get(ident, ('grey', ''))
+                lamp.set_markup('<span foreground="{}">\u25cf</span>'.format(self.SEAT_SHAKER_LIGHTS[colour]))
+                lamp.set_tooltip_text(_(why))
+        return True
 
     def _fill_seat_shaker_sinks(self, keep, scan=True):
         """The sound outputs: the system default, then each sink (and `keep`, a name that is not there now). scan False:
@@ -1806,8 +1946,10 @@ class GtkUi:
                 self.seat_shaker_hd_status.set_text(_(status_text(pick_hd(hd_candidates()))))
             except Exception:
                 logging.exception("seat shaker: looking for a Switch Pro Controller")
-        for row, visible in ((self.seat_shaker_audio_row, audio), (self.seat_shaker_advice_row, (pad or hd) and not audio),
-                             (hd_row, hd)):
+        for row, visible in [(self.seat_shaker_audio_row, audio), (self.seat_shaker_advice_row, (pad or hd) and not audio),
+                             (hd_row, hd), (getattr(self, 'seat_shaker_crossover_row', None), pad and hd),
+                             (getattr(self, 'seat_shaker_swap_row', None), audio)] \
+                + [(r, audio) for r in getattr(self, 'seat_shaker_channel_rows', ())]:
             if row is None:
                 continue
             row.set_no_show_all(not visible)
@@ -1815,7 +1957,8 @@ class GtkUi:
             if visible:
                 row.show_all()
 
-    def set_seat_shaker(self, value, device, engine, traction, output='controller', audio_device=None, outputs=None):
+    def set_seat_shaker(self, value, device, engine, traction, output='controller', audio_device=None, outputs=None,
+                        channels=None, crossover=None):
         """The seat shaker's switch, levels 0..100, the set of outputs (None: the older single `output` and `device`)
         and the sound output (None: default)."""
         if not hasattr(self, 'seat_shaker'):
@@ -1825,6 +1968,12 @@ class GtkUi:
             outputs = legacy_outputs(output, device)
         self._fill_seat_shaker_outputs(outputs)
         self._show_seat_shaker_outputs(tuple(outputs))
+        self.set_seat_shaker_channels(channels)
+        self._sync_seat_shaker_strengths()
+        if crossover is not None and int(self.seat_shaker_crossover.get_value()) != int(crossover):
+            self._seat_shaker_filling_xo = True
+            self.seat_shaker_crossover.set_value(int(crossover))
+            self._seat_shaker_filling_xo = False
         if (self.seat_shaker_audio_device.get_active_id() or None) != audio_device:
             self._fill_seat_shaker_sinks(audio_device, scan=False)
         if self.seat_shaker.get_active() != bool(value):

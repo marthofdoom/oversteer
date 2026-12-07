@@ -250,6 +250,24 @@ def test_the_seat_shaker_switch_and_levels_work_from_the_web(rig):  # noqa: F811
         assert set_(rig, seat_shaker_outputs=bad)[0] == 400
 
 
+def test_the_audio_channels_zone_strength_swap_and_test_work_from_the_web_with_no_wheel(rig):  # noqa: F811
+    rig.device.is_ready = lambda: False
+    rig.bridge.refresh()
+    settings = rig.state()['settings']
+    assert settings['seat_shaker_left_zone']['value'] == 'both' and settings['seat_shaker_right_level']['value'] == 100
+    assert set_(rig, seat_shaker_left_zone='pedals', seat_shaker_right_zone='seat', seat_shaker_left_level=40,
+                seat_shaker_right_level=250)[0] == 200
+    assert rig.model.get_seat_shaker_channels() == ('pedals', 40, 'seat', 100)
+    assert set_(rig, seat_shaker_left_zone='middle')[0] == 400
+    assert rig.post({'do': 'seat_shaker_swap'})[0] == 200
+    assert rig.model.get_seat_shaker_channels() == ('seat', 100, 'pedals', 40)
+    assert ('set_seat_shaker_channels', ('seat', 100, 'pedals', 40)) in rig.ui.calls      # the window's rows follow the swap
+    assert rig.post({'do': 'seat_shaker_test', 'arg': 1})[0] == 409            # the shaker is off: nothing plays
+    set_(rig, seat_shaker=True, seat_shaker_outputs=['audio'])
+    assert rig.post({'do': 'seat_shaker_test', 'arg': 1})[0] == 200 and rig.controller.shaker_tests[-1] == 1
+    assert rig.post({'do': 'seat_shaker_test', 'arg': 2})[0] == 400
+
+
 def test_the_seat_shaker_works_from_the_web_with_no_wheel(rig):  # noqa: F811
     rig.device.is_ready = lambda: False
     rig.bridge.refresh()
@@ -258,3 +276,25 @@ def test_the_seat_shaker_works_from_the_web_with_no_wheel(rig):  # noqa: F811
     assert set_(rig, seat_shaker=True)[0] == 200
     assert rig.model.get_seat_shaker() is True
     assert set_(rig, sensitivity=60)[0] == 409                 # the wheel's settings still need the wheel
+
+
+def test_the_outputs_payload_carries_each_lights_colour_and_reason(rig):  # noqa: F811
+    rig.device.is_ready = lambda: False
+    rig.controller.seat_shaker_lights = lambda chosen=None: {'audio': ('green', "Playing."), 'hd': ('grey', "Not connected.")}
+    rig.bridge.refresh()
+    outputs = rig.state()['settings']['seat_shaker_outputs']
+    assert outputs['lights'] == {'audio': ['green', "Playing."], 'hd': ['grey', "Not connected."]}
+    rig.controller.seat_shaker_lights = lambda chosen=None: 1 / 0               # a failing read leaves the page without lights
+    rig.bridge.refresh()
+    assert rig.state()['settings']['seat_shaker_outputs']['lights'] == {}
+
+
+def test_the_crossover_is_a_validated_web_setting_shown_with_its_range(rig):  # noqa: F811
+    rig.device.is_ready = lambda: False
+    rig.bridge.refresh()
+    entry = rig.state()['settings']['seat_shaker_crossover']
+    assert entry['value'] == 80 and entry['min'] == 40 and entry['max'] == 200
+    assert set_(rig, seat_shaker_crossover=120)[0] == 200 and rig.model.get_seat_shaker_crossover() == 120
+    assert rig.state()['settings']['seat_shaker_crossover']['value'] == 120
+    for bad in ('x', True, 1.5):
+        assert set_(rig, seat_shaker_crossover=bad)[0] == 400

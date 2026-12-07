@@ -578,7 +578,8 @@ class Gui:
         self.populate_profiles()
         m = self.model
         self.ui.set_seat_shaker(m.get_seat_shaker(), m.get_seat_shaker_device(), m.get_seat_shaker_engine(), m.get_seat_shaker_traction(),
-                                m.get_seat_shaker_output(), m.get_seat_shaker_audio_device(), m.get_seat_shaker_outputs())
+                                m.get_seat_shaker_output(), m.get_seat_shaker_audio_device(), m.get_seat_shaker_outputs(),
+                                m.get_seat_shaker_channels(), m.get_seat_shaker_crossover())
         self.apply_seat_shaker()
 
     def change_device(self, device_id):
@@ -790,6 +791,29 @@ class Gui:
     def _shaker_wanted(self):
         return bool(self.model is not None and self.model.get_seat_shaker())
 
+    def seat_shaker_test(self, channel):
+        """The Test button: a test signal on one audio channel (0 left, 1 right) through the shaker process: (True, "") or
+        (False, reason): the shaker is off, the sound output is not chosen or not open (a key of TEST_REASONS)."""
+        return self.seat_shaker.test_channel(channel)
+
+    def seat_shaker_scan(self, chosen=None, keeper=None):
+        """(options, lights) from one sysfs scan: the outputs to list and {output id: (colour, tooltip)}, each light
+        green (open), amber (detected but not open) or grey (not connected), from sysfs and the process's reports;
+        nothing is opened. ([], {}) on an error."""
+        from .seat_shaker_process import output_scan
+        try:
+            model = self.model
+            chosen = tuple(model.get_seat_shaker_outputs()) if chosen is None else tuple(chosen)
+            return output_scan(chosen, bool(model.get_seat_shaker()), self.seat_shaker.output_states(),
+                               keeper=keeper, now=time.monotonic())
+        except Exception:
+            logging.exception("seat shaker: reading the output lights")
+            return [], {}
+
+    def seat_shaker_lights(self, chosen=None):
+        """{output id: (colour, tooltip)} (seat_shaker_scan's lights)."""
+        return self.seat_shaker_scan(chosen)[1]
+
     def apply_seat_shaker(self):
         """The seat shaker's switch, pad and levels (FFB tab) to its process; the listener started or stopped where
         only the shaker needs it."""
@@ -799,6 +823,9 @@ class Gui:
         self.seat_shaker.set_config(wanted, model.get_seat_shaker_device(), model.get_seat_shaker_engine(),
                                     model.get_seat_shaker_traction(), model.get_seat_shaker_output(),
                                     model.get_seat_shaker_audio_device(), model.get_seat_shaker_outputs())
+        self.seat_shaker.set_channels(*model.get_seat_shaker_channels())
+        self.seat_shaker.set_crossover(model.get_seat_shaker_crossover())
+        self.seat_shaker.set_strengths(model.get_seat_shaker_output_strengths())
         telemetry = self.telemetry
         if wanted and telemetry is None:
             self.apply_rev_leds()

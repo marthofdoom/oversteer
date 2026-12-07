@@ -1,6 +1,7 @@
 """The seat shaker's Switch Pro Controller output (seat_shaker_hd): the rumble encoding against the documented tables,
 the mapping from the synth, device detection from a fake sysfs, the raw output and its place in the shaker process.
 Fakes only: no device node is opened and nothing is sent to a controller."""
+import math
 import os
 import pickle
 import socket
@@ -13,6 +14,7 @@ from evdev import ecodes
 from oversteer import seat_shaker as ss
 from oversteer import seat_shaker_hd as hd
 from oversteer import seat_shaker_process as sp
+from tests.test_seat_shaker import FakeDev
 from oversteer.telemetry_formats import Sample
 
 # Rows of dekuNukem's rumble_data_table.md (the kernel's joycon_rumble_frequencies, same layout: the high band's two
@@ -881,3 +883,485 @@ def test_the_default_pad_is_never_grabbed_and_only_named_pads_and_the_pro_are(mo
     options = sp.output_options(('pad:',), pads=found, hds=[])
     assert options[-1][0] == 'pad:' and 'Driving pad' in options[-1][1] and 'stays visible to games' in options[-1][2]
     assert 'raw HID node' in options[1][2]                                           # a named pad: what the hold covers
+
+
+def test_feel_maps_silence_to_silence_and_onset_to_the_floor_monotonically():
+    table = ((40.0, 0.3), (80.0, 0.4), (160.0, 0.6), (320.0, 0.5))
+    for hz in (30.0, 40.0, 100.0, 160.0, 250.0, 320.0, 500.0):
+        assert hd.feel(hz, 0.0, table) == 0.0 and hd.feel(hz, -1.0, table) == 0.0
+        assert hd.feel(hz, 1.0, table) == pytest.approx(1.0) and hd.feel(hz, 2.0, table) == pytest.approx(1.0)
+        floor = hd.feel_floor(hz, table)
+        assert hd.feel(hz, 0.01, table) == pytest.approx(floor, abs=0.01) and hd.feel(hz, 0.01, table) > floor
+        values = [hd.feel(hz, a / 20.0, table) for a in range(0, 21)]
+        assert all(b > a for a, b in zip(values[1:], values[2:])) and min(values[1:]) >= floor
+    assert hd.feel_floor(160.0, table) == 0.6 and hd.feel_floor(10.0, table) == 0.3 and hd.feel_floor(900.0, table) == 0.5
+    assert 0.4 < hd.feel_floor(113.0, table) < 0.6                              # (between points: interpolated)
+    assert all(a == 0.5 for t in hd.FEEL_FLOOR.values() for _f, a in t)          # the conservative default, not measured
+
+
+def test_nothing_below_the_devices_quantum_is_lifted_to_the_floor():
+    assert hd.amp_step(0.004) == 0 and hd.feel(160.0, 0.004) == 0.0 and hd.feel(160.0, 0.0049, band='high') == 0.0
+    assert hd.feel(160.0, 0.01) > 0.5
+    m = hd.HdMapper(boost=0.01, compensate=True)                                  # the engine at the high band: 0.3 x 0.01
+    side = m.bands({'hz': 100.0, 'engine': 0.3, 'thump': 0.0}, 0.0)[0]
+    assert side[1] > 0.5 and side[3] == 0.0
+    plain = hd.HdMapper(boost=0.01).bands({'hz': 100.0, 'engine': 0.3, 'thump': 0.0}, 0.0)[0]
+    assert plain == (100.0, 0.3, 320.0, pytest.approx(0.003))                      # (not compensated unless asked)
+    assert hd.packet(0, side, side)[2:10] != hd.NEUTRAL * 2                       # (what is played is what set() checks for silence)
+
+
+def test_the_event_is_felt_once_before_the_octave_shares_so_the_fold_still_enters_at_zero():
+    def tones(v):
+        m = hd.HdMapper(compensate=True)
+        m._rand = lambda: 0.0                                                      # (the pulse is on)
+        side = m.bands({'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'spin': 0.6, 'v_spinning': v}, 1.0)[0]
+        return [(side[0], side[1]), (side[2], side[3])]
+    fold = hd.STRONG_HZ[1] * hd.TREAD                                              # the carrier speed where it folds
+    before, after = tones(fold - 0.002), tones(fold + 0.002)
+    for tone in before + after:
+        if tone[0] < 114.5 or tone[0] > 450.0:                                     # the tone entering or leaving
+            assert tone[1] < 0.01
+    def at_226(ts):
+        return sum(a for f, a in ts if 200.0 < f < 250.0)
+    assert abs(at_226(before) - at_226(after)) < 0.02 and at_226(before) > 0.7      # the one that changes band: full, continuous
+    for v in [fold * (0.8 + 0.4 * i / 200.0) for i in range(201)]:                  # a sweep: no tone steps by more than a share
+        lo, hi = tones(v), tones(v + 0.0005)
+        for (f1, a1), (f2, a2) in zip(lo, hi):
+            if abs(f1 / f2 - 1) < 0.01:
+                assert abs(a1 - a2) < 0.05
+
+
+# -- routing by frequency between an ERM pad and the Switch controller --
+
+def test_route_outputs_splits_only_where_an_erm_pad_and_the_switch_controller_are_both_open():
+    assert sp.route_outputs(True, True) == ('low', 'high')          # {ERM, HD} (and {ERM, HD, audio}: audio always plays the full mix)
+    assert sp.route_outputs(True, False) == ('full', 'full')        # {ERM} and two ERM pads
+    assert sp.route_outputs(False, True) == ('full', 'full')        # {HD}
+    assert sp.route_outputs(False, False) == ('full', 'full')
+    assert ss.route_magnitudes((0.6, 0.4)) == (0.6, 0.4) and ss.route_magnitudes((0.6, 0.4), 'low') == (0.6, 0.0)
+    assert ss.route_magnitudes((0.6, 0.4), 'high') == (0.0, 0.4)
+    low, high = ss.lr_weights(ss.SPLIT_HZ)
+    assert low == pytest.approx(0.5) and high == pytest.approx(0.5)
+    assert ss.lr_weights(10.0)[0] > 0.99 and ss.lr_weights(320.0)[1] > 0.99
+
+
+def test_in_the_pair_the_clunk_goes_to_the_strong_motor_and_not_to_the_switch_controller_but_traction_reaches_it():
+    m = hd.HdMapper()
+    clunk = {'hz': 40.0, 'engine': 0.0, 'thump': 0.6}
+    assert m.bands(clunk, 0.0)[0] is not None                         # alone, the Switch controller plays it
+    side = m.bands(clunk, 0.0, 'high')[0]
+    assert side is None or side[1] == side[3] == 0.0                    # in the pair it does not (silence: zero amplitudes)
+    erm = ss.ErmMapper()
+    wave = [0.6 * math.sin(2 * math.pi * ss.CLUNK_HZ * i / ss.RATE) for i in range(400)]
+    magnitudes = erm.magnitudes(*erm.feed(wave))
+    routed = ss.route_magnitudes(magnitudes, 'low')
+    assert routed[0] > 0.0 and routed[1] == 0.0                       # the heavy motor has it
+    texture = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'spin': 0.6, 'v_spinning': 20.0}
+    played = {m.bands(texture, t / 100.0, 'high')[0] for t in range(40)} - {None}
+    assert any(side[1] > 0 or side[3] > 0 for side in played)         # the texture pulses reach it
+    for t in range(10):                                                # (byte-identical to the full mix where alone)
+        a, b = hd.HdMapper(), hd.HdMapper()
+        assert a.bands(texture, t / 50.0) == b.bands(texture, t / 50.0, 'full')
+
+
+def test_the_engines_firing_frequency_goes_to_the_controller_that_reproduces_it():
+    low = {'hz': 40.0, 'engine': 0.6, 'thump': 0.0}
+    high = {'hz': 200.0, 'engine': 0.6, 'thump': 0.0}
+    assert hd.HdMapper.engine(low, 'high') is None or hd.HdMapper.engine(low, 'high')[1] < 0.1       # 41 Hz: the pad's
+    assert hd.HdMapper.engine(high, 'high')[1] > 0.55                                                 # 200 Hz: the Switch's
+    assert hd.HdMapper.engine(low) == (41.0, 0.6) and hd.HdMapper.engine(high) == (200.0, 0.6)       # alone: unchanged
+
+
+def test_the_child_plays_the_pair_by_frequency_and_a_pad_alone_the_full_mix(monkeypatch):
+    def run(outputs):
+        pads, opened = [], []
+
+        def opener(path):
+            pads.append(FakeDev(path, 'pad', (ecodes.FF_RUMBLE,)))
+            return pads[-1]
+
+        def hd_opener(candidate, o):
+            opened.append(FakeHd(candidate))
+            return opened[-1]
+        _run_child(monkeypatch, [(0.6, ('cfg', True, None, 100, 100, 'controller', None, outputs), S)], opener=opener,
+                   hd_opener=hd_opener, hd_finder=lambda d: RAW)
+        return pads, opened
+    pads, opened = run(('pad:', 'hd'))
+    uploads = [u for p in pads for u in p.uploads if u[1] or u[2]]
+    assert all(u[2] == 0 for u in uploads)                  # the weak (fast) motor is the Switch's content
+    assert any(s[0] is not None for o in opened for s in o.sets)         # and the Switch controller plays the 200 Hz engine
+    pads, opened = run(('pad:',))
+    assert any(u[2] > 0 for p in pads for u in p.uploads)                # alone the pad plays the full mix
+
+
+# -- the crossover setting --
+
+def test_the_crossover_setting_defaults_clamps_and_round_trips(tmp_path):
+    from oversteer.model import Model
+    store = str(tmp_path / 'seat_shaker.ini')
+    old = Model.shaker_store, Model.shaker_global
+    try:
+        Model.load_shaker_store(store)
+        model = Model.__new__(Model)
+        model.data, model.ui = {'seat_shaker': None}, None
+        assert model.get_seat_shaker_crossover() == 80 and 'seat_shaker_crossover' in Model.SHAKER_KEYS
+        model.set_seat_shaker_crossover(120)
+        assert model.get_seat_shaker_crossover() == 120
+        model.set_seat_shaker_crossover(5)
+        assert model.get_seat_shaker_crossover() == 40
+        model.set_seat_shaker_crossover(9999)
+        assert model.get_seat_shaker_crossover() == 200
+        model.set_seat_shaker_crossover(150)
+        Model.load_shaker_store(store)                                   # a new start: the app-wide copy
+        other = Model.__new__(Model)
+        other.data, other.ui = {'seat_shaker': None}, None
+        assert other.get_seat_shaker_crossover() == 150
+    finally:
+        Model.shaker_store, Model.shaker_global = old
+    assert sp.clean_crossover(10) == 40.0 and sp.clean_crossover(500) == 200.0 and sp.clean_crossover('x') == ss.SPLIT_HZ
+
+
+def test_content_an_octave_either_side_of_the_crossover_lands_on_the_right_device_at_lr4_levels():
+    for split in (80.0, 120.0):
+        low, high = ss.lr_weights(split, split)
+        assert low == pytest.approx(0.5) and high == pytest.approx(0.5)          # -6 dB each at the crossover
+        assert low + high == pytest.approx(1.0)
+        below_low, below_high = ss.lr_weights(split / 2, split)
+        above_low, above_high = ss.lr_weights(split * 2, split)
+        assert below_low == pytest.approx(16 / 17) and below_high == pytest.approx(1 / 17)     # an octave down: the pad's
+        assert above_high == pytest.approx(16 / 17) and above_low == pytest.approx(1 / 17)     # an octave up: the Switch's
+    # the engine's firing frequency on the Switch controller follows the setting
+    parts = {'hz': 100.0, 'engine': 0.6, 'thump': 0.0}
+    at80 = hd.HdMapper.engine(parts, 'high', 80.0)[1]
+    at150 = hd.HdMapper.engine(parts, 'high', 150.0)[1]
+    assert at80 == pytest.approx(0.6 * ss.lr_weights(100.0, 80.0)[1]) and at150 < at80 / 3
+    # the clunk (32 Hz) stays off the Switch controller at the default and above (at 40 Hz it is the pad's by a share)
+    assert all(hd.HdMapper.engine({'hz': 41.0, 'engine': 0.0, 'thump': 0.6}, 'high', xo) is None for xo in (80.0, 200.0))
+    assert hd.HdMapper.engine({'hz': 41.0, 'engine': 0.0, 'thump': 0.6}, 'high', 40.0)[1] < 0.3
+
+
+def test_changing_the_crossover_takes_effect_live_in_the_running_shaker_process(monkeypatch):
+    def run(messages):
+        pads = []
+
+        def opener(path):
+            pads.append(FakeDev(path, 'pad', (ecodes.FF_RUMBLE,)))
+            return pads[-1]
+        cfg = ('cfg', True, None, 100, 100, 'controller', None, ('pad:', 'hd'))
+        _run_child(monkeypatch, [(0.1, cfg, None)] + [(1.2, m, S) for m in messages], opener=opener,
+                   hd_opener=lambda c, o: FakeHd(c), hd_finder=lambda d: RAW)
+        return [u[1] for p in pads for u in p.uploads]
+    high_xo = run([('xo', 200.0)])                     # the 200 Hz engine is at -6 dB: the pad's strong motor plays some
+    assert high_xo and max(high_xo) > 0.0
+    live = run([('xo', 200.0), ('xo', 40.0)])           # the same process, the crossover moved down: it fades from the pad
+    assert max(live) > 0.0 and live[-1] < max(live)
+    proc = sp.ShakerProcess()
+    proc.set_crossover(5)
+    assert proc._crossover == 40.0
+
+
+# -- each output's own strength --
+
+def test_output_strengths_round_trip_clamp_and_ignore_audio(tmp_path):
+    from oversteer.model import Model
+    store = str(tmp_path / 'seat_shaker.ini')
+    old = Model.shaker_store, Model.shaker_global
+    try:
+        Model.load_shaker_store(store)
+        model = Model.__new__(Model)
+        model.data, model.ui = {'seat_shaker': None}, None
+        assert model.get_seat_shaker_output_strengths() == {}                        # every output 100 % until set
+        model.set_seat_shaker_output_strengths({'hd': 60, 'pad:': 250, 'audio': 10, 'pad:DualShock 4': -5})
+        assert model.get_seat_shaker_output_strengths() == {'hd': 60, 'pad:': 100, 'pad:DualShock 4': 0}
+        model.set_seat_shaker_output_strengths({'hd': 30})                            # merged
+        Model.load_shaker_store(store)
+        other = Model.__new__(Model)
+        other.data, other.ui = {'seat_shaker': None}, None
+        assert other.get_seat_shaker_output_strengths()['hd'] == 30 and other.get_seat_shaker_output_strengths()['pad:'] == 100
+    finally:
+        Model.shaker_store, Model.shaker_global = old
+    assert sp.clean_strengths({'hd': 50, 'audio': 50, 'x': 1, 'pad:': 'a'}) == {'hd': 0.5}
+
+
+def test_strength_scales_the_requested_amplitude_before_the_floor_and_zero_is_silent():
+    parts = {'hz': 200.0, 'engine': 0.8, 'thump': 0.0}
+    for compensate in (False, True):
+        m = hd.HdMapper(compensate=compensate)
+        full = m.bands(parts, 0.0)[0][1]
+        half = m.bands(parts, 0.0, scale=0.5)[0][1]
+        off = m.bands(parts, 0.0, scale=0.0)[0]
+        assert off[1] == 0.0 and off[3] == 0.0                                    # 0 %: silent (zero amplitudes: set() sends neutral)
+        assert half < full
+        assert half == pytest.approx(hd.feel(200.0, 0.4) if compensate else 0.4)
+    low = hd.HdMapper(compensate=True).bands(parts, 0.0, scale=0.05)[0][1]           # a small strength is still lifted to the floor
+    assert low >= hd.feel_floor(200.0)
+    texture = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'spin': 0.6, 'v_spinning': 20.0}
+    m = hd.HdMapper(compensate=True)
+    m._rand = lambda: 0.0
+    side = m.bands(texture, 1.0, scale=0.0)[0]
+    assert side[1] == 0.0 and side[3] == 0.0
+
+
+def test_the_child_applies_each_outputs_strength_live_to_its_own_device(monkeypatch):
+    def run(strengths):
+        pads, opened = [], []
+
+        def opener(path):
+            pads.append(FakeDev(path, 'pad', (ecodes.FF_RUMBLE,)))
+            return pads[-1]
+
+        def hd_opener(candidate, o):
+            opened.append(FakeHd(candidate))
+            return opened[-1]
+        cfg = ('cfg', True, None, 100, 100, 'controller', None, ('pad:', 'hd'))
+        _run_child(monkeypatch, [(0.1, cfg, None), (0.5, ('xo', 200.0), None), (0.5, ('str', strengths), S)], opener=opener,
+                   hd_opener=hd_opener, hd_finder=lambda d: RAW)
+        return [u[1] for p in pads for u in p.uploads if u[1] or u[2]], [s[0][1] for o in opened for s in o.sets if s[0] is not None]
+    pad_full, hd_full = run({})
+    pad_off, hd_half = run({'pad:': 0.0, 'hd': 0.5})
+    assert pad_full and max(pad_full) > 0.0 and not pad_off                          # the pad at 0 %: nothing
+    assert hd_full and hd_half and max(hd_half) < max(hd_full)                       # the Switch controller at 50 %: weaker, still played
+    proc = sp.ShakerProcess()
+    proc.set_strengths({'hd': 40, 'audio': 90})
+    assert proc._strengths == {'hd': 0.4}
+
+
+# -- review fixes: percent only, a live crossover that keeps the filters, traction and the engine routed by frequency --
+
+def test_strengths_are_percent_only_and_the_crossover_and_strengths_are_sent_only_on_a_change():
+    assert sp.clean_strengths({'hd': 1}) == {'hd': 0.01} and sp.clean_strengths({'hd': 100}) == {'hd': 1.0}
+    from oversteer.model import Model
+    model = Model.__new__(Model)
+    model.data, model.ui = {'seat_shaker_strengths': '{"hd": 1}'}, None
+    assert model.get_seat_shaker_output_strengths() == {'hd': 1}
+    proc = sp.ShakerProcess()
+    sent = []
+    proc._send = sent.append
+    proc.set_crossover(80.0)
+    proc.set_strengths({})
+    assert sent == []                                    # nothing changed: nothing sent
+    proc.set_crossover(120.0)
+    proc.set_crossover(120.0)
+    proc.set_strengths({'hd': 1})
+    proc.set_strengths({'hd': 1})
+    assert sent == [('xo', 120.0), ('str', {'hd': 0.01})]
+
+
+def test_moving_the_crossover_keeps_the_filters_running():
+    erm = ss.ErmMapper(split=80.0)
+    wave = [0.5 * math.sin(2 * math.pi * 50.0 * i / ss.RATE) for i in range(2000)]
+    steady = ss.ErmMapper(split=80.0)
+    for block in (wave[:1000],):
+        erm.feed(block)
+        steady.feed(block)
+    z = [(f.z1, f.z2) for f in erm.low + erm.high]
+    erm.set_split(80.0)
+    assert [(f.z1, f.z2) for f in erm.low + erm.high] == z and erm.p == steady.p           # state kept
+    assert erm.feed(wave[1000:1200]) == steady.feed(wave[1000:1200])                       # an unchanged value changes nothing
+    erm.set_split(120.0)
+    after = erm.feed(wave[1200:1400])
+    assert after[0] > 0.2                                                                     # no dropout: the strong motor plays on
+
+
+def test_the_engine_is_weighted_at_its_physical_frequency_and_the_surge_at_its_own():
+    idle = {'hz': 27.0, 'engine': 0.5, 'thump': 0.0}                                          # 27 Hz is played at 41
+    amp = hd.HdMapper.engine(idle, 'high')
+    assert amp is None or amp[1] == pytest.approx(0.5 * ss.lr_weights(27.0)[1])              # (not the 41 Hz share, 5 x more)
+    assert hd.HdMapper.engine(idle)[0] == 41.0
+    surge = {'hz': 200.0, 'engine': 0.0, 'thump': 0.5, 'surge': 0.5, 'surge_hz': 4.5}
+    assert hd.HdMapper.engine(surge, 'high') is None                                          # 4.5 Hz: nothing above the crossover
+    mixed = {'hz': 200.0, 'engine': 0.3, 'thump': 0.4, 'surge': 0.2, 'surge_hz': 4.5}
+    want = 0.3 * ss.lr_weights(200.0)[1] + 0.2 * ss.lr_weights(4.5)[1] + 0.2 * ss.lr_weights(ss.CLUNK_HZ)[1]
+    assert hd.HdMapper.engine(mixed, 'high')[1] == pytest.approx(want)
+
+
+def _tone_level(parts, route, split, scale=1.0):
+    m = hd.HdMapper(compensate=True)
+    m._rand = lambda: 0.0
+    side = m.bands(dict(parts), 1.0, route, split, scale)[0]
+    return side[1] + side[3] if side else 0.0
+
+
+def _expected_hd(level, share):
+    """The Switch controller's strong event at `level` requested and this high share: its own feel() on the linear
+    share, faded only where it is the minor device (both bands at the resonances)."""
+    x = level * share
+    return (hd.feel(160.0, x) + hd.feel(320.0, x, band='high')) * (ss.minor_fade(share) if share < 0.5 else 1.0)
+
+
+def test_each_traction_part_has_one_frequency_and_the_two_devices_split_it_linearly():
+    spin = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'spin': 0.6}                              # no carrier: the synth's 38 Hz
+    for split in (40.0, 80.0, 200.0):
+        h = ss.lr_weights(38.0, split)[1]
+        assert _tone_level(spin, 'high', split) == pytest.approx(_expected_hd(0.6, h), rel=1e-6)
+        assert ss.lr_weights(ss.traction_frequency(spin, 'spin'), split)[0] == pytest.approx(1.0 - h)
+    for v in (8.0, 20.0, 40.0):                                                                # a rolling tyre: ONE frequency, the tread's
+        rolling = dict(spin, v_spinning=v)
+        for split in (40.0, 80.0, 200.0):
+            f = ss.traction_frequency(rolling, 'spin')
+            assert f == pytest.approx(v / ss.TREAD)
+            high = ss.lr_weights(f, split)[1]
+            assert high + ss.lr_weights(f, split)[0] == pytest.approx(1.0)                    # linear shares add up to one part
+    lock = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'lock': 0.6}
+    assert ss.traction_frequency(lock, 'lock') == 17.0 and ss.traction_frequency(dict(lock, v_braked=10.0), 'lock') == pytest.approx(10 / ss.TREAD)
+
+
+def test_the_minor_device_fades_the_dominant_one_never_does_and_no_event_is_lost():
+    assert ss.minor_fade(0.1) == 0.0 and ss.minor_fade(0.05) == 0.0 and ss.minor_fade(0.3) == 1.0 and ss.minor_fade(0.5) == 1.0
+    assert 0.0 < ss.minor_fade(0.2) < 1.0
+    spin = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'spin': 0.05}                           # a small event, at the crossover
+    at_xo = 38.0                                                                              # (the synth's 38 Hz part)
+    hd_level = _tone_level(spin, 'high', at_xo)
+    pad_share = ss.lr_weights(ss.traction_frequency(spin, 'spin'), at_xo)[0]
+    assert hd_level > 0.0 or ss.ErmMapper.magnitude(0.05 * pad_share) > 0.0                   # felt on at least one device
+    assert hd_level == pytest.approx(hd.feel(320.0, 0.05 * 0.5, band='high'), rel=1e-6) and hd_level > 0.5    # (a weak event: the high band; shares 0.5: neither fades)
+
+
+def test_sweeping_a_part_across_the_crossover_gives_no_step_on_either_device():
+    split = 80.0
+    last_hd, last_pad = None, None
+    for i in range(0, 241):
+        f = 20.0 + i * 1.0                                                                     # 20 .. 260 Hz, 1 Hz steps
+        parts = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'spin': 1.0, 'v_spinning': f * ss.TREAD}
+        hd_level = _tone_level(parts, 'high', split)
+        pad_level = ss.ErmMapper.magnitude(ss.part_gains(parts, split)['spin'][0])
+        if last_hd is not None:
+            assert abs(hd_level - last_hd) < 0.12
+            onset = min(pad_level, last_pad) == 0.0 and max(pad_level, last_pad) <= ss.ERM_START + 0.07     # the pad's own ERM_FLOOR/ERM_START onset
+            assert abs(pad_level - last_pad) < 0.12 or onset
+        last_hd, last_pad = hd_level, pad_level
+
+
+def test_a_big_crossover_jump_glides_without_overshooting_the_strong_motor():
+    wave = [0.5 * math.sin(2 * math.pi * 60.0 * i / ss.RATE) for i in range(10)]
+    def run(jump):
+        erm = ss.ErmMapper(split=200.0)
+        for _ in range(100):
+            strong, weak = erm.feed(wave * 10)
+        steady = strong
+        peak = 0.0
+        for _ in range(200):
+            if jump:
+                erm.set_split(ss.glide_split(erm.split, 40.0, 0.01))
+            strong, weak = erm.feed(wave)
+            peak = max(peak, strong)
+        return steady, peak, erm.split
+    steady, peak, split = run(True)
+    assert split == pytest.approx(40.0) or split < 41.0
+    end_level = ss.ErmMapper(split=40.0)
+    for _ in range(100):
+        final = end_level.feed(wave * 10)[0]
+    assert peak <= max(steady, final) + 0.02                                                  # no overshoot of either steady level
+
+
+def _pair_levels(parts, split=80.0, n=400):
+    """(strong, weak) of a pad pair played as the pad routing does: every part through its own gains."""
+    mapper = ss.ErmMapper(split=split)
+    synth = ss.Synth()
+    gains = ss.part_gains(parts, split)
+    amps = (0.0, 0.0)
+    for _ in range(n // 10):
+        waves = {p: [parts.get(p if p in ss.TRACTION_PARTS else 'amp_' + p, 0.0) * math.sin(2 * math.pi * f * i / ss.RATE)
+                     for i in range(10)] for p, f in {**ss.TRACTION_HZ, 'engine': parts.get('hz') or 30.0, 'clunk': ss.CLUNK_HZ,
+                                                      'surge': 4.5}.items() if p in ss.PARTS}
+        rows = range(10)
+        amps = mapper.feed_split(*[[sum(gains[p][side] * waves[p][i] for p in group) for i in rows]
+                                   for group, side in ((ss.ENGINE_PARTS, 0), (ss.ENGINE_PARTS, 1), (ss.TRACTION_PARTS, 0), (ss.TRACTION_PARTS, 1))])
+    return amps
+
+
+def test_a_pad_routed_high_gets_each_traction_parts_high_share_and_the_shares_sum_to_one():
+    spin = {'hz': 0.0, 'spin': 0.8, 'v_spinning': 15.0}                         # a 500 Hz tread: far above the crossover
+    gains = ss.part_gains(spin)
+    assert gains['spin'][0] + ss.lr_weights(500.0)[1] == pytest.approx(gains['spin'][0] + gains['spin'][1], abs=1e-2)
+    low, high = ss.lr_weights(ss.traction_frequency(spin, 'spin'))
+    assert gains['spin'][0] == 0.0 and gains['spin'][1] == pytest.approx(high)    # the low device is faded out, the high has it
+    strong, weak = _pair_levels(spin)
+    assert weak > 0.5 and strong < 0.05                                           # felt on the high device
+    for f in (60.0, 80.0, 100.0, 300.0):                                          # (shares of one part add up to one)
+        l, h = ss.lr_weights(f)
+        assert l + h == pytest.approx(1.0)
+
+
+def test_each_part_is_faded_by_its_own_share_not_the_mixs():
+    mix = {'hz': 30.0, 'spin': 0.85, 'v_spinning': 15.0, 'engine': 0.15}         # a quiet 30 Hz engine under a loud 500 Hz spin
+    gains = ss.part_gains(mix)
+    assert gains['engine'][0] == 1.0                                              # the pad's engine: dominant at 30 Hz, never faded
+    assert gains['spin'][0] == 0.0 and gains['spin'][1] > 0.9                     # spin follows its own share
+    assert gains['engine'][1] == 0.0                                              # and the engine is not the high device's
+    strong, weak = _pair_levels(dict(mix, amp_engine=0.15))
+    alone = _pair_levels({'hz': 30.0, 'engine': 0.15, 'amp_engine': 0.15})[0]
+    assert strong == pytest.approx(alone, rel=0.05) and strong > 0.05             # the engine is felt on the pad whatever the spin does
+    assert weak > 0.5                                                             # and the spin on the other device
+    hd_side = hd.HdMapper(compensate=True).bands({'hz': 30.0, 'engine': 0.15, 'thump': 0.0}, 0.0, 'high')[0]
+    assert hd_side is None                                                        # (the Switch controller: not its content)
+
+
+def test_a_single_output_with_compensation_is_unchanged_by_the_per_component_split():
+    """What 097f761 played: the engine's amplitude min(engine + thump, 1) x strength through feel() once."""
+    cases = [(40.0, 0.3, 0.2, 0.0), (120.0, 0.05, 0.05, 0.0), (200.0, 0.8, 0.0, 0.0), (90.0, 0.3, 0.4, 0.2), (300.0, 0.02, 0.0, 0.0)]
+    for scale in (1.0, 0.5):
+        for hz, engine, thump, surge in cases:
+            parts = {'hz': hz, 'engine': engine, 'thump': thump, 'surge': surge, 'surge_hz': 4.5}
+            side = hd.HdMapper(compensate=True).bands(parts, 0.0, 'full', 80.0, scale)[0]
+            played = max(hz, 41.0)
+            while played > hd.ENGINE_HZ[1]:
+                played *= 0.5
+            want = hd.feel(played, min(engine + thump, 1.0) * scale)
+            assert side[1] == pytest.approx(want, abs=1e-12), (hz, engine, thump, scale)
+    mixed = {'hz': 100.0, 'engine': 0.3, 'thump': 0.0, 'spin': 0.6}
+    m = hd.HdMapper(compensate=True)
+    m._rand = lambda: 0.0
+    assert m.bands(mixed, 1.0)[0][1] == pytest.approx(hd.feel(160.0, 0.6))          # a traction event over the engine: as before
+
+
+def test_single_output_matches_the_one_level_formula_on_random_mixes():
+    import random
+    rng = random.Random(7)
+    for _ in range(300):
+        hz = rng.choice([27.0, 40.0, 90.0, 120.0, 200.0, 350.0, 900.0])
+        parts = {'hz': hz, 'engine': rng.random() * rng.choice([0.01, 0.2, 1.0]), 'thump': rng.random() * rng.choice([0.0, 0.05, 0.5]),
+                 'surge': rng.random() * 0.05, 'surge_hz': 4.5}
+        parts['surge'] = min(parts['surge'], parts['thump'])
+        scale = rng.choice([1.0, 0.5])
+        boost = rng.choice([0.0, 0.5])
+        side = hd.HdMapper(boost=boost, compensate=True).bands(parts, 0.0, 'full', 80.0, scale)[0]
+        x = min(parts['engine'] + parts['thump'], 1.0) * scale
+        played = hz
+        while played > hd.ENGINE_HZ[1]:
+            played *= 0.5
+        if side is None:
+            assert parts['engine'] + parts['thump'] < hd.FLOOR
+            continue
+        assert side[0] == max(played, 41.0)
+        assert side[1] == hd.feel(side[0], x) and side[3] == hd.feel(320.0, x * boost, band='high')       # exactly, no rounding
+
+
+def test_a_faded_minor_component_never_dims_the_dominant_one_and_does_not_dip_across_the_split():
+    base = {'hz': 200.0, 'engine': 0.1, 'thump': 0.0}
+    alone = hd.HdMapper(compensate=True).bands(base, 0.0, 'high', 80.0)[0][1]
+    with_clunk = hd.HdMapper(compensate=True).bands(dict(base, thump=0.7), 0.0, 'high', 80.0)[0][1]
+    assert with_clunk >= alone - 1e-12                                                # (the clunk is at a 0.025 share, faded to 0)
+    mix = {'hz': 200.0, 'engine': 0.05, 'thump': 0.3}
+    for split in (100.0, 50.0, 40.0):                                                   # the clunk's share passing 0.1 .. 0.3
+        without = hd.HdMapper(compensate=True).bands(dict(mix, thump=0.0), 0.0, 'high', split)
+        withit = hd.HdMapper(compensate=True).bands(mix, 0.0, 'high', split)[0]
+        assert withit[1] >= (without[0][1] if without[0] else 0.0) - 1e-9
+    sweep = [hd.HdMapper(compensate=True).bands(dict(mix, thump=0.3), 0.0, 'high', float(sp))[0] for sp in range(30, 120, 2)]
+    ys = [side[1] if side else 0.0 for side in sweep]
+    assert all(abs(b - a) < 0.1 for a, b in zip(ys, ys[1:]))                           # (no dip as the share crosses 0.1 .. 0.3)
+
+
+def test_a_shared_engine_part_plays_while_its_summed_levels_encode():
+    parts = {'hz': 60.0, 'engine': 0.05, 'thump': 0.0}
+    last = None
+    for i in range(0, 200):
+        split = 60.0 + i * 0.05
+        side = hd.HdMapper(compensate=True).bands(parts, 0.0, 'high', split)[0]
+        level = side[1] if side else 0.0
+        share = ss.lr_weights(60.0, split)[1]
+        if 0.05 * share >= 0.005:                                         # the sum encodes: it plays, whatever FLOOR x share says
+            assert level > 0.0, split
+        if last is not None and share >= 0.3:
+            assert abs(level - last) < 0.1                               # no step to silence on the way
+        last = level

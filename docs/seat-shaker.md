@@ -15,6 +15,17 @@ controller is listed once, as HD). The older single choice still loads: a profil
 `seat_shaker_output` / `seat_shaker_device` reads as that one output, and those two keys keep following the first
 chosen output for an older version.
 
+Each output has a status light, in the window beside its checkbox and on the web page: **green** where its device is
+detected and open (playing), **amber** where it is detected but not open (not ticked, the shaker off, not opened yet, or a
+failed open: the tooltip says why, e.g. permission denied or busy), **grey** where it is not detected (unplugged). Detection
+is sysfs only and runs whether or not the shaker is on: a rumble pad by `capabilities/ff`, the Switch controller by its
+hidraw uevent (057e:2009), the audio output by a sound card in /sys/class/sound (a per-sink check would need the sound
+server; an open output is detected by definition). Open state comes from the shaker process: it reports each chosen output's
+`(open, why)` over the existing socket (`OutputReporter`, non-blocking, only when the state changes); only the newest unsent state is kept, retried every 0.5 s where nobody reads, and a Test answer is never queued behind them; the parent keeps the last
+report (`ShakerProcess.output_states`, read without waiting). The window polls every 1.5 s on the GLib main loop (it also
+refills the list when an output appears or goes, keeping a vanished row listed 10 s with a grey light so a flapping cable does not rebuild it; one sysfs scan serves the list and the lights), the web page reads the same lights from its 2 s refresh (`lights` in the
+`seat_shaker_outputs` setting). No device node is opened for it.
+
 Older single output: `seat_shaker_output` is `controller` (default), `audio` or `hd`; `seat_shaker_audio_device` is a sound sink name (empty: the
 system default; the window lists the sinks with Gst.DeviceMonitor, Audio/Sink). Both are profile keys with the app-wide
 fallback. Nothing plays unless the switch is on and Audio is chosen.
@@ -22,7 +33,7 @@ fallback. Nothing plays unless the switch is on and Audio is chosen.
 Layers (the boundary is Synth -> waveform, so an audio shaker or the Switch Pro's HD rumble can be added as outputs):
 1. `oversteer/seat_shaker.py`, pure: `Synth.update(sample)`, `Synth.render(n)` (1 kHz; any rate). Engine at
    rpm / 60 x cylinders / 2 (cylinders from the game, else 4) with its 2nd harmonic, amplitude from the torque (sent or
-   throttle on a torque curve), idle lope, rev-limiter cut, gear-change thump. Traction in units of each tyre's peak:
+   throttle on a torque curve), idle lope, rev-limiter cut, gear-change clunk and surge (below). Traction in units of each tyre's peak:
    wheelspin (driven wheels: the game's own tyre_slip_ratio (ACR; wheel_rot x a radius learnt from free rolling only where it is not sent), Forza slip_ratio,
    RBR wheels_speed against speed), lock-up, ABS flag pulses, sliding (slip angle), Forza's surface rumble.
    `ErmMapper`: a Linkwitz-Riley split at 80 Hz, low -> the strong motor, high -> the weak, with hysteresis at the floor; ERM_START lifts values over the motor's stall.
@@ -31,8 +42,41 @@ Layers (the boundary is Synth -> waveform, so an audio shaker or the Switch Pro'
    place at most every 10 ms and only when a magnitude changed; silence after 0.5 s without a sample.
 
 `scripts/seat-shaker-check.py CAPTURE ...` runs the synth over recordings (no device): the engine's frequency range, how
-much of the time each motor is on, and where traction fires (launch, braking, cruise). Log
+much of the time each motor is on, and where traction fires (launch, braking, cruise), then the shifts (the gears' learnt
+ratios, the class counts, the amplitudes, how many shifts rang; `--shifts` lists each). Log
 `~/.cache/seat-shaker-check/latest.log`.
+
+## Gear changes and throttle reversals
+
+Only what the telemetry shows happened is played (`docs/seat-shaker-physics.md` has the inventory and each part's evidence).
+`_Shifts` in `seat_shaker.py` learns each gear's overall ratio per car (rpm over the driven wheels' speed: RBR's wheels_speed,
+else the wheels' rotation, else the ground speed with the tyres not slipping; in gear, clutch engaged, median), and sees a
+shift as a gear change, through neutral (gear 0, the time kept, the engine unloaded) or direct. What the seat feels at a
+shift is the body's longitudinal jolt, but no game's telemetry gives a size that can be had in time and shown to track it, so
+every gear change plays the same small clunk (32 Hz, decaying) at the change, when the game's gear channel says it happened.
+`scripts/seat-shaker-table.py` checks this per game from recordings (the played estimate against the jolt after its own
+window, per capture; `oversteer/seat_shaker_games.py` records the r) and a game's table entry switches a size estimate on
+only where that reaches 0.7; none does today. The chassis's own acceleration transient is a later part. The engagement is the rpm
+tracking the new gear's input within 4 %, or the clutch, where it was used, back (at most 0.5 s: a slow, 'missed' shift).
+The rpm mismatch over the last 50 ms before it is only the class label in the log (clean, flat, missed, over-rev, unblipped
+down, rough, engage) and sizes nothing. The driveline surge is the game's own acceleration ringing afterwards: its 1.5 to 7
+Hz band must show at least two alternating half-cycles over 3 times its noise of the 0.5 s before; the surge then plays at
+the ring's measured frequency, size and decay. It plays only for a game whose windows ring more often than random stretches
+of driving do (at least a quarter of them and twice the random rate; the check script prints a shuffle test per game), and
+the same ring gates the lash clunk on a throttle reversal (the drive torque changing sign).
+
+## Zones, and the audio output's two channels
+
+Each part has a seat and a pedals weight (`seat_shaker.ZONE_WEIGHTS`, reasons in `docs/seat-shaker-physics.md`); the pad and
+HD outputs keep the mono mix (every part at 1). The audio output is stereo: each channel (left, right) is assigned **both**
+(the mono mix, the default: nothing changes until set), **seat**, **pedals** or **off**, with its own strength 0 to 100 %
+(default 100) applied after the engine and traction levels and before the soft limiter. Profile keys, each with the app-wide
+fallback: `seat_shaker_left_zone`, `seat_shaker_right_zone`, `seat_shaker_left_level`, `seat_shaker_right_level`. The FFB tab
+and the web page show, under the sound output, a zone dropdown, a strength and a **Test** button per channel, and **Swap**
+(zone and strength trade places). Test plays 40 Hz pulses on that channel alone at its strength for 1.5 s (left: two
+pulses, right: three) through the shaker process's audio output only: it needs the shaker on with Audio chosen (else it says
+so) and never reaches a pad or the Switch HD rumble; it does not need a game, and a test in progress is not restarted by
+another press.
 
 ## Audio output and a dedicated seat shaker
 
@@ -80,6 +124,20 @@ says why.
 - Silence whatever happens: on stop, exit, SIGTERM, the window's death and unplugging the output sends silence twice;
   and it holds an endless zero FF_RUMBLE effect on the controller's event node, which the kernel stops when the process
   ends in any way (kill -9 too), making the driver send silence itself. Without that node the raw path is not used.
+
+Device response compensation: `HdMapper(compensate=True)` (the shaker process's; never the audio output) maps each
+event's level a > 0 to floor(f) + (1 - floor(f)) x a (`feel`; `FEEL_FLOOR['low']` and `['high']`: the amplitude where
+that band is first felt on the seat, a few frequencies across its range, interpolated over log frequency), so what the
+data says is happening is above the feel threshold. 0 stays 0 (no hum), and so does anything under the device's own
+quantum (`amp_step` 0); the engine is lifted at its firing frequency, a traction event once at its carrier before the
+octave shares are applied (so the tone entering at the fold still enters at zero), and the amplitudes played are the
+ones `set()` checks for silence. Frequencies, timing and relative sizes are the synth's. Routing (below) comes first, the
+compensation is per device after it. (The ERM pads' equivalent is `ERM_START`.) The tables are **not measured yet**: 0.5
+everywhere is a conservative default. To measure them, with no game or shaker playing, run
+`python3 scripts/hd-feel-ladder.py /dev/hidrawN` (the Switch Pro's node: `grep -l 057E /sys/class/hidraw/*/device/uevent`):
+it plays, uncompensated, the low band at 40, 80, 160 and 320 Hz, then the high band at 160, 320 and 640 Hz, at amplitudes
+0.1 to 1.0, announcing each step, log `~/.cache/hd-feel-ladder/latest.log`; the first step felt per band and frequency
+/ 10 is that point's floor.
 
 Traction frequencies (`HdMapper`; the speeds are `Synth.motion`, from the same telemetry channels as the amplitudes).
 A carrier is physical only where one frequency is believable, and that is a tyre that rolls: its tread blocks enter the
@@ -136,3 +194,26 @@ What stays visible, and why:
 
 Mounting: clamp each controller firmly to the chair's frame tube with a layer of rubber or cloth between, so nothing
 rattles or buzzes loose. A controller that only lies on the seat loses most of its force.
+
+## Recommended controllers
+
+Each pad output and the Switch controller has its own strength, 0 to 100 % (percent only: 1 is 1 %) (default 100; `seat_shaker_strengths`, a JSON map keyed by output id: `hd`, `pad:NAME`, `pad:`; app-wide; a slider on the output's row in the window and on the web page, sent live like the crossover). It scales the requested amplitude after routing and before the feel floor / `ERM_START`, so any strength above 0 is still lifted to what is felt and 0 is silent; it is the level match between the two devices. The audio output has its channels' strengths instead.
+
+A DualShock 4 (Sony 054c:05c4 / 09cc; any rumble pad works: Xbox-style, any FF_RUMBLE device that is not a wheel) for the
+low end plus a Switch Pro Controller on its USB cable for the higher frequencies. Each kind has a reproduction range: an
+ERM pad's heavy (strong) motor reproduces what is low (the gear change's 32 Hz clunk, the engine's firing frequency at low
+rpm), its light motor is a rough band above; the Switch Pro's LRAs reproduce around and above 80 Hz (resonance 160 and
+320 Hz; a 32 Hz clunk cannot be felt there, confirmed on the chair); the audio output reproduces everything.
+
+With an ERM pad and the Switch Pro both open, the synth's content is routed by frequency through a Linkwitz-Riley
+4th-order crossover (24 dB per octave: each side is -6 dB at the crossover and the two sum flat), 80 Hz by default, set
+between 40 and 200 Hz (`seat_shaker_crossover`, app-wide with the other keys; a "Crossover" row in the window and on the web page,
+shown only while a pad and the Switch controller are both ticked; it takes effect live, over the same socket as the other
+settings, the pad's motor split moving with it) (`ErmMapper(split=...)`, `lr_weights`; `route_outputs`, from which outputs are open now): the pad plays the part under
+it (its strong motor only; `route_magnitudes`), the Switch controller the part above it (`HdMapper.bands(..., route='high')`:
+each component of the engine part weighted by the high share at its own physical frequency (the firing frequency before any fold or clamp, the clunk's 32 Hz, the surge's own), and each traction part by the high share at its own frequency: the tread frequency where a rolling tyre gives one, else the frequency the synth renders that part at (`TRACTION_HZ`: 38, 17, 14 Hz, noise about 65 Hz). The pad plays the same part through its filter, which keeps the low share of that frequency, so the two shares add up to one part and nothing is doubled. Each part's requested level is split linearly (HD: a x high share, pad: a x low share), each device maps its part through its own response (HD `feel`, pad `ERM_START`), and only the device with the smaller share (under 0.5) is faded after that, by `minor_fade`: 0 at a share of 0.1, rising smoothly to 1 at 0.3; the dominant device is never faded, so any event one device would play is felt on at least one of the pair, and a part sweeping the crossover enters without a step. The fade is per part, never per mix: `part_gains` gives each part (engine, clunk, surge, each traction part) its own gains for the low device and the high device (`Synth.render_parts` renders them apart). A traction part's gain is its share times its fade and bypasses the filters; the engine, clunk and surge waves are scaled by their fade and then go through the filters, which keep the share of their own frequencies. The ERM motor power is the sum of the parts' powers, so a quiet 30 Hz engine under a loud 500 Hz spin stays felt on the pad, and the spin is felt on whichever device carries it, including a Switch controller played as a plain pad (its weak motor). On the Switch controller's own path each engine component (firing, clunk, surge) is split by its own share, the linear levels are faded per component and summed, and the floor is held by the most-present component (floor x F + (1 - floor) x sum of the faded levels), so a faded minor component never dims the dominant one; a full mix is `feel()` of one level, as before. A step of the pad's or the Switch controller's own onset (the ERM floor to `ERM_START`, one quantum) remains where a part fades through it. The crossover glides to a new setting at one octave per 0.5 s (state kept), so a big jump does not drive the strong motor through a transient). The two cover the whole range, so nothing falls to the closest device; if one is lost
+the other plays the full mix again at once. A single output, or several of one kind (two pads), keeps the full mix, and the
+audio output always gets the full mix. Nothing is invented: timing, size and frequency are the synth's, only which device
+plays which part. What each alone does: the pad alone plays everything its two motors can (no pitch, no content over ~80 Hz
+but as power in the weak motor); the Switch Pro alone plays the engine and traction well and the clunk and low firing
+frequencies only faintly.

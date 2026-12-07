@@ -40,6 +40,9 @@ import os
 import threading
 import time
 
+from .seat_shaker import (BELIEVABLE, CLUNK_HZ, SPLIT_HZ, SURGE_HZ, TREAD, lr_weights, minor_fade,
+                          traction_frequency)
+
 VENDOR, PRODUCT = 0x057E, 0x2009            # the Switch Pro Controller (Joy-Cons are Bluetooth only: not played raw)
 BUS_USB = 0x0003
 FF_RUMBLE = 0x50
@@ -55,11 +58,16 @@ FLOOR = 0.02                                 # amplitude below which a part is n
 ENGINE_HZ = (41.0, 300.0)                    # the low band's range for the engine; above it the half order is played
 RESONANCE = (160.0, 320.0)                   # Hz, low and high band: where the actuators are far stronger (see HdMapper)
 CHATTER_RATE = {'lock': 17.0, 'abs': 14.0}   # Hz (the synth's): lock-up and ABS pulse at the part's own rate
-TREAD = 0.030                                # m: a road tyre's tread pitch; assumed (about 64 blocks round 1.9 m), not from a checked source
 STRONG_HZ = (RESONANCE[0] / 2 ** 0.5, RESONANCE[0] * 2 ** 0.5)     # the octave around the low resonance (113 to 226 Hz)
-BELIEVABLE = 20.0                            # Hz: a texture frequency under this (hardly any sliding speed) is not used
 STRONG = 0.3                                 # traction amplitude from which an event takes both bands and mutes the engine
 ENGINE_BOOST = 0.0                           # 0..1: the engine also at the high band's resonance, this share of its amplitude
+# Where each actuator first FEELS a sine of that frequency on the seat (amplitude 0..1), per band, at a few frequencies
+# across the band; between them it is interpolated over log frequency, outside held. NOT MEASURED YET: 0.5 everywhere is
+# a conservative default until scripts/hd-feel-ladder.py has been run on the chair with the user's Switch Pro (it plays
+# both bands and prints the steps; the first step felt per band and frequency / 10 is the value). The same kind of table
+# as the G29's force LUT. Applied by HdMapper(compensate=True) (the shaker process), never to the audio output.
+FEEL_FLOOR = {'low': ((40.0, 0.5), (80.0, 0.5), (160.0, 0.5), (320.0, 0.5)),
+              'high': ((160.0, 0.5), (320.0, 0.5), (640.0, 0.5))}
 
 # amplitude x 1000 of each step 0..100 (the kernel's joycon_rumble_amplitudes)
 AMPLITUDES = (0, 10, 12, 14, 17, 20, 24, 28, 33, 40, 47, 56, 67, 80, 95, 112, 117, 123, 128, 134, 140, 146, 152, 159, 166,
@@ -103,6 +111,29 @@ def amp_step(amplitude):
         else:
             hi = mid
     return lo - 1 if lo > 1 and a - AMPLITUDES[lo - 1] < AMPLITUDES[lo] - a else lo
+
+
+def feel_floor(hz, table=None, band='low'):
+    """The amplitude at which a sine of `hz` on `band` is first felt (FEEL_FLOOR, linear in log frequency between its
+    points)."""
+    table = FEEL_FLOOR[band] if table is None else table
+    if hz <= table[0][0]:
+        return table[0][1]
+    for (f0, a0), (f1, a1) in zip(table, table[1:]):
+        if hz <= f1:
+            return a0 + (a1 - a0) * math.log(hz / f0) / math.log(f1 / f0)
+    return table[-1][1]
+
+
+def feel(hz, amplitude, table=None, band='low'):
+    """A requested amplitude to the one that is felt: 0 stays 0, and so does anything the device would encode as 0
+    anyway (amp_step; no step up to the floor out of nothing), a > 0 maps to floor(hz) + (1 - floor(hz)) x a, so the
+    smallest sound the synth asks for is just above the feel threshold and full stays full. Frequencies and the
+    amplitudes' order are unchanged."""
+    if not amp_step(amplitude) > 0:
+        return 0.0
+    floor = feel_floor(hz, table, band)
+    return floor + (1.0 - floor) * min(amplitude, 1.0)
 
 
 def encode_side(low_hz, low_amp, high_hz, high_amp):
@@ -149,7 +180,8 @@ class HdMapper:
     plays an octave above on the high band, and the two are weighted (`weights`) so that the one that enters or
     leaves at an edge of the two-octave span does so at zero, while the 226 Hz one that changes band is at full."""
 
-    def __init__(self, boost=None):
+    def __init__(self, boost=None, compensate=False):
+        self.compensate = compensate                 # amplitudes through feel(): once per event, before the octave shares
         self.boost = ENGINE_BOOST if boost is None else min(max(float(boost), 0.0), 1.0)
         self._noise = 0x1F123BB5
         self._chatter, self._last = 0.0, None        # the pulse's phase (cycles) and when it was last moved on
@@ -185,18 +217,47 @@ class HdMapper:
         return x / 4294967296.0
 
     @staticmethod
-    def engine(parts):
-        """The low band (Hz, amplitude); None where the engine is silent."""
-        hz, amp = parts.get('hz') or 0.0, (parts.get('engine') or 0.0) + (parts.get('thump') or 0.0)
-        if hz < 1.0 or amp < FLOOR:
+    def _terms(parts):
+        """(played Hz, physical Hz, engine, clunk, surge, surge Hz): the engine's firing frequency as played (folded into
+        ENGINE_HZ) and as it physically is, and its amplitude, the clunk's and the surge's (before any weighting);
+        None where the engine is silent."""
+        hz, engine, thump = parts.get('hz') or 0.0, parts.get('engine') or 0.0, parts.get('thump') or 0.0
+        if hz < 1.0 or engine + thump < FLOOR:
             return None
+        physical = hz
         while hz > ENGINE_HZ[1]:
             hz *= 0.5
-        return max(hz, ENGINE_HZ[0]), min(amp, 1.0)
+        surge = min(max(parts.get('surge') or 0.0, 0.0), thump)
+        return max(hz, ENGINE_HZ[0]), physical, engine, thump - surge, surge, parts.get('surge_hz') or 0.0
 
-    def traction(self, parts, now):
-        """(the pulse's amplitude now, the event's strength, the low band's carrier Hz or None for the resonance);
-        None where the tyres grip."""
+    @staticmethod
+    def _share(terms, route, split):
+        """The high share of the engine part (its amplitude-weighted LR4 share, each component at its own physical
+        frequency: the firing frequency, the clunk's CLUNK_HZ, the surge's own); 1 for the full mix."""
+        _played, physical, engine, clunk, surge, surge_hz = terms
+        total = engine + clunk + surge
+        if route != 'high' or total <= 0.0:
+            return 1.0
+        return (engine * lr_weights(physical, split)[1] + clunk * lr_weights(CLUNK_HZ, split)[1]
+                + surge * lr_weights(surge_hz or SURGE_HZ, split)[1]) / total
+
+    @staticmethod
+    def engine(parts, route='full', split=SPLIT_HZ):
+        """The low band (Hz played, amplitude); None where the engine is silent. route 'high': this controller
+        reproduces what is above the crossover only (another output has the low end): each component's amplitude is
+        weighted by the crossover's high share at its own physical frequency (before the fold into ENGINE_HZ)."""
+        terms = HdMapper._terms(parts)
+        if terms is None:
+            return None
+        amp = (terms[2] + terms[3] + terms[4]) * HdMapper._share(terms, route, split)
+        return (terms[0], min(amp, 1.0)) if amp >= FLOOR else None
+
+    def traction(self, parts, now, route='full', split=SPLIT_HZ):
+        """(the pulse's amplitude now, the event's strength, the low band's carrier Hz or None for the resonance, the
+        high share of the event for this output); None where the tyres grip. The share (1 for the full mix) is the
+        crossover's at the event's own frequency: the tread frequency where a rolling tyre gives one, else the
+        frequency the synth renders that part at (TRACTION_HZ); the pad weighs the same part by the low share of that one
+        frequency (`seat_shaker.part_gains`), so the two add up to one part."""
         spin = parts.get('spin') or 0.0
         kind = max(CHATTER_RATE, key=lambda k: parts.get(k) or 0.0)
         chatter = parts.get(kind) or 0.0
@@ -205,28 +266,73 @@ class HdMapper:
         dt, self._last = (0.0 if self._last is None else min(max(now - self._last, 0.0), 0.1)), now
         if strength < FLOOR:
             return None
+
+        def share(part):
+            return lr_weights(traction_frequency(parts, part), split)[1] if route == 'high' else 1.0
         if chatter >= spin and chatter >= slide:
             self._chatter = (self._chatter + dt * (parts.get('lock_rate') or CHATTER_RATE[kind])) % 1.0
-            return (strength if self._chatter < 0.5 else 0.0), strength, self.carrier(parts.get('v_braked'))
+            return ((strength if self._chatter < 0.5 else 0.0), strength, self.carrier(parts.get('v_braked')), share(kind))
         if spin >= slide:
-            return (strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spinning'))
-        return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, None
+            return ((strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spinning')), share('spin'))
+        return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, None, share('slide')
 
-    def bands(self, parts, now=0.0):
-        """(left, right), each (low Hz, low amplitude, high Hz, high amplitude), the two the same; None for silence."""
-        engine, traction = self.engine(parts), self.traction(parts, now)
+    def bands(self, parts, now=0.0, route='full', split=SPLIT_HZ, scale=1.0):
+        """(left, right), each (low Hz, low amplitude, high Hz, high amplitude), the two the same; None for silence.
+        route 'high': another output has the low end. Each part's requested level is split linearly (this output keeps
+        its high share at the part's own frequency), mapped through this output's own response (feel) and, where this
+        output carries the smaller share, faded by minor_fade: 0 at a share of 0.1, 1 from 0.3, so a part sweeping the
+        crossover enters without a step and the dominant output is never faded. `scale`: this output's strength, on the
+        requested level before all that."""
+        terms, traction = self._terms(parts), self.traction(parts, now, route, split)
+        engine, parts_in = None, []
+        if terms is not None and terms[2] + terms[3] + terms[4] > 0.0:
+            total = terms[2] + terms[3] + terms[4]
+            keep = min(total, 1.0) / total                               # (never over full)
+            frequencies = (terms[1], CLUNK_HZ, terms[5] or SURGE_HZ)
+            parts_in = [(a * keep * scale, lr_weights(f, split)[1] if route == 'high' else 1.0)
+                        for a, f in zip(terms[2:5], frequencies)]
+            # the full mix keeps its old gate (_terms: FLOOR); a shared one plays while the summed levels encode above 0
+            if route != 'high' or amp_step(sum(a * h for a, h in parts_in)) > 0:
+                engine = terms[0]
         if engine is None and traction is None:
             return None, None
-        low_hz, low = engine or (RESONANCE[0], 0.0)
-        high_hz, high = RESONANCE[1], low * self.boost
+        comp = self.compensate
+
+        def felt(hz, level, band='low', fade=1.0):
+            return (feel(hz, level, band=band) if comp else level) * (minor_fade(fade) if fade < 0.5 else 1.0)
+
+        def engine_level(hz, factor, band):
+            """The engine part's amplitude: each component (firing, clunk, surge) split linearly by its own high share
+            (Li) and faded by its own fade (fi, minor_fade where this output carries the smaller share). Silence where
+            the levels together encode to 0; else floor x F + (1 - floor) x sum(Li fi), the floor held by the
+            most-present component (F: the largest fi among those that encode above 0), so a faded minor component
+            never dims the dominant one. A full mix (every fi 1) is feel() of the sum, as before."""
+            if route != 'high':                                 # the full mix: one level, as it always was
+                x = min((parts.get('engine') or 0.0) + (parts.get('thump') or 0.0), 1.0) * scale * factor
+                return (feel(hz, x, band=band) if comp else x) if amp_step(x) > 0 or not comp else 0.0
+            levels = [(a * factor * h, minor_fade(h) if h < 0.5 else 1.0) for a, h in parts_in]
+            total = min(sum(level for level, _f in levels), 1.0)
+            if not amp_step(total) > 0:
+                return 0.0
+            linear = sum(level * f for level, f in levels)
+            if not comp:
+                return min(linear, 1.0)
+            present = [f for level, f in levels if amp_step(level) > 0] or [max(levels, key=lambda lf: lf[0])[1]]
+            floor = feel_floor(hz, band=band)
+            return floor * max(present) + (1.0 - floor) * min(linear, 1.0)
+        low_hz, low = (engine, engine_level(engine, 1.0, 'low')) if engine is not None else (RESONANCE[0], 0.0)
+        high_hz = RESONANCE[1]
+        high = engine_level(high_hz, self.boost, 'high') if engine is not None else 0.0
         if traction is not None:
-            pulse, strength, carrier = traction
-            high = pulse
+            pulse, strength, carrier, tshare = traction
+            pulse *= scale * tshare
+            high = felt(high_hz, pulse, 'high', tshare)
             if strength >= STRONG:                      # both bands around resonance, nothing between the pulses
-                low_hz, low = RESONANCE[0], pulse
+                low_hz, low = RESONANCE[0], felt(RESONANCE[0], pulse, fade=tshare)
                 if carrier is not None:
-                    share = self.weights(carrier)
-                    low_hz, low, high_hz, high = carrier, pulse * share[0], 2.0 * carrier, pulse * share[1]
+                    shares = self.weights(carrier)
+                    level = felt(carrier, pulse, fade=tshare)             # (the event's level, felt: once, then shared)
+                    low_hz, low, high_hz, high = carrier, level * shares[0], 2.0 * carrier, level * shares[1]
         side = (low_hz, low, high_hz, high)
         return side, side
 

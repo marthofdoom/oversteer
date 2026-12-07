@@ -471,6 +471,9 @@ tr.adv td { height: auto; padding: 6px 4px 10px; white-space: normal; text-align
 .cs-light .lamp.green { background: var(--good); border-color: var(--good); }
 .cs-light .lamp.amber { background: var(--warn); border-color: var(--warn); }
 .cs-light .lamp.grey { background: var(--ref); border-color: var(--ref); }
+.out-lamp { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid var(--ref); background: var(--ref); box-sizing: border-box; }
+.out-lamp.green { background: var(--good); border-color: var(--good); }
+.out-lamp.amber { background: var(--warn); border-color: var(--warn); }
 .cs-light .why { min-width: 0; font-size: 13.5px; line-height: 1.4; overflow-wrap: anywhere; }
 .cs-info { color: var(--dim); font-size: 12.5px; line-height: 1.35; margin-top: 6px; overflow-wrap: anywhere; }
 .cs-info:empty { display: none; }
@@ -3080,10 +3083,20 @@ function buildCs() {
       outsRow.shown = shape;
       outsList.textContent = "";
       outsRow.boxes = spec.options.map(([id, text]) => {
-        const label = el("label"), box = document.createElement("input");
+        const label = el("label"), box = document.createElement("input"), lamp = el("span", null, "out-lamp");
         box.type = "checkbox";
         label.style.cssText = "display:flex;align-items:center;gap:10px;min-height:34px";
-        label.append(box, el("span", text));
+        label.append(lamp, box, el("span", text));
+        box.lamp = lamp;
+        if (id !== "audio") {                                   // a pad's or the Switch controller's own strength, 0 to 100 %
+          const range = document.createElement("input"), shown = el("span", "100 %", "val num");
+          range.type = "range"; range.min = 0; range.max = 100; range.step = 5; range.value = 100;
+          range.title = "This output's strength on top of the engine and traction levels: the level match between a pad and the Switch controller. 0 is silent; anything above it is still felt.";
+          range.setAttribute("aria-label", text + " strength");
+          range.addEventListener("input", () => { shown.textContent = range.value + " %"; outsTouch(); change("seat_shaker_output_strengths", {[id]: Number(range.value)}); });
+          label.append(range, shown);
+          box.range = range; box.shown = shown;
+        }
         box.addEventListener("change", () => {
           outsTouch();
           change("seat_shaker_outputs", outsRow.boxes.filter(([, b]) => b.checked).map(([i]) => i));
@@ -3094,6 +3107,13 @@ function buildCs() {
     }
     for (const [id, box] of outsRow.boxes) {
       box.disabled = spec.enabled === false;
+      const light = spec.lights && spec.lights[id];       // green: open; amber: found, not open (the reason); grey: not connected
+      box.lamp.className = "out-lamp " + (light ? light[0] : "grey");
+      box.lamp.title = light ? light[1] : "";
+      if (box.range && !busy(outsRow)) {
+        const pct = spec.strengths && spec.strengths[id] !== undefined ? spec.strengths[id] : 100;
+        box.range.value = pct; box.shown.textContent = pct + " %";
+      }
       if (!busy(outsRow)) box.checked = spec.value.includes(id);
     }
     const note = spec.value.includes("hd") && spec.notes && spec.notes.hd;
@@ -3108,6 +3128,57 @@ function buildCs() {
   }}));
   shk.appendChild(reg(S("Engine level", percent, "The engine's vibration, 0 to 100 %.", "seat_shaker_engine")));
   shk.appendChild(reg(S("Traction level", percent, "The traction vibration, 0 to 100 %.", "seat_shaker_traction")));
+  // the crossover between a rumble pad (below it) and the Switch controller (above it): only where both are ticked
+  const xo = S("Crossover", (v) => v + " Hz", "Where the vibration is split between a rumble pad and the Switch Pro Controller when both are ticked: the pad plays what is below this frequency (its heavy motor), the Switch controller what is above (24 dB per octave, the two add up flat). 80 Hz by default. The sound output always plays everything.", "seat_shaker_crossover");
+  const xoUpdate = xo.update;
+  xo.update = (spec, can, state) => {
+    const out = state && state.settings && state.settings.seat_shaker_outputs;
+    xo.root.hidden = !spec || !out || !(out.value.some((i) => i.startsWith("pad:")) && out.value.includes("hd"));
+    if (!xo.root.hidden) xoUpdate(spec, can, state);
+  };
+  shk.appendChild(reg(xo));
+  // the sound output's two channels: what each plays (zone), how strongly, a Test that plays on that channel alone, and Swap
+  const zoneNames = [["both", "Seat and pedals (mono mix)"], ["seat", "Seat"], ["pedals", "Pedals"], ["off", "Off"]];
+  const channels = [];
+  for (const [side, name, pulses] of [["left", "Left channel", 2], ["right", "Right channel", 3]]) {
+    const root = el("div", null, "row"), head = el("div", null, "row-h"), line = el("div"), select = document.createElement("select");
+    const test = el("button", "Test", "btn ghost"), note = el("div", "", "hint");
+    test.type = "button";
+    select.setAttribute("aria-label", name + " plays");
+    for (const [id, text] of zoneNames) { const o = document.createElement("option"); o.value = id; o.textContent = text; select.appendChild(o); }
+    line.style.cssText = "display:flex;gap:10px;align-items:center";
+    line.append(select, test);
+    head.appendChild(el("span", name, "name"));
+    const level = reg(S(name + " strength", percent, "", "seat_shaker_" + side + "_level"));
+    const row = {root, key: "seat_shaker_" + side + "_zone", active: false, until: 0};
+    const touch = guard(row);
+    select.addEventListener("change", () => { touch(); change(row.key, select.value); });
+    test.addEventListener("click", async () => {
+      const r = await send({do: "seat_shaker_test", arg: side === "left" ? 0 : 1});
+      note.textContent = r ? "" : "The test did not play.";
+    });
+    row.update = (spec, can, state) => {
+      const out = state && state.settings && state.settings.seat_shaker_outputs;
+      root.hidden = !spec || !out || !out.value.includes("audio");
+      if (!spec) return;
+      select.disabled = !can || spec.enabled === false;
+      if (!busy(row)) select.value = spec.value;
+    };
+    root.append(head, line, level, note);
+    root.appendChild(el("div", "Plays " + pulses + " pulses of 40 Hz on this channel alone, at its strength; works with no game running, only through the sound output.", "hint"));
+    channels.push(row);
+    shk.appendChild(reg(row));
+  }
+  const swap = el("button", "Swap channels", "btn ghost");
+  swap.type = "button";
+  swap.addEventListener("click", () => {
+    for (const row of CTL.rows) row.until = 0;                // the controls show the swapped values, not the ones just touched
+    act("seat_shaker_swap");
+  });
+  shk.appendChild(reg({root: swap, update: (spec, can, state) => {
+    const out = state && state.settings && state.settings.seat_shaker_outputs;
+    swap.hidden = !out || !out.value.includes("audio");
+  }}));
   const game = mkPanel(b, "Game-specific");
   const corr = mkPanel(b, "Wheel correction");
   corr.appendChild(reg(mkCsCalibration()));
