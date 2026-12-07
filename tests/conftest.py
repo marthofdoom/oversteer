@@ -95,3 +95,13 @@ def _seat_shaker_choice_is_not_shared():
     Model.shaker_store, Model.shaker_global = None, {}
     yield
     Model.shaker_store, Model.shaker_global = old
+
+
+@pytest.fixture(autouse=True)
+def _no_real_shaker_daemon(tmp_path, monkeypatch):
+    """No test talks to the proxy daemon of the machine it runs on (the hidden seat-shaker controllers' socket and
+    the daemon's status file): the ones about it make their own in a folder of their own."""
+    from oversteer import seat_shaker_gate
+    monkeypatch.setattr(seat_shaker_gate, 'SOCKET', str(tmp_path / 'no-shaker.sock'))
+    monkeypatch.setattr(seat_shaker_gate, 'STATUS_FILE', str(tmp_path / 'no-proxies.json'))
+    monkeypatch.setattr(seat_shaker_gate, '_served', (0.0, frozenset()))

@@ -266,7 +266,7 @@ def test_the_pro_controller_is_found_in_sysfs_without_opening_a_node(tmp_path, m
     assert [c['hidraw'] for c in found] == ['/dev/hidraw3', '/dev/hidraw5', '/dev/hidraw6']
     usb, bt, generic = found
     assert usb == {'name': 'Nintendo Co., Ltd. Pro Controller', 'hidraw': '/dev/hidraw3', 'event': '/dev/input/event7',
-                   'raw': True, 'reason': '', 'others': ['/dev/input/event6']}      # (the motion sensors' node)
+                   'raw': True, 'reason': '', 'others': ['/dev/input/event6'], 'hidden': False}      # (the motion sensors' node)
     assert not bt['raw'] and 'Bluetooth' in bt['reason'] and bt['event'] == '/dev/input/event7'
     assert not generic['raw'] and generic['event'] is None and 'driver' in generic['reason']
     assert set(asked) == {('/dev/hidraw3', os.W_OK), ('/dev/input/event7', os.R_OK | os.W_OK)}     # evdev opens read-write

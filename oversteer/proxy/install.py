@@ -17,13 +17,15 @@ import subprocess
 import sys
 
 from . import calibration
-from .manager import HIDE_RULES_FILE, HIDE_TAG_RULES_FILE, SYSTEM_DIR, BUILTIN_DIR, load_specs, hide_rules, user_dir
+from .manager import (HIDE_RULES_FILE, HIDE_TAG_RULES_FILE, STALE_RULES_FILES, SYSTEM_DIR, BUILTIN_DIR, load_specs,
+                      hide_rules, hidden_sources, user_dir)
+from .spec import KIND_SHAKER
 
 UNIT_FILE = '/etc/systemd/system/oversteer-proxy.service'
 DAEMON_DIR = '/usr/local/lib/oversteer-proxy'
 DAEMON_FILES = ['__init__.py', 'wheel_ids.py', 'proxy/__init__.py', 'proxy/spec.py', 'proxy/device.py',
                 'proxy/uinput_ff.py', 'proxy/manager.py', 'proxy/equipment.py', 'proxy/daemon.py',
-                'proxy/install.py', 'proxy/calibration.py']
+                'proxy/install.py', 'proxy/calibration.py', 'proxy/shaker_broker.py']
 HOST_PYTHON = '/usr/bin/python3'
 UNIT_TEMPLATE = """[Unit]
 Description=Oversteer proxy devices (virtual wheels, shifters, handbrakes)
@@ -38,12 +40,15 @@ Restart=on-failure
 RestartSec=3s
 StandardOutput=journal
 StandardError=journal
-# The daemon needs /dev/input and /dev/uinput, nothing else.
+# The daemon needs /dev/input and /dev/uinput; for the hidden seat-shaker
+# controllers also /dev/hidraw* (it hands the shaker a write-only descriptor)
+# and their LED files under /sys/devices. ProtectKernelTunables would make all
+# of /sys read-only, so the rest of what it covers is listed instead.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
-ProtectKernelTunables=yes
+ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/proc/irq -/proc/bus -/sys/kernel -/sys/fs -/sys/firmware -/sys/module -/sys/power
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
@@ -51,6 +56,7 @@ RuntimeDirectory=oversteer
 RuntimeDirectoryMode=0755
 DevicePolicy=closed
 DeviceAllow=char-input rw
+DeviceAllow=char-hidraw rw
 DeviceAllow=/dev/uinput rw
 
 [Install]
@@ -146,12 +152,7 @@ def _reapply_permissions(specs):
     try:
         import pyudev
         context = pyudev.Context()
-        hidden = set()
-        for spec in specs.values():
-            if spec.enabled:
-                for src in spec.sources.values():
-                    if src.hide and src.vendor is not None and src.product is not None:
-                        hidden.add(('{:04x}'.format(src.vendor), '{:04x}'.format(src.product)))
+        hidden = {('{:04x}'.format(vendor), '{:04x}'.format(product)) for vendor, product, _label, _kind in hidden_sources(specs)}
         for subsystem in ('input', 'hidraw'):
             for dev in context.list_devices(subsystem=subsystem):
                 node = dev.device_node
@@ -210,14 +211,15 @@ def install(spec_dirs=None):
     os.chmod(manifest, 0o644)
 
     rules = _rules_for(specs)
-    for path, text in ((HIDE_RULES_FILE, rules), (HIDE_TAG_RULES_FILE, hide_rules(specs, 'TAG-="uaccess"') if rules else None)):
+    for path, text in ((HIDE_RULES_FILE, rules),
+                       (HIDE_TAG_RULES_FILE, hide_rules(specs, 'TAG-="uaccess"', desktop=True) if rules else None)):
         if text:
             with open(path, 'w') as f:
                 f.write(text)
             os.chmod(path, 0o644)
         elif os.path.exists(path):
             os.remove(path)
-    for stale in ('/etc/udev/rules.d/90-oversteer-proxy-hide.rules',):
+    for stale in STALE_RULES_FILES:
         if os.path.exists(stale):
             os.remove(stale)
 
@@ -238,6 +240,10 @@ def install(spec_dirs=None):
         _run(['systemctl', 'disable', '--now', 'oversteer-proxy.service'])
     _reapply_permissions(specs)
     print("proxy service installed: {} enabled".format(sum(1 for s in specs.values() if s.enabled)))
+    if any(s.enabled and s.kind == KIND_SHAKER for s in specs.values()):
+        # the mode is applied now, but a program that had a node open keeps it, and the desktop only reads
+        # LIBINPUT_IGNORE_DEVICE when a device appears
+        print("seat-shaker controllers are hidden: unplug and replug them once so Steam and the desktop let go of them")
     return 0
 
 
@@ -256,7 +262,7 @@ def remove():
         return _elevated(['remove'])
     os.umask(0o022)
     _run(['systemctl', 'disable', '--now', 'oversteer-proxy.service'])
-    for path in (UNIT_FILE, HIDE_RULES_FILE, HIDE_TAG_RULES_FILE, '/etc/udev/rules.d/90-oversteer-proxy-hide.rules'):
+    for path in (UNIT_FILE, HIDE_RULES_FILE, HIDE_TAG_RULES_FILE) + STALE_RULES_FILES:
         if os.path.exists(path):
             os.remove(path)
     shutil.rmtree(SYSTEM_DIR, ignore_errors=True)

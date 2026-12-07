@@ -163,8 +163,9 @@ SHAKER_HD_ID = (0x057e, 0x2009)        # the Switch Pro Controller (seat_shaker_
 def shaker_held(outputs, vendor, product, name):
     """Whether a device is chosen as a seat-shaker output ('hd': the Switch Pro, 'pad:NAME': that pad by name; the
     caller resolves a bare 'pad:' to the pad the shaker would pick, see Controller._shaker_outputs). Such a device is
-    neither combined nor hidden: the shaker has to open it. `name` is the evdev name, or a source's name pattern
-    (a combined spec's '^name$'); both are compared literally."""
+    never combined into a virtual device; one chosen by name (and the Switch Pro) is hidden through a spec of kind
+    'shaker' instead (KIND_SHAKER). `name` is the evdev name, or a source's name pattern (a combined spec's
+    '^name$'); both are compared literally."""
     for out in outputs or ():
         if out == 'hd' and (vendor, product) == SHAKER_HD_ID:
             return True
@@ -395,6 +396,12 @@ class Mapping:
         return data
 
 
+KIND_PROXY = 'proxy'            # a virtual device built from its sources (the default)
+KIND_SHAKER = 'shaker'          # seat-shaker outputs: hidden like a proxy's sources (the same udev rules), never combined,
+                                # never presented as a virtual device; the daemon hands the shaker process a write-only
+                                # descriptor to them (shaker_broker.py). Only 'sources' matter, each with vendor and product.
+
+
 @dataclass
 class ProxySpec:
     id: str
@@ -410,6 +417,7 @@ class ProxySpec:
     enabled: bool = False
     builtin: bool = False
     path: str = None
+    kind: str = KIND_PROXY
 
     @classmethod
     def from_dict(cls, data, builtin=False, path=None):
@@ -427,6 +435,11 @@ class ProxySpec:
         pid = data.get('id')
         if not isinstance(pid, str) or not ID_RE.match(pid) or len(pid) > 64:
             raise SpecError("id must be lowercase letters, digits, '.', '_' or '-'")
+        kind = data.get('kind', KIND_PROXY)
+        if kind not in (KIND_PROXY, KIND_SHAKER):
+            raise SpecError("kind must be 'proxy' or 'shaker'")
+        if kind == KIND_SHAKER:
+            return cls._shaker_from_dict(data, pid, builtin, path)
         if not isinstance(data.get('identity'), dict):
             raise SpecError("identity is required")
         _text(data.get('name', pid), 'name')
@@ -473,7 +486,28 @@ class ProxySpec:
             path=path,
         )
 
+    @classmethod
+    def _shaker_from_dict(cls, data, pid, builtin, path):
+        """A 'shaker' spec is a list of devices and nothing else: anything that would make a virtual device of them
+        is refused, and each source names a vendor and product (the hide rules are written from those)."""
+        for key in ('identity', 'mappings', 'passthrough', 'ff', 'capabilities'):
+            if data.get(key):
+                raise SpecError("a shaker spec has no {!r}".format(key))
+        _text(data.get('name', pid), 'name')
+        if not isinstance(data.get('sources'), dict) or not data['sources']:
+            raise SpecError("at least one source is required")
+        sources = {key: SourceSpec.from_dict(key, value) for key, value in data['sources'].items()}
+        for source in sources.values():
+            if source.vendor is None or source.product is None:
+                raise SpecError("shaker source {!r}: match needs a vendor and a product".format(source.key))
+            source.grab, source.hide, source.required = False, True, False
+        return cls(id=pid, name=data.get('name', pid), identity=None, sources=sources,
+                   enabled=bool(data.get('enabled', False)), builtin=builtin, path=path, kind=KIND_SHAKER)
+
     def to_dict(self):
+        if self.kind == KIND_SHAKER:
+            return {'id': self.id, 'name': self.name, 'kind': KIND_SHAKER, 'enabled': self.enabled,
+                    'sources': {k: v.to_dict() for k, v in self.sources.items()}}
         data = {
             'id': self.id,
             'name': self.name,

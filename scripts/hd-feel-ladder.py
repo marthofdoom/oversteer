@@ -44,7 +44,9 @@ def main():
     cand = found[0]
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     with open(LOG, 'w') as log:
-        out = hd.HdOutput(cand['hidraw'], cand['event'], others=cand.get('others') or ())
+        from oversteer.seat_shaker_gate import Gate
+        gate = Gate()                                   # (a hidden controller is opened through the proxy daemon)
+        out = hd.HdOutput(cand['hidraw'], cand['event'], gate.open_event, gate.open_raw, others=cand.get('others') or ())
         try:
             say("Hold the controller as on the chair. Note the first step you feel per band and frequency.", log)
             time.sleep(2.0)

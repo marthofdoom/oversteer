@@ -52,6 +52,17 @@ def resolve_shaker_outputs(on, outputs, pads):
     return tuple(out)
 
 
+def shaker_state(hidden_output, readable, daemon):
+    """A seat-shaker device's line in the Devices tab, as a key of Gui.SHAKER_STATES: 'held' (the unnamed first pad:
+    kept out of the combined device, never hidden), 'hidden' (root-only: the proxy daemon alone opens it), 'down'
+    (it should be hidden, but no daemon runs) or 'pending' (the daemon runs; the hide rules are not installed yet)."""
+    if not hidden_output:
+        return 'held'
+    if not readable:
+        return 'hidden'
+    return 'pending' if daemon else 'down'
+
+
 class Gui:
 
     button_labels = [
@@ -156,6 +167,9 @@ class Gui:
         self.pedals_defaulted = set()     # device ids whose pedals we already straightened
         self.combine_busy = False
         self._shaker_held = ()
+        self._hide_asked = None           # the set of shaker devices to hide that an install was last started for
+        self._hide_seen = False           # prune_shaker_holds has looked once with the settings loaded
+        self._shaker_added = False        # that install hides a controller that was not hidden before
         self.combine_timer = None
         self.button_config = [-1] * 9
         self.button_config[0] = [-1]
@@ -301,8 +315,9 @@ class Gui:
     def refresh_equipment(self):
         from .proxy.equipment import list_equipment, shaker_held, COMBINE_DEFAULT, KIND_WHEEL, KIND_GAMEPAD
         from .proxy.manager import ProxyManager
-        self.prune_shaker_holds()
+        from .proxy.equipment import hidden_shaker_outputs
         shaker = self._shaker_outputs()
+        hidden_outputs = hidden_shaker_outputs(shaker)
         spec = self._load_combined_spec()
         wanted = None
         if spec is not None:
@@ -340,7 +355,12 @@ class Gui:
             if eq.kind == KIND_WHEEL and include:
                 wheel_seen = True
             if held:
-                state = _("Used as a seat shaker")
+                state = {'held': _("Used as a seat shaker"),
+                         'hidden': _("Used as a seat shaker (hidden from games)"),
+                         'down': _("Used as a seat shaker (visible to games: proxy daemon not running)"),
+                         'pending': _("Used as a seat shaker (visible to games: not hidden yet)"),
+                         }[shaker_state(shaker_held(hidden_outputs, eq.vendor, eq.product, eq.name), eq.readable,
+                                        isinstance(status.get('shaker'), dict))]
             elif eq.node in attached:
                 state = _("in combined device")
             elif not eq.readable:
@@ -370,6 +390,7 @@ class Gui:
         from .proxy.equipment import GENERIC_IDENTITY
         generic = spec is not None and spec.identity.vendor == int(GENERIC_IDENTITY['vendor'], 16)
         self.ui.set_combine(enabled, text, generic=generic)
+        self.prune_shaker_holds()       # (last: an install it starts is built from the list and the ticks above)
 
     def refresh_combine_status(self):
         """Periodic refresh so the Devices tab reflects the service without
@@ -447,20 +468,71 @@ class Gui:
         return False
 
     def prune_shaker_holds(self):
-        """A device the shaker now uses leaves the combined device and the hide rules (a reinstall through
-        equipment_changed). Never while a Wine game runs: that would pop a dialog and restart the proxy; it waits
-        (the held set is left as it was) and refresh_equipment tries again once the game has exited."""
+        """Bring the installed proxy set in line with the seat shaker's outputs, through the privileged install:
+        - a device the shaker now uses leaves the combined device (equipment_changed);
+        - a controller ticked by name, or the Switch Pro, is hidden from games as a source of the 'shaker' spec, and
+          one no longer ticked is given back (_reinstall).
+        Never while a Wine game runs: the install asks for the password and restarts the proxy; it waits (nothing
+        is noted as done) and refresh_equipment tries again once the game has exited. An install that was started
+        is not started again for the same set (cancelled at the password: the output's light says it is visible)."""
         held = self._shaker_outputs()
-        if held == self._shaker_held:
+        wanted = self._hide_wanted()
+        prune = held != self._shaker_held and bool(held) and self._combined_lists(held)
+        hide = wanted != self._hide_asked and wanted != self._hide_installed()
+        first = not self._hide_seen
+        if self.model is not None:
+            self._hide_seen = True
+        if hide and first and not self._proxy_installed():
+            # the first look, at start, with no proxy service on this system: no password prompt out of nowhere;
+            # ticking an output asks for it
+            self._hide_asked, hide = wanted, False
+        if not prune and not hide:
+            self._shaker_held = held
             return
-        if held and self._combined_lists(held):
-            from .proxy.manager import wine_running
-            if wine_running():
-                return
-            self._shaker_held = held
-            self.equipment_changed()
+        from .proxy.manager import wine_running
+        if wine_running() or self.combine_busy or not self.equipment:      # (not listed yet: the next refresh)
+            return
+        self._shaker_held = held
+        if hide:
+            self._hide_asked = wanted
+            self._reinstall()
         else:
-            self._shaker_held = held
+            self.equipment_changed()
+
+    def _wanted_shaker_spec(self):
+        """The 'shaker' spec for the outputs ticked now (None: nothing to hide)."""
+        from .proxy.equipment import build_shaker_spec
+        from .seat_shaker_process import pad_ids
+        model = self.model
+        if model is None:
+            return None
+        return build_shaker_spec(model.get_seat_shaker_outputs(), pad_ids(), self._installed_shaker_spec())
+
+    def _installed_shaker_spec(self):
+        from .proxy.equipment import SHAKER_SPEC_ID
+        from .proxy.manager import system_dir_readable
+        from .proxy.spec import ProxySpec
+        try:
+            return ProxySpec.load(os.path.join(system_dir_readable(), SHAKER_SPEC_ID + '.json'))
+        except Exception:
+            return None
+
+    def _hide_wanted(self):
+        from .proxy.equipment import shaker_signature
+        return shaker_signature(self._wanted_shaker_spec())
+
+    def _hide_installed(self):
+        from .proxy.equipment import shaker_signature
+        return shaker_signature(self._installed_shaker_spec())
+
+    def _proxy_installed(self):
+        from .proxy.manager import system_dir_readable
+        return os.path.exists(os.path.join(system_dir_readable(), '.installed'))
+
+    def _reinstall(self):
+        """Install what is chosen now: the combined device as it is (on or off) and the seat shaker's controllers."""
+        spec = self._load_combined_spec()
+        self.set_combine(bool(spec is not None and spec.enabled))
 
     def _combined_lists(self, held):
         """Whether the saved combined spec still has a source of a device in `held`."""
@@ -521,6 +593,13 @@ class Gui:
                         specs.append(spec)
                     except SpecError:
                         pass
+        # The seat shaker's controllers ride along on every install: the installer replaces the whole set.
+        from .proxy.equipment import shaker_signature
+        shaker_spec = self._wanted_shaker_spec()
+        if shaker_spec is not None:
+            specs.append(shaker_spec)
+        self._hide_asked = shaker_signature(shaker_spec)
+        self._shaker_added = bool(self._hide_asked - self._hide_installed())
         if not self._confirm_wine_running():
             self.refresh_equipment()
             return
@@ -553,11 +632,17 @@ class Gui:
         self.ui.set_combine_busy(False)
         if code == 0:
             os.makedirs(user_dir(), 0o700, exist_ok=True)
-            for old in [self._combined_spec_path()] + glob.glob(os.path.join(user_dir(), self.COMBINED_ID + '-*.json')):
+            from .proxy.equipment import SHAKER_SPEC_ID
+            for old in [self._combined_spec_path(), os.path.join(user_dir(), SHAKER_SPEC_ID + '.json')] \
+                    + glob.glob(os.path.join(user_dir(), self.COMBINED_ID + '-*.json')):
                 if os.path.exists(old):
                     os.remove(old)
             for spec in specs:
                 spec.save(os.path.join(user_dir(), spec.id + '.json'))
+            if self._shaker_added:
+                self.ui.info_dialog(_("The seat-shaker controllers are now hidden from games."),
+                        _("Unplug them and plug them back in once: Steam and the desktop keep a controller they "
+                          "had already opened until then. After that only Countersteer sees them."))
         elif code == 4:
             self.ui.error_dialog(_("The proxy service needs python3-evdev and python3-pyudev installed for the system Python."))
         elif code not in (126, 127):     # 126/127: the user cancelled pkexec, or it is missing
@@ -848,13 +933,18 @@ class Gui:
         self.ffb_engine.set_kick(self.model.get_countersteer_kick(), self.model.get_countersteer_kick_level())
 
     def _shaker_outputs(self):
-        """The outputs the shaker holds now (the switch is on; a bare 'pad:' resolved to the pad it would pick)."""
+        """The outputs that keep a device out of the combined device: while the switch is on every pad output (a
+        bare 'pad:' resolved to the pad it would pick); on or off, the ones hidden from games (a pad ticked by
+        name, the Switch Pro: equipment.hidden_shaker_outputs)."""
         from .seat_shaker_process import pad_candidates
+        from .proxy.equipment import hidden_shaker_outputs
         model = self.model
-        if model is None or not model.get_seat_shaker():
+        if model is None:
             return ()
         outputs = model.get_seat_shaker_outputs()
-        return resolve_shaker_outputs(True, outputs, pad_candidates() if 'pad:' in outputs else [])
+        pads = pad_candidates() if any(o.startswith('pad:') for o in outputs) else []
+        held = resolve_shaker_outputs(bool(model.get_seat_shaker()), outputs, pads)
+        return held + tuple(o for o in resolve_shaker_outputs(True, hidden_shaker_outputs(outputs), pads) if o not in held)
 
     def _shaker_wanted(self):
         return bool(self.model is not None and self.model.get_seat_shaker())

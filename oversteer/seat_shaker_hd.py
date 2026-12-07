@@ -25,7 +25,8 @@ The device (kernel 7.0 drivers/hid/hid-nintendo.c, the driver that stays bound; 
   controller's event node (endless: replay length 0). When its file closes (exit, crash, kill -9) the kernel stops
   the effect (ff-core.c input_ff_flush -> erase_effect -> ff-memless.c ml_ff_playback: FF_EFFECT_ABORTING), which
   calls the driver with zero and makes it send the neutral packet itself. Without that node the raw path is not used.
-- Raw only on USB with the nintendo driver bound and both nodes writable (udev's uaccess, as Steam's rules give); else
+- Raw only on USB with the nintendo driver bound and both nodes writable (udev's uaccess, as Steam's rules give) or
+  handed over by the proxy daemon, which hides the controller from everything else (seat_shaker_gate.py); else
   the same controller plays through the generic FF_RUMBLE path (seat_shaker_process.PadOutput) and the window says why.
   Over Bluetooth the driver times every packet against the input reports to avoid disconnections; not done here.
 
@@ -296,10 +297,15 @@ def _ff_rumble(text):
     return bool(value >> FF_RUMBLE & 1)
 
 
-def hd_candidates(root=SYSFS_HIDRAW, dev='/dev', access=os.access):
+def hd_candidates(root=SYSFS_HIDRAW, dev='/dev', access=os.access, served=None):
     """Every Switch Pro Controller here, from sysfs (no device node is opened): dicts of name, hidraw (path), event
     (the input node with FF_RUMBLE; None where there is none), others (its other input nodes: the motion sensors'),
-    raw (whether the raw path can be used) and reason (why not, a sentence for the window; '' where raw)."""
+    raw (whether the raw path can be used), reason (why not, a sentence for the window; '' where raw) and hidden
+    (the proxy daemon hides it from games and opens it for the shaker: `served`, seat_shaker_gate.served_nodes;
+    its nodes are not writable here then, and need not be)."""
+    if served is None:
+        from .seat_shaker_gate import served_nodes
+        served = served_nodes()
     out = []
     try:
         nodes = sorted(n for n in os.listdir(root) if n.startswith('hidraw'))
@@ -342,6 +348,8 @@ def hd_candidates(root=SYSFS_HIDRAW, dev='/dev', access=os.access):
             reason = "the kernel's Nintendo driver is not handling it"
         elif bus != BUS_USB:
             reason = "it is connected over Bluetooth, where only the kernel driver can time the packets safely (use the USB cable)"
+        elif hidraw in served:
+            reason = ''
         elif not access(hidraw, os.W_OK):
             reason = "this system gives no write access to {}".format(hidraw)
         elif not access(event, os.R_OK | os.W_OK):         # (evdev opens the node for reading and writing)
@@ -349,7 +357,7 @@ def hd_candidates(root=SYSFS_HIDRAW, dev='/dev', access=os.access):
         else:
             reason = ''
         out.append({'name': name, 'hidraw': hidraw, 'event': event, 'raw': not reason, 'reason': reason,
-                    'others': [n for n in nodes_all if n != event]})
+                    'others': [n for n in nodes_all if n != event], 'hidden': hidraw in served})
     return out
 
 
@@ -372,6 +380,8 @@ PAD_HELD_NOTE = ("While ticked, this controller's buttons and sticks are held: p
                  "joystick tools) get nothing from it, though they may still list it. Programs that read a controller "
                  "through its raw HID node still see it: Steam and SDL do that for PlayStation and Switch controllers, "
                  "and for Xbox controllers on Bluetooth. An Xbox-type pad on USB (the xpad driver) has no raw HID node.")
+HIDDEN_NOTE = ("Hidden from games, Steam and the desktop: only Countersteer plays it, through the proxy service "
+               "(docs/seat-shaker.md). Its lights are on while it plays.")
 FIRST_PAD_NOTE = ("Not held: it may be the controller you drive with, so it stays visible to games. Tick a controller "
                   "by its name to keep it for the shaker alone.")
 
@@ -380,11 +390,12 @@ def status_text(candidate):
     """The window's line under the output for the controller that would play (pick_hd's)."""
     if candidate is None:
         return "No Switch Pro Controller found: nothing plays. Connect one with its USB cable."
+    held = HIDDEN_NOTE if candidate.get('hidden') else HELD_NOTE
     if candidate['raw']:
-        return "{}: plays the engine's own frequency (HD rumble). {}".format(candidate['name'], HELD_NOTE)
+        return "{}: plays the engine's own frequency (HD rumble). {}".format(candidate['name'], held)
     if candidate['event']:
         return ("{}: plays as an ordinary rumble controller, without frequency control, because {}. {}"
-                .format(candidate['name'], candidate['reason'], HELD_NOTE))
+                .format(candidate['name'], candidate['reason'], held))
     return "{}: cannot play, because {}.".format(candidate['name'], candidate['reason'])
 
 

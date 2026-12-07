@@ -11,7 +11,7 @@ import logging
 import re
 from evdev import ecodes
 
-from .spec import ProxySpec, code_name, shaker_held
+from .spec import ProxySpec, SpecError, code_name, shaker_held, KIND_SHAKER, SHAKER_HD_ID
 from .. import wheel_ids as wid
 
 KIND_WHEEL = 'wheel'
@@ -76,6 +76,54 @@ def drop_shaker_sources(spec, outputs):
     if gone:
         spec.mappings = [m for m in spec.mappings if m.source not in gone]
     return spec
+
+
+SHAKER_SPEC_ID = 'seat-shaker'
+
+
+def hidden_shaker_outputs(outputs):
+    """The seat-shaker outputs whose controller is hidden from games: the Switch Pro ('hd') and a pad ticked by name.
+    Ticked is enough, whether or not the shaker is on: a controller strapped to the chair is no game's controller.
+    The unnamed first pad ('pad:') never is: it may be the one the user drives with."""
+    return tuple(o for o in outputs or () if o == 'hd' or (o.startswith('pad:') and o[4:]))
+
+
+def build_shaker_spec(outputs, pads, previous=None):
+    """The 'shaker' spec for the outputs to hide (hidden_shaker_outputs), or None where there is nothing to hide.
+    `pads`: {name: (vendor, product)} of the rumble pads here (seat_shaker_process.pad_ids); a named pad that is
+    not plugged in keeps the source it had in `previous` (the installed spec), so unplugging it changes nothing, and
+    one never seen is left out until it is here."""
+    sources = {}
+    carried = {src.name: src for src in previous.sources.values()} if previous is not None else {}
+    for index, out in enumerate(hidden_shaker_outputs(outputs)):
+        if out == 'hd':
+            sources['hd'] = {'match': {'vendor': '{:04x}'.format(SHAKER_HD_ID[0]), 'product': '{:04x}'.format(SHAKER_HD_ID[1])}}
+            continue
+        name, pattern = out[4:], '^' + re.escape(out[4:]) + '$'
+        if name in pads:
+            vendor, product = pads[name]
+        elif pattern in carried:
+            vendor, product = carried[pattern].vendor, carried[pattern].product
+        else:
+            continue
+        sources['pad{}'.format(index)] = {'match': {'vendor': '{:04x}'.format(vendor), 'product': '{:04x}'.format(product),
+                                                    'name': pattern}}
+    if not sources:
+        return None
+    data = {'id': SHAKER_SPEC_ID, 'name': 'Seat shaker controllers', 'kind': KIND_SHAKER, 'enabled': True, 'sources': sources}
+    try:
+        return ProxySpec.from_dict(data)
+    except SpecError:               # a pad's name the rules cannot carry (not printable ASCII): by vendor and product alone
+        for source in sources.values():
+            source['match'].pop('name', None)
+        return ProxySpec.from_dict(data)
+
+
+def shaker_signature(spec):
+    """What a 'shaker' spec hides, to compare the wanted one with the installed one: {(vendor, product, name)}."""
+    if spec is None or not spec.enabled:
+        return frozenset()
+    return frozenset((src.vendor, src.product, src.name) for src in spec.sources.values())
 
 
 class Equipment:

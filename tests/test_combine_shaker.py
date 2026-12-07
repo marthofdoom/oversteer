@@ -1,4 +1,5 @@
-"""A seat-shaker output is never combined nor hidden. Fakes only: no udev, no uinput."""
+"""A seat-shaker output is never combined; as a proxy's source it is never hidden (tests/test_shaker_hidden.py: it is
+hidden as a source of the 'shaker' spec instead). Fakes only: no udev, no uinput."""
 from types import SimpleNamespace
 
 from evdev import ecodes
@@ -79,9 +80,12 @@ def test_non_candidate_named_pad_is_not_held():
 def _gui(held_now, listed, running, calls):
     """A Gui stand-in for prune_shaker_holds: the real method on fakes."""
     from oversteer import gui
-    g = SimpleNamespace(_shaker_held=(), held_now=held_now)
+    g = SimpleNamespace(_shaker_held=(), held_now=held_now, _hide_asked=None, _hide_seen=False, model=object(),
+                        combine_busy=False, equipment=['x'])
     g._shaker_outputs = lambda: g.held_now
     g._combined_lists = lambda held: listed
+    g._hide_wanted = g._hide_installed = lambda: frozenset()         # (nothing to hide here: test_shaker_hidden.py)
+    g._proxy_installed = lambda: True
     g.equipment_changed = lambda: calls.append('reinstall')
     g.prune = lambda: gui.Gui.prune_shaker_holds(g)
     return g
