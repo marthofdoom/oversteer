@@ -78,7 +78,7 @@ def runs_page(reader, profile, query, limit=50, offset=0):
     session (id), class (one of CLASSES), surface, discipline, from and to (dates as epoch seconds), q (a text in the stage
     name or key). Each run: id, n, session, session_started, started, game, car, car_name, stage, stage_name, time (None
     unless finished), finished, run_class, surface, discipline, wet, offs (events of kind 'off'), pb (the PB now),
-    pb_set (it was a PB when it was set), delta (its time less the PB's), trace."""
+    pb_set (it was a PB when it was set), delta (its time less the PB's; None between the game's clock and ours), trace."""
     where, args = ['c.profile = ?', 'r.ended IS NOT NULL'], [profile]
 
     def add(sql, *values):
@@ -133,7 +133,10 @@ def runs_page(reader, profile, query, limit=50, offset=0):
         pb = pbs.get((stage, car))
         run['pb'] = bool(pb) and pb['run'] == run['id']
         run['pb_set'] = run['id'] in histories.get((stage, car), ())
-        run['delta'] = None if run['time'] is None or not pb or run['run_class'] == 'partial' else run['time'] - pb['time']
+        # (a run timed on the game's clock and one on our own are not on one scale: no delta between them)
+        same = bool(pb) and (reader.run_clock(run['id']) == 'game') == (reader.run_clock(pb['run']) == 'game')
+        run['delta'] = None if run['time'] is None or not pb or not same or run['run_class'] == 'partial' \
+            else run['time'] - pb['time']
         run['trace'] = run['id'] in traces
         out.append(run)
     return {'total': total, 'runs': out}

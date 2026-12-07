@@ -132,3 +132,21 @@ def test_the_endpoints(served):
     assert status == 200 and len(body['history']) == 2
     assert fetch(web, '/api/v1/data/stage?stage={}'.format(STAGE))[0] == 404
     assert fetch(web, '/api/v1/data/nothing')[0] == 404
+
+
+def test_absurd_numbers_are_a_400_not_a_failure(served):
+    web, ids = served
+    assert fetch(web, '/api/v1/data/runs?car=99999999999999999999999')[0] == 400
+    assert fetch(web, '/api/v1/data/runs?offset=99999999999999999999999')[0] == 400
+    assert fetch(web, '/api/v1/data/runs/99999999999999999999999')[0] == 400
+    assert fetch(web, '/api/v1/data/stage?stage=x&car=99999999999999999999999')[0] == 400
+
+
+def test_no_delta_between_the_games_clock_and_ours(db):
+    path, ids = db
+    store = open_store(path)
+    store.set_run_clock(ids['a2'], 'game')                               # then only the clock runs rank: a2 is the PB
+    store.commit()
+    store.close()
+    by = {r['id']: r for r in runs(path, car='1', stage=STAGE)['runs']}
+    assert by[ids['a3']]['delta'] is None and by[ids['a1']]['delta'] is None and by[ids['a2']]['delta'] == 0.0

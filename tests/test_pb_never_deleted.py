@@ -157,3 +157,25 @@ def test_the_merge_tool_keeps_both_files_pbs_whole(tmp_path):
     assert store.prune_traces(cap=1) == 0                                 # nothing is pruned meanwhile
     assert all(store.trace(run) is not None for run in pbs)
     store.close()
+
+
+def test_a_pb_replaced_by_a_richer_duplicate_in_the_merge_tool_stays_a_pb_with_its_trace(tmp_path):
+    from tests.test_merge_db import drive, connect
+    merge_db = merge_module()
+    t, s = str(tmp_path / 't.db'), str(tmp_path / 's.db')
+    for path, clock, at in ((t, False, 1000.0), (s, True, 1001.0)):       # the same drive; the source's is on the game's clock
+        st = open_store(path)
+        st.begin()
+        drive(st, 'P', 'acr/Car', at, seed=1, clock=clock)
+        st.commit()
+        st.db.close()
+    plan = merge_db.run_merge(t, s, {'P': 'P'}, dry_run=False, workdir=str(tmp_path / 'work'),
+                              backup_dir=str(tmp_path / 'backup'), out=lambda line: None)
+    assert plan.counts['runs']['replace'] == 1
+    store = open_store(t)
+    [(run,)] = store._do('SELECT id FROM runs').fetchall()
+    assert store.run(run)['run_class'] == 'clean' and store.trace(run) is not None
+    assert store.pb_runs() == {run}
+    store.prune_traces(cap=1)
+    assert store.trace(run) is not None
+    store.close()

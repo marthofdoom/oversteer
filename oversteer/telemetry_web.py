@@ -537,13 +537,13 @@ class TelemetryWeb(http.server.ThreadingHTTPServer):
                 if car is None or not query.get('stage'):
                     return 404, {'error': 'a stage and a car are needed'}
                 return 200, data_view.stage_detail(reader, query['stage'], car['id'])
-        except ValueError:
+            if len(parts) == 3 and parts[1] == 'runs':
+                run = reader.run(_int(parts[2], -1))
+                if run is None or self._car(reader, profile, run['car']) is None:
+                    return 404, {'error': 'no such run'}
+                return 200, data_view.run_detail(reader, profile, run['id'], self.reader_path)
+        except (ValueError, OverflowError):
             return 400, {'error': 'bad filter'}
-        if len(parts) == 3 and parts[1] == 'runs':
-            run = reader.run(_int(parts[2], -1))
-            if run is None or self._car(reader, profile, run['car']) is None:
-                return 404, {'error': 'no such run'}
-            return 200, data_view.run_detail(reader, profile, run['id'], self.reader_path)
         return 404, {'error': 'not found'}
 
     @staticmethod

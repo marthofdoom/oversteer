@@ -932,7 +932,7 @@ let landed = false;
 
 function followCar(key) {
   const found = cars.find((c) => c.key === key);
-  if (found && found.id !== carId) { carId = found.id; $("car").value = String(carId); loadCar(); }
+  if (found && found.id !== carId) { if (typeof rvUnpin === "function") rvUnpin(); carId = found.id; $("car").value = String(carId); loadCar(); }
 }
 
 async function status() {
@@ -1452,7 +1452,10 @@ $("open-run").addEventListener("click", openRunLink);
 $("open-debrief").addEventListener("click", () => showTab("coaching", true));
 $("back-live").addEventListener("click", () => { if (lr.body && lr.body.run) { lr.dismissed = lr.body.run.n; liveShow(lr.body); } });
 
+let liveRunSeen = null;
 function liveShow(b, force) {
+  const runNow = b.run ? b.run.n : null;
+  if (runNow !== liveRunSeen) { if (liveRunSeen != null && typeof rvUnpin === "function") rvUnpin(); liveRunSeen = runNow; }     // a new live run: Run follows the live car again
   const live = b.state === "live" || b.state === "stale", fin = b.state === "finished";
   const done = fin && lr.dismissed !== b.run.n;
   $("done").hidden = !done;
@@ -1793,8 +1796,10 @@ function rvMult() {
 
 // -- the Live | Run control and the hash: #telemetry/run/<id>?cmp=pb|prev|<run id>&d=<m> --
 
+function rvUnpin() { RV.pinned = null; RV.wantId = null; RV.picked = false; }      // a run linked from Data held the Run view on its car
 function showTele(v, chosen) {
   RV.mode = v;
+  if (v === "live" && chosen) rvUnpin();
   $("live-view").hidden = v !== "live"; $("tele-run").hidden = v !== "run"; $("tele-data").hidden = v !== "data";
   for (const b of document.querySelectorAll("[data-tv]")) b.setAttribute("aria-selected", String(b.dataset.tv === v));
   if (v === "run") rvEnsure();
@@ -2426,7 +2431,7 @@ function rvRender(fresh) {
   map.addEventListener("pointerdown", pick);
   map.addEventListener("pointermove", (e) => { if (e.pointerType === "mouse" && e.buttons === 0) pick(e); });
   for (const b of document.querySelectorAll("[data-cmp]")) b.addEventListener("click", () => { if (!b.disabled && RV.id != null) rvLoad(RV.id, b.dataset.cmp, false); });
-  $("rv-pick").addEventListener("change", (e) => { RV.picked = true; const id = parseInt(e.target.value, 10); if (!isNaN(id)) rvLoad(id, RV.vs === "prev" ? "prev" : "pb", true); });
+  $("rv-pick").addEventListener("change", (e) => { RV.pinned = null; RV.wantId = null; RV.picked = true; const id = parseInt(e.target.value, 10); if (!isNaN(id)) rvLoad(id, RV.vs === "prev" ? "prev" : "pb", true); });
   let timer = null;
   window.addEventListener("resize", () => { clearTimeout(timer); timer = setTimeout(() => { rvStick(); rvRender(false); }, 100); });
   if (window.ResizeObserver) new ResizeObserver(() => { rvStick(); if (RV.data && !$("tele-run").hidden) rvRenderCharts(); }).observe(cv.parentNode);
@@ -3185,7 +3190,7 @@ async function dvDetail(r) {
     const st = el("div", null, "stats");
     const kv = (k, v) => { const c = el("div"); c.appendChild(el("span", k, "lbl")); c.appendChild(el("b", v, "num")); st.appendChild(c); };
     kv("Time", clock(r.time)); kv("Δ PB", signed(r.delta)); kv("Sum of best", clock(d.sob));
-    kv("Potential", d.potential ? clock(d.potential.grip) + " · " + clock(d.potential.car) : "–"); kv("Offs", String(r.offs));
+    kv("Grip layer", d.potential ? clock(d.potential.grip) : "–"); kv("Car layer", d.potential ? clock(d.potential.car) : "–"); kv("Offs", String(r.offs));
     det.appendChild(st);
     if (d.sectors) {
       const sec = el("div", null, "sectors");
@@ -3248,7 +3253,7 @@ async function dvStage(r) {
 function dvChart(d) {
   const box = $("dv-chart"); clear(box);
   const pts = d.trend;
-  $("dv-chart-note").textContent = pts.length < 2 ? "The trend appears from two finished runs." : pts.length + " finished runs · quicker higher up · gold: a PB when set, line: PB, dashes: sum of best";
+  $("dv-chart-note").textContent = pts.length < 2 ? "The trend appears from two finished runs." : pts.length + " finished runs · quicker higher up · gold line: the PB as it improved, grey: every time, dashes: sum of best";
   if (pts.length < 2) return;
   const W = 400, H = 120, pad = 6;
   const ts = pts.map((p) => p.time);
@@ -3284,7 +3289,6 @@ $("dv-reset").addEventListener("click", () => {
   for (const id of ["game", "car", "stage-sel", "class", "surface", "disc", "from", "to", "q"]) dvSel(id).value = "";
   DV.session = null; dvFilterOptions(); dvLoad(true);
 });
-if (RV.mode === "data") dvEnsure();       // a link to #telemetry/data was routed before this script loaded
 if (RV.mode === "data") dvEnsure();       // a link to #telemetry/data was routed before this script loaded
 </script>
 
