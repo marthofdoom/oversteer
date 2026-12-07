@@ -31,10 +31,13 @@ def run(path, engine, traction, out, listing=False):
     meta, samples = ffb_benchmark._walk(path)
     synth, mapper = ss.Synth(), ss.ErmMapper()
     synth.set_levels(engine, traction)
+    flags = {'shift': [], 'lash': [], 'road': []}
+    synth.line.sink = lambda kind, ok: flags[kind].append(bool(ok))
     rows = []
     last_t = None
-    seen, events, kept = 0, [], {}
+    seen, events, kept, game = 0, [], {}, None
     for t, s in samples:
+        game = game or getattr(s, 'game', None)
         if last_t is not None:
             dt = min(max(t - last_t, 0.0), 0.2)
             n = int(round(dt * ss.RATE))
@@ -54,7 +57,7 @@ def run(path, engine, traction, out, listing=False):
                      tg['spin'] > FIRE, tg['lock'] > FIRE, tg['abs'] > FIRE, tg['slide'] > FIRE))
     if not rows:
         out('%s: no samples' % path)
-        return
+        return None, flags
     a = np.array(rows, dtype=float)
     t, speed, thr, brk, hz, strong, weak = a[:, 0], a[:, 1], a[:, 2], a[:, 3], a[:, 4], a[:, 5], a[:, 6]
     fires = a[:, 7:11]
@@ -80,6 +83,7 @@ def run(path, engine, traction, out, listing=False):
         else:
             out('    %-8s none' % name)
     shifts(kept, events, t[0], out, listing)
+    return game, flags
 
 
 def shifts(ratios, events, t0, out, listing):
@@ -111,6 +115,23 @@ def shifts(ratios, events, t0, out, listing):
                 out('    %7.1f s  lash        rpm %5.0f  size %.2f  clunk %.2f' % (e['t'] - t0, e['rpm'], e['load'], e['clunk']))
 
 
+def ring_result(game, kind, events, road, shuffles=2000):
+    """One line: the share of event windows that rang, of random stretches, and a shuffle test's p (the event and random
+    flags' labels permuted); passes where the synth's own rule (_Shifts.rings) would allow the surge and the p is under 0.01."""
+    if len(events) < 8 or len(road) < 20:
+        return '%-9s %-5s too few windows (%d events, %d random)' % (game, kind, len(events), len(road))
+    a, b = np.array(events, float), np.array(road, float)
+    observed = a.mean() - b.mean()
+    pool, rng, more = np.concatenate([a, b]), np.random.RandomState(1), 0
+    for _ in range(shuffles):
+        rng.shuffle(pool)
+        more += pool[:len(a)].mean() - pool[len(a):].mean() >= observed
+    p = (more + 1) / (shuffles + 1)
+    passes = a.mean() >= ss._Shifts.RING_RATE and a.mean() >= ss._Shifts.RING_GAIN * b.mean() and p < 0.01
+    return '%-9s %-5s rang after %4.1f %% of %d events, %4.1f %% of %d random stretches, shuffle p %.4f: %s' % (
+        game, kind, 100 * a.mean(), len(a), 100 * b.mean(), len(b), p, 'PLAYS' if passes else 'none')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('captures', nargs='+')
@@ -123,8 +144,15 @@ def main():
         def out(line):
             print(line)
             log.write(line + '\n')
+        pooled = {}
         for c in args.captures:
-            run(tools.capture_path(c), args.engine / 100.0, args.traction / 100.0, out, args.shifts)
+            game, flags = run(tools.capture_path(c), args.engine / 100.0, args.traction / 100.0, out, args.shifts)
+            for kind, values in flags.items():
+                pooled.setdefault(game, {}).setdefault(kind, []).extend(values)
+        out('ring test per game (does the acceleration band ring after the event more often than at random stretches of driving?)')
+        for game, kinds in sorted(pooled.items(), key=lambda kv: str(kv[0])):
+            for kind in ('shift', 'lash'):
+                out('  %s' % ring_result(game, kind, kinds.get(kind, []), kinds.get('road', [])))
 
 
 if __name__ == '__main__':

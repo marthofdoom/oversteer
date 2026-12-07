@@ -40,14 +40,17 @@ ratios, the class counts, the amplitudes, how many shifts rang; `--shifts` lists
 Only what the telemetry shows happened is played (`docs/seat-shaker-physics.md` has the inventory and each part's evidence).
 `_Shifts` in `seat_shaker.py` learns each gear's overall ratio per car (rpm over the driven wheels' speed: RBR's wheels_speed,
 else the wheels' rotation, else the ground speed with the tyres not slipping; in gear, clutch engaged, median), and sees a
-shift as a gear change, through neutral (gear 0, the time kept, the engine unloaded) or direct. Once the new gear is in and
-the clutch is back, the engine's rpm against that gear's input rpm (ratio x speed) is the engagement's mismatch. The clunk
-(32 Hz, decaying) grows with the mismatch, the torque passed (torque where sent, else throttle on the torque curve) and
-the clutch's release speed (where sent); a matched shift at low load is faint, the worst about twice a firm one. The
-driveline surge (4.5 Hz, ~0.45 s) is the game's own longitudinal acceleration ringing afterwards (its 1.5 to 7 Hz band
-beyond the road's), sized by the peak; it plays only for a game whose shifts have been seen to ring (median peak over 1.6x
-the road's), and the same test gates the lash clunk on a throttle reversal (the drive torque changing sign). A class label
-(clean, flat, missed, over-rev, unblipped down, rough, engage) is for the log and the check script and sizes nothing.
+shift as a gear change, through neutral (gear 0, the time kept, the engine unloaded) or direct. The mismatch is the largest
+|engine rpm - the new gear's input rpm (ratio x speed)| from the gear change to the engagement (the rpm tracking the input
+within 4 %, or the clutch, where it was used, back), at most 0.5 s: past that it is a slow (missed) shift. The clunk (32 Hz,
+decaying) grows with the mismatch, the torque passed (torque where sent, else throttle on the torque curve) and the
+clutch's release speed (where sent); a matched shift at low load is faint, the worst about twice a firm one. The driveline
+surge is the game's own longitudinal acceleration ringing afterwards: its 1.5 to 7 Hz band must show at least two
+alternating half-cycles over 3 times its noise of the 0.5 s before; the surge then plays at the ring's measured frequency,
+size and decay (4.5 Hz and 0.45 s only where no decay was measured). It plays only for a game whose windows ring more often
+than random stretches of driving do (at least a quarter of them and twice the random rate; `check` prints a shuffle test per
+game), and the same ring gates the lash clunk on a throttle reversal (the drive torque changing sign). A class label (clean,
+flat, missed, over-rev, unblipped down, rough, engage) is for the log and the check script and sizes nothing.
 
 ## Zones, and the audio output's two channels
 

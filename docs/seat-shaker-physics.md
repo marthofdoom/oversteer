@@ -87,30 +87,33 @@ and an audio channel set to "both") is the parts at weight 1, exactly as before 
 from 1.5 to 1.17); FH6 309, 199, 149, 117, 100, 90 (steps 1.55 to 1.12). A first gear with few samples (FH6: 22, 13) is
 poor, since a car is rarely over 3 m/s in it.
 
-| Capture | Shifts | Classes | Rang beyond the road | Lash clunks |
-| --- | --- | --- | --- | --- |
-| ACR Skoda | 216 | clean 34, rough 170, missed 4, unblipped 4, flat 2, engage 2 | 114 | 167 |
-| ACR Audi | 147 | clean 62, rough 54, unblipped down 27, missed 1, engage 3 | 17 | 75 |
-| RBR 106 (a) | 105 | clean 56, flat 45, missed 2, engage 2 | 7 | 19 |
-| RBR 106 (b) | 180 | clean 101, flat 73, over-rev 1, rough 1, missed 1 | 5 | 6 |
-| FH6 (long) | 520 | clean 258, flat 186, rough 44, over-rev 28, unblipped 3 | 164 | 319 |
-| FH6 (short) | 47 | clean 18, rough 15, flat 9, unblipped 5 | 12 | 51 |
+| Game (captures) | Shifts | Classes |
+| --- | --- | --- |
+| ACR (3) | 375 | clean 24, rough 198, unblipped down 126, missed 21, engage 6 |
+| RBR (2) | 284 | clean 103, rough 120, unblipped down 38, flat 13, engage 5, missed 4, over-rev 1 |
+| FH6 (2) | 564 | clean 267, flat 194, rough 60, missed 27, over-rev 4, unblipped down 11, engage 1 |
 
-Clunk plus surge amplitude (x ENGINE_PEAK, a firm shift today is 0.9): median 0.50 to 0.87 per capture, maximum 1.67 (worst
-about 1.8x the old thump). 'Rough' is the engine's rpm more than 250 rpm or 7 % away from the new gear's input rpm 40 ms
-or more after the change; it dominates ACR, whose gear index changes before its rpm settles.
+The mismatch is the largest |rpm - the new gear's input rpm| from the gear change to the engagement (rpm within 4 % of the
+input, or the clutch back; at most 0.5 s, past that 'missed'). Measured that way every game looks rougher than from one
+reading at 40 ms (ACR: 198 rough, 126 unblipped of 375), because the gear index flips before the rpm settles, so the
+excursion that comes first is counted. Whether that excursion is a jolt at engagement or the game's gear index leading its
+own dogs is not in the data; the clunk amplitudes (median 0.6 to 0.8, max 1.35 x ENGINE_PEAK, against 0.9 for the old thump)
+are not louder than the old ones, but the class labels over-call rough.
 
-Does the data show the shunt? The band of the longitudinal acceleration (1.5 to 7 Hz) in the 0.4 s after a shift or reversal,
-against the same band's peak over random 0.4 s stretches of driving (median, m/s2):
+Does the data show the shunt? The ring test (the 1.5 to 7 Hz band of the longitudinal acceleration shows at least two
+alternating half-cycles over 3 times its noise rms of the 0.5 s before, within 0.4 s of the event) against the same test at
+random 0.4 s stretches of driving, pooled over the captures of each game, with a shuffle test (2000 permutations):
 
-| Game | Road | After shifts | After throttle reversals |
-| --- | --- | --- | --- |
-| ACR | 1.2-1.3 | 2.9-4.2 | 1.7-1.8 |
-| RBR | 0.8 | 1.9 | 1.1 |
-| FH6 | 0.3 | 0.4 | 0.5 |
+| Game | Event | Rang after events | Rang at random | p | Plays |
+| --- | --- | --- | --- | --- | --- |
+| ACR | shift | 1.7 % of 361 | 0.2 % of 3037 | 0.0005 | no |
+| ACR | lash | 0.2 % of 612 | 0.2 % | 0.72 | no |
+| RBR | shift | 0.0 % of 279 | 0.0 % of 1789 | 1.0 | no |
+| RBR | lash | 0.0 % of 219 | 0.0 % | 1.0 | no |
+| FH6 | shift | 0.5 % of 558 | 0.1 % of 6328 | 0.03 | no |
+| FH6 | lash | 0.4 % of 911 | 0.1 % | 0.04 | no |
 
-ACR and RBR show clear shift transients; ACR's reversals only just (so few pass the test of 1.6x the road); RBR's reversals
-and FH6's shifts and reversals are within the noise by this measure, yet the per-game test (`rings`) lets FH6 through for
-some windows. Caveat: the band-pass of a plain step in acceleration (a real torque cut or a lift) also responds, so the
-test cannot tell a ring from a step; both are a driveline event the game's physics shows, but the surge's 4.5 Hz
-oscillation itself is assumed.
+A game must ring after at least a quarter of its events, twice as often as random, to get a surge or lash clunk: none does,
+so no game plays the surge or lash clunk today. (A step in acceleration, which the earlier peak test counted, is not a ring.
+ACR's shifts are the only ones that differ from chance, and rarely.) The clunk at engagement stays, sized by the rpm mismatch
+and the torque passed.
