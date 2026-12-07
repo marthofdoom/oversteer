@@ -2741,6 +2741,7 @@ class ForzaRack(RackForce):
         if moved is not None and self.car is not None:
             logging.info("Countersteer FFB: %s (PI %s) mass %.0f -> %.0f kg (estimate %.0f)", self.car, self._pi, *moved)
         self._fingerprint(t, sample)
+        self.mass_l.trusted = self._fp_state == 'ok' and self._fp_stored is not None       # (a car never seen is not trusted)
         if self.car is not None and self.mass_l.live and (self._mass_saved is None or t - self._mass_saved >= self.MASS_SAVE_EVERY):
             self._mass_saved = t
             ffb_carprops.STORE.set_mass(self.car, self.mass_l.target, self._pi)

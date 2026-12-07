@@ -525,6 +525,13 @@ def test_a_real_mass_change_is_followed_not_trimmed_away(noise):
     assert learner.target == pytest.approx(1500.0, rel=0.1), (learner.target, learner.trimmed)
 
 
+def test_a_long_draft_on_a_verified_tune_does_not_restart_the_fit():
+    learner = pulls(fz.MassLearner(900.0), mass=900.0, seconds=100.0)
+    learner.trusted = True                                                  # (the fingerprint unchanged and verified)
+    pulls(learner, mass=1500.0, seconds=60.0, t0=100.5)                     # 60 s that read 1500 kg
+    assert learner.target < 900.0 * 1.3
+
+
 def test_a_contact_leaves_its_stretch_out():
     learner = fz.MassLearner()
     pulls(learner, seconds=40.0)

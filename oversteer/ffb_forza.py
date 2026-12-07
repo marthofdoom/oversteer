@@ -710,7 +710,6 @@ def _solve2(a, b, c, rhs0, rhs1):
     return ((c * rhs0 - b * rhs1) / det, (a * rhs1 - b * rhs0) / det)
 
 
-TRIM_MAX_SHARE = 0.25                    # of the samples a fit may cut before it is distrusted (MassLearner)
 TRIM_R_MIN = 0.8                         # the fit's r over which its residuals are the trimming's yardstick
 
 
@@ -749,7 +748,11 @@ class MassLearner:
     PRIOR_SD_OWN, PRIOR_SD_GENERIC, PRIOR_SD_SWAP = 0.20, 0.50, 0.35     # relative sd of the prior: this car's own live mass, the generic one, after a swap
     PRIOR_SD_GROW_S = 90.0               # s of qualified time over which the prior's sd doubles
     MODEL_SD = 0.08                      # relative: what the regression's own residuals do not show (a draft, a push, a bias)
-    TRIM_WINDOW_S, TRIM_MIN_S = 30.0, 10.0   # the window over which the cut share is judged, and the least seen before it is
+    # The cut share that restarts the fit (the car changed, not the data): judged over TRIM_FAST's (window s, share, least s seen) while the tune is
+    # new or changed; with the fingerprint unchanged and verified (`trusted`) a weight change is not expected (a tune moves the PI and the
+    # fingerprint), a long draft is, so the share must persist: TRIM_TRUSTED.
+    TRIM_FAST, TRIM_TRUSTED = (30.0, 0.25, 10.0), (180.0, 0.5, 30.0)
+    MODEL_SD_TRUSTED = 0.2               # the same on a verified tune: a stretch that reads far off its own mass is a draft before it is a change
     TRIM_SD = 5.0                        # a sample this many residual rms from the last fit is left out
     JUMP_A, JUMP_YAW, CONTACT_S = 6.0, 1.5, 0.5     # m/s^2 per packet, rad/s per packet, s left out after: a contact, not the road
     TAU = 120.0                          # s: the moments' memory
@@ -782,6 +785,7 @@ class MassLearner:
         self.qualified = 0.0             # s of qualifying samples seen (not decayed)
         self.conf = 0.0                  # the evidence's weight in the last posterior (0..1)
         self.trimmed = 0                 # samples left out as outliers of the fit
+        self.trusted = False             # the tune's fingerprint is unchanged and verified (set by the caller)
         self._seen = self._cut = 0.0     # s checked / left out, over the last TRIM_WINDOW_S
         self._fit = None                 # (coefficients on a, 1, v^2 / 1000, rms) of the last solve, for the trimming
         self._contact_until = None
@@ -895,11 +899,12 @@ class MassLearner:
     def _moments(self, gt, dt, z):
         if self._fit is not None:
             c, rms = self._fit
-            decay = math.exp(-dt / self.TRIM_WINDOW_S)
+            window, share, least = self.TRIM_TRUSTED if self.trusted else self.TRIM_FAST
+            decay = math.exp(-dt / window)
             out = abs(z[3] - c[0] * z[0] - c[1] - c[2] * z[2]) > self.TRIM_SD * rms
             self._seen, self._cut = self._seen * decay + dt, self._cut * decay + (dt if out else 0.0)
-            if self._seen >= self.TRIM_MIN_S and self._cut > TRIM_MAX_SHARE * self._seen:
-                # a quarter of the last TRIM_WINDOW_S far from the fit: the fit is old (the car changed), not the data. Start again from all samples.
+            if self._seen >= least and self._cut > share * self._seen:
+                # over the share of the window far from the fit: the fit is old (the car changed), not the data. Start again from all samples.
                 self._fit, self._seen, self._cut = None, 0.0, 0.0
                 self._s = [[0.0] * 4 for _ in range(4)]
                 self._w, self.qualified = 0.0, 0.0
@@ -970,8 +975,9 @@ class MassLearner:
         # evidence (log mass) against the prior, each with its sd
         n_eff = max(self._w / 2.0, 1.0)                  # independent stretches: a is correlated over about 2 s
         r2 = min(max(self.r * self.r, 0.05), 0.999)
-        se = math.sqrt((1.0 - r2) / r2 / n_eff + self.MODEL_SD ** 2)
-        prior_sd = self.prior_sd * (1.0 + self.qualified / self.PRIOR_SD_GROW_S)
+        model_sd, grow = (self.MODEL_SD_TRUSTED, self.PRIOR_SD_GROW_S * 4.0) if self.trusted else (self.MODEL_SD, self.PRIOR_SD_GROW_S)
+        se = math.sqrt((1.0 - r2) / r2 / n_eff + model_sd ** 2)
+        prior_sd = self.prior_sd * (1.0 + self.qualified / grow)
         z = abs(math.log(live / self._prior)) / math.sqrt(se * se + prior_sd * prior_sd)
         se *= max(1.0, z / 2.0)
         w_e, w_p = 1.0 / (se * se), 1.0 / (prior_sd * prior_sd)
