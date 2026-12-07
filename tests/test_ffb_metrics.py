@@ -3,6 +3,7 @@ lag, clipping and band content, and on a tiny synthetic capture written with Cap
 import json
 import math
 import os
+import struct
 import subprocess
 import sys
 
@@ -111,8 +112,13 @@ def test_runs():
 
 def packet(i, ffb, mz, slip=0.05, speed_ok=True, clock=None):
     from tests.test_telemetry import _ovst5
-    return _ovst5(clock=i / HZ + 5.0 if clock is None else clock, packet_id=1000 + i, ffb=ffb,
-                  mz=(mz / 2, mz / 2, 0.1, 0.1), angle=(slip, slip, 0.0, 0.0))
+    raw = _ovst5(clock=i / HZ + 5.0 if clock is None else clock, packet_id=1000 + i, ffb=ffb,
+                 mz=(mz / 2, mz / 2, 0.1, 0.1), angle=(slip, slip, 0.0, 0.0))
+    # the helper's constant Fy (200 N a wheel) is no side force for a 300 Nm Mz: front_torque's clamp holds Mz to the implied pneumatic trail
+    # (TP_MIN..TP_MAX of Fy). Give the fronts the Fy that carries this Mz at a 0.02 m trail, so the synthetic tyres are physical
+    old_fy = struct.pack('<4f', *(200.0,) * 4)
+    assert raw.count(old_fy) == 1
+    return raw.replace(old_fy, struct.pack('<4f', -mz / 0.04, -mz / 0.04, 200.0, 200.0))
 
 
 def write_capture(path, seconds=40.0, ours_better=True, tuning=True):
