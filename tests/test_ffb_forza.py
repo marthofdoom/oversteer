@@ -1402,7 +1402,8 @@ def test_jacking_is_the_kingpin_term_and_the_caster_term_follows_the_load_differ
     assert even.jack == pytest.approx(-fz.JACK_ARM * 6000.0 * math.sin(0.2))
     right_heavy = _step(0, 0.2, n=60, dfz=-1000.0)                                    # the right front carries more: it also turns the wheel back
     assert right_heavy.jack < even.jack < 0.0
-    assert right_heavy.jack - even.jack == pytest.approx(-fz.JACK_CASTER * 1000.0 * math.sin(0.2))
+    assert right_heavy.jack - even.jack == pytest.approx(-fz.JACK_CASTER * 1000.0 * math.cos(0.2))
+    assert fz.JACK_CASTER == pytest.approx(0.08 * math.sin(math.radians(5.0)))
 
 
 def test_a_reset_of_the_wheel_angle_is_a_slewed_not_a_stepped_jacking_torque():

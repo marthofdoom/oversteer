@@ -496,13 +496,12 @@ def kingpin(fy, s, tp_scale=1.0, caster=CASTER, mu=None, use=None, peak=None, bl
 # of the front pair at v < 2.5 m/s over 23 captures, 7 cars; r2 of -A Fz tanh(rate / eps) exp(-v / v0) per car -0.05 .. 0.19, Mz median 0 at
 # any steer rate, where it is not 0 it is 1/5 of this law): its tyre has no twist torque, so the law is the real tyre's.
 # (b) Jacking: kingpin inclination and caster lift the front as it steers, a restoring torque, present at any speed, so it fades only where
-# the derived torque (which has the aligning torque the speed brings) fades in. Per wheel, steered by delta, the wheel centre (a lateral
-# distance d from the steering axis at its height) rises by d sin(sigma) (1 - cos delta), so the axle's two wheels give the restoring
-# torque Fz_axle d sin(sigma) sin(delta): J_KPI = d sin(sigma) with d = 0.08 m (scrub radius ~0.02 m + wheel radius 0.3 m x tan sigma at
-# the ground) and sigma = 12 deg, 0.017 m (Gillespie, Fundamentals of Vehicle Dynamics, ch. 7: the kingpin inclination moment). The caster
-# term is not a lever on the axle load: the outer wheel rises and the inner falls by R sin(tau) sin(delta) each, so it cancels on equal loads
-# and leaves (Fz_L - Fz_R) R sin(tau) sin(delta) with R = 0.3 m, tau = 5 deg (0.026 m): RBR's loads give it, FH6 sends none, so FH6 has the
-# kingpin term only.
+# the derived torque (which has the aligning torque the speed brings) fades in. As given in Gillespie (Fundamentals of Vehicle Dynamics, the
+# steering system chapter; not re-checked against the book here) the vertical loads' moment about the steering axes is
+#   M = -(Fz_L + Fz_R) d sin(KPI) sin(delta) + (Fz_L - Fz_R) d sin(caster) cos(delta),
+# d the kingpin's lateral offset at the wheel (0.08 m: scrub radius ~0.02 m + wheel radius 0.3 m x tan KPI), so the kingpin term's lever is
+# J_KPI = d sin(12 deg) = 0.017 m on the axle load, and the caster term's J_CASTER = d sin(5 deg) = 0.007 m on the left-right load difference
+# (positive = left: it needs wheel loads: RBR sends them, FH6 does not, so FH6 has the kingpin term only).
 # ASSUMED: p = 220 kPa (inflation 200-250 kPa plus carcass), d, sigma, R, tau (typical values, no car's own).
 SCRUB_K = 2.0 / 3.0
 SCRUB_PRESSURE = 2.2e5                   # Pa: the contact patch's mean pressure (ASSUMED)
@@ -513,7 +512,7 @@ SCRUB_SLEW = 4.0                         # rad/s of road wheel: the angle the ja
 SCRUB_GAP = 0.2                          # s: samples further apart than this restart the jacking's fade-in
 JACK_FADE_IN = 0.2                       # s: the jacking fades in over this after the first sample, a gap or a missing reading
 JACK_ARM = 0.08 * math.sin(math.radians(12.0))          # m: d sin(sigma), 0.017 (ASSUMED d, sigma)
-JACK_CASTER = 0.3 * math.sin(math.radians(5.0))         # m: R sin(tau), 0.026 (ASSUMED R, tau)
+JACK_CASTER = 0.08 * math.sin(math.radians(5.0))        # m: d sin(caster), 0.007 (ASSUMED d, caster)
 JACK_FADE = (2.5, 5.0)                   # m/s: the jacking torque fades out over this speed (the derived torque comes in over it)
 
 
@@ -551,7 +550,7 @@ class LowSpeedTorque:
         a = math.sqrt(fz / 2.0 / (math.pi * SCRUB_PRESSURE))
         e0 = math.exp(-SCRUB_END / SCRUB_V0)
         self.twist = SCRUB_K * max(mu, 0.0) * fz * a * max((math.exp(-max(speed, 0.0) / SCRUB_V0) - e0) / (1.0 - e0), 0.0)
-        lift = -(JACK_ARM * fz - JACK_CASTER * (dfz if finite(dfz) else 0.0)) * math.sin(self.prev)
+        lift = -JACK_ARM * fz * math.sin(self.prev) + JACK_CASTER * (dfz if finite(dfz) else 0.0) * math.cos(self.prev)
         self.jack = lift * self.fade_in * (1.0 - _ramp(speed, *JACK_FADE))
         return self.jack
 

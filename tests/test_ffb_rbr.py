@@ -2098,3 +2098,19 @@ def test_derived_parking_speed_torque_does_not_step_where_the_derived_torque_com
         if prev is not None:
             assert abs(rim - prev) < 0.25, speed
         prev = rim
+
+
+def test_dyn_play_hands_the_twist_to_the_driver_as_column_friction(tmp_path, monkeypatch):
+    engine, path, drive = spring_engine(tmp_path, monkeypatch)
+    drive.run(14.0)
+    seen = []
+    real = engine._dyn.column
+    engine._dyn.column = lambda *a, **k: (seen.append(k.get('twist_nm', a[6] if len(a) > 6 else None)), real(*a, **k))[1]
+    rack = engine.rbr_rack
+    rack._low.twist, rack._low_speed = 80.0, 0.0
+    engine._dyn_play(drive.t, spring_sample())
+    assert seen and seen[-1] == pytest.approx(rack.twist_hands()) and seen[-1] > 0.0
+    engine._played_mode = 'acr'
+    engine._dyn_play(drive.t, spring_sample())
+    assert seen[-1] == 0.0                                                  # (ACR's own force: no twist)
+    engine.stop()
