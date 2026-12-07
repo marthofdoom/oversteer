@@ -45,33 +45,53 @@ CHILD_CODE = ("import sys, pickle, base64; sys.path[:] = pickle.loads(base64.b64
 
 # -- the pad --
 
-def pad_candidates(devices=None):
+SYSFS_INPUT = '/sys/class/input'
+
+
+def _ff_codes(text):
+    """The set of FF_* codes in a sysfs 'capabilities/ff' bitmask (words of one long each, the highest word first)."""
+    word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    codes = set()
+    for index, word in enumerate(reversed(text.split())):
+        try:
+            value = int(word, 16)
+        except ValueError:
+            return set()
+        codes.update(index * word_bits + bit for bit in range(word_bits) if value >> bit & 1)
+    return codes
+
+
+def pad_candidates(devices=None, root=SYSFS_INPUT):
     """[(path, name)] of every device that can rumble and is not a wheel (FF_RUMBLE and neither FF_CONSTANT nor
-    FF_SPRING). `devices`: InputDevice-like objects (path, name, capabilities()); default: the machine's."""
+    FF_SPRING). Read from sysfs (capabilities/ff and name of each eventN): no device node is opened. `devices`:
+    InputDevice-like objects (path, name, capabilities()) instead, for the tests."""
     from evdev import ecodes
-    close = devices is None
-    if devices is None:
-        import evdev
-        devices = []
-        for path in evdev.list_devices():
+    entries = []
+    if devices is not None:
+        for dev in devices:
             try:
-                devices.append(evdev.InputDevice(path))
+                entries.append((dev.path, dev.name, set(dev.capabilities().get(ecodes.EV_FF, ()))))
             except OSError:
                 continue
-    found = []
-    for dev in devices:
+    else:
         try:
-            ff_codes = set(dev.capabilities().get(ecodes.EV_FF, ()))
+            names = sorted(n for n in os.listdir(root) if n.startswith('event'))
         except OSError:
-            continue
-        if ecodes.FF_RUMBLE in ff_codes and not ff_codes & {ecodes.FF_CONSTANT, ecodes.FF_SPRING}:
-            found.append((dev.path, dev.name))
-        if close:
+            names = []
+        for node in names:
+            base = os.path.join(root, node, 'device')
             try:
-                dev.close()
+                with open(os.path.join(base, 'capabilities', 'ff')) as f:
+                    codes = _ff_codes(f.read())
+                if ecodes.FF_RUMBLE not in codes:
+                    continue
+                with open(os.path.join(base, 'name')) as f:
+                    name = f.read().strip()
             except OSError:
-                pass
-    return sorted(found)
+                continue
+            entries.append(('/dev/input/' + node, name, codes))
+    return sorted((path, name) for path, name, codes in entries
+                  if ecodes.FF_RUMBLE in codes and not codes & {ecodes.FF_CONSTANT, ecodes.FF_SPRING})
 
 
 def pick_pad(candidates, name=None):
@@ -155,6 +175,10 @@ class ShakerProcess:
 
     def set_config(self, enabled, device=None, engine=100, traction=100):
         cfg = (bool(enabled), device or None, int(engine), int(traction))
+        if cfg[0] != self._cfg[0]:
+            self._failures = 0                          # a switch toggled starts afresh after 'failed'
+            self._started_at = 0.0
+            self.status = 'on' if cfg[0] else 'off'
         with self._lock:
             self._cfg = cfg
             self._send(('cfg',) + cfg)
@@ -365,7 +389,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic):
                 pad = None
             if pad is not None:
                 try:
-                    pad.set(ss.ErmMapper.magnitude(strong), ss.ErmMapper.magnitude(weak), now)
+                    pad.set(*mapper.magnitudes(strong, weak), now)
                 except OSError as e:                  # unplugged
                     logging.warning("Seat shaker: %s lost: %s", pad_name, e)
                     pad.close()
