@@ -1668,6 +1668,9 @@ class RbrRack(RackForce):
         self._gate_at = None
         self._derived_fade = 0.0         # the speed fade
         self._d_ay = self._d_rd = None   # the low-passes of a_y and of the yaw acceleration
+        self._impact = ffb_forza.ImpactGate()
+        self._imp_sample, self._imp_mode, self._imp_cap = None, ffb_forza.ImpactGate.OK, math.inf   # (the verdict on the sample, once; the front's cap, N)
+        self._floor_fy = 0.0             # the floor's last good Fy_f
 
     def _restart_floor(self):
         """The caster floor's state starts again (a new stream, a new car, no level): no lift."""
@@ -1710,6 +1713,28 @@ class RbrRack(RackForce):
                 self._rdot = (r2 - r0) / (t2 - t0)
         return self._rdot
 
+    def _impact_check(self, t, sample, mass, bl, rdot):
+        """ffb_forza.ImpactGate's verdict on this sample, once (the floor and the derived path both ask): Newton's front and rear forces
+        from the unclipped accelerations against MARGIN x the working grip x each axle's load (the tyres' own load where the packet has it,
+        else the static share, the grip's own u being the dynamic r over it). OK without the fields; the front's cap is kept in _imp_cap."""
+        if self._imp_sample is sample:
+            return self._imp_mode
+        mode, cap_f = ffb_forza.ImpactGate.OK, math.inf
+        accel = getattr(sample, 'accel', None)
+        if rdot is not None and accel is not None and len(accel) > 1 and ffb_forza.finite(accel[1]):
+            fy_f = ffb_forza.front_lateral(mass, bl, accel[1], rdot, clip=False)
+            fy_r = mass * accel[1] - fy_f
+            static = mass * ffb_forza.G
+            load = getattr(sample, 'tyre_load', None)
+            has = load is not None and len(load) > 3 and all(ffb_forza.finite(v) for v in load[:4])
+            fz_f = max(load[0] + load[1], 0.5 * bl * static) if has else bl * static
+            fz_r = max(load[2] + load[3], 0.5 * (1.0 - bl) * static) if has else (1.0 - bl) * static
+            k = self._impact.MARGIN * self._mu_work()
+            cap_f = k * fz_f
+            mode = self._impact.check(t, fy_f, fy_r, cap_f, k * fz_r)
+        self._imp_sample, self._imp_mode, self._imp_cap = sample, mode, cap_f
+        return mode
+
     def _floor_size(self, t, sample):
         """What mechanical caster alone gives at the column (Nm) in a slide, 0 in grip or without the fields; sets the floor's sign.
         floor = level w RALLY_TRAIL |Fy_f| / ratio, w the body slip's and the speed's ramps; the column torque has the sign opposite Fy_f."""
@@ -1722,9 +1747,17 @@ class RbrRack(RackForce):
             return 0.0
         entry = car_data.entry(self.car)
         mass = (entry.get('mass_kg') if entry else None) or self.FLOOR_MASS
-        fy = ffb_forza.front_lateral(mass, ffb_forza.front_share(drivetrain), accel[1], rdot)
-        limit = ffb_forza.front_share(drivetrain) * mass * self.FLOOR_AY
+        bl = ffb_forza.front_share(drivetrain)
+        mode = self._impact_check(t, sample, mass, bl, rdot)
+        fy = ffb_forza.front_lateral(mass, bl, accel[1], rdot)
+        limit = bl * mass * self.FLOOR_AY
         fy = min(max(fy, -limit), limit)
+        if mode == ffb_forza.ImpactGate.HOLD:
+            fy = self._floor_fy
+        else:
+            if mode == ffb_forza.ImpactGate.CLIP:
+                fy = min(max(fy, -self._imp_cap), self._imp_cap)
+            self._floor_fy = fy
         if abs(fy) >= self.FLOOR_FY_MIN:
             self.floor_sign = -math.copysign(1.0, fy)
         beta = abs(math.atan2(vel[1], abs(vel[0])))
@@ -1834,17 +1867,21 @@ class RbrRack(RackForce):
         ok = rdot is not None and accel is not None and len(accel) > 1 and ffb_forza.finite(accel[1]) and ffb_forza.finite(speed)
         step = dt / self.DERIVED_UNLOADED_S
         self._gate = min(self._gate + step, 1.0) if ok and loaded else max(self._gate - step, 0.0)
+        mode = self._impact_check(t, sample, mass, bl, rdot) if ok else ffb_forza.ImpactGate.OK
         if ok:
-            ay = self._filtered('ay', t, min(max(accel[1], -ffb_forza.AY_MAX), ffb_forza.AY_MAX))
-            rd = self._filtered('rdot', t, min(max(rdot, -ffb_forza.RDOT_MAX), ffb_forza.RDOT_MAX))
-            fy = ffb_forza.front_lateral(mass, bl, ay, rd)
-            limit = bl * mass * self.FLOOR_AY
-            self.fy_f = min(max(fy, -limit), limit)
+            if mode != ffb_forza.ImpactGate.HOLD:      # (an impact sample's Newton reading is not a tyre force: the last good Fy_f stands, the low-passes do not take it)
+                ay = self._filtered('ay', t, min(max(accel[1], -ffb_forza.AY_MAX), ffb_forza.AY_MAX))
+                rd = self._filtered('rdot', t, min(max(rdot, -ffb_forza.RDOT_MAX), ffb_forza.RDOT_MAX))
+                fy = ffb_forza.front_lateral(mass, bl, ay, rd)
+                limit = bl * mass * self.FLOOR_AY
+                if mode == ffb_forza.ImpactGate.CLIP:
+                    limit = min(limit, self._imp_cap)
+                self.fy_f = min(max(fy, -limit), limit)
             alpha = self._slip(sample)
             fz = load[0] + load[1] if load is not None and len(load) > 1 and ffb_forza.finite(load[0]) \
                 and ffb_forza.finite(load[1]) else bl * mass * ffb_forza.G
             # (light fronts over a crest say nothing about the grip: Fy_f / Fz would read the ceiling)
-            tp = self._grip_trail(abs(self.fy_f), max(fz, 0.5 * bl * mass * ffb_forza.G), dt, speed, alpha, loaded)
+            tp = self._grip_trail(abs(self.fy_f), max(fz, 0.5 * bl * mass * ffb_forza.G), dt, speed, alpha, loaded and mode != ffb_forza.ImpactGate.HOLD)
             ratio = self.ratio if self.ratio_known else self.DERIVED_RATIO      # the car's own (table), else the prior
             self.derived_raw = -(ffb_carprops.RALLY_TRAIL + tp) * self.fy_f / ratio
             lo, hi = (self.DERIVED_SPEED[0] * self.ALIGN_SPEED, self.DERIVED_SPEED[1] * self.ALIGN_SPEED)
@@ -2088,6 +2125,8 @@ class ForzaRack(RackForce):
         self._ay_lp = self._fast_lp = self._ay_sample = self._ay_at = None
         self._ay_slip, self._gain_xy, self._gain_xx = False, 0.0, 0.0
         self._lead_fy = None
+        self._impact, self._imp_mode, self._imp_cap = ffb_forza.ImpactGate(), ffb_forza.ImpactGate.OK, math.inf
+        self._fy_last = [0.0, 0.0]                      # (the last good Fy_f of _front and of the lead)
         self.rdot = 0.0
         self._sides = (0, 0)                            # the one-sided rumble / puddle now (+1 FL, -1 FR)
         self._trigger = None                            # (time, step of Fx_FL - Fx_FR)
@@ -2153,13 +2192,37 @@ class ForzaRack(RackForce):
         pud = sample.puddle
         return pud is not None and len(pud) > 1 and bool(pud[0]) and bool(pud[1])
 
+    def _impact_check(self, t, sample):
+        """ffb_forza.ImpactGate's verdict on this sample: Newton's front and rear forces from the raw a_y and the yaw acceleration against
+        MARGIN x the grip x the static axle load (no tyre loads in the packet: the grip is LimitGrip's, the top of r = Fy_f over the static
+        front load, so the load transfer is in it; the range's top before it has one)."""
+        mode, cap_f = ffb_forza.ImpactGate.OK, math.inf
+        accel = sample.accel
+        if accel is not None and len(accel) > 1 and ffb_forza.finite(accel[1]) and self.mass > 0.0:
+            bl = ffb_forza.front_share(sample.drivetrain)
+            fy_f = ffb_forza.front_lateral(self.mass, bl, accel[1], self.rdot, di=self.YAW_WEIGHT, clip=False)
+            fy_r = self.mass * accel[1] - fy_f
+            k = self._impact.MARGIN * (self._limit_grip.mu() or ffb_forza.TP0_MU_RANGE[1]) * self.mass * ffb_forza.G
+            cap_f = k * bl
+            mode = self._impact.check(t, fy_f, fy_r, cap_f, k * (1.0 - bl))
+        self._imp_mode, self._imp_cap = mode, cap_f
+
+    def _bounded(self, fy, slot):
+        """Newton's Fy_f through the impact verdict: as it is, the last good one (HOLD), or held to the cap (CLIP)."""
+        if self._imp_mode == ffb_forza.ImpactGate.HOLD:
+            return self._fy_last[slot]
+        if self._imp_mode == ffb_forza.ImpactGate.CLIP:
+            fy = min(max(fy, -self._imp_cap), self._imp_cap)
+        self._fy_last[slot] = fy
+        return fy
+
     def _front(self, sample, trail=None, scrub=None):
         """Newton's kingpin torque (ffb_forza), None without the acceleration. `scrub`: Drive pull's radius (m)."""
         accel = sample.accel
         if accel is None or len(accel) < 2 or not ffb_forza.finite(accel[1]):
             return None
         bl = ffb_forza.front_share(sample.drivetrain)
-        fy = ffb_forza.front_lateral(self.mass, bl, self._fast_ay(sample, accel[1]), self.rdot, di=self.YAW_WEIGHT)
+        fy = self._bounded(ffb_forza.front_lateral(self.mass, bl, self._fast_ay(sample, accel[1]), self.rdot, di=self.YAW_WEIGHT), 0)
         lead = self._lead_fy
         if lead is not None and lead[0] is sample:
             fy = lead[1]
@@ -2171,7 +2234,7 @@ class ForzaRack(RackForce):
         r = fy / (self.mass * bl * ffb_forza.G) if self.mass > 0.0 else None
         if sa is not None and len(sa) > 1 and ffb_forza.finite(sa[0]) and ffb_forza.finite(sa[1]):
             s = 0.5 * (abs(sa[0]) + abs(sa[1]))
-            if r is not None:
+            if r is not None and self._imp_mode != ffb_forza.ImpactGate.HOLD:
                 self._limit_grip.feed(self._now, s, sample.speed, r)
         mu, blend = self._limit_grip.play(self._now)
         use = abs(r) / mu if r is not None and mu else None          # (the grip in use: the axle's Fy_f / Fz over its grip, as LimitGrip reads it)
@@ -2194,7 +2257,7 @@ class ForzaRack(RackForce):
         if sa is not None and len(sa) > 1 and ffb_forza.finite(sa[0]) and ffb_forza.finite(sa[1]):
             slip = 0.5 * (sa[0] + sa[1])
         bl = ffb_forza.front_share(sample.drivetrain)
-        fy = ffb_forza.front_lateral(self.mass, bl, accel[1], self.rdot, di=self.YAW_WEIGHT)
+        fy = self._bounded(ffb_forza.front_lateral(self.mass, bl, accel[1], self.rdot, di=self.YAW_WEIGHT), 1)
         self._lead_fy = (sample, self._lead.step(t, fy, slip))
 
     def _kicked(self, sample, share, ratio, assist):
@@ -2292,7 +2355,9 @@ class ForzaRack(RackForce):
         self.moving = speed > (self.MOVING_OFF if self.moving else self.MOVING_ON)
         self._feed_grip(t, sample)
         self._track_yaw(t, sample)
-        self.mass_l.add(t, sample)
+        self._impact_check(t, sample)
+        if self._imp_mode != ffb_forza.ImpactGate.HOLD:       # (an impact's acceleration is not the tyres': the mass is not learnt from it; a CLIP is grip the estimate has not reached)
+            self.mass_l.add(t, sample)
         moved, self.mass_l.moved = self.mass_l.moved, None
         if moved is not None and self.car is not None:
             logging.info("Countersteer FFB: %s (PI %s) mass %.0f -> %.0f kg (estimate %.0f)", self.car, self._pi, *moved)

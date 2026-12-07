@@ -232,11 +232,44 @@ TP0_MU_RANGE = (0.659, 1.342)            # the grips the law was fitted over (sc
 TP0_RANGE = tuple(TP0_FIT[0] + TP0_FIT[1] * m for m in TP0_MU_RANGE)          # m: the law's trail there, 29.5-41.3 mm
 
 
-def front_lateral(mass, bl, ay, rdot, wheelbase=WHEELBASE, di=DI):
-    """Fy_f (N, left positive): m (b/L) (a_y + di a rdot), a = wheelbase (1 - b/L); a_y and rdot clipped."""
-    ay = min(max(ay, -AY_MAX), AY_MAX)
-    rdot = min(max(rdot, -RDOT_MAX), RDOT_MAX)
+def front_lateral(mass, bl, ay, rdot, wheelbase=WHEELBASE, di=DI, clip=True):
+    """Fy_f (N, left positive): m (b/L) (a_y + di a rdot), a = wheelbase (1 - b/L); a_y and rdot clipped (`clip` False: as they are,
+    for ImpactGate's test)."""
+    if clip:
+        ay = min(max(ay, -AY_MAX), AY_MAX)
+        rdot = min(max(rdot, -RDOT_MAX), RDOT_MAX)
     return mass * bl * (ay + di * wheelbase * (1.0 - bl) * rdot)
+
+
+class ImpactGate:
+    """The Newton route reads the tyres' side force off the body's motion (front_lateral); in an impact the acceleration comes from a
+    contact outside the tyres and the reading is not a tyre force. A tyre's side force is at most its grip times its load, so a reading
+    the axles cannot have produced is not played: Newton's pair (Fy_f + Fy_r = m a_y, a Fy_f - b Fy_r = I rdot, I = m a b as front_lateral
+    has it) gives both axles' forces from the same two accelerations, and the sample is an impact when either axle's |Fy| is over
+    MARGIN x mu x its load (`caps`). MARGIN 1.4: the most the tyres' Fy/Fz ran over the grip top in ACR's post-update drives
+    (20261120-163519, 20261121-192824, 20261120-215151: axle p99 1.08 / 1.29 / 1.08, max 1.31 / 1.76 / 1.35 over the front pair's Fz,
+    max over p99 1.21 / 1.36 / 1.25). Not a filter: a sample that passes is untouched. An impact sample plays what the last good one
+    played (HOLD) for HOLD_S, the length of a contact; one that goes on longer is grip the estimate has not reached yet and is played
+    bounded at the cap (CLIP), so the estimate can climb to it."""
+    OK, HOLD, CLIP = 0, 1, 2
+    MARGIN = 1.4
+    HOLD_S = 0.05
+
+    def __init__(self):
+        self.since = None
+
+    def reset(self):
+        self.since = None
+
+    def check(self, t, fy_f, fy_r, cap_f, cap_r):
+        """OK, HOLD or CLIP for this sample. fy_f, fy_r: the axles' forces from the unclipped accelerations; cap_f, cap_r: their limits
+        (N, MARGIN x mu x Fz)."""
+        if not all(finite(v) for v in (fy_f, fy_r, cap_f, cap_r)) or (abs(fy_f) <= cap_f and abs(fy_r) <= cap_r):
+            self.since = None
+            return self.OK
+        if self.since is None or not finite(t):
+            self.since = t
+        return self.HOLD if not finite(t) or t - self.since <= self.HOLD_S else self.CLIP
 
 
 def axle_fade(use, x, use_table=None, past=None, blend=None, weight=1.0):
