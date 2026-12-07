@@ -633,6 +633,8 @@ def test_audio_output_builds_a_small_buffer_pulse_pipeline_and_closes_with_a_fad
     assert [b.pts for b in gst.src.buffers] == [0, 240 * 10 ** 9 // 48000 * 1]    # from the sample count, not a clock
     out.close(b'\x00\x01' * 100)
     out.close()
+    last = gst.src.buffers[-1].data
+    assert last[:200] == b'\x00\x01' * 100 and not any(last[200:]) and len(last) == 200 + int(0.06 * 48000) * 4   # the fade, then silence
     assert gst.events == ['eos', 'wait-eos'] and len(gst.src.buffers) == 3       # the tail, then end of stream, then down
     assert gst.states == ['playing', 'null'] and not out.push(b'\x00\x01')
     default = sa.AudioOutput(None, gst=FakeGst())              # no device: the system default is left alone

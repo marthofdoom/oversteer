@@ -32,10 +32,11 @@ FADE_S = 0.04
 BUFFER_US = 12000                # pulsesink buffer-time
 LATENCY_US = 4000                # pulsesink latency-time
 TARGET_QUEUE_MS = 14.0           # what the process keeps in appsrc's queue
-MAX_QUEUE_MS = 80.0              # appsrc's own limit: room for the closing fade on top of the queue (leaky: never grows past it)
+MAX_QUEUE_MS = 140.0             # appsrc's own limit: room for the closing fade on top of the queue (leaky: never grows past it)
 MAX_BLOCK = AUDIO_RATE // 10     # most samples one pass renders (a stall is not caught up with)
 QUIET = 1e-4                     # a peak below this is silence
 QUIET_S = 1.0                    # s of silence after which zeros are sent without rendering
+SILENCE_MS = 60.0               # zeros after the fade and before the end of stream: sync=false, so the stop lands in silence
 EOS_WAIT_NS = 150 * 1000 * 1000
 
 
@@ -238,7 +239,7 @@ class AudioOutput:
             return
         try:
             if tail and not self.error:
-                self.push(tail)
+                self.push(tail + bytes(int(SILENCE_MS / 1000.0 * self.rate) * self.frame_bytes))
                 self.src.emit('end-of-stream')
                 self.pipeline.get_bus().timed_pop_filtered(
                     EOS_WAIT_NS, self.gst.MessageType.EOS | self.gst.MessageType.ERROR)
