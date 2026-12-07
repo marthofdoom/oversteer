@@ -686,7 +686,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     audio_delay, audio_unavailable, audio_logged = AUDIO_RETRY[0], False, ('', 0.0)
     channels = clean_channels()                       # the audio output's left and right (zone, strength)
     strengths, pad_on = {}, {}                        # each output's strength 0..1 (id -> share), the pads' motors' hysteresis
-    crossover, xo_mapper = ss.SPLIT_HZ, None          # the pad/Switch crossover (Hz) and the pad mapper split there
+    crossover, split_now, xo_mapper = ss.SPLIT_HZ, ss.SPLIT_HZ, None          # the pad/Switch crossover (Hz) and the pad mapper split there
     enabled, device, output, audio_device, outputs = False, None, 'controller', None, ('pad:',)
     engine = traction = 100
     reasons = {}                                    # output id -> why it is not open (the lights' tooltip)
@@ -725,11 +725,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 elif message[0] == 'str':
                     strengths = {k: min(max(float(v), 0.0), 1.0) for k, v in dict(message[1]).items()}     # (shares)
                 elif message[0] == 'xo':
-                    new = clean_crossover(message[1])
-                    if new != crossover:
-                        crossover = new
-                        if xo_mapper is not None:
-                            xo_mapper.set_split(crossover)      # (new coefficients, the filters' state kept: no dropout)
+                    crossover = clean_crossover(message[1])      # (the split glides to it, the filters' state kept: no dropout)
                 elif message[0] == 'chan':
                     channels = message[1]
                     if renderer is not None:
@@ -818,10 +814,19 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             if not pad_ids and not use_hd and not pads and hd is None:
                 continue
             erm_route, hd_route = route_outputs(any(i != 'hd' for i in pads), hd is not None or 'hd' in pads)
+            split_now = ss.glide_split(split_now, crossover, n / ss.RATE, ss.ErmMapper.GLIDE_OCTAVES_PER_S)    # (an octave per 0.5 s)
+            if xo_mapper is not None and xo_mapper.split != split_now:
+                xo_mapper.set_split(split_now)
+            erm_fade = 1.0
             if erm_route == 'low':                          # a pad beside the Switch controller: its motors split at the crossover
                 if xo_mapper is None:
-                    xo_mapper = ss.ErmMapper(split=crossover)
-                amplitudes = xo_mapper.feed(synth.render(n))
+                    xo_mapper = ss.ErmMapper(split=split_now)
+                engine_wave, part_waves = synth.render_parts(n)
+                weights = {part: ss.lr_weights(ss.traction_frequency(synth.parts, part), split_now)[0] for part in part_waves}
+                amplitudes = xo_mapper.feed_split(engine_wave, [sum(weights[part] * part_waves[part][i] for part in part_waves)
+                                                                for i in range(len(engine_wave))])
+                low_share = ss.pad_low_share(synth.parts, split_now)
+                erm_fade = ss.minor_fade(low_share) if low_share < 0.5 else 1.0
             else:
                 amplitudes = mapper.feed(synth.render(n))
             if use_hd and hd is None and now - (hd_checked if 'hd' in pads else failed.get('hd', -1e9)) > 2.0:
@@ -872,7 +877,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 hd = None
             if hd is not None:
                 try:
-                    hd.set(*hd_mapper.bands(synth.parts, now, hd_route, crossover, strengths.get('hd', 1.0)), now)
+                    hd.set(*hd_mapper.bands(synth.parts, now, hd_route, split_now, strengths.get('hd', 1.0)), now)
                 except OSError as e:                  # unplugged: the other outputs play on
                     logging.warning("Seat shaker: the Switch Pro Controller is lost: %s", e)
                     hd.close()
@@ -903,6 +908,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
                     m = [ss.ErmMapper.magnitude(a[i] * scale, on[i]) for i in (0, 1)]
                     on[:] = [v > 0.0 for v in m]
+                    if pid != 'hd' and erm_route == 'low':
+                        m[0] = round(m[0] * erm_fade * ss.ErmMapper.STEPS) / ss.ErmMapper.STEPS     # (the minor device fades, after its mapping)
                     pad.set(m[0], m[1], now)
                 except OSError as e:                  # unplugged: the other outputs play on
                     logging.warning("Seat shaker: %s lost: %s", pad.path, e)

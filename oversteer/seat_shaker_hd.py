@@ -40,7 +40,8 @@ import os
 import threading
 import time
 
-from .seat_shaker import CLUNK_HZ, SPLIT_HZ, SURGE_HZ, TRACTION_HZ, lr_weights
+from .seat_shaker import (BELIEVABLE, CLUNK_HZ, SPLIT_HZ, SURGE_HZ, TREAD, lr_weights, minor_fade,
+                          traction_frequency)
 
 VENDOR, PRODUCT = 0x057E, 0x2009            # the Switch Pro Controller (Joy-Cons are Bluetooth only: not played raw)
 BUS_USB = 0x0003
@@ -57,9 +58,7 @@ FLOOR = 0.02                                 # amplitude below which a part is n
 ENGINE_HZ = (41.0, 300.0)                    # the low band's range for the engine; above it the half order is played
 RESONANCE = (160.0, 320.0)                   # Hz, low and high band: where the actuators are far stronger (see HdMapper)
 CHATTER_RATE = {'lock': 17.0, 'abs': 14.0}   # Hz (the synth's): lock-up and ABS pulse at the part's own rate
-TREAD = 0.030                                # m: a road tyre's tread pitch; assumed (about 64 blocks round 1.9 m), not from a checked source
 STRONG_HZ = (RESONANCE[0] / 2 ** 0.5, RESONANCE[0] * 2 ** 0.5)     # the octave around the low resonance (113 to 226 Hz)
-BELIEVABLE = 20.0                            # Hz: a texture frequency under this (hardly any sliding speed) is not used
 STRONG = 0.3                                 # traction amplitude from which an event takes both bands and mutes the engine
 ENGINE_BOOST = 0.0                           # 0..1: the engine also at the high band's resonance, this share of its amplitude
 # Where each actuator first FEELS a sine of that frequency on the seat (amplitude 0..1), per band, at a few frequencies
@@ -257,8 +256,8 @@ class HdMapper:
         """(the pulse's amplitude now, the event's strength, the low band's carrier Hz or None for the resonance, the
         high share of the event for this output); None where the tyres grip. The share (1 for the full mix) is the
         crossover's at the event's own frequency: the tread frequency where a rolling tyre gives one, else the
-        frequency the synth renders that part at (TRACTION_HZ); the pad plays the same part through its filter, which
-        gives the low share of that frequency, so the two add up to one part."""
+        frequency the synth renders that part at (TRACTION_HZ); the pad weighs the same part by the low share of that one
+        frequency (`seat_shaker.pad_low_share`), so the two add up to one part."""
         spin = parts.get('spin') or 0.0
         kind = max(CHATTER_RATE, key=lambda k: parts.get(k) or 0.0)
         chatter = parts.get(kind) or 0.0
@@ -268,25 +267,22 @@ class HdMapper:
         if strength < FLOOR:
             return None
 
-        def share(speed, part):
-            if route != 'high':
-                return 1.0
-            hz = (speed or 0.0) / TREAD
-            return lr_weights(hz if hz >= BELIEVABLE else TRACTION_HZ[part], split)[1]
+        def share(part):
+            return lr_weights(traction_frequency(parts, part), split)[1] if route == 'high' else 1.0
         if chatter >= spin and chatter >= slide:
             self._chatter = (self._chatter + dt * (parts.get('lock_rate') or CHATTER_RATE[kind])) % 1.0
-            return ((strength if self._chatter < 0.5 else 0.0), strength, self.carrier(parts.get('v_braked')),
-                    share(parts.get('v_braked'), kind))
+            return ((strength if self._chatter < 0.5 else 0.0), strength, self.carrier(parts.get('v_braked')), share(kind))
         if spin >= slide:
-            return ((strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spinning')),
-                    share(parts.get('v_spinning'), 'spin'))
-        return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, None, share(None, 'slide')
+            return ((strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spinning')), share('spin'))
+        return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, None, share('slide')
 
     def bands(self, parts, now=0.0, route='full', split=SPLIT_HZ, scale=1.0):
         """(left, right), each (low Hz, low amplitude, high Hz, high amplitude), the two the same; None for silence.
-        route 'high': another output reproduces the low end; each part is faded by its high share at its own frequency
-        after the level is felt (so a small share fades the part, it does not lift it to the floor). `scale`: this
-        output's strength, on the requested amplitude before the feel floor."""
+        route 'high': another output has the low end. Each part's requested level is split linearly (this output keeps
+        its high share at the part's own frequency), mapped through this output's own response (feel) and, where this
+        output carries the smaller share, faded by minor_fade: 0 at a share of 0.1, 1 from 0.3, so a part sweeping the
+        crossover enters without a step and the dominant output is never faded. `scale`: this output's strength, on the
+        requested level before all that."""
         terms, traction = self._terms(parts), self.traction(parts, now, route, split)
         engine, share = None, 1.0
         if terms is not None:
@@ -297,20 +293,21 @@ class HdMapper:
         if engine is None and traction is None:
             return None, None
         comp = self.compensate
+
+        def felt(hz, level, band='low', fade=1.0):
+            return (feel(hz, level, band=band) if comp else level) * (minor_fade(fade) if fade < 0.5 else 1.0)
         low_hz, low = engine or (RESONANCE[0], 0.0)
         high_hz, high = RESONANCE[1], low * self.boost
-        if comp:
-            low, high = feel(low_hz, low), feel(high_hz, high, band='high')
-        low, high = low * share, high * share
+        low, high = felt(low_hz, low * share, fade=share), felt(high_hz, high * share, 'high', share)
         if traction is not None:
             pulse, strength, carrier, tshare = traction
-            pulse *= scale
-            high = (feel(high_hz, pulse, band='high') if comp else pulse) * tshare
+            pulse *= scale * tshare
+            high = felt(high_hz, pulse, 'high', tshare)
             if strength >= STRONG:                      # both bands around resonance, nothing between the pulses
-                low_hz, low = RESONANCE[0], (feel(RESONANCE[0], pulse) if comp else pulse) * tshare
+                low_hz, low = RESONANCE[0], felt(RESONANCE[0], pulse, fade=tshare)
                 if carrier is not None:
                     shares = self.weights(carrier)
-                    level = (feel(carrier, pulse) if comp else pulse) * tshare     # (the event's level, felt: once, then shared)
+                    level = felt(carrier, pulse, fade=tshare)             # (the event's level, felt: once, then shared)
                     low_hz, low, high_hz, high = carrier, level * shares[0], 2.0 * carrier, level * shares[1]
         side = (low_hz, low, high_hz, high)
         return side, side
