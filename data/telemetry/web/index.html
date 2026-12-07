@@ -288,6 +288,25 @@ footer { color: var(--faint); font-size: 11.5px; margin: 18px 2px 0; }
 }
 @media (prefers-reduced-motion: reduce) { .leds.flash i, .ribbon i.cur { animation: none; } .view.fade { animation: none; } }
 
+/* -- Play in Live: the replay bar and the Live view marked as a replay; Data > Cars -- */
+.replay { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 8px 10px; margin-bottom: 10px; border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent); background: color-mix(in srgb, var(--accent) 10%, transparent); font-size: 13px; }
+.replay[hidden] { display: none; }
+.replay .tag { font-weight: 800; letter-spacing: .12em; color: var(--accent); font-size: 12px; }
+.replay .what { flex: 1 1 150px; min-width: 0; }
+.replay .grp { display: flex; gap: 6px; }
+.replay .chip { height: 34px; }
+#live-view.replaying #live { box-shadow: inset 3px 0 0 var(--accent); }
+.dv-views { max-width: 320px; }
+.dv-tot { width: 100%; border-collapse: collapse; font-size: 13px; }
+.dv-tot th { text-align: right; font-weight: 600; color: var(--dim); font-size: 10.5px; letter-spacing: .09em; text-transform: uppercase; padding: 4px 6px; }
+.dv-tot td { text-align: right; padding: 7px 6px; border-top: 1px solid var(--grid); }
+.dv-tot th:first-child, .dv-tot td:first-child { text-align: left; }
+.dv-car { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 10px; width: 100%; text-align: left; padding: 9px 2px; border-bottom: 1px solid var(--grid); }
+.dv-car .n { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dv-car .w { grid-column: 1 / -1; font-size: 12px; color: var(--dim); }
+.dv-car[aria-expanded="true"] { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+
 /* -- Telemetry > Data: filters, the stored runs, a stage's PB history -- */
 #tele-seg.n3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .dv-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 6px; }
@@ -572,6 +591,11 @@ tr.adv td { height: auto; padding: 6px 4px 10px; white-space: normal; text-align
     </div>
     <div class="tele" id="live-view">
       <div>
+        <div class="replay" id="replay" role="status" hidden>
+          <span class="tag">REPLAY</span><span class="what" id="rp-what"></span>
+          <span class="grp" role="group" aria-label="Replay speed"><button type="button" class="chip" data-rpx="1" aria-pressed="true">1×</button><button type="button" class="chip" data-rpx="4" aria-pressed="false">4×</button></span>
+          <button type="button" class="chip" id="rp-again" hidden>Again</button><button type="button" class="chip" id="rp-stop">Stop</button>
+        </div>
         <div class="panel live idle-state" id="live" aria-label="Live">
           <div class="leds" id="lights" aria-hidden="true"></div>
           <div id="dashbox">
@@ -614,7 +638,22 @@ tr.adv td { height: auto; padding: 6px 4px 10px; white-space: normal; text-align
     </div>
     <!-- DATA: the stored runs to browse, filter and open in Run -->
     <div id="tele-data" hidden>
-      <div class="dv-grid">
+      <div class="seg dv-views" id="dv-views" role="tablist" aria-label="Data view">
+        <button type="button" role="tab" data-dv="runs" aria-selected="true">RUNS</button>
+        <button type="button" role="tab" data-dv="cars" aria-selected="false">CARS</button>
+      </div>
+      <div id="dv-cars" hidden>
+        <div class="panel">
+          <div class="panel-h"><span class="lbl">Totals per game</span><span class="lbl num" id="dv-tot-n"></span></div>
+          <div class="wide"><table class="dv-tot" id="dv-tot"></table></div>
+        </div>
+        <div class="panel">
+          <div class="panel-h"><span class="lbl">Cars</span><span class="lbl">most driven first</span></div>
+          <div id="dv-carlist"></div>
+          <p class="note">Time is the car moving. Shift points are the flat-out changes up the coach counts (median revs). Launches are the runs that began standing, to 50 km/h: a run's trace begins at 3 m/s, so 0–100 km/h (or 0–60 mph) cannot be read from the stored data.</p>
+        </div>
+      </div>
+      <div class="dv-grid" id="dv-runs">
         <div>
           <div class="panel">
             <div class="panel-h"><span class="lbl">Filters</span><span class="lbl num" id="dv-n"></span></div>
@@ -807,6 +846,8 @@ window.addEventListener("hashchange", () => showTab(location.hash.slice(1).split
 // -- the connection: live, paused (stale), not answering, or between stages --
 
 const conn = {status: null, receiving: false, failed: false, sample: null, last: 0};
+// Play in Live (rp* below): a stored run played through the live view; while it runs the live API is only watched
+const RP = {on: false, data: null, id: null, vs: "pb", x: 1, pos: 0, k: -1, m: 0, last: 0, ended: false, timer: null, token: 0};
 function hms(t) { return new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"}); }
 function connState() {
   const age = conn.last ? Date.now() - conn.last : null;
@@ -818,6 +859,13 @@ function connState() {
   return "idle";
 }
 function updateConn() {
+  if (RP.on) {                                  // a replay is not the connection: say so, and show the view undimmed
+    $("conn").className = "conn live"; $("status").textContent = "Replay · not live data";
+    clear($("banner")); $("banner").className = "banner";
+    for (const id of ["dashbox", "lights", "live-side"]) $(id).classList.remove("dimmed");
+    $("live").classList.remove("idle-state");
+    return;
+  }
   const state = connState(), chip = $("conn"), banner = $("banner"), s = conn.status || {};
   const game = s.game ? SHORT[s.game] || GAMES[s.game] || s.game : "";
   const age = lr.body && lr.body.state === "stale" && lr.body.age != null ? Math.round(lr.body.age) : conn.last ? Math.round((Date.now() - conn.last) / 1000) : 0;
@@ -870,6 +918,10 @@ async function live() {
   try {
     if (!document.hidden) {
       try { body = await get("/api/v1/live?since=" + lr.since); s = body.dash || null; } catch (e) { body = null; failed = true; }
+      if (typeof RP !== "undefined" && RP.on) {
+        if (s || (body && body.state === "live")) rpStop();                 // a game is sending: back to the real data
+        else { polling = false; clearTimeout(liveTimer); liveTimer = setTimeout(live, 1000); return; }
+      }
       conn.failed = failed;
       conn.sample = s;
       if (s || (body && body.state !== "idle")) conn.last = Date.now();
@@ -1763,6 +1815,93 @@ status();
 live();
 startWake();
 window.addEventListener("resize", () => { clearTimeout(resizeT); resizeT = setTimeout(() => { if (lr.body) liveShow(lr.body, true); }, 100); });
+// -- Play in Live: a stored run through the live view (/api/v1/data/runs/<id>/replay, oversteer/replay.py) --
+// The server runs the stored trace through a LiveBuffer of its own against the reference, so the delta, splits and
+// sectors are a live drive's. The page paces the rows (1x or 4x) and hands them to liveIngest and liveShow as the live
+// API's, so every Live panel draws as in a drive. A game sending data, or Stop, ends it and the real data comes back.
+async function rpStart(id, vs, x) {
+  const tok = ++RP.token;
+  let d = null, why = "";
+  try {
+    const r = await fetch("/api/v1/data/runs/" + id + "/replay?vs=" + encodeURIComponent(vs || "pb"), {cache: "no-store", credentials: "omit"});
+    const body = await r.json();
+    if (r.ok) d = body; else why = body.error || "";
+  } catch (e) { why = "Oversteer is not answering"; }
+  if (tok !== RP.token) return;
+  if (!d) { toast("This run can't be played" + (why ? ": " + why : ""), true); return; }
+  if (RP.timer) clearInterval(RP.timer);
+  Object.assign(RP, {on: true, data: d, id: id, vs: vs || "pb", x: x === 4 ? 4 : 1, pos: 0, k: -1, m: 0, last: performance.now(), ended: false});
+  lr.dismissed = null;
+  if (d.run.car && d.run.car.key) followCar(d.run.car.key);
+  $("live-view").classList.add("replaying");
+  rpBar();
+  rpFrame(0);
+  RP.timer = setInterval(rpTick, 100);
+  rvHash();
+}
+function rpBar() {
+  const D = RP.data;
+  $("replay").hidden = !RP.on;
+  if (!RP.on || !D) return;
+  const ref = D.ref ? "vs " + liveRefName(D.ref) + " " + clock(D.ref.time) : "no PB to compare with";
+  const name = D.stage && D.stage.name ? rvShortStage(D.stage.name) : "";
+  $("rp-what").textContent = [D.run.car && D.run.car.name, name, "Run " + (D.run.n != null ? D.run.n : D.run.id), D.run.time != null ? clock(D.run.time) : "not finished", ref].filter(Boolean).join(" · ") + (RP.ended ? " · ended" : "");
+  $("rp-again").hidden = !RP.ended;
+  for (const b of document.querySelectorAll("[data-rpx]")) b.setAttribute("aria-pressed", String(Number(b.dataset.rpx) === RP.x));
+}
+function rpTick() {
+  const D = RP.data, now = performance.now(), dt = Math.min(0.5, (now - RP.last) / 1000);
+  RP.last = now;
+  if (!RP.on || !D || RP.ended || document.hidden || $("tab-telemetry").hidden || $("live-view").hidden) return;     // it waits while another view is shown
+  RP.pos += dt * RP.x;
+  const S = D.samples, T = D.channels.indexOf("t"), t0 = S[0][T];
+  let k = RP.k;
+  while (k + 1 < S.length && S[k + 1][T] - t0 <= RP.pos) k++;
+  if (k !== RP.k) rpFrame(k);
+}
+// row k of the replay as the live API would give it: the rows since the last frame, the delta, split and sector there
+function rpFrame(k) {
+  const D = RP.data, S = D.samples, I = {};
+  D.channels.forEach((c, i) => { I[c] = i; });
+  const row = S[k], pr = D.rows[k];
+  while (RP.m + 1 < D.marks.length && D.marks[RP.m + 1].i <= k) RP.m++;
+  const mk = D.marks[RP.m], view = (v, delta) => v ? Object.assign({}, v, {delta: delta}) : null;
+  const fin = k === S.length - 1 && !!D.final;
+  const b = {epoch: "replay", seq: k + 1, reset: RP.k < 0, state: fin ? "finished" : "live", run: {n: D.run.n, id: D.run.id}, game: D.game,
+    stage: D.stage, t: row[I.t], distance: row[I.distance], delta: pr[0], split: view(mk.split, pr[1]), sector: view(mk.sector, pr[2]),
+    predicted: D.ref && D.ref.time != null && pr[0] != null ? D.ref.time + pr[0] : null, final: null, ref: D.ref, ref_status: D.ref_status, age: 0,
+    channels: D.channels, samples: S.slice(RP.k + 1, k + 1)};
+  if (fin) {
+    b.delta = D.final.delta != null ? D.final.delta : pr[0];
+    b.split = D.final.split; b.sector = D.final.sector; b.final = {time: D.final.time, delta: D.final.delta};
+  }
+  RP.k = k;
+  lr.body = b;
+  liveIngest(b);
+  showLive({gear: row[I.gear], speed: row[I.speed], rpm: row[I.rpm], shift_rpm: null, limiter: null, distance: row[I.distance],
+    stage_length: D.stage ? D.stage.length : null, car: D.run.car ? D.run.car.key : null});
+  $("livebar-t").textContent = $("livebar-t").textContent.replace(/^LIVE/, "REPLAY");
+  updateConn();
+  liveShow(b);
+  if (k >= S.length - 1) { RP.ended = true; rpBar(); }
+}
+function rpStop() {
+  ++RP.token;
+  if (RP.timer) clearInterval(RP.timer);
+  RP.timer = null; RP.on = false; RP.data = null;
+  $("live-view").classList.remove("replaying");
+  $("replay").hidden = true;
+  liveClear(); lr.since = 0; lr.epoch = null; lr.n = null; lr.body = null; lr.dismissed = null;
+  $("done").hidden = true; $("live").hidden = false;
+  blankLive();
+  if (RV.mode === "live") rvHash();
+  updateConn();
+  resumeLive();
+}
+for (const b of document.querySelectorAll("[data-rpx]")) b.addEventListener("click", () => { RP.x = Number(b.dataset.rpx); rpBar(); rvHash(); });
+$("rp-stop").addEventListener("click", rpStop);
+$("rp-again").addEventListener("click", () => { Object.assign(RP, {pos: 0, k: -1, m: 0, ended: false, last: performance.now()}); lr.dismissed = null; rpBar(); rpFrame(0); });
+
 let resizeT = null;
 setInterval(status, 5000);
 setInterval(updateConn, 1000);
@@ -1813,7 +1952,8 @@ function rvHash() {
   if (RV.mode === "run") {
     h += "/run";
     if (RV.id != null) h += "/" + RV.id + "?cmp=" + RV.vs + (RV.data ? "&d=" + Math.round(RV.cursor) : "");
-  } else if (RV.mode === "data") h += "/data";
+  } else if (RV.mode === "data") h += "/data" + (typeof DV !== "undefined" && DV.view === "cars" ? "/cars" : "");
+  else if (RV.mode === "live" && RP.on) h += "/live?replay=" + RP.id + "&vs=" + encodeURIComponent(RP.vs) + "&x=" + RP.x;
   try { history.replaceState(null, "", h); } catch (e) {}
 }
 function rvRoute() {
@@ -1829,8 +1969,12 @@ function rvRoute() {
     showTele("run", false);
     return true;
   }
-  if (parts[1] === "live") showTele("live", false);
-  if (parts[1] === "data") showTele("data", false);
+  if (parts[1] === "live") {
+    showTele("live", false);
+    const query = new URLSearchParams(q < 0 ? "" : raw.slice(q + 1)), id = parseInt(query.get("replay"), 10);
+    if (!isNaN(id) && !(RP.on && RP.id === id && RP.vs === (query.get("vs") || "pb"))) rpStart(id, query.get("vs") || "pb", parseInt(query.get("x"), 10));
+  }
+  if (parts[1] === "data") { window.dvWant = parts[2] === "cars" ? "cars" : "runs"; showTele("data", false); }
   return true;
 }
 for (const b of document.querySelectorAll("[data-tv]")) b.addEventListener("click", () => showTele(b.dataset.tv, true));
@@ -3093,7 +3237,7 @@ buildCs();
 // Data: /api/v1/data, /api/v1/data/runs?..., /api/v1/data/runs/<id>, /api/v1/data/stage?stage=&car= (oversteer/data_view.py).
 // "Open in Run" is the Run view's own link, #telemetry/run/<id>. ---
 
-const DV = {index: null, rows: [], total: 0, open: null, token: 0, timer: 0, session: null, loaded: false, stage: null};
+const DV = {index: null, rows: [], total: 0, open: null, token: 0, timer: 0, session: null, loaded: false, stage: null, view: "runs", stages: new Map(), stats: null, car: null};
 const DV_PAGE = 50;
 const dvSel = (id) => $("dv-" + id);
 function dvOptions(sel, items, any) {
@@ -3104,6 +3248,8 @@ function dvOptions(sel, items, any) {
   if (keep && items.some((it) => String(it[0]) === keep)) sel.value = keep;
 }
 async function dvEnsure() {
+  if (window.dvWant) { dvView(window.dvWant, false); window.dvWant = null; }
+  if (DV.view === "cars") dvCars();
   if (!DV.index) {
     try { DV.index = await get("/api/v1/data"); } catch (e) { $("dv-n").textContent = "Not answering"; return; }
     dvFilterOptions();
@@ -3113,7 +3259,7 @@ async function dvEnsure() {
 function dvFilterOptions() {
   const x = DV.index, game = dvSel("game").value;
   dvOptions(dvSel("game"), x.games.map((g) => [g, SHORT[g] || GAMES[g] || g]), "All games");
-  dvOptions(dvSel("car"), x.cars.filter((c) => !game || c.game === game).map((c) => [c.id, c.name]), "All cars");
+  dvOptions(dvSel("car"), x.cars.filter((c) => !game || c.game === game).map((c) => [c.ids.join(","), c.name]), "All cars");
   dvOptions(dvSel("stage-sel"), x.stages.filter((st) => !game || st.game === game).map((st) => [st.key, (st.name || st.key) + " · " + st.runs]), "All stages");
   dvOptions(dvSel("class"), x.classes.map((c) => [c, c]), "All classes");
   dvOptions(dvSel("surface"), x.surfaces.map((c) => [c, c]), "Any surface");
@@ -3212,6 +3358,17 @@ async function dvDetail(r) {
   open.title = r.trace ? "" : "This run has no trace";
   open.addEventListener("click", () => { location.hash = "telemetry/run/" + r.id; });
   acts.appendChild(open);
+  const play = el("button", "Play in Live", "chip"); play.type = "button"; play.disabled = !r.trace;
+  play.title = r.trace ? "" : "Summary only: this run's trace was dropped to keep the database small, so there is nothing to play";
+  const rate = el("select"); rate.setAttribute("aria-label", "Replay speed");
+  for (const x of [1, 4]) { const o = el("option", x + "×"); o.value = String(x); rate.appendChild(o); }
+  const vs = el("select"); vs.setAttribute("aria-label", "Replay against"); vs.disabled = !r.trace;
+  const pbo = el("option", "against the PB"); pbo.value = "pb"; vs.appendChild(pbo);
+  play.addEventListener("click", () => { showTele("live", true); rpStart(r.id, vs.value, Number(rate.value)); });
+  acts.appendChild(play); acts.appendChild(rate); acts.appendChild(vs);
+  if (r.trace && r.stage) dvStageData(r.stage, r.car).then((sd) => {
+    for (const t of sd.trend) if (t.run !== r.id && t.time != null) { const o = el("option", "against " + clock(t.time) + " · " + rvDate(t.started)); o.value = String(t.run); vs.appendChild(o); }
+  }).catch(() => {});
   if (r.stage) {
     const hist = el("button", "PB history", "chip"); hist.type = "button";
     hist.addEventListener("click", () => { const p = $("dv-stage"); if (!p.hidden) p.scrollIntoView({behavior: "smooth", block: "start"}); });
@@ -3223,12 +3380,17 @@ async function dvDetail(r) {
 
 // -- a stage's PB history and the trend of its times --
 
+function dvStageData(stage, car) {
+  const key = stage + "/" + car;
+  if (!DV.stages.has(key)) DV.stages.set(key, get("/api/v1/data/stage?stage=" + encodeURIComponent(stage) + "&car=" + car).catch((e) => { DV.stages.delete(key); throw e; }));
+  return DV.stages.get(key);
+}
 async function dvStage(r) {
   const key = r.stage + "/" + r.car;
   if (DV.stage === key) return;
   DV.stage = key;
   let d;
-  try { d = await get("/api/v1/data/stage?stage=" + encodeURIComponent(r.stage) + "&car=" + r.car); } catch (e) { return; }
+  try { d = await dvStageData(r.stage, r.car); } catch (e) { return; }
   if (DV.stage !== key) return;
   $("dv-hint").hidden = true; $("dv-stage").hidden = false;
   $("dv-st-name").textContent = rvShortStage(d.name) || d.stage; $("dv-st-car").textContent = d.car_name || "";
@@ -3277,6 +3439,62 @@ function dvChart(d) {
   }
   box.appendChild(svg);
 }
+
+// -- Cars: totals per game, the driving per car, a car's shift points and launches --
+
+function dvKm(m) { return (m / 1000).toFixed(m >= 100000 ? 0 : 1) + " km"; }
+function dvHours(s) { return s >= 3600 ? (s / 3600).toFixed(1) + " h" : Math.round(s / 60) + " min"; }
+function dvView(v, chosen) {
+  DV.view = v === "cars" ? "cars" : "runs";
+  $("dv-cars").hidden = DV.view !== "cars"; $("dv-runs").hidden = DV.view === "cars";
+  for (const b of document.querySelectorAll("[data-dv]")) b.setAttribute("aria-selected", String(b.dataset.dv === DV.view));
+  if (DV.view === "cars") dvCars();
+  if (chosen) rvHash();
+}
+async function dvCars() {
+  if (!DV.stats) { try { DV.stats = await get("/api/v1/data/stats"); } catch (e) { $("dv-tot-n").textContent = "Not answering"; return; } }
+  const st = DV.stats, t = $("dv-tot"); clear(t);
+  const head = el("tr"); for (const h of ["Game", "Distance", "Time", "Runs", "Stages", "Cars"]) head.appendChild(el("th", h));
+  t.appendChild(head);
+  for (const g of st.games) {
+    const tr = el("tr");
+    for (const v of [SHORT[g.game] || GAMES[g.game] || g.game, dvKm(g.distance), dvHours(g.moving_time), String(g.runs), String(g.stages), String(g.cars)]) tr.appendChild(el("td", v, "num"));
+    t.appendChild(tr);
+  }
+  $("dv-tot-n").textContent = dvKm(st.games.reduce((a, g) => a + g.distance, 0)) + " · " + dvHours(st.games.reduce((a, g) => a + g.moving_time, 0));
+  const list = $("dv-carlist"); clear(list);
+  if (!st.cars.length) list.appendChild(el("p", "No car yet.", "note"));
+  for (const c of st.cars) {
+    const key = c.ids.join(","), b = el("button", null, "dv-car");
+    b.type = "button"; b.setAttribute("aria-expanded", String(DV.car === key));
+    b.appendChild(el("span", c.name, "n")); b.appendChild(el("span", dvKm(c.distance) + " · " + dvHours(c.moving_time), "num"));
+    b.appendChild(el("span", [SHORT[c.game] || GAMES[c.game] || c.game, c.stages + (c.stages === 1 ? " stage" : " stages"), c.runs + (c.runs === 1 ? " run" : " runs"), c.sessions + (c.sessions === 1 ? " session" : " sessions")].join(" · "), "w"));
+    b.addEventListener("click", () => { DV.car = DV.car === key ? null : key; dvCars(); });
+    list.appendChild(b);
+    if (DV.car === key) { const box = el("div", "Loading…", "dv-det note"); list.appendChild(box); dvCarDetail(key, box); }
+  }
+}
+async function dvCarDetail(key, box) {
+  let d;
+  try { d = await get("/api/v1/data/stats/car?car=" + encodeURIComponent(key)); } catch (e) { d = null; }
+  if (DV.car !== key || !box.isConnected) return;
+  const det = el("div", null, "dv-det");
+  if (!d) det.appendChild(el("p", "This car's numbers can't be read.", "note"));
+  else {
+    det.appendChild(el("p", "Shift points · median revs of the flat-out changes up", "lbl"));
+    if (d.shifts.length) {
+      const t = el("table", null, "dv-pbs"), head = el("tr");
+      for (const h of ["Gear", "Median rpm", "Changes"]) head.appendChild(el("th", h));
+      t.appendChild(head);
+      for (const s of d.shifts) { const tr = el("tr"); tr.appendChild(el("td", s.gear + " → " + (s.gear + 1))); tr.appendChild(el("td", String(Math.round(s.rpm)), "num")); tr.appendChild(el("td", String(s.n), "num")); t.appendChild(tr); }
+      det.appendChild(el("div", null, "wide")).appendChild(t);
+    } else det.appendChild(el("p", "No flat-out change up recorded yet.", "note"));
+    det.appendChild(el("p", "Launches · to 50 km/h from the release", "lbl"));
+    det.appendChild(el("p", d.launch ? "Best " + d.launch.best.toFixed(1) + " s · median " + d.launch.median.toFixed(1) + " s · " + d.launch.n + (d.launch.n === 1 ? " launch" : " launches") : "No standing start recorded for this car.", d.launch ? "num" : "note"));
+  }
+  box.replaceWith(det);
+}
+for (const b of document.querySelectorAll("[data-dv]")) b.addEventListener("click", () => dvView(b.dataset.dv, true));
 
 for (const id of ["game", "car", "stage-sel", "class", "surface", "disc", "from", "to"]) dvSel(id).addEventListener("change", () => {
   if (id === "game") dvFilterOptions();

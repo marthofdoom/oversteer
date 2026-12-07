@@ -119,6 +119,12 @@ def load_reference(store, stage, car, exclude=None):
         return None
     before = store.stage_runs(stage, exclude=exclude, limit=60, car=car, ranked=True)
     ref = coach_context.reference_run([r for r in before if r['run_class'] in coach_context.PB_CLASSES])
+    return reference_of(store, stage, car, ref)
+
+
+def reference_of(store, stage, car, ref):
+    """The Reference of `ref` (a Store.stage_runs row of `car` on `stage`), cut and gridded as load_reference does, or
+    None where it has no trace. Reads the database. The web replay (replay.py) names a run it is measured against."""
     if ref is None:
         return None
     trace = store.trace(ref['id'])

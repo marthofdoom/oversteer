@@ -336,7 +336,7 @@ def data_pages():
         reader = ts.open_reader(path)
         idx = data_view.index(reader, profile)
         for c in idx['cars']:
-            out['index']['cars'].append(dict(c, id=c['id'] + off))
+            out['index']['cars'].append(dict(c, id=c['id'] + off, ids=[i + off for i in c['ids']]))
         known = {s['key'] for s in out['index']['stages']}
         out['index']['stages'] += [s for s in idx['stages'] if s['key'] not in known and not s['key'].startswith('cell:')]
         for key in ('games', 'surfaces', 'disciplines'):
