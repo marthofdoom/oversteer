@@ -13,6 +13,7 @@ keeps going when the GUI is busy and nothing it does can hold up the listener or
   supervisor thread (the only one that spawns or reaps) polls once a second. Off, there is no child.
 - The child dies with the GUI: PR_SET_PDEATHSIG (SIGTERM), and EOF on the socket. Its exit (any way) stops the
   effect and closes the pad; if it is killed outright the kernel stops the effects when the device closes.
+- Output 'audio' plays the synth's 48 kHz waveform on a sound output instead (seat_shaker_audio, GStreamer); never both.
 - Silence when no sample arrived for STALE s (the game closed, the GUI hung) or the game says it is not running.
 - A real device only: the pad is opened by its event node; no virtual device is ever created. Wheels (they have
   FF_CONSTANT or FF_SPRING) are never chosen."""
@@ -157,7 +158,7 @@ class ShakerProcess:
 
     def __init__(self, executable=None):
         self._lock = threading.Lock()
-        self._cfg = (False, None, 100, 100)             # enabled, device name, engine %, traction %
+        self._cfg = (False, None, 100, 100, 'controller', None)   # enabled, pad name, engine %, traction %, output, sink
         self._sock = None
         self._proc = None
         self._executable = executable or sys.executable
@@ -173,8 +174,9 @@ class ShakerProcess:
     def enabled(self):
         return self._cfg[0]
 
-    def set_config(self, enabled, device=None, engine=100, traction=100):
-        cfg = (bool(enabled), device or None, int(engine), int(traction))
+    def set_config(self, enabled, device=None, engine=100, traction=100, output='controller', audio_device=None):
+        cfg = (bool(enabled), device or None, int(engine), int(traction), 'audio' if output == 'audio' else 'controller',
+               audio_device or None)
         if cfg[0] != self._cfg[0]:
             self._failures = 0                          # a switch toggled starts afresh after 'failed'
             self._started_at = 0.0
@@ -312,12 +314,22 @@ def _prctl(option, arg):
         pass
 
 
+def _open_audio(device):
+    from .seat_shaker_audio import AudioOutput
+    return AudioOutput(device)
+
+
+def _audio_max():
+    from .seat_shaker_audio import MAX_BLOCK
+    return MAX_BLOCK
+
+
 def _child_entry(fd, parent):
     sock = socket.socket(fileno=fd)
     _child_main(sock, parent)
 
 
-def _child_main(sock, parent, opener=None, clock=time.monotonic):
+def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=None):
     """The child's loop until EOF, SIGTERM or the GUI's death; the motors are stopped on the way out."""
     _prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
     _prctl(PR_SET_NAME, b'countersteer-shaker')
@@ -327,8 +339,11 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic):
     logging.root.handlers[:] = []
     logging.basicConfig(level=logging.INFO, format='%(message)s')
     synth, mapper = ss.Synth(), ss.ErmMapper()
+    renderer = None                                   # the audio output's synth (48 kHz), made when audio is first used
     pad, pad_name, pad_for, pad_failed_at = None, None, None, 0.0
-    enabled, device = False, None
+    audio, audio_for, audio_failed_at, last_audio = None, None, 0.0, 0.0
+    enabled, device, output, audio_device = False, None, 'controller', None
+    engine = traction = 100
     last_sample = 0.0
     last_pass = clock()
     try:
@@ -354,25 +369,58 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic):
                 except Exception:
                     continue
                 if message[0] == 's':
-                    synth.update(ss.Frame(message[1]))
+                    frame = ss.Frame(message[1])
+                    synth.update(frame)
+                    if renderer is not None:
+                        renderer.update(frame)
                     last_sample = clock()
                 elif message[0] == 'cfg':
-                    _, enabled, device, engine, traction = message
+                    _, enabled, device, engine, traction, *more = message
+                    output, audio_device = (more + ['controller', None])[:2]
                     synth.set_levels(engine / 100.0, traction / 100.0)
+                    if renderer is not None:
+                        renderer.set_levels(engine / 100.0, traction / 100.0)
             if eof:
                 return
             now = clock()
+            use_audio = enabled and output == 'audio'
+            use_pad = enabled and not use_audio
+            if use_audio and renderer is None:
+                from .seat_shaker_audio import AudioRenderer
+                renderer = AudioRenderer()
+                renderer.set_levels(engine / 100.0, traction / 100.0)
+            if now - last_sample > STALE:
+                synth.update(None)
+                if renderer is not None:
+                    renderer.update(None)
+                last_sample = now - STALE            # (once per stale spell is enough, but it is cheap)
+            if use_audio and audio is None and now - audio_failed_at > 2.0:
+                try:
+                    audio = (audio_opener or _open_audio)(audio_device)
+                    audio_for, last_audio = audio_device, now
+                    logging.info("Seat shaker: playing on sound output %s", audio_device or 'default')
+                except Exception as e:                # no GStreamer, no sound server, no such sink
+                    logging.warning("Seat shaker: cannot open the sound output: %s", e)
+                    audio_failed_at = now
+            if audio is not None and (not use_audio or audio_device != audio_for):
+                audio.close()                         # off, the pad chosen again, or another sink: silence at once
+                audio = None
+            if audio is not None:
+                m = min(int((now - last_audio) * renderer.rate), _audio_max())
+                if m >= 1:
+                    last_audio += m / renderer.rate
+                    data, audible = renderer.render(m)
+                    if audible:
+                        audio.push(data)
             n = min(int(round((now - last_pass) * ss.RATE)), 100)
             if n < 1:
                 continue
             last_pass += n / ss.RATE
-            if now - last_sample > STALE:
-                synth.update(None)
-                last_sample = now - STALE            # (once per stale spell is enough, but it is cheap)
-            strong, weak = mapper.feed(synth.render(n))
-            if not enabled:
+            if use_pad:
+                strong, weak = mapper.feed(synth.render(n))
+            else:
                 strong = weak = 0.0
-            if enabled and pad is None and now - pad_failed_at > 2.0:
+            if use_pad and pad is None and now - pad_failed_at > 2.0:
                 path = pick_pad(pad_candidates(), device)
                 if path is not None:
                     try:
@@ -384,7 +432,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic):
                         pad_failed_at = now
                 else:
                     pad_failed_at = now
-            if pad is not None and (not enabled or device != pad_for):      # another pad chosen, or off: let this one go
+            if pad is not None and (not use_pad or device != pad_for):      # another pad chosen, or off: let this one go
                 pad.close()
                 pad = None
             if pad is not None:
@@ -399,3 +447,5 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic):
     finally:
         if pad is not None:
             pad.close()
+        if audio is not None:
+            audio.close()

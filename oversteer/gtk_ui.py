@@ -1261,6 +1261,14 @@ class GtkUi:
                            "controller's rumble motors, with the controller on or under the seat. Needs the game's telemetry. "
                            "Off by default. Saved with the profile.")
     SEAT_SHAKER_DEVICE_TOOLTIP = ("The controller that vibrates: automatic is the first one with rumble that is not a wheel.")
+    SEAT_SHAKER_OUTPUT_TOOLTIP = ("Where the vibration goes: a game controller's rumble motors, or a sound output for a tactile "
+                                  "transducer (bass shaker) on an amplifier, which plays the engine's real frequency.")
+    SEAT_SHAKER_AUDIO_TOOLTIP = ("The sound output the shaker plays on (automatic: the system's default). Nothing plays "
+                                 "unless the shaker is on and Audio is chosen.")
+    SEAT_SHAKER_ADVICE = ("A cheap tactile transducer (a \"bass shaker\", e.g. Dayton Audio TT25 or BST-1 class) with a small "
+                          "class-D amplifier, fed from any sound output (a cheap USB sound card keeps game audio separate), "
+                          "shakes the seat harder and at the engine's real frequency, with no driver on Linux. Choose "
+                          "Audio as the output.")
     SEAT_SHAKER_ENGINE_TOOLTIP = ("The engine's vibration (its firing frequency, load, gear changes, the rev limiter), 0 to 100 %.")
     SEAT_SHAKER_TRACTION_TOOLTIP = ("The traction vibration (wheelspin, lock-up, ABS, sliding, rough road), 0 to 100 %.")
     COUNTERSTEER_GEAR_GUARD_TOOLTIP = ("Keeps the gears loaded on one side so small force reversals don't rattle the backlash. "
@@ -1526,13 +1534,33 @@ class GtkUi:
         row, self.seat_shaker = self._switch_row(
             _("Seat shaker"), _(self.SEAT_SHAKER_TOOLTIP), lambda state: self.controller.model.set_seat_shaker(state))
         shaker.add(row)
+        self.seat_shaker_output = Gtk.ComboBoxText()
+        self.seat_shaker_output.append('controller', _("Controller"))
+        self.seat_shaker_output.append('audio', _("Audio"))
+        self.seat_shaker_output.set_active_id('controller')
+        self.seat_shaker_output.connect('changed', lambda w: self._on_seat_shaker_output())
+        shaker.add(self._setting_row(_("Output"), None, _(self.SEAT_SHAKER_OUTPUT_TOOLTIP), (self.seat_shaker_output,)))
         self.seat_shaker_device = Gtk.ComboBoxText()
         self.seat_shaker_device.set_size_request(220, -1)
         self._fill_seat_shaker_devices(None)
         self.seat_shaker_device.connect('changed', lambda w: self._on_seat_shaker_device())
         self.seat_shaker_device.connect('notify::popup-shown', lambda w, p: w.get_property('popup-shown')
                                         and self._fill_seat_shaker_devices(self.seat_shaker_device.get_active_id() or None))
-        shaker.add(self._setting_row(_("Controller"), None, _(self.SEAT_SHAKER_DEVICE_TOOLTIP), (self.seat_shaker_device,)))
+        self.seat_shaker_device_row = self._setting_row(_("Controller"), None, _(self.SEAT_SHAKER_DEVICE_TOOLTIP),
+                                                        (self.seat_shaker_device,))
+        shaker.add(self.seat_shaker_device_row)
+        self.seat_shaker_audio_device = Gtk.ComboBoxText()
+        self.seat_shaker_audio_device.set_size_request(220, -1)
+        self._fill_seat_shaker_sinks(None)
+        self.seat_shaker_audio_device.connect('changed', lambda w: self._on_seat_shaker_audio_device())
+        self.seat_shaker_audio_device.connect('notify::popup-shown', lambda w, p: w.get_property('popup-shown')
+                                              and self._fill_seat_shaker_sinks(self.seat_shaker_audio_device.get_active_id() or None))
+        self.seat_shaker_audio_row = self._setting_row(_("Sound output"), None, _(self.SEAT_SHAKER_AUDIO_TOOLTIP),
+                                                       (self.seat_shaker_audio_device,))
+        shaker.add(self.seat_shaker_audio_row)
+        self.seat_shaker_advice_row = self._setting_row(_("A dedicated seat shaker"), _(self.SEAT_SHAKER_ADVICE))
+        shaker.add(self.seat_shaker_advice_row)
+        self._show_seat_shaker_output('controller')
         for attr, title, tooltip, setter in (
                 ('seat_shaker_engine', _("Engine level"), self.SEAT_SHAKER_ENGINE_TOOLTIP, 'set_seat_shaker_engine'),
                 ('seat_shaker_traction', _("Traction level"), self.SEAT_SHAKER_TRACTION_TOOLTIP, 'set_seat_shaker_traction')):
@@ -1720,14 +1748,58 @@ class GtkUi:
         finally:
             self._seat_shaker_filling = False
 
+    def _fill_seat_shaker_sinks(self, keep):
+        """The sound outputs: the system default, then each sink (and `keep`, a name that is not there now)."""
+        from .seat_shaker_audio import list_sinks
+        combo = self.seat_shaker_audio_device
+        self._seat_shaker_filling_sinks = True
+        try:
+            combo.remove_all()
+            combo.append('', _("System default"))
+            sinks = []
+            try:
+                sinks = list_sinks()
+            except Exception:
+                logging.exception("seat shaker: listing the sound outputs")
+            names = {name for name, _label in sinks}
+            for name, label in sinks:
+                combo.append(name, label)
+            if keep and keep not in names:
+                combo.append(keep, keep)
+            combo.set_active_id(keep or '')
+        finally:
+            self._seat_shaker_filling_sinks = False
+
+    def _on_seat_shaker_audio_device(self):
+        if not getattr(self, '_seat_shaker_filling_sinks', False):
+            self.controller.model.set_seat_shaker_audio_device(self.seat_shaker_audio_device.get_active_id() or '')
+
+    def _on_seat_shaker_output(self):
+        output = self.seat_shaker_output.get_active_id() or 'controller'
+        self._show_seat_shaker_output(output)
+        self.controller.model.set_seat_shaker_output(output)
+
+    def _show_seat_shaker_output(self, output):
+        """Only the rows of the chosen output; the advice for a dedicated shaker only with a controller."""
+        for row, visible in ((self.seat_shaker_device_row, output != 'audio'), (self.seat_shaker_audio_row, output == 'audio'),
+                             (self.seat_shaker_advice_row, output != 'audio')):
+            row.set_no_show_all(not visible)
+            row.set_visible(visible)
+            if visible:
+                row.show_all()
+
     def _on_seat_shaker_device(self):
         if not getattr(self, '_seat_shaker_filling', False):
             self.controller.model.set_seat_shaker_device(self.seat_shaker_device.get_active_id() or '')
 
-    def set_seat_shaker(self, value, device, engine, traction):
-        """The seat shaker's switch, controller (None: automatic) and levels, 0..100."""
+    def set_seat_shaker(self, value, device, engine, traction, output='controller', audio_device=None):
+        """The seat shaker's switch, controller (None: automatic), levels 0..100, output and sound output (None: default)."""
         if not hasattr(self, 'seat_shaker'):
             return
+        if (self.seat_shaker_output.get_active_id() or 'controller') != output:
+            self.seat_shaker_output.set_active_id(output)
+        if (self.seat_shaker_audio_device.get_active_id() or None) != audio_device:
+            self._fill_seat_shaker_sinks(audio_device)
         if self.seat_shaker.get_active() != bool(value):
             self.seat_shaker.set_active(bool(value))
         if (self.seat_shaker_device.get_active_id() or None) != device:

@@ -432,3 +432,305 @@ def test_toggling_the_switch_clears_a_failed_state():
     shaker._failures, shaker.status = 9, 'failed'
     shaker.set_config(True)
     assert shaker._failures == 0 and shaker.status == 'on'
+
+
+# -- audio output (fakes only: no sound device is opened, nothing plays) --
+
+def _spectrum(x, rate):
+    import numpy as np
+    x = np.asarray(x, dtype=float)
+    mag = np.abs(np.fft.rfft(x * np.hanning(len(x))))
+    return np.fft.rfftfreq(len(x), 1.0 / rate), mag
+
+
+def _engine_renderer(rpm, **kw):
+    from oversteer import seat_shaker_audio as sa
+    r = sa.AudioRenderer()
+    r.synth.set_levels(1.0, 1.0)
+    r.update(frame(rpm=rpm, throttle=1.0, max_rpm=9000.0, idle_rpm=900.0, cylinders=4, **kw))
+    r.samples(sa.AUDIO_RATE // 2)                             # let the smoothing settle
+    return r
+
+
+def test_audio_waveform_at_48k_has_the_engines_firing_frequency():
+    from oversteer import seat_shaker_audio as sa
+    r = _engine_renderer(3000.0)                              # 4 cylinders: 3000 / 60 x 2 = 100 Hz
+    x = r.samples(sa.AUDIO_RATE)
+    assert len(x) == 48000 and max(abs(v) for v in x) <= 1.0 and rms(x) > 0.05
+    freq, mag = _spectrum(x, sa.AUDIO_RATE)
+    assert abs(freq[mag.argmax()] - 100.0) < 2.0
+    harmonic = mag[(freq > 195) & (freq < 205)].max()          # the 2nd harmonic is in the band too
+    assert 0.03 < harmonic / mag.max() < 0.6
+
+
+def test_audio_waveform_is_limited_to_the_transducers_band():
+    from oversteer import seat_shaker_audio as sa
+    low, high = _engine_renderer(3000.0), _engine_renderer(24000.0)       # 100 Hz and 800 Hz fundamentals
+    # the synth alone is as loud at both; the band limit takes the high one away, the low one passes
+    assert rms(low.samples(sa.AUDIO_RATE)) > 20 * rms(high.samples(sa.AUDIO_RATE))
+    for hz, lo, hi in ((50.0, 0.9, 1.1), (200.0, 0.45, 0.55), (1000.0, 0.0, 0.01)):    # gain at a few Hz: -6 dB at the corner
+        r2 = sa.AudioRenderer()
+        sine = [math.sin(2 * math.pi * hz * i / sa.AUDIO_RATE) for i in range(sa.AUDIO_RATE // 2)]
+        out = [r2.lp[1](r2.lp[0](v)) for v in sine]
+        gain = rms(out[len(out) // 2:]) / rms(sine[len(sine) // 2:])
+        assert lo <= gain <= hi, (hz, gain)
+
+
+def test_audio_frames_are_s16_stereo_and_stop_after_silence():
+    from oversteer import seat_shaker_audio as sa
+    r = _engine_renderer(3000.0)
+    data, audible = r.render(480)
+    assert audible and len(data) == 480 * 2 * 2
+    import array
+    pcm = array.array('h', data)
+    assert pcm[0::2] == pcm[1::2] and max(map(abs, pcm)) > 100
+    r.update(None)
+    audible = True
+    for _ in range(300):                                       # the synth fades, then a second of nothing
+        _, audible = r.render(480)
+    assert not audible
+
+
+class FakeSrc:
+    def __init__(self):
+        self.props, self.buffers = {}, []
+
+    def set_property(self, key, value):
+        self.props[key] = value
+
+    def emit(self, name, buf):
+        assert name == 'push-buffer'
+        self.buffers.append(buf)
+        return 'ok'
+
+
+class FakeGst:
+    class State:
+        PLAYING, NULL = 'playing', 'null'
+
+    class FlowReturn:
+        OK = 'ok'
+
+    class Buffer:
+        @staticmethod
+        def new_wrapped(data):
+            return bytes(data)
+
+    def __init__(self):
+        self.desc = None
+        self.states = []
+        self.src, self.sink = FakeSrc(), FakeSrc()
+        gst = self
+
+        class Pipeline:
+            def get_by_name(self, name):
+                return gst.src if name == 'src' else gst.sink
+
+            def set_state(self, state):
+                gst.states.append(state)
+        self.pipeline = Pipeline()
+
+    def parse_launch(self, desc):
+        self.desc = desc
+        return self.pipeline
+
+
+def test_audio_output_builds_a_small_buffer_pulse_pipeline_and_closes_to_silence():
+    from oversteer import seat_shaker_audio as sa
+    gst = FakeGst()
+    out = sa.AudioOutput('alsa_output.usb-card', gst=gst)
+    assert gst.desc.startswith('appsrc') and 'audioconvert' in gst.desc and 'pulsesink' in gst.desc
+    assert 'rate=48000' in gst.desc and 'buffer-time=16000' in gst.desc and 'latency-time=4000' in gst.desc
+    assert gst.sink.props == {'device': 'alsa_output.usb-card'} and gst.states == ['playing']
+    assert out.push(b'\x00\x01' * 480) and gst.src.buffers
+    assert out.configured_latency_ms() < 30.0
+    out.close()
+    out.close()
+    assert gst.states == ['playing', 'null'] and not out.push(b'\x00\x01')
+    default = sa.AudioOutput(None, gst=FakeGst())              # no device: the system default is left alone
+    assert default.sink.props == {}
+
+
+def test_sound_outputs_are_listed_by_the_device_monitor_without_opening_one():
+    from oversteer import seat_shaker_audio as sa
+
+    class Props:
+        def __init__(self, d):
+            self.d = d
+
+        def get_string(self, key):
+            return self.d.get(key)
+
+    class Dev:
+        def __init__(self, name, props):
+            self.name, self.props = name, props
+
+        def get_display_name(self):
+            return self.name
+
+        def get_properties(self):
+            return Props(self.props)
+
+    class Monitor:
+        started = stopped = False
+        filters = []
+
+        def add_filter(self, klass, caps):
+            self.filters.append(klass)
+
+        def start(self):
+            Monitor.started = True
+
+        def stop(self):
+            Monitor.stopped = True
+
+        def get_devices(self):
+            return [Dev('USB card', {'node.name': 'alsa_output.usb'}), Dev('Built-in', {'device.name': 'alsa_output.pci'}),
+                    Dev('No name', {})]
+
+    class Gst:
+        class DeviceMonitor:
+            @staticmethod
+            def new():
+                return Monitor()
+    assert sa.list_sinks(Gst) == [('alsa_output.pci', 'Built-in'), ('alsa_output.usb', 'USB card')]
+    assert Monitor.filters == ['Audio/Sink'] and Monitor.started and Monitor.stopped
+    assert sa.list_sinks(object()) == []                       # no GStreamer: an empty list, not an error
+
+
+class FakeAudio:
+    def __init__(self, device):
+        self.device, self.pushed, self.closed = device, [], False
+
+    def push(self, data):
+        self.pushed.append(len(data))
+        return True
+
+    def close(self):
+        self.closed = True
+
+
+def _run_child(monkeypatch, messages, seconds, **kw):
+    import threading
+    import signal as _signal
+    monkeypatch.setattr(sp, '_prctl', lambda *a: None)
+    monkeypatch.setattr(_signal, 'signal', lambda *a: None)
+    monkeypatch.setattr(sp, 'pad_candidates', lambda devices=None, root=None: [('/dev/input/event28', 'pad')])
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+
+    def feed():
+        for m in messages[:1]:
+            parent.send(pickle.dumps(m))
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            for m in messages[1:]:
+                parent.send(pickle.dumps(m))
+            time.sleep(0.01)
+        parent.close()
+    t = threading.Thread(target=feed)
+    t.start()
+    sp._child_main(child, 0, **kw)
+    t.join()
+
+
+def test_child_plays_audio_only_when_on_and_audio_is_chosen_and_closes_at_eof(monkeypatch):
+    opened = []
+    pads = []
+
+    def audio_opener(device):
+        opened.append(FakeAudio(device))
+        return opened[-1]
+    s = ('s', ss.frame_of(frame(rpm=3000.0, throttle=1.0, max_rpm=7000.0)))
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', 'sink.a'), s], 0.4,
+               opener=lambda path: pads.append(path), audio_opener=audio_opener)
+    assert len(opened) == 1 and opened[0].device == 'sink.a' and opened[0].closed
+    assert opened[0].pushed and sum(opened[0].pushed) > 0 and not pads    # audio, and the pad never touched
+    opened.clear()
+    _run_child(monkeypatch, [('cfg', False, None, 100, 100, 'audio', None), s], 0.2, audio_opener=audio_opener)
+    assert not opened                                                     # off: nothing is opened
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'controller', None), s], 0.2,
+               opener=lambda path: FakeDev(path, 'pad', (ecodes.FF_RUMBLE,)), audio_opener=audio_opener)
+    assert not opened                                                     # controller output: no audio
+
+
+def test_switching_the_output_closes_the_audio_output(monkeypatch):
+    opened = []
+
+    def audio_opener(device):
+        opened.append(FakeAudio(device))
+        return opened[-1]
+    import threading
+    import signal as _signal
+    monkeypatch.setattr(sp, '_prctl', lambda *a: None)
+    monkeypatch.setattr(_signal, 'signal', lambda *a: None)
+    monkeypatch.setattr(sp, 'pad_candidates', lambda devices=None, root=None: [])
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+
+    def feed():
+        parent.send(pickle.dumps(('cfg', True, None, 100, 100, 'audio', None)))
+        time.sleep(0.3)
+        parent.send(pickle.dumps(('cfg', True, None, 100, 100, 'controller', None)))
+        time.sleep(0.2)
+        assert opened and opened[0].closed                          # closed by the switch, before EOF
+        parent.close()
+    t = threading.Thread(target=feed)
+    t.start()
+    sp._child_main(child, 0, audio_opener=audio_opener)
+    t.join()
+
+
+def test_a_failing_audio_output_does_not_stop_the_child(monkeypatch):
+    def broken(device):
+        raise RuntimeError("no sound server")
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', None)], 0.2, audio_opener=broken)
+
+
+def test_set_config_carries_the_output_and_sink():
+    shaker = sp.ShakerProcess()
+    shaker.set_config(True, 'Pad', 50, 60, 'audio', 'sink.a')
+    assert shaker._cfg == (True, 'Pad', 50, 60, 'audio', 'sink.a')
+    shaker.set_config(True, None, 100, 100, 'bogus')
+    assert shaker._cfg[4:] == ('controller', None)
+
+
+def test_output_settings_round_trip_and_fall_back_app_wide(tmp_path):
+    from oversteer.model import Model
+    store = str(tmp_path / 'seat_shaker.ini')
+    old = Model.shaker_store, Model.shaker_global
+    try:
+        Model.load_shaker_store(store)
+        model = Model.__new__(Model)
+        model.data, model.ui = {'seat_shaker': None}, None
+        assert model.get_seat_shaker_output() == 'controller' and model.get_seat_shaker_audio_device() is None
+        model.set_seat_shaker_output('audio')
+        model.set_seat_shaker_audio_device('alsa_output.usb')
+        model.set_seat_shaker_output('nonsense')                   # not an output: the default
+        assert model.get_seat_shaker_output() == 'controller'
+        model.set_seat_shaker_output('audio')
+        Model.load_shaker_store(store)                             # a new start
+        other = Model.__new__(Model)
+        other.data, other.ui = {'seat_shaker': None}, None
+        assert other.get_seat_shaker_output() == 'audio' and other.get_seat_shaker_audio_device() == 'alsa_output.usb'
+        other.data['seat_shaker_output'] = 'controller'            # a profile that carries it wins
+        assert other.get_seat_shaker_output() == 'controller'
+        assert 'seat_shaker_output' in Model.SHAKER_KEYS and 'seat_shaker_audio_device' in Model.SHAKER_KEYS
+    finally:
+        Model.shaker_store, Model.shaker_global = old
+
+
+def test_the_advice_row_shows_only_with_a_controller_output():
+    gi = __import__('gi')
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import Gtk
+    from oversteer.gtk_ui import GtkUi
+    ui = GtkUi.__new__(GtkUi)
+    ui.seat_shaker_device_row, ui.seat_shaker_audio_row, ui.seat_shaker_advice_row = (Gtk.ListBoxRow() for _ in range(3))
+    for row in (ui.seat_shaker_device_row, ui.seat_shaker_audio_row, ui.seat_shaker_advice_row):
+        row.add(Gtk.Label(label='x'))
+    GtkUi._show_seat_shaker_output(ui, 'controller')
+    assert ui.seat_shaker_advice_row.get_visible() and ui.seat_shaker_device_row.get_visible()
+    assert not ui.seat_shaker_audio_row.get_visible()
+    GtkUi._show_seat_shaker_output(ui, 'audio')
+    assert not ui.seat_shaker_advice_row.get_visible() and not ui.seat_shaker_device_row.get_visible()
+    assert ui.seat_shaker_audio_row.get_visible()
+    assert 'driver' in GtkUi.SEAT_SHAKER_ADVICE and 'bass shaker' in GtkUi.SEAT_SHAKER_ADVICE

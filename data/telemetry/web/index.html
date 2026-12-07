@@ -2844,6 +2844,13 @@ function buildCs() {
     tex.appendChild(reg(T("Texture: " + label, null, "countersteer_texture_" + part)));
   const shk = mkPanel(b, "Seat shaker");
   shk.appendChild(reg(T("Seat shaker", "Plays the engine and the traction (wheelspin, lock-up, ABS, sliding) as vibration on a game controller's rumble motors on or under the seat. Pick the controller in the window. Off by default.", "seat_shaker")));
+  shk.appendChild(reg(Object.assign(mkSeg("Output", "Controller: a game controller's rumble motors. Audio: a sound output for a tactile transducer (bass shaker) on an amplifier, the engine's real frequency. Pick the sound output in the window.",
+    [["controller", "Controller"], ["audio", "Audio"]], (v) => change("seat_shaker_output", v)), {key: "seat_shaker_output"})));
+  const advice = el("div", "A dedicated seat shaker works better: a cheap tactile transducer (a \"bass shaker\", e.g. Dayton Audio TT25 or BST-1 class) with a small class-D amplifier, fed from any sound output (a cheap USB sound card keeps game audio separate). It needs no driver on Linux and gets the real engine frequency and far more force than a controller's motors: choose Audio as the output.", "hint");
+  shk.appendChild(reg({root: advice, update: (spec, can, state) => {
+    const out = state && state.settings && state.settings.seat_shaker_output;
+    advice.hidden = !out || out.value === "audio";
+  }}));
   shk.appendChild(reg(S("Engine level", percent, "The engine's vibration, 0 to 100 %.", "seat_shaker_engine")));
   shk.appendChild(reg(S("Traction level", percent, "The traction vibration, 0 to 100 %.", "seat_shaker_traction")));
   const game = mkPanel(b, "Game-specific");
