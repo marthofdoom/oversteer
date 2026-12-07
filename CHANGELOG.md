@@ -23,6 +23,7 @@
 - The power steering assist fades out with the engine off without a step.
 - ACR: two one-sample steps in the force are gone. The trail clamp no longer switches on as the front lateral force crosses 500 N (it cut the kingpin torque by up to 6 Nm at once; a tyre torque out of line with a small lateral force is now bounded at speed too, and left alone below 2.5 m/s where it is the tyres' twist), and the reversing bound comes in between 1.5 and 2.5 m/s backwards instead of at 1.5 (a 0.7 Nm step at the rim).
 - FH6: the car's mass is learnt all the time and played as a slewed blend (4 % per second at most) toward the live estimate, weighted by the fit's quality instead of accepted by a gate and a 700 kg floor (a weight tune settles within about 1-2 minutes of driving; 440 kg and 3 t cars are accepted, sanity bound 300-4000 kg); the engine's power is taken to the wheels by a stated driveline efficiency (0.90 front or rear drive, 0.85 all-wheel).
+- FH6: the road wheels' lock behind the steering ratio is the live one (it was a constant 0.75 rad), from steer against yaw rate over speed and the front-rear slip difference (the slip scale fitted, not assumed), slewed at 0.02 rad/s; 0.64-0.86 on the 13 cars recorded, the stored one or 0.75 until it holds.
 
 ### Telemetry
 - Data view: browse every run with filters, run details, each stage's PB history and trend, and Open in Run.

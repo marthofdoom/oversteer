@@ -2276,7 +2276,8 @@ class ForzaRack(RackForce):
       packet late: the difference is centred on the packet before the newest). A puddle under both fronts halves tp; one
       under a single front adds Drive pull's couple, scrub x PULL_FRACTION m_f g / 2 (only while Drive pull is on, as the
       scrub passed in is 0 otherwise).
-    - Constants: ratio 14 (no lock table), the car's wheel FORZA_CAR_WHEEL_MM (the profile's countersteer_car_wheel_mm wins
+    - Constants: the ratio is the wheel's half range over the road wheels' lock (ForzaLock, live, slewed; the stored lock or ALIGN_LOCK
+      until it has one; 14 without the wheel's range), the car's wheel FORZA_CAR_WHEEL_MM (the profile's countersteer_car_wheel_mm wins
       once the user has set one), assist 1.0, power steering always the model's. Nothing is learnt from the game's force
       (LEARNS False: no TorqueLearner, AssistDetector, game-shaped assist or fit gate).
     - Ready: the car moving (hysteresis) and known. The game's force, where fresh, is a safety check only: r(game_ffb_raw,
@@ -2286,9 +2287,9 @@ class ForzaRack(RackForce):
       is added after the output filter (kick_force), so its edge stays sharp."""
 
     LEARNS = False
-    STEER_RATIO = 14.0                   # without the wheel's range; with it, the ratio is the half range over FORZA_LOCK
-    ALIGN_LOCK = 0.75                    # rad: Forza maps full steer to about 0.75 rad of road wheel (L r / v + slip, steady driving,
-                                         # three cars, 0.73-0.76 at every speed and load measured); its learner never closes on Forza
+    STEER_RATIO = 14.0                   # without the wheel's range; with it, the ratio is the half range over the lock
+    ALIGN_LOCK = 0.75                    # rad: Forza maps full steer to about 0.75 rad of road wheel until the car's own is learnt (ForzaLock:
+                                         # 13 cars 0.64-0.86 where the fit holds, most 0.72-0.85; RatioLearner never closes on Forza)
     ASSIST = 1.0
     car_wheel_mm = FORZA_CAR_WHEEL_MM
     MOVING_ON = MIN_SPEED                # m/s to start ...
@@ -2301,6 +2302,7 @@ class ForzaRack(RackForce):
     MASS_SAVE_EVERY = 1.0                # s between hands of the learnt mass to the store
     PUDDLE_TP = 0.5                      # the pneumatic trail's share with a puddle under both fronts
     LOCK_SLEW = 0.02                     # rad/s: the road wheels' lock moves to the learnt one at this rate
+    LOCK_DISAGREE = 0.10                 # a stored lock this far from the live one is logged (the live one plays either way)
     spring_on = OVERALL_FORZA_SPRING     # the aligning spring (profile INI only: countersteer_forza_spring)
     SLIP_RAD = -0.2                    # rad of kinematic front slip per unit of Forza's normalised slip angle (corr -0.93 over 2 drives)
     AY_LEVEL_S = 0.5                     # s: what is slower than this comes from a_y, what is faster from v r
@@ -2319,6 +2321,8 @@ class ForzaRack(RackForce):
     def reset(self, car=None):
         stored = ffb_carprops.STORE.get_mass(car, self._pi) if car is not None else None
         self.mass_l = ffb_forza.MassLearner(stored)
+        self._lock_l = ffb_forza.ForzaLock()
+        self._lock_since = 0.0
         self._yaw = collections.deque(maxlen=3)         # (game time, yaw rate)
         self._lead = ffb_forza.SlipLead()
         self._ay_lp = self._fast_lp = self._ay_sample = self._ay_at = None
@@ -2337,29 +2341,37 @@ class ForzaRack(RackForce):
         self.moving = False
         self._low, self.low_kp, self._low_speed = ffb_forza.LowSpeedTorque(), 0.0, None      # (the parking-speed jacking torque, ffb_forza.LowSpeedTorque)
         super().reset(car)
+        self.lock_prior = ffb_carprops.STORE.get_lock(car) if car is not None else None
+        self.lock_prior = self.lock_prior if self.lock_prior and ffb_forza.ForzaLock.RANGE[0] <= self.lock_prior <= ffb_forza.ForzaLock.RANGE[1] else None
+        self.lock, self.lock_known = self.lock_prior or self.ALIGN_LOCK, True        # (the stored or approximate lock plays at once; _learn_lock moves it)
+        self.lock_target, self.lock_live = self.lock, False
         self.ratio, self.assist = self._mapped_ratio(), self.ASSIST
         self.ratio_known = True
-        self.lock, self.lock_known = self.ALIGN_LOCK, True        # (the approximation plays at once; _learn_lock moves it)
         self.lock_learnt_at = None
 
     def _mapped_ratio(self):
-        """The overall ratio as the hands feel it: the wheel's half range over the road wheels' lock (as ACR's is learnt from its
-        wheel mapping); STEER_RATIO without the range."""
+        """The overall ratio as the hands feel it: the wheel's half range over the road wheels' lock now (ForzaLock's, slewed; as ACR's is
+        learnt from its wheel mapping); STEER_RATIO without the range."""
         if not self.wheel_range:
             return self.STEER_RATIO
-        return min(max(math.radians(self.wheel_range / 2.0) / self.ALIGN_LOCK, ffb_carprops.RATIO_RANGE[0]), ffb_carprops.RATIO_RANGE[1])
+        return min(max(math.radians(self.wheel_range / 2.0) / self.lock, ffb_carprops.RATIO_RANGE[0]), ffb_carprops.RATIO_RANGE[1])
 
     def _learn_lock(self, t, sample, dt):
-        """The aligning spring's frame: the lock and ratio from the car's own motion (RackForce._learn_ratio: Ackermann
-        steer-to-road-wheel angle at low lateral acceleration; Forza has no tyre slip angles in rad, no lock, no ratio
-        table), the lock slewing from the start value at LOCK_SLEW rad/s so the spring does not step."""
-        before = self.lock
-        self._learn_ratio(sample, dt)
-        learnt, self.lock = self.lock, before
-        if learnt != before:
-            if self.lock_learnt_at is None:
-                self.lock_learnt_at = t
-            self.lock += min(max(learnt - before, -self.LOCK_SLEW * dt), self.LOCK_SLEW * dt)
+        """The road wheels' lock from the car's own motion (ffb_forza.ForzaLock), looked at once a second; the lock in use slews to it (or
+        to the prior it starts from) at LOCK_SLEW rad/s, so neither the ratio nor the aligning spring steps."""
+        self._lock_l.add(t, sample)
+        self._lock_since += dt
+        if self._lock_since >= 1.0:
+            self._lock_since = 0.0
+            learnt = self._lock_l.lock()
+            if learnt is not None:
+                if not self.lock_live:
+                    self.lock_live, self.lock_learnt_at = True, t
+                    if self.lock_prior and abs(learnt / self.lock_prior - 1.0) > self.LOCK_DISAGREE:
+                        logging.info("Countersteer FFB: %s lock %.2f rad (stored %.2f): the live one plays", self.car, learnt, self.lock_prior)
+                self.lock_target = learnt
+                ffb_carprops.STORE.set_lock(self.car, learnt)
+        self.lock += min(max(self.lock_target - self.lock, -self.LOCK_SLEW * dt), self.LOCK_SLEW * dt)
         self.ratio = self._mapped_ratio()          # the wheel's range can arrive or change after the reset
 
     def _restart(self):

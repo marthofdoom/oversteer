@@ -899,6 +899,67 @@ class MassLearner:
             self.moved = (self._prior, live, live)
 
 
+class ForzaLock:
+    """The road wheels' steering lock (rad per unit of the game's steer) from the car's own motion, for Forza (RatioLearner's
+    through-the-origin Ackermann fit does not close on it: with the slip scale and the wheelbase assumed it reads 0.24-0.98 across
+    sessions of one car). Kinematics: steer lock = alpha_f - alpha_r + L yaw / v, with Forza's normalised slip angles n = alpha / s:
+    steer = a (n_f - n_r) + b (yaw / v), a = s / lock, b = L / lock. Regressed on both (the slip scale s is the car's own, not assumed;
+    moments weighted over TAU s), lock = WHEELBASE / b: stable across the sessions of one car (4090 0.73-0.78, 3859 0.82-0.85, 615
+    0.76, 2470 0.64-0.67) where it fits (r2 >= R2_MIN); the wheelbase is the one assumed number (lock moves with it 1:1, the force with
+    lock). Gates: speed over V_MIN, both axles' mean slip under N_MAX, |yaw / v| under W_MAX, no brake or handbrake, steps under GAP s."""
+
+    TAU = 120.0                          # s
+    V_MIN = 10.0                         # m/s
+    N_MAX = 1.0                          # normalised slip: outside it the tyre is sliding and the yaw rate is not the steer's
+    W_MAX = 0.2                          # rad/m: |yaw / v|
+    GAP = 0.1                            # s
+    MIN_W = 30.0                         # s of gated samples before the fit is believed
+    R2_MIN = 0.75                        # of the steer: 2430, 3629, 3827 (0.25-0.66) say nothing reliable
+    A_RANGE = (-0.8, -0.05)              # s / lock: the slip's own scale (measured -0.14 to -0.40 per unit, over lock 0.75: Forza's slip is a tyre's)
+    RANGE = (0.35, 1.3)                  # rad
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._s = [0.0] * 6              # u u, u w, w w, u y, w y, y y
+        self._w = 0.0
+        self._last = None
+        self.r2 = self.a = self.b = None
+
+    def add(self, t, sample):
+        last, self._last = self._last, t
+        v, yaw, steer, sa = sample.speed, sample.yaw_rate, sample.steer, sample.slip_angle
+        if last is None or not 0.0 < t - last <= self.GAP or not (finite(v) and finite(yaw) and finite(steer)):
+            return
+        if v < self.V_MIN or sa is None or len(sa) < 4 or not all(finite(x) for x in sa[:4]) or sample.brake > 0.2 or sample.handbrake:
+            return
+        nf, nr, w = 0.5 * (sa[0] + sa[1]), 0.5 * (sa[2] + sa[3]), yaw / v
+        if abs(nf) > self.N_MAX or abs(nr) > self.N_MAX or abs(w) > self.W_MAX:
+            return
+        dt, u = t - last, nf - nr
+        decay = math.exp(-dt / self.TAU)
+        s = self._s
+        for i, x in enumerate((u * u, u * w, w * w, u * steer, w * steer, steer * steer)):
+            s[i] = s[i] * decay + dt * x
+        self._w = self._w * decay + dt
+
+    def lock(self):
+        """The lock (rad per unit of steer), None until the fit is good."""
+        suu, suw, sww, suy, swy, syy = self._s
+        if self._w < self.MIN_W or syy <= 0.0:
+            return None
+        co = _solve2(suu, suw, sww, suy, swy)
+        if co is None:
+            return None
+        self.a, self.b = co
+        self.r2 = 1.0 - (syy - co[0] * suy - co[1] * swy) / syy
+        if self.b <= 0.0 or not self.A_RANGE[0] <= self.a <= self.A_RANGE[1] or self.r2 < self.R2_MIN:
+            return None
+        lock = WHEELBASE / self.b
+        return lock if self.RANGE[0] <= lock <= self.RANGE[1] else None
+
+
 class SlipLead:
     """The fast part of the front lateral force from the fronts' slip. Forza's Newton Fy_f (front_lateral) rises only when the car
     has answered; the front tyres' normalised slip angle moves with the steering at once. A complementary filter: Newton's

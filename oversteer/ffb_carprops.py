@@ -82,6 +82,7 @@ P99_RANGE = (5.0, 4000.0)                # Nm: the front steering torque's p99 k
 SAVE_P99_STEP = 0.03                     # a p99 moved this share from what was saved is worth saving
 FRAME_SLOPE_RANGE = (0.3, 2.0)           # the wheel's position per expected degree kept per car (ffb_dynamics.FrameCheck.SLOPE)
 LOCK_RANGE = (0.3, 0.8)                  # rad: the road wheels' steering lock per unit of steer (RatioLearner's), believed in this
+STORE_LOCK_RANGE = (0.3, 1.3)            # rad: what the store keeps (ffb_forza.ForzaLock's range: FH6's cars measure 0.64-0.86)
 MIN_A = 0.05                             # share of the strength hint: a fit with a lower Mz weight says nothing
 
 
@@ -143,7 +144,7 @@ class Store:
                                     except (TypeError, ValueError):
                                         pass
                         lock = v.get('lock')
-                        if isinstance(lock, (int, float)) and math.isfinite(lock) and LOCK_RANGE[0] <= lock <= LOCK_RANGE[1]:
+                        if isinstance(lock, (int, float)) and math.isfinite(lock) and STORE_LOCK_RANGE[0] <= lock <= STORE_LOCK_RANGE[1]:
                             self._steer_lock[car] = float(lock)
                         frames = v.get('frame')
                         if isinstance(frames, dict):

@@ -318,6 +318,50 @@ def test_the_mass_is_kept_per_tune_with_the_car_as_the_fallback(tmp_path):
         ffb_carprops.ASYNC = old
 
 
+# -- the live lock --
+
+def lock_stream(rack_or_lock, lock=0.8, a=-0.3, seconds=80.0, hz=60.0, noise=0.0, t0=0.0, seed=1):
+    """A drive whose steer follows the kinematics: steer = a (n_f - n_r) + b yaw / v, b = WHEELBASE / lock."""
+    rng = random.Random(seed)
+    b = fz.WHEELBASE / lock
+    for i in range(int(seconds * hz)):
+        t = t0 + i / hz
+        v = 18.0 + 6.0 * math.sin(t / 9.0)
+        w = 0.05 * math.sin(t / 2.0) + 0.03 * math.sin(t / 0.7)
+        u = 0.35 * math.sin(t / 1.3 + 1.0) + 0.2 * math.sin(t / 3.1)
+        s = fsample(t, speed=v, yaw=w * v, steer=a * u + b * w + rng.gauss(0.0, noise), slip_angle=(u / 2, u / 2, -u / 2, -u / 2))
+        if hasattr(rack_or_lock, 'feed'):
+            rack_or_lock.feed(t, s, None)
+        else:
+            rack_or_lock.add(t, s)
+
+
+def test_the_lock_is_learnt_from_the_kinematics_where_the_fit_is_good():
+    learner = fz.ForzaLock()
+    lock_stream(learner, lock=0.8)
+    assert learner.lock() == pytest.approx(0.8, rel=0.03) and learner.a == pytest.approx(-0.3, rel=0.05)
+    assert fz.ForzaLock().lock() is None                                # no evidence
+    noisy = fz.ForzaLock()
+    lock_stream(noisy, lock=0.8, noise=0.5)                             # the steer unrelated to the motion: r2 under the bar
+    assert noisy.lock() is None and noisy.r2 < fz.ForzaLock.R2_MIN
+    wrong_sign = fz.ForzaLock()
+    lock_stream(wrong_sign, lock=0.8, a=+0.3)                           # the slip scale's sign is the game's: refused
+    assert wrong_sign.lock() is None
+
+
+def test_the_rack_plays_the_live_lock_slewed_and_the_ratio_follows_it():
+    rack = fe.ForzaRack()
+    rack.wheel_range = 900.0
+    rack.reset(CAR)
+    assert rack.lock == rack.ALIGN_LOCK and rack.ratio == pytest.approx(math.radians(450.0) / rack.ALIGN_LOCK)
+    lock_stream(rack, lock=0.9, seconds=30.0)
+    assert rack.lock_live is False or rack.lock <= rack.ALIGN_LOCK + rack.LOCK_SLEW * 30.0 + 1e-9    # slews at LOCK_SLEW, no step
+    lock_stream(rack, lock=0.9, seconds=120.0, t0=30.0)
+    assert rack.lock_live and rack.lock == pytest.approx(0.9, rel=0.04)
+    assert rack.ratio == pytest.approx(math.radians(450.0) / rack.lock)
+    assert rack.lock_learnt_at is not None
+
+
 # -- the output filter --
 
 def run_filter(hz, step, seconds=0.3, pass_dt=0.001, flt=None):
