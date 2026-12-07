@@ -1190,3 +1190,133 @@ def test_brake_pull_follows_the_lighter_wheel_saturating_and_its_sign():
     assert right_light < 0.0 < left_light
     assert left_light == pytest.approx(-right_light)
     assert _braking(None) is None
+
+
+# -- Drive pull's brake side for FH6 (WheelLoads + BrakePull) and the throttle side --
+
+def test_wheel_loads_keep_the_weight_move_the_front_with_ax_and_the_left_with_ay():
+    wl, m = fz.WheelLoads(), 1400.0
+    even = wl.step((0.0, 0.0, 0.0), 0.0, m, 0.55)
+    assert sum(even) == pytest.approx(m * fz.G) and even[0] == pytest.approx(even[1])
+    brk = wl.step((-8.0, 0.0, 0.0), math.nan, m, 0.55)
+    assert sum(brk) == pytest.approx(m * fz.G) and brk[0] + brk[1] > even[0] + even[1]
+    # a_y > 0 is a force to the left: the right wheel carries more
+    left = wl.step((0.0, 6.0, 0.0), math.nan, m, 0.55)
+    assert left[0] < left[1] and left[0] - left[1] == pytest.approx(-fz.WHEEL_ROLL * m * 6.0)
+    assert wl.step(None, 0.0, m, 0.55) is None and wl.step((0.0, 0.0, 0.0), 0.0, 0.0, 0.55) is None
+
+
+def test_wheel_loads_learn_the_spring_rate_from_the_cornering_and_play_the_travel_difference():
+    wl, m, k_true, t = fz.WheelLoads(), 1400.0, 60000.0, 0.0
+    assert wl.rate() is None
+    while t < 20.0:                                  # cornering at +-6 m/s^2 with the travel the rate would make
+        ay = 6.0 * math.sin(2.0 * math.pi * 0.3 * t)
+        wl.learn(t, (0.0, ay, 0.0), -fz.WHEEL_ROLL * m * ay / k_true, m, 25.0)
+        t += 0.01
+    assert wl.rate() == pytest.approx(k_true, rel=0.02)
+    out = wl.step((0.0, 0.0, 0.0), 0.003, m, 0.55)     # a bump under the left front alone: travel difference, no a_y
+    assert out[0] - out[1] == pytest.approx(k_true * 0.003, rel=0.02)
+    # no rate from the straight (under WHEEL_K_AY) or from an impact's frozen learner
+    still = fz.WheelLoads()
+    for i in range(3000):
+        still.learn(i * 0.01, (0.0, 0.5, 0.0), 0.002, m, 25.0)
+    assert still.rate() is None
+
+
+def test_the_throttle_pull_is_the_front_driven_cars_and_follows_the_lighter_wheel(monkeypatch):
+    monkeypatch.setattr(fz, 'THROTTLE_PULL', True)
+    def drive(loads, share, ax=3.0, thr=0.8):
+        bp, t, out = fz.BrakePull(), 0.0, 0.0
+        while t < 3.0:
+            out = bp.step(t, (ax, 0.0, 0.0), 25.0, loads, 0.0, throttle=thr, drive=share)
+            t += 0.01
+        return out
+    light_right = (4500.0, 400.0, 3000.0, 3000.0)
+    assert drive(light_right, 0.0) == 0.0                        # rear-driven: no throttle side
+    assert drive(light_right, 1.0, thr=0.0) == 0.0               # off the throttle
+    assert drive((3000.0,) * 4, 1.0) == pytest.approx(0.0, abs=1e-6)
+    right, left = drive(light_right, 1.0), drive((400.0, 4500.0, 3000.0, 3000.0), 1.0)
+    assert right > 0.0 > left and right == pytest.approx(-left)  # the drive force is forward: the heavier wheel's Fx_FL - Fx_FR is positive
+    assert drive(light_right, 0.5) < right                       # a share of it for an all-wheel-drive front
+
+
+def test_brake_pull_learners_stand_while_not_learning():
+    loads = (4500.0, 700.0, 3000.0, 3000.0)
+
+    def run(learn):
+        bp = fz.BrakePull()
+        for i in range(1000):
+            bp.step(i * 0.01, (-6.0, 0.0, 0.0), 25.0, loads, 0.6)
+        mu = bp.mu()
+        for i in range(1000, 2000):                  # much harder braking on a heavier car: would move the grip's p90 and the mass
+            bp.step(i * 0.01, (-14.0, 0.0, 0.0), 25.0, (6000.0,) * 4, 0.6, learn=learn)
+        return mu, bp
+    mu, frozen = run(False)
+    assert mu != fz.BRAKE_PULL_MU0                  # (it had learnt before the freeze)
+    assert frozen.mu() == mu and frozen.mass == pytest.approx(sum(loads) / fz.G)
+    mu, live = run(True)
+    assert live.mu() != mu and live.mass != pytest.approx(sum(loads) / fz.G)
+
+
+def _forza_braking(pull=True, brk=0.8, ay=0.0, susp=(0.0, 0.0, 0.0, 0.0), seconds=3.0):
+    rack = forza_rack(pull=pull)
+    t, s = 0.0, None
+    while t < seconds:
+        s = fsample(t, speed=25.0, ay=ay, yaw=0.0, cs=0.0, brake=brk, accel=(-9.0, ay, 0.0), susp=susp)
+        rack.feed(t, s, None)
+        t += 1.0 / 60.0
+    return rack, s
+
+
+def test_fh6_brake_pull_follows_the_lighter_front_and_plays_only_with_drive_pull_on(monkeypatch):
+    monkeypatch.setattr(fz, 'FH6_BRAKE_PULL', True)
+    # cornering to the left (a_y > 0 loads the right front through the transfer fallback): the left front is the light one
+    rack, s = _forza_braking(ay=6.0)
+    assert rack.pull_dfx > 0.0                      # Fx_FL - Fx_FR: the left front brakes less (its force is less negative)
+    flipped, _ = _forza_braking(ay=-6.0)
+    assert flipped.pull_dfx == pytest.approx(-rack.pull_dfx) and flipped.pull_dfx < 0.0
+    straight, _ = _forza_braking(ay=0.0)
+    assert abs(straight.pull_dfx) < 1.0
+    on, off = rack.pull_scrub(), forza_rack(pull=False).pull_scrub()
+    assert off == 0.0 and on > 0.0
+    base = rack._front(s, None, 0.0)
+    assert rack._front(s, None, on) == pytest.approx(base - on * rack.pull_dfx)
+    off_rack, so = _forza_braking(pull=False, ay=6.0)
+    assert off_rack._front(so, None, off_rack.pull_scrub()) == pytest.approx(off_rack._front(so, None, 0.0))
+    # no brake: nothing
+    free, _ = _forza_braking(brk=0.0, ay=6.0)
+    assert free.pull_dfx == 0.0
+
+
+def test_fh6_pull_estimates_stand_while_the_impact_gate_is_not_ok(monkeypatch):
+    monkeypatch.setattr(fz, 'FH6_BRAKE_PULL', True)
+
+    def run(mode):
+        rack, s = _forza_braking(ay=6.0)
+        mu, sw = rack._brake_pull.mu(), rack._wheel_loads.sw
+        rack._imp_mode = mode
+        for i in range(600):
+            t = 10.0 + i / 60.0                    # a hit: far harder braking and cornering than the drive had
+            rack._pull(t, fsample(t, speed=25.0, ay=11.0, cs=0.0, brake=1.0, accel=(-16.0, 11.0, 0.0), susp=(0.01, -0.01, 0.0, 0.0)))
+        return mu, sw, rack
+    mu, sw, held = run(fz.ImpactGate.HOLD)
+    assert held._brake_pull.mu() == mu and held._wheel_loads.sw == sw
+    mu, sw, live = run(fz.ImpactGate.OK)
+    assert live._brake_pull.mu() != mu and live._wheel_loads.sw > sw
+
+
+def test_the_rate_must_be_positive():
+    wl = fz.WheelLoads()
+    for i in range(3000):                           # travel against the transfer: a negative rate, refused
+        ay = 6.0 * math.sin(i * 0.05)
+        wl.learn(i * 0.01, (0.0, ay, 0.0), 0.5 * fz.WHEEL_ROLL * 1400.0 * ay / 60000.0, 1400.0, 25.0)
+    assert wl.sw > fz.WHEEL_K_MIN and wl.rate() is None
+
+
+def test_both_pull_flags_are_off_by_default():
+    assert fz.FH6_BRAKE_PULL is False and fz.THROTTLE_PULL is False
+    rack, s = _forza_braking(ay=6.0)
+    assert rack.pull_dfx == 0.0
+    assert rack._front(s, None, rack.pull_scrub()) == pytest.approx(rack._front(s, None, 0.0))
+    bp = fz.BrakePull()
+    assert bp.step(0.0, (3.0, 0.0, 0.0), 25.0, (4500.0, 400.0, 3000.0, 3000.0), 0.0, throttle=0.9, drive=1.0) == 0.0

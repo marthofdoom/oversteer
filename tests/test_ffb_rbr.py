@@ -2012,3 +2012,42 @@ def test_a_car_change_restarts_the_brake_grip():
     assert rack._brake_pull.mu() != fz.BRAKE_PULL_MU0
     rack.set_car('rbr/106')
     assert rack._brake_pull.mu() == fz.BRAKE_PULL_MU0 and rack.pull_dfx == 0.0
+
+
+def test_the_throttle_pull_plays_for_front_driven_cars_only_and_stands_during_an_impact(monkeypatch):
+    monkeypatch.setattr(fz, 'THROTTLE_PULL', True)
+    def run(drive, mode=fz.ImpactGate.OK):
+        rack = derived_rack()
+        rack.pull_on, rack.pull_level, rack._imp_mode = True, 1.0, mode
+        t = 0.0
+        while t < 3.0:
+            s = physics_sample(t, ay=0.0)
+            s.accel, s.brake, s.throttle, s.drivetrain, s.tyre_load = (3.0, 0.0, 0.0), 0.0, 0.9, drive, (4500.0, 400.0, 3000.0, 3000.0)
+            rack.feed(t, s, None)
+            t += 1 / 236.0
+        return rack
+    fwd, rwd = run('fwd'), run('rwd')
+    assert fwd.pull_dfx > 0.0 and rwd.pull_dfx == 0.0        # Fx_FL - Fx_FR: the heavier left drives more
+    def braking(mode):
+        rack = derived_rack()
+        rack.pull_on, rack.pull_level = True, 1.0
+        rack._imp_mode = mode
+        rack._impact_check = lambda *a: mode          # (the gate's verdict, as the derived path asks for it; _pull reads _imp_mode)
+        for k in range(236 * 12):                    # 12 s: past BRAKE_PULL_MU_N samples at 20 Hz
+            s = physics_sample(k / 236.0, ay=0.0)
+            s.accel, s.brake, s.throttle, s.tyre_load = (-9.0, 0.0, 0.0), 0.8, 0.0, (4500.0, 700.0, 3000.0, 3000.0)
+            rack.feed(k / 236.0, s, None)
+        return rack
+    held, live = braking(fz.ImpactGate.HOLD), braking(fz.ImpactGate.OK)
+    assert live._brake_pull.mu() != fz.BRAKE_PULL_MU0                  # (it learns when the gate is OK)
+    assert held._brake_pull.mu() == fz.BRAKE_PULL_MU0 and held.pull_dfx < 0.0       # (the pull plays on, the grip is not learnt from the hit)
+
+
+def test_the_throttle_pull_is_off_by_default_for_rbr():
+    rack = derived_rack()
+    rack.pull_on, rack.pull_level = True, 1.0
+    for k in range(600):
+        s = physics_sample(k / 236.0, ay=0.0)
+        s.accel, s.brake, s.throttle, s.drivetrain, s.tyre_load = (3.0, 0.0, 0.0), 0.0, 0.9, 'fwd', (4500.0, 400.0, 3000.0, 3000.0)
+        rack.feed(k / 236.0, s, None)
+    assert rack.pull_dfx == 0.0
