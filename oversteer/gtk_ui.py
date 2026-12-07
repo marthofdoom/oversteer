@@ -612,23 +612,22 @@ class GtkUi:
     def set_driver_status(self, text):
         self.driver_status.set_markup(text)
 
-    def set_equipment(self, rows):
-        """rows: (include, kind, name, usb_id, status, sys_path)"""
+    def set_equipment(self, rows, held=()):
+        """rows: (include, kind, name, usb_id, status, sys_path); held: the sys_paths that can't be ticked."""
+        self.equipment_held = set(held)
         self.equipment_store.clear()
         for row in rows:
             self.equipment_store.append(list(row))
 
     def get_included_equipment(self):
-        return [row[5] for row in self.equipment_store if row[0]]
+        return [row[5] for row in self.equipment_store if row[0] and row[5] not in getattr(self, 'equipment_held', ())]
 
     def get_equipment_includes(self):
         """{sys_path: include} as currently shown."""
         return {row[5]: bool(row[0]) for row in self.equipment_store}
 
-    SHAKER_HELD = _("Used as a seat shaker")
-
     def toggle_equipment(self, path):
-        if self.equipment_store[path][4] == self.SHAKER_HELD:
+        if self.equipment_store[path][5] in getattr(self, 'equipment_held', ()):
             return
         self.equipment_store[path][0] = not self.equipment_store[path][0]
 

@@ -262,7 +262,7 @@ def build_combined_specs(wheel, others, spec_id='combined-wheel', shaker=()):
     button-only devices, plus one virtual device per axis device (a
     handbrake becomes a Fanatec ClubSport Handbrake). Returns the specs in
     the order they must be created so the wheel enumerates first."""
-    others = [d for d in others if not shaker_held(shaker, d.vendor, d.product, d.name, d.ff)]
+    others = [d for d in others if not shaker_held(shaker, d.vendor, d.product, d.name)]
     folded = [d for d in others if d.kind in (KIND_SHIFTER, KIND_BUTTONBOX)]
     separate = [d for d in others if d.kind not in (KIND_SHIFTER, KIND_BUTTONBOX)]
     specs = [build_combined_spec(wheel, folded, spec_id=spec_id, strict=True, shaker=shaker)]
@@ -290,7 +290,7 @@ def build_combined_spec(wheel, others, spec_id='combined-wheel', name=None, stri
     (one gear onto the PS button) or is dropped."""
     if wheel.kind != KIND_WHEEL:
         raise ValueError("the combined device must be built around a wheel")
-    others = [d for d in others if not shaker_held(shaker, d.vendor, d.product, d.name, d.ff)]
+    others = [d for d in others if not shaker_held(shaker, d.vendor, d.product, d.name)]
     # identity 'wheel' (default): the combined device keeps the wheel's real
     # identity so games apply their built-in profile. 'generic': present as
     # "Oversteer Combined Wheel" — needed for Forza Horizon 6 under Proton,

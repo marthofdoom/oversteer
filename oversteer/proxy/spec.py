@@ -160,19 +160,17 @@ class Identity:
 SHAKER_HD_ID = (0x057e, 0x2009)        # the Switch Pro Controller (seat_shaker_hd's 'hd' output)
 
 
-def shaker_held(outputs, vendor, product, name, rumble=False):
-    """Whether a device is chosen as a seat-shaker output ('hd': the Switch Pro, 'pad:NAME': that pad by name, 'pad:':
-    the first rumble pad). Such a device is neither combined nor hidden: the shaker has to open it. `name` is the
-    evdev name, or a source's name pattern (a combined spec's '^name$'); `rumble` is only known for real equipment."""
+def shaker_held(outputs, vendor, product, name):
+    """Whether a device is chosen as a seat-shaker output ('hd': the Switch Pro, 'pad:NAME': that pad by name; the
+    caller resolves a bare 'pad:' to the pad the shaker would pick, see Controller._shaker_outputs). Such a device is
+    neither combined nor hidden: the shaker has to open it. `name` is the evdev name, or a source's name pattern
+    (a combined spec's '^name$'); both are compared literally."""
     for out in outputs or ():
         if out == 'hd' and (vendor, product) == SHAKER_HD_ID:
             return True
-        if out.startswith('pad:'):
-            pad = out[4:]
-            if pad and name and (pad == name or re.search(name, pad)):
-                return True
-            if not pad and rumble:
-                return True
+        pad = out[4:] if out.startswith('pad:') else ''
+        if pad and name in (pad, '^' + re.escape(pad) + '$'):
+            return True
     return False
 
 

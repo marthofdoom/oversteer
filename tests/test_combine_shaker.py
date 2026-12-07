@@ -27,8 +27,9 @@ def test_shaker_held_matching():
     assert shaker_held(('pad:Foo Pad',), 1, 2, '^Foo\\ Pad$')
     assert shaker_held(('pad:Foo Pad',), 1, 2, 'Foo Pad')
     assert not shaker_held(('pad:Foo Pad',), 1, 2, 'Other')
-    assert shaker_held(('pad:',), 1, 2, 'Other', rumble=True)
-    assert not shaker_held(('pad:',), 1, 2, 'Other', rumble=False)
+    assert not shaker_held(('pad:',), 1, 2, 'Other')
+    assert shaker_held(('pad:Pad [v2',), 1, 2, 'Pad [v2')      # a name is not a pattern
+    assert shaker_held(('pad:Pad [v2',), 1, 2, '^Pad\\ \\[v2$')
     assert not shaker_held(('audio',), 0x057e, 0x2009, 'x')
 
 
@@ -53,3 +54,16 @@ def test_stored_spec_is_pruned_and_hide_rules_skip_it():
     assert all(s.vendor != 0x057e for s in pruned.sources.values())
     assert all(m.source in pruned.sources for m in pruned.mappings)
     assert 'wheel' in pruned.sources
+
+
+def test_resolved_outputs():
+    from oversteer.gui import resolve_shaker_outputs
+    pads = [('/dev/input/event5', 'Pad A'), ('/dev/input/event6', 'Pad B')]
+    assert resolve_shaker_outputs(False, ('pad:', 'hd'), pads) == ()
+    assert resolve_shaker_outputs(True, ('pad:',), pads) == ('pad:Pad A',)        # the first only; a wheel is no candidate
+    assert resolve_shaker_outputs(True, ('pad:Pad A', 'pad:'), pads) == ('pad:Pad A', 'pad:Pad B')
+    assert resolve_shaker_outputs(True, ('pad:',), []) == ()
+    assert resolve_shaker_outputs(True, ('audio', 'hd'), pads) == ('hd',)
+    # default config + G29: nothing held, the wheel stays combinable
+    held = resolve_shaker_outputs(True, ('pad:',), pads)
+    assert not shaker_held(held, 0x046d, 0xc24f, 'G29 Wheel')
