@@ -259,6 +259,15 @@ BRAKE_PULL_MU_SHARE = 0.9
 BRAKE_PULL_MU_PCT = 90.0
 BRAKE_PULL_MU_S = 120.0                  # s of braking decelerations the grip is read over
 BRAKE_PULL_MU_N = 100                    # samples (of the ones kept, 20 Hz) before it counts
+# Throttle side (torque steer from uneven drive force, FRONT-driven cars only): the front share of the drive force m (a_x + drag), shared by the
+# same command and caps. NOT included: the half-shafts' angle (unequal lengths, joint angles: car geometry no game sends). Drag is the air's
+# 1/2 rho CdA v^2 (CdA 0.65 m^2, an average road car) and the rolling resistance 0.012 m g, so the drive force is a_x alone plus them.
+THROTTLE_PULL_GAIN = 1.1                 # amplitude-matched on ACR's three all-wheel-drive cars at their true front share (0.71-1.66, scripts/ffb-pull-fit.py
+                                         # --route throttle; true loads, r2 0.31-0.35 over all throttle samples, 0.09-0.49 near-straight): no front-driven car in ACR's captures
+THROTTLE_PULL_MIN = 0.2                  # the throttle (0..1) over which the drive force counts
+THROTTLE_PULL_AX = 0.3                   # m/s^2: and the car is accelerating this much
+DRAG_CDA = 0.65 * 0.5 * 1.2              # N per (m/s)^2
+ROLLING = 0.012                          # of the weight
 BRAKE_PULL_MASS_TAU = 5.0                # s: the moving mass (sum of the loads / g), smoothed
 
 
@@ -293,8 +302,10 @@ class BrakePull:
             self._mu_at = t
             self._mu = BRAKE_PULL_MU_SHARE * _percentile_sorted(sorted(d for _t, d in self.brk), BRAKE_PULL_MU_PCT)
 
-    def step(self, t, accel, speed, load, pedal, gain=BRAKE_PULL_GAIN):
-        """The difference for one sample (None where an input is missing)."""
+    def step(self, t, accel, speed, load, pedal, gain=BRAKE_PULL_GAIN, throttle=0.0, drive=0.0, tgain=THROTTLE_PULL_GAIN, learn=True):
+        """The difference for one sample (None where an input is missing). `drive`: the share of the drive force the FRONT axle carries (1 for a
+        front-driven car, 0 otherwise: no throttle side), `throttle` the pedal (0..1). `learn` False (an impact: the loads and the
+        acceleration are not the tyres'): the mass and the grip keep their values."""
         if accel is None or len(accel) < 2 or load is None or len(load) < 4 or not all(finite(v) for v in (accel[0], accel[1], speed, pedal, *load[:4])):
             return None
         total = sum(load[:4])
@@ -303,14 +314,79 @@ class BrakePull:
         dt = 0.0 if self._at is None else min(max(t - self._at, 0.0), 0.5)
         self._at = t
         k = 1.0 if self.mass is None else min(dt / BRAKE_PULL_MASS_TAU, 1.0)
-        self.mass = total / G if self.mass is None else self.mass + k * (total / G - self.mass)
-        if pedal < BRAKE_PULL_MIN or accel[0] > BRAKE_PULL_AX or speed < GripScale.V_MIN:
+        if learn or self.mass is None:
+            self.mass = total / G if self.mass is None else self.mass + k * (total / G - self.mass)
+        if speed < GripScale.V_MIN:
             return 0.0
-        self._learn(t, -accel[0] / G)
+        if pedal < BRAKE_PULL_MIN and drive > 0.0 and finite(throttle) and throttle > THROTTLE_PULL_MIN and accel[0] > THROTTLE_PULL_AX:
+            force = drive * (self.mass * accel[0] + DRAG_CDA * speed * speed + ROLLING * total)
+            f_l, f_r = brake_split(force, self.mu() * max(load[0], 0.0), self.mu() * max(load[1], 0.0))
+            return tgain * (f_l - f_r)        # the drive force is forward: Fx_FL - Fx_FR = f_l - f_r
+        if pedal < BRAKE_PULL_MIN or accel[0] > BRAKE_PULL_AX:
+            return 0.0
+        if learn:
+            self._learn(t, -accel[0] / G)
         share = (load[0] + load[1]) / total
         mu = self.mu()
         f_l, f_r = brake_split(share * self.mass * -accel[0], mu * max(load[0], 0.0), mu * max(load[1], 0.0))
         return gain * (f_r - f_l)             # Fx = -f, so Fx_FL - Fx_FR = f_r - f_l
+
+
+# The four wheels' loads for a game that sends none (FH6): BrakePull's input, estimated from the car's mass, b/L, the body's acceleration and the
+# suspension travel. The axle share moves with a_x by the height over the wheelbase (WHEEL_HL; ACR's true front axle load against a_x gave 0.04-0.22
+# per car; the pull's r2 moves by .02 between 0 and .2, so the middle). The left-right difference of the FRONT axle (L - R, a_y > 0 = left force =
+# the right wheel loaded) is the travel difference times a learnt spring rate: a_y alone predicts ACR's true difference with r2 0.05-0.79 (the
+# transfer per kg and m/s^2 is 0.02-0.32 per car: roll stiffness, camber, aero), the travel difference 0.38-0.92. Without Fz to fit the rate on, it is
+# fitted to the transfer a_y would make with the middle car (WHEEL_ROLL), over the cornering samples: the travel carries the car's own split
+# and the bumps, the roll constant only its scale. Rear loads are the rest of the weight, evenly (the pull reads the axle share and the total only).
+WHEEL_HL = 0.12                          # h / L, the front axle's load moving with a_x (m a_x h / L per m/s^2)
+WHEEL_PULL_GAIN = 0.6                    # FH6's brake pull: the least-squares scale of the estimated-load prediction on ACR (mean 0.58, 0.28-0.88). NOT the
+                                         # amplitude match (1.6): at held r2 0.13 the match would play more noise than force
+WHEEL_ROLL = 0.24                        # front transfer per kg and m/s^2 of a_y, the middle of ACR's cars (0.13-0.32; one 0.02, one 0.05 off it)
+WHEEL_K_AY = 2.0                         # m/s^2: the rate is fitted on samples over this a_y
+WHEEL_K_TAU = 60.0                       # s: the fit's memory (moments, exponentially weighted)
+WHEEL_K_MIN = 5.0                        # s of cornering (weighted) before the rate counts
+WHEEL_AY_MAX = 12.0                      # m/s^2: the a_y the fit and the fallback read at most
+
+
+class WheelLoads:
+    """[FL, FR, RL, RR] loads (N) from the mass, b/L, the acceleration and the front travel difference (None where an input is missing);
+    `ds` (FL - FR travel, m, compression positive) is None when the game has none, then a_y's transfer stands in."""
+
+    def __init__(self):
+        self.sxy = self.sxx = self.sw = 0.0
+        self._at = None
+
+    def rate(self):
+        """N per m of travel difference, None until the fit has enough."""
+        if self.sw < WHEEL_K_MIN or self.sxx <= 0.0 or self.sxy == 0.0:
+            return None
+        return self.sxy / self.sxx
+
+    def learn(self, t, accel, ds, mass, speed):
+        """Feed one sample (the caller keeps impacts out): the moments of travel difference x the transfer a_y would make."""
+        dt = 0.0 if self._at is None else min(max(t - self._at, 0.0), 0.5)
+        self._at = t
+        decay = math.exp(-dt / WHEEL_K_TAU)
+        self.sxy, self.sxx, self.sw = self.sxy * decay, self.sxx * decay, self.sw * decay
+        if finite(ds) and abs(accel[1]) > WHEEL_K_AY and speed > GripScale.V_MIN:
+            ay = min(max(accel[1], -WHEEL_AY_MAX), WHEEL_AY_MAX)
+            self.sxy += dt * ds * (-WHEEL_ROLL * mass * ay)
+            self.sxx += dt * ds * ds
+            self.sw += dt
+
+    def step(self, accel, ds, mass, bl):
+        if accel is None or len(accel) < 2 or not (finite(accel[0]) and finite(accel[1]) and finite(mass) and mass > 0.0):
+            return None
+        front = min(max(mass * (G * bl - accel[0] * WHEEL_HL), 0.1 * mass * G), 0.9 * mass * G)
+        k = self.rate() if finite(ds) else None
+        if k is not None:
+            diff = k * ds
+        else:
+            diff = -WHEEL_ROLL * mass * min(max(accel[1], -WHEEL_AY_MAX), WHEEL_AY_MAX)
+        diff = min(max(diff, -front), front)
+        rear = 0.5 * (mass * G - front)
+        return ((front + diff) / 2.0, (front - diff) / 2.0, rear, rear)
 
 
 RELAX_LENGTH = 0.4                       # m: a car tyre's lateral relaxation length sigma (Pacejka, Tyre and Vehicle Dynamics: about 0.2-0.7 m; not in the

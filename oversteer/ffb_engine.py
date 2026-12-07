@@ -1473,7 +1473,7 @@ class RbrRack(RackForce):
     classifier's), the trail and scrub learner, the assist detector and Kickback (off for RBR: no tyre forces). Drive pull plays the
     brakes' couple, PULL_SCRUB x Fx_FL - Fx_FR, the difference estimated from the pedal, the loads and the deceleration (`_pull`, ffb_forza.BrakePull,
     validated on ACR by scripts/ffb-pull-fit.py), through RBR_PULL_SCRUB or the scrub ACR learnt for the same car (RBR's data cannot teach one); the derived
-    source only (NGP's own force may carry it); no throttle side. The aligning spring (RackForce.align, played through the driver as ACR's) works from a
+    source only (NGP's own force may carry it), with its throttle side on front-driven cars. The aligning spring (RackForce.align, played through the driver as ACR's) works from a
     kinematic front slip angle (`_slip`: the telemetry has no tyre slip angles), from the car table's ratio and lock.
 
     The sign latch is BeamNG's centring latch: on samples with little lateral acceleration
@@ -1869,11 +1869,16 @@ class RbrRack(RackForce):
 
     def _pull(self, t, sample):
         """Fx_FL - Fx_FR (N) of the brakes for Drive pull (ffb_forza.BrakePull: the pedal, the loads and the body's deceleration; the throttle side
-        is left out, the driven fronts' share of the torque not being sent); 0 where a channel is missing."""
+        is the front-driven cars' only: the half-shafts' angles are car geometry no game sends); 0 where a channel is missing; the learners stand
+        while the impact gate is not OK."""
         pedal = getattr(sample, 'pedal_pressure', None)
         pedal = pedal[0] / self.PEDAL_FULL if pedal else getattr(sample, 'brake', None)
+        throttle = getattr(sample, 'throttle', None)
         dfx = self._brake_pull.step(t, getattr(sample, 'accel', None), getattr(sample, 'speed', None), getattr(sample, 'tyre_load', None),
-                                    pedal if pedal is not None else math.nan)      # (learns always, plays only with Drive pull on: rim_torque)
+                                    pedal if pedal is not None else math.nan,       # (learns always, plays only with Drive pull on: rim_torque)
+                                    throttle=throttle if throttle is not None else 0.0,
+                                    drive=1.0 if getattr(sample, 'drivetrain', None) == 'fwd' else 0.0,
+                                    learn=self._imp_mode == ffb_forza.ImpactGate.OK)
         self.pull_dfx = dfx or 0.0
 
     def _filtered(self, which, t, x):
@@ -2181,6 +2186,7 @@ class ForzaRack(RackForce):
         self._sides = (0, 0)                            # the one-sided rumble / puddle now (+1 FL, -1 FR)
         self._trigger = None                            # (time, step of Fx_FL - Fx_FR)
         self._mass_saved = None
+        self._brake_pull, self._wheel_loads, self.pull_dfx = ffb_forza.BrakePull(), ffb_forza.WheelLoads(), 0.0   # (Drive pull's brake side, per car)
         self.moving = False
         super().reset(car)
         self.ratio, self.assist = self._mapped_ratio(), self.ASSIST
@@ -2302,6 +2308,25 @@ class ForzaRack(RackForce):
         self._fy_last[slot] = fy
         return fy
 
+    def _pull(self, t, sample):
+        """Fx_FL - Fx_FR (N) of the brakes for Drive pull (ffb_forza.BrakePull) from loads Forza does not send: ffb_forza.WheelLoads estimates
+        them from the learnt mass, b/L, the acceleration and the front travel difference (the spring rate learnt on the cornering), at
+        WHEEL_PULL_GAIN (ACR held r2 0.13 against RBR's 0.48 on true loads). No throttle side: the same estimate gives r2 about 0 for it on
+        ACR (scripts/ffb-pull-fit.py --route throttle). The learners stand while the impact gate is not OK; 0 where a channel is missing."""
+        accel, su, ok = sample.accel, sample.susp, self._imp_mode == ffb_forza.ImpactGate.OK
+        ds = su[0] - su[1] if su is not None and len(su) > 1 and ffb_forza.finite(su[0]) and ffb_forza.finite(su[1]) else math.nan
+        self.pull_dfx = 0.0
+        if accel is None or len(accel) < 2 or not (ffb_forza.finite(accel[0]) and ffb_forza.finite(accel[1])) or not ffb_forza.finite(sample.speed):
+            return
+        if ok:
+            self._wheel_loads.learn(t, accel, ds, self.mass, sample.speed)
+        loads = self._wheel_loads.step(accel, ds, self.mass, ffb_forza.front_share(sample.drivetrain))
+        if loads is None:
+            return
+        dfx = self._brake_pull.step(t, accel, sample.speed, loads, sample.brake if sample.brake is not None else math.nan,
+                                    gain=ffb_forza.WHEEL_PULL_GAIN, learn=ok)
+        self.pull_dfx = dfx or 0.0
+
     def _front(self, sample, trail=None, scrub=None):
         """Newton's kingpin torque (ffb_forza), None without the acceleration. `scrub`: Drive pull's radius (m)."""
         accel = sample.accel
@@ -2331,6 +2356,7 @@ class ForzaRack(RackForce):
                 # the drag of the puddled side: Fx on that wheel falls, -scrub x (Fx_FL - Fx_FR) turns it into torque
                 torque += math.copysign(scrub * self.PULL_FRACTION * self.mass * bl * ffb_forza.G / 2.0,
                                         1.0 if pud[0] else -1.0)
+            torque -= scrub * self.pull_dfx       # the brakes' couple, -scrub (Fx_FL - Fx_FR) at the kingpins (_pull)
         return torque
 
     def _lead_update(self, t, sample):
@@ -2490,6 +2516,7 @@ class ForzaRack(RackForce):
                 and (self._mass_saved is None or t - self._mass_saved >= self.MASS_SAVE_EVERY):
             self._mass_saved = t
             ffb_carprops.STORE.set_mass(self.car, self.mass, self._pi)
+        self._pull(t, sample)
         self._events(t, sample, ffb_forza.front_share(sample.drivetrain))
         self.rdot_tyre = self._tyre_rdot(t, sample)
         self._tyre_update(t, sample)

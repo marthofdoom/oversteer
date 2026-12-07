@@ -8,7 +8,14 @@ against ACR's true tyre_fx, using ONLY the channels another game sends? Two rout
         wheel_rot, the radius from free rolling, and its slip angle / ratio are normalised by constants (--kappa-peak, --alpha-peak).
 Per capture and car (the car live per sample), over braking samples (pedal > 0.05, decelerating) and over all moving samples: held-out r2
 (the scale fitted on the other half, blocks of 500 samples, and the played gain unscaled) and the best scale. A route under r2 0.3 is not
-played. Log: ~/.cache/ffb-pull-fit/latest.log. Read only."""
+played. Two more routes:
+  fh6loads  FH6's brake pull: the loads estimated from the mass, b/L, a_x, a_y and the front travel difference (ffb_forza.WheelLoads, its
+        spring rate learnt on the drive), through BrakePull; ACR's true loads are the reference (route rbr). ACR's drivetrain is
+        not sent: DRIVETRAIN names it per car.
+  throttle  the throttle side (torque steer, front-driven cars): BrakePull's drive branch over ACR's samples under throttle, with the true
+        loads and with the estimated ones. ACR's captures hold no front-driven car: the all-wheel-drive ones are taken at the front
+        share of their true Fx (a front-driven car is 1), over all throttle samples and near-straight ones (|a_y| < 1.5).
+Log: ~/.cache/ffb-pull-fit/latest.log. Read only."""
 import os as _os, sys as _sys
 _log = _os.path.expanduser("~/.cache/ffb-pull-fit"); _os.makedirs(_log, exist_ok=True)
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__))); _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
@@ -24,13 +31,20 @@ from oversteer import ffb_forza as ff
 DEFAULT = ['20261120-163519', '20261120-153833', '20261121-202302', '20261120-215151', '20261121-203413']
 ap = argparse.ArgumentParser(description=__doc__.split('Log:')[0])
 ap.add_argument('captures', nargs='*', default=DEFAULT, help='ACR captures (default: the five post-update drives)')
-ap.add_argument('--route', choices=('rbr', 'fh6', 'both'), default='both')
+ap.add_argument('--hl', type=float, help='ffb_forza.WHEEL_HL what-if')
+ap.add_argument('--roll', type=float, help='ffb_forza.WHEEL_ROLL what-if')
+ap.add_argument('--route', choices=('rbr', 'fh6', 'fh6loads', 'throttle', 'both'), default='both')
 ap.add_argument('--kappa-peak', type=float, default=0.10, help='ACR slip ratio taken as normalised 1 (fh6)')
 ap.add_argument('--alpha-peak', type=float, default=0.12, help='ACR slip angle (rad) taken as normalised 1 (fh6)')
 ap.add_argument('--roll-share', type=float, default=0.7, help='front share of the roll moment (fh6 loads)')
 ap.add_argument('--cg-height', type=float, default=0.5, help='m (fh6 loads)')
 args = ap.parse_args()
 G = ff.G
+if args.hl is not None:
+    ff.WHEEL_HL = args.hl
+if args.roll is not None:
+    ff.WHEEL_ROLL = args.roll
+DRIVETRAIN = {'Alpine_A110': 'rwd', 'FIAT Abarth 124 Rally': 'rwd', 'Skoda Fabia RS Rally2': 'awd', 'Audi Quattro Gr4': 'awd', 'Lancia Delta S4': 'awd'}
 
 
 def load(name):
@@ -40,7 +54,7 @@ def load(name):
         if None in (s.tyre_fx, s.tyre_load, s.vel, s.speed, s.wheel_rot, s.accel, s.susp, s.tyre_slip_angle) or s.yaw_rate is None:
             continue
         rows.append((t, s.car or '', s.speed, s.vel[0], s.yaw_rate, s.brake or 0.0, s.accel[0], s.accel[1], *s.tyre_load, *s.tyre_fx,
-                     *s.wheel_rot, *s.tyre_slip_angle, *s.susp))
+                     *s.wheel_rot, *s.tyre_slip_angle, *s.susp, s.throttle or 0.0))
     return rows
 
 
@@ -65,6 +79,27 @@ def rbr_predict(a):
     for i, r in enumerate(a):
         v = bp.step(r[0], (r[5], r[6]), r[1], r[7:11], r[4])
         out[i] = v or 0.0
+    return out
+
+
+def est_loads(a, car):
+    """Per-sample [FL, FR, RL, RR] from ffb_forza.WheelLoads (mass: the median of the true loads' sum, which the engine's MassLearner knows)."""
+    m = np.median(a[:, 7:11].sum(1)[a[:, 1] > 5]) / G
+    bl = ff.front_share(DRIVETRAIN.get(car.split('/')[-1]))
+    wl = ff.WheelLoads()
+    out = np.zeros((len(a), 4))
+    for i, r in enumerate(a):
+        ds = r[23] - r[24]
+        wl.learn(r[0], (r[5], r[6]), ds, m, r[1])
+        out[i] = wl.step((r[5], r[6]), ds, m, bl)
+    return out
+
+
+def loads_predict(a, car, loads, throttle=False, drive=0.0):
+    bp = ff.BrakePull()
+    out = np.zeros(len(a))
+    for i, r in enumerate(a):
+        out[i] = bp.step(r[0], (r[5], r[6]), r[1], loads[i], r[4], throttle=r[27], drive=drive if throttle else 0.0) or 0.0
     return out
 
 
@@ -95,6 +130,7 @@ def fh6_predict(a, parts=False):
 
 
 rows_by_car = {}
+_load_cols = None
 for name in args.captures:
     rows = load(name)
     for car in sorted({r[1] for r in rows}):
@@ -103,8 +139,32 @@ for name in args.captures:
             rows_by_car.setdefault((name, car), a)
 print("BRAKE_PULL_GAIN %.2f is amplitude-matched (the prediction's braking rms equals ACR's true dFx rms); a value under 1 is the load sensitivity: the estimate's errors in the load split inflate its rms. The friction-circle cap was tried and does not explain it" % ff.BRAKE_PULL_GAIN)
 print("pull fit on ACR: %d capture/car groups; the estimate sees only the route's channels" % len(rows_by_car))
-for route in (('rbr', 'fh6') if args.route == 'both' else (args.route,)):
+for route in (('rbr', 'fh6loads', 'throttle', 'fh6') if args.route == 'both' else (args.route,)):
     print('\n== route %s ==' % route)
+    if route == 'throttle':
+        print('throttle side, ACR all-wheel-drive cars at their true front Fx share; true loads | estimated loads: held r2 over all throttle samples, '
+              'over near-straight ones, amplitude-matched gain at drive 1 (THROTTLE_PULL_GAIN %.2f)' % ff.THROTTLE_PULL_GAIN)
+        amps = []
+        for (name, car), a in rows_by_car.items():
+            spd, br, ax, ay, th = a[:, 1], a[:, 4], a[:, 5], a[:, 6], a[:, 27]
+            d = a[:, 11] - a[:, 12]
+            thr = (th > 0.2) & (spd > 8) & (ax > 0.3) & (br < 0.05)
+            fx = a[:, 11:15]
+            share = float(np.clip(fx[thr, :2].sum(1).mean() / max(fx[thr].sum(1).mean(), 1.0), 0, 1))
+            if share < 0.2:
+                print('%-16s %-24s | front Fx share %.2f: rear-driven, no throttle side' % (name, car[:24], share))
+                continue
+            near = thr & (np.abs(ay) < 1.5)
+            row = []
+            for which, loads in enumerate((a[:, 7:11], est_loads(a, car))):
+                p = loads_predict(a, car, loads, True, share)
+                row += [fit_stats(d, p, thr, 1.0)[0], fit_stats(d, p, near, 1.0)[0]]
+                if which == 0:
+                    amp = float(np.sqrt((d[thr] ** 2).sum() / max((p[thr] ** 2).sum(), 1e-9))) * ff.THROTTLE_PULL_GAIN
+            amps.append(amp)
+            print('%-16s %-24s | front Fx share %.2f | true loads %5.2f / %5.2f | estimated %5.2f / %5.2f | gain (true loads, at this share) %.2f' % (name, car[:24], share, *row, amp))
+        print('amplitude-matched gain: mean %.2f, per car %.2f-%.2f' % (np.mean(amps), min(amps), max(amps)))
+        continue
     print('%-16s %-24s | braking: held r2  as-played r2  best scale  n | all moving: held r2  best scale' % ('capture', 'car'))
     pool, amps = [], []
     for (name, car), a in rows_by_car.items():
@@ -112,13 +172,15 @@ for route in (('rbr', 'fh6') if args.route == 'both' else (args.route,)):
         d = a[:, 11] - a[:, 12]
         if route == 'rbr':
             p = rbr_predict(a)
+        elif route == 'fh6loads':
+            p = loads_predict(a, car, est_loads(a, car))
         else:
             p = fh6_predict(a)
         brake = (br > 0.05) & (spd > 8) & (ax < -1)
         moving = spd > 8
         rb, rs = fit_stats(d, p, brake, 1.0), fit_stats(d, p, moving, 1.0)
         print('%-16s %-24s | %6.2f %12.2f %11.2f %7d | %10.2f %11.2f' % (name, car[:24], rb[0], rb[1], rb[2], rb[3], rs[0], rs[2]))
-        amp = float(np.sqrt((d[brake] ** 2).sum() / max((p[brake] ** 2).sum(), 1e-9))) * (ff.BRAKE_PULL_GAIN if route == 'rbr' else 1.0)
+        amp = float(np.sqrt((d[brake] ** 2).sum() / max((p[brake] ** 2).sum(), 1e-9))) * (ff.BRAKE_PULL_GAIN if route in ('rbr', 'fh6loads') else 1.0)
         print('%41s   amplitude-matched gain (braking rms of the true dFx over the prediction at gain 1) %.2f' % ('', amp))
         amps.append(amp)
         pool.append((rb[0], rb[1], rb[2], rs[0]))
