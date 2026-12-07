@@ -1261,8 +1261,10 @@ class GtkUi:
                            "controller's rumble motors, with the controller on or under the seat. Needs the game's telemetry. "
                            "Off by default. Saved with the profile.")
     SEAT_SHAKER_DEVICE_TOOLTIP = ("The controller that vibrates: automatic is the first one with rumble that is not a wheel.")
-    SEAT_SHAKER_OUTPUT_TOOLTIP = ("Where the vibration goes: a game controller's rumble motors, or a sound output for a tactile "
-                                  "transducer (bass shaker) on an amplifier, which plays the engine's real frequency.")
+    SEAT_SHAKER_OUTPUT_TOOLTIP = ("Where the vibration goes: a game controller's rumble motors, a sound output for a tactile "
+                                  "transducer (bass shaker) on an amplifier, which plays the engine's real frequency, or a "
+                                  "Nintendo Switch Pro Controller's HD rumble, which plays the engine's frequency too "
+                                  "(on its USB cable; no setup).")
     SEAT_SHAKER_AUDIO_TOOLTIP = ("The sound output the shaker plays on (automatic: the system's default). Nothing plays "
                                  "unless the shaker is on and Audio is chosen.")
     SEAT_SHAKER_ADVICE = ("A dedicated seat shaker works better: a tactile transducer (a \"bass shaker\") with a small "
@@ -1537,6 +1539,7 @@ class GtkUi:
         self.seat_shaker_output = Gtk.ComboBoxText()
         self.seat_shaker_output.append('controller', _("Controller"))
         self.seat_shaker_output.append('audio', _("Audio"))
+        self.seat_shaker_output.append('hd', _("Switch HD rumble"))
         self.seat_shaker_output.set_active_id('controller')
         self.seat_shaker_output.connect('changed', lambda w: self._on_seat_shaker_output())
         shaker.add(self._setting_row(_("Output"), None, _(self.SEAT_SHAKER_OUTPUT_TOOLTIP), (self.seat_shaker_output,)))
@@ -1560,6 +1563,9 @@ class GtkUi:
         shaker.add(self.seat_shaker_audio_row)
         self.seat_shaker_advice_row = self._setting_row(_("A dedicated seat shaker"), _(self.SEAT_SHAKER_ADVICE))
         shaker.add(self.seat_shaker_advice_row)
+        self.seat_shaker_hd_status = self._status_label()
+        self.seat_shaker_hd_row = self._setting_row(_("Switch Pro Controller"), status=self.seat_shaker_hd_status)
+        shaker.add(self.seat_shaker_hd_row)
         self._show_seat_shaker_output('controller')
         for attr, title, tooltip, setter in (
                 ('seat_shaker_engine', _("Engine level"), self.SEAT_SHAKER_ENGINE_TOOLTIP, 'set_seat_shaker_engine'),
@@ -1782,9 +1788,19 @@ class GtkUi:
         self.controller.model.set_seat_shaker_output(output)
 
     def _show_seat_shaker_output(self, output):
-        """Only the rows of the chosen output; the advice for a dedicated shaker only with a controller."""
-        for row, visible in ((self.seat_shaker_device_row, output != 'audio'), (self.seat_shaker_audio_row, output == 'audio'),
-                             (self.seat_shaker_advice_row, output != 'audio')):
+        """Only the rows of the chosen output; the advice for a dedicated shaker only with a controller; with the Switch
+        HD rumble a line that names the controller that plays, or says why it cannot (read from sysfs when shown)."""
+        hd_row = getattr(self, 'seat_shaker_hd_row', None)
+        if hd_row is not None and output == 'hd':
+            try:
+                from .seat_shaker_hd import hd_candidates, pick_hd, status_text
+                self.seat_shaker_hd_status.set_text(_(status_text(pick_hd(hd_candidates()))))
+            except Exception:
+                logging.exception("seat shaker: looking for a Switch Pro Controller")
+        for row, visible in ((self.seat_shaker_device_row, output == 'controller'), (self.seat_shaker_audio_row, output == 'audio'),
+                             (self.seat_shaker_advice_row, output == 'controller'), (hd_row, output == 'hd')):
+            if row is None:
+                continue
             row.set_no_show_all(not visible)
             row.set_visible(visible)
             if visible:

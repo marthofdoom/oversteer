@@ -100,6 +100,10 @@ class Synth:
         self._noise = 0x2545F491
         self._lp = 0.0
         self.traction = {'spin': 0.0, 'lock': 0.0, 'slide': 0.0}      # the last update's units of peak (diagnostics)
+        # What the last render() block was made of, for an output that plays frequencies itself (seat_shaker_hd): the
+        # firing frequency (Hz), the block's mean engine amplitude (lope and limiter cut included), the gear thump's
+        # and each traction part's amplitude, all with their levels applied
+        self.parts = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'spin': 0.0, 'lock': 0.0, 'abs': 0.0, 'slide': 0.0, 'road': 0.0}
 
     def _reset_car(self):
         """What was learnt about the last car (its radius, torque, rpm range, limiter) does not carry to another."""
@@ -295,6 +299,7 @@ class Synth:
         self._clock += n * dt
         tau = 2.0 * math.pi
         out = []
+        amp_sum = 0.0
         for _ in range(n):
             for key in ('engine', 'spin', 'lock', 'abs', 'slide', 'road'):
                 now[key] += (tgt[key] - now[key]) * k
@@ -307,6 +312,7 @@ class Synth:
                 amp *= 1.0 - 0.28 * self.idleness * (0.5 + 0.5 * math.sin(ph['lope']))
             if self.limiter:
                 amp *= 1.0 if ph['limit'] < 0.55 * tau else 0.15
+            amp_sum += amp
             wave = math.sin(ph['engine'])
             if 2.0 * hz < 0.45 * self.rate:
                 wave = (wave + 0.4 * math.sin(2.0 * ph['engine'] + 0.6)) / 1.2
@@ -321,6 +327,12 @@ class Synth:
                         + now['abs'] * (1.0 if math.sin(ph['abs']) > 0.0 else -1.0)
                         + now['slide'] * self._lp * 4.0 + now['road'] * noise)
             out.append(engine * self.engine_level + traction * self.traction_level)
+        if n > 0:
+            el, tl = self.engine_level, self.traction_level
+            self.parts = {'hz': now['hz'], 'engine': amp_sum / n * el,
+                          'thump': self._thump * ENGINE_PEAK * el if self._thump > 0.01 else 0.0,
+                          'spin': now['spin'] * tl, 'lock': now['lock'] * tl, 'abs': now['abs'] * tl,
+                          'slide': now['slide'] * tl, 'road': now['road'] * tl}
         return out
 
 

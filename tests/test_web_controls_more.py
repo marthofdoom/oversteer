@@ -234,7 +234,7 @@ def test_the_seat_shaker_switch_and_levels_work_from_the_web(rig):  # noqa: F811
     assert settings['seat_shaker']['value'] is True and settings['seat_shaker_engine'] == dict(
         value=40, min=0, max=100, step=1, enabled=True)
     assert set_(rig, seat_shaker='yes')[0] == 400
-    assert settings['seat_shaker_output'] == dict(value='controller', options=['controller', 'audio'], enabled=True)
+    assert settings['seat_shaker_output'] == dict(value='controller', options=['controller', 'audio', 'hd'], enabled=True)
     assert set_(rig, seat_shaker_output='audio')[0] == 200 and rig.model.get_seat_shaker_output() == 'audio'
     assert rig.state()['settings']['seat_shaker_output']['value'] == 'audio'
     assert set_(rig, seat_shaker_output='speakers')[0] == 400 and rig.model.get_seat_shaker_output() == 'audio'

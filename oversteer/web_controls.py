@@ -41,7 +41,7 @@ COUNTERSTEER_NUMBERS = {'countersteer_strength': (STRENGTH_MIN, STRENGTH_MAX), '
                         'countersteer_texture': (0, 100),
                         'countersteer_linearity': (0, 100), 'countersteer_lightness': (0, 100)}
 COUNTERSTEER_TOGGLES = ('countersteer_column', 'countersteer_align', 'countersteer_friction_removal')
-SHAKER_OUTPUTS = ('controller', 'audio')
+SHAKER_OUTPUTS = ('controller', 'audio', 'hd')
 SHAKER_NUMBERS = ('seat_shaker_engine', 'seat_shaker_traction')      # 0..100 %; with the switch 'seat_shaker' (needs no wheel)
 COUNTERSTEER_FLAGS = ('countersteer_ffb', 'countersteer_drive_pull', 'countersteer_kick', 'countersteer_gear_guard') + COUNTERSTEER_TOGGLES + ('countersteer_fast_spin_relief',) + tuple('countersteer_texture_' + p for p in Model.TEXTURE_PARTS)
 # Greyed in the GTK window while force feedback is off (GtkUi.set_ffb_enabled)
@@ -468,6 +468,9 @@ class Bridge:
         on = model.get_seat_shaker()
         out = {'seat_shaker': {'value': on, 'enabled': True},
                'seat_shaker_output': {'value': model.get_seat_shaker_output(), 'options': list(SHAKER_OUTPUTS), 'enabled': True}}
+        if out['seat_shaker_output']['value'] == 'hd':             # which controller plays, or why not (sysfs only)
+            from .seat_shaker_hd import hd_candidates, pick_hd, status_text
+            out['seat_shaker_output']['note'] = status_text(pick_hd(hd_candidates(), model.get_seat_shaker_device()))
         for key, getter in (('seat_shaker_engine', model.get_seat_shaker_engine), ('seat_shaker_traction', model.get_seat_shaker_traction)):
             out[key] = {'value': getter(), 'min': 0, 'max': 100, 'step': 1, 'enabled': on}
         return out

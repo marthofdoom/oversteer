@@ -2844,12 +2844,18 @@ function buildCs() {
     tex.appendChild(reg(T("Texture: " + label, null, "countersteer_texture_" + part)));
   const shk = mkPanel(b, "Seat shaker");
   shk.appendChild(reg(T("Seat shaker", "Plays the engine and the traction (wheelspin, lock-up, ABS, sliding) as vibration on a game controller's rumble motors on or under the seat. Pick the controller in the window. Off by default.", "seat_shaker")));
-  shk.appendChild(reg(Object.assign(mkSeg("Output", "Controller: a game controller's rumble motors. Audio: a sound output for a tactile transducer (bass shaker) on an amplifier, the engine's real frequency. Pick the sound output in the window.",
-    [["controller", "Controller"], ["audio", "Audio"]], (v) => change("seat_shaker_output", v)), {key: "seat_shaker_output"})));
+  shk.appendChild(reg(Object.assign(mkSeg("Output", "Controller: a game controller's rumble motors. Audio: a sound output for a tactile transducer (bass shaker) on an amplifier, the engine's real frequency. Pick the sound output in the window. Switch HD rumble: a Nintendo Switch Pro Controller on its USB cable, the engine's real frequency on its two actuators.",
+    [["controller", "Controller"], ["audio", "Audio"], ["hd", "Switch HD rumble"]], (v) => change("seat_shaker_output", v)), {key: "seat_shaker_output"})));
+  const hdNote = el("div", "", "hint");
+  shk.appendChild(reg({root: hdNote, update: (spec, can, state) => {
+    const out = state && state.settings && state.settings.seat_shaker_output;
+    hdNote.textContent = (out && out.note) || "";
+    hdNote.hidden = !(out && out.value === "hd" && out.note);
+  }}));
   const advice = el("div", "A dedicated seat shaker works better: a tactile transducer (a \"bass shaker\") with a small amplifier, driven from any sound output. It is an ordinary sound output to Linux, needs no driver, plays the engine's real frequency and shakes far harder than a controller's motors; a separate, inexpensive USB sound card keeps game audio apart. Choose Audio as the output.", "hint");
   shk.appendChild(reg({root: advice, update: (spec, can, state) => {
     const out = state && state.settings && state.settings.seat_shaker_output;
-    advice.hidden = !out || out.value === "audio";
+    advice.hidden = !out || out.value !== "controller";
   }}));
   shk.appendChild(reg(S("Engine level", percent, "The engine's vibration, 0 to 100 %.", "seat_shaker_engine")));
   shk.appendChild(reg(S("Traction level", percent, "The traction vibration, 0 to 100 %.", "seat_shaker_traction")));

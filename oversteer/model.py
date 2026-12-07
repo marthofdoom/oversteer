@@ -1047,7 +1047,7 @@ class Model:
     SHAKER_LEVEL = 100
     SHAKER_KEYS = ('seat_shaker', 'seat_shaker_device', 'seat_shaker_engine', 'seat_shaker_traction', 'seat_shaker_output',
                    'seat_shaker_audio_device')
-    SHAKER_OUTPUTS = ('controller', 'audio')
+    SHAKER_OUTPUTS = ('controller', 'audio', 'hd')
     shaker_store = None             # the app-wide copy's file (set by the Gui): a profile that does not carry the keys
     shaker_global = {}              # (or no wheel and so no profile at all) keeps the last choice
 
@@ -1112,8 +1112,8 @@ class Model:
         return str(self._shaker_value('seat_shaker_device') or '').strip() or None
 
     def set_seat_shaker_output(self, value):
-        """Where the vibration goes: 'controller' (a pad's rumble motors, the default) or 'audio' (a sound output, for a
-        tactile transducer on an amplifier)."""
+        """Where the vibration goes: 'controller' (a pad's rumble motors, the default), 'audio' (a sound output, for a
+        tactile transducer on an amplifier) or 'hd' (a Switch Pro Controller's HD rumble, seat_shaker_hd)."""
         value = value if value in self.SHAKER_OUTPUTS else 'controller'
         if self._set_shaker('seat_shaker_output', value) and self.ui is not None:
             self.ui.controller.apply_seat_shaker()
