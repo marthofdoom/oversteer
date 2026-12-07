@@ -67,3 +67,55 @@ def test_resolved_outputs():
     # default config + G29: nothing held, the wheel stays combinable
     held = resolve_shaker_outputs(True, ('pad:',), pads)
     assert not shaker_held(held, 0x046d, 0xc24f, 'G29 Wheel')
+
+
+def test_non_candidate_named_pad_is_not_held():
+    from oversteer.gui import resolve_shaker_outputs
+    pads = [('/dev/input/event5', 'Pad A')]
+    assert resolve_shaker_outputs(True, ('pad:G29 Wheel',), pads) == ()          # typed by hand: a wheel is no candidate
+    assert resolve_shaker_outputs(True, ('pad:G29 Wheel', 'pad:'), pads) == ('pad:Pad A',)
+
+
+def _gui(held_now, listed, running, calls):
+    """A Gui stand-in for prune_shaker_holds: the real method on fakes."""
+    from oversteer import gui
+    g = SimpleNamespace(_shaker_held=(), held_now=held_now)
+    g._shaker_outputs = lambda: g.held_now
+    g._combined_lists = lambda held: listed
+    g.equipment_changed = lambda: calls.append('reinstall')
+    g.prune = lambda: gui.Gui.prune_shaker_holds(g)
+    return g
+
+
+def test_prune_through_model_setters(tmp_path, monkeypatch):
+    from unittest import mock
+    from oversteer.model import Model
+    from oversteer.proxy import manager
+    monkeypatch.setattr(manager, 'wine_running', lambda: False)
+    saved = Model.shaker_store, Model.shaker_global
+    try:
+        Model.load_shaker_store(str(tmp_path / 'seat_shaker.ini'))
+        calls = []
+        g = _gui(('hd',), True, False, calls)
+        ui = mock.MagicMock()
+        ui.controller.apply_seat_shaker = g.prune
+        model = Model(ui=ui)
+        model.set_seat_shaker_outputs(('hd',))
+        assert calls == ['reinstall'] and g._shaker_held == ('hd',)
+        model.set_seat_shaker_outputs(('hd',))                     # unchanged: nothing again
+        assert calls == ['reinstall']
+    finally:
+        Model.shaker_store, Model.shaker_global = saved
+
+
+def test_prune_deferred_while_a_game_runs(monkeypatch):
+    from oversteer.proxy import manager
+    state = {'running': True}
+    monkeypatch.setattr(manager, 'wine_running', lambda: state['running'])
+    calls = []
+    g = _gui(('hd',), True, True, calls)
+    g.prune()
+    assert calls == [] and g._shaker_held == ()                    # no dialog, no restart, still pending
+    state['running'] = False
+    g.prune()                                                      # the game has exited (refresh_equipment calls this)
+    assert calls == ['reinstall'] and g._shaker_held == ('hd',)

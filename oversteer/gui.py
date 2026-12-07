@@ -38,9 +38,12 @@ def resolve_shaker_outputs(on, outputs, pads):
     first rumble pad (pad_candidates, never a wheel) the named ones don't take, as the shaker picks it."""
     if not on:
         return ()
-    named = {o[4:] for o in outputs if o.startswith('pad:') and o[4:]}
+    here = {name for _path, name in pads}
+    named = {o[4:] for o in outputs if o.startswith('pad:') and o[4:] in here}
     out = []
     for o in outputs:
+        if o.startswith('pad:') and o != 'pad:' and o[4:] not in here:
+            continue                # only a rumble pad that is here can be held, never a wheel typed in by name
         if o == 'pad:':
             free = [name for _path, name in pads if name not in named]
             o = 'pad:' + free[0] if free else None
@@ -298,6 +301,7 @@ class Gui:
     def refresh_equipment(self):
         from .proxy.equipment import list_equipment, shaker_held, COMBINE_DEFAULT, KIND_WHEEL, KIND_GAMEPAD
         from .proxy.manager import ProxyManager
+        self.prune_shaker_holds()
         shaker = self._shaker_outputs()
         spec = self._load_combined_spec()
         wanted = None
@@ -441,6 +445,22 @@ class Gui:
     def refresh_combine_status_once(self):
         self.refresh_combine_status()
         return False
+
+    def prune_shaker_holds(self):
+        """A device the shaker now uses leaves the combined device and the hide rules (a reinstall through
+        equipment_changed). Never while a Wine game runs: that would pop a dialog and restart the proxy; it waits
+        (the held set is left as it was) and refresh_equipment tries again once the game has exited."""
+        held = self._shaker_outputs()
+        if held == self._shaker_held:
+            return
+        if held and self._combined_lists(held):
+            from .proxy.manager import wine_running
+            if wine_running():
+                return
+            self._shaker_held = held
+            self.equipment_changed()
+        else:
+            self._shaker_held = held
 
     def _combined_lists(self, held):
         """Whether the saved combined spec still has a source of a device in `held`."""
@@ -704,11 +724,6 @@ class Gui:
         wanted = self._countersteer_wanted()
         self.apply_countersteer_texture()
         self.ffb_engine.set_enabled(wanted)
-        held = self._shaker_outputs()
-        if held != self._shaker_held:
-            self._shaker_held = held
-            if held and self._combined_lists(held):
-                self.equipment_changed()    # a device the shaker now uses leaves the combined device and the hide rules
         telemetry = self.telemetry
         if wanted and telemetry is None:
             self.apply_rev_leds()
@@ -852,6 +867,7 @@ class Gui:
         self.seat_shaker.set_config(wanted, model.get_seat_shaker_device(), model.get_seat_shaker_engine(),
                                     model.get_seat_shaker_traction(), model.get_seat_shaker_output(),
                                     model.get_seat_shaker_audio_device(), model.get_seat_shaker_outputs())
+        self.prune_shaker_holds()
         telemetry = self.telemetry
         if wanted and telemetry is None:
             self.apply_rev_leds()
