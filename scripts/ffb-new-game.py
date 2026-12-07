@@ -119,7 +119,7 @@ def refit(names, laws_path):
                 '  AXLE_TP_USE = %s' % ([(round(a, 3), round(b, 3)) for a, b in form['use']],),
                 '  AXLE_X_BLEND = %s   (rms against the (u, x) cells %.3f)' % (tuple(form['blend']), form['rms']),
                 '  (AXLE_TP_PAST is no longer this pooled curve of x: it is the (u, x) cells below, read bilinearly, the tail checked against published tyres;',
-                '   the rack/law check past the peak is against the pooled cells over u (ACR\'s own mix of u), which the u-dependent table reproduces. pooled curve for reference: %s)' % ([(round(a, 3), round(b, 3)) for a, b in form['past']],),
+                '   the rack/law check past the peak reads each sample against the (u, x) cell at its own u. pooled curve for reference: %s)' % ([(round(a, 3), round(b, 3)) for a, b in form['past']],),
                 '  AXLE_U_OF_X = %s' % ([(round(a, 3), round(b, 3)) for a, b in form['u_of_x']],)]
         out += ['  (u, x) cells: ' + ', '.join('%s %.2f' % kv for kv in form['ux'].items())]
     return out

@@ -430,6 +430,15 @@ def law_tp(laws, mu, u, x):
     for name, m in _cells(c, np.isfinite(c['u']) & np.isfinite(c['x'])):
         if name in laws['cells']:
             out[m] = laws['cells'][name]
+    ux = laws.get('form', {}).get('ux') if isinstance(laws.get('form'), dict) else None
+    if ux:
+        # past the peak each sample against the (u, x) cell at its own grip in use (a game's u mix differs from ACR's; the pooled cell is ACR's mix)
+        u_, x_ = c['u'], c['x']
+        for (ul, uh) in FORM_U:
+            for (xl, xh) in FORM_X:
+                key = 'u %.2f-%.2f x %.1f-%.1f' % (ul, uh, xl, xh)
+                if xl >= 1.0 and key in ux:
+                    out[(u_ >= ul) & (u_ < uh) & (x_ >= xl) & (x_ < xh)] = ux[key]
     return (a + b * mu) * out
 
 

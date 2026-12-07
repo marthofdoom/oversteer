@@ -1522,7 +1522,7 @@ class RbrRack(RackForce):
     # ACR's tyres since the game's 2026-11-19 update (the two fronts' summed Mz over their summed Fy, speed over 8 m/s; the seven drives named in
     # scripts/ffb_laws.json 'sources'): the no-slip trail is linear in the grip (scripts/ffb_laws.json: 34.5 mm at 0.95, 38.8 at 1.2), and it
     # fades with the AXLE's grip in USE, u = (Fy / Fz) / mu of the front pair, and past the peak by alpha / alpha_peak: ffb_forza.AXLE_TP_USE
-    # and AXLE_TP_PAST, the median over the 60 s stretches of the seven post-update drives (ffb_laws.json 'axle'; the rack works at the axle: Fy_f, its
+    # and AXLE_TP_PAST (the past table: ACR's (u, x) cells, its tail checked against published tyres; the use table the median over the 60 s stretches of the seven post-update drives, ffb_laws.json 'axle'; the rack works at the axle: Fy_f, its
     # load, its grip, so the law is the axle's, not one tyre's)
     # (the no-slip trail is ffb_forza.trail_tp0(grip_mu): the line through ACR's stretches against the top of the tyres' Fy/Fz, one source with the Forza racks; grip_mu reads that same top: the held maximum, rise 0.1 s, over Fy_f / Fz smoothed 0.05 s)
     # (the fade is ffb_forza.axle_fade(u, alpha / slip_peak): the axle law, one function for the trail, the aligning spring and ForzaRack)

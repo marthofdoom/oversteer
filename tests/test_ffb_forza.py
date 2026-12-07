@@ -106,7 +106,7 @@ def test_the_axle_fade_is_the_use_table_before_the_peak_the_past_table_beyond_an
         fade = [fz.axle_fade(u, x) for x in xs]
         assert max(abs(b - a) for a, b in zip(fade, fade[1:])) < 0.02
         assert all(f <= fz.interp(fz.AXLE_TP_USE, u) + 1e-12 and f >= 0.0 for f in fade)
-    assert fz.axle_fade(None, 1.1) == pytest.approx(fz.past_at(fz.AXLE_TP_PAST, None, 1.1))       # no grip yet: past the peak the past table's second row
+    assert fz.axle_fade(None, 1.1) == pytest.approx(fz.past_at(fz.AXLE_TP_PAST, fz.interp(fz.AXLE_U_OF_X, 1.1), 1.1))       # no grip yet: the past table at the law's own u for that slip
     assert fz.axle_trail(1.0, 0.5, -1.5) == fz.axle_trail(1.0, 0.5, 1.5)
     # a weight below one fades the use fade in: none at 0, all at 1
     assert fz.axle_fade(1.0, 0.0, weight=0.0) == 1.0 and fz.axle_fade(1.0, 0.0, weight=1.0) == pytest.approx(fz.interp(fz.AXLE_TP_USE, 1.0))

@@ -57,7 +57,7 @@ AXLE_X_BLEND = (0.5, 0.7)
 # x .6-.8 / .8-1 / 1-1.3 / 1.3-1.7), a negative cell (ACR's: -0.06 at u .8-.9, x 1.3-1.7; -0.04..-0.09 past x 1.7) taken as 0 (only one published
 # fit shows negative trail; no trail is resolved from zero), 0 from x 1.6. The cells over u 1 at x under 1 are not measured (the grip in use
 # there is the over-1 tail of a slide): they repeat the u .9-1 row. Checked against published tyres: at the peak's grip use ACR's high-u cells
-# keep 0.17 (u .9-1) and 0.13 (over 1) at x 1-1.3, inside the 0.07-0.17 of a Magic Formula passenger tyre (MathWorks combinedslipwheelsti default
+# keep 0.17 (u .9-1, at the spread's edge) and 0.13 (over 1) at x 1-1.3, against the 0.07-0.17 of a Magic Formula passenger tyre (MathWorks combinedslipwheelsti default
 # 235/45R18: trail 0 at 7-8 deg, before the force's 8.7-9.1 deg peak; Pacejka, Tyre and Vehicle Dynamics ch. 3-4) and approaching Milliken's
 # ~0 at the peak force (RCVD; Wikipedia "Pneumatic trail"); the lower-u cells (0.26-0.28: a slide met with grip to spare, gravel, transients) are
 # ACR's own and above it. The pooled single curve of x (median over u, 0.225 at x 1.075) sat at the top of the high-u cells and below the low ones.
@@ -460,11 +460,11 @@ class ImpactGate:
 
 def past_at(table, use, x):
     """AXLE_TP_PAST at (u, x): bilinear, held at the ends; a 1-D ((x, y), ...) table (a fit's candidate) is read at x alone. `use` not
-    finite (no grip yet): the table's second row."""
+    finite (no grip yet): the grip in use the law has at that slip, AXLE_U_OF_X(x)."""
     if not isinstance(table[0][1], tuple):
         return interp(table, x)
     if not finite(use):
-        use = table[min(1, len(table) - 1)][0]
+        use = interp(AXLE_U_OF_X, abs(x))
     return interp(tuple((u, interp(row, x)) for u, row in table), use)
 
 
