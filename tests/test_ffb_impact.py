@@ -14,13 +14,33 @@ GATE = fz.ImpactGate
 
 
 def test_the_gate_passes_what_the_axles_can_carry_holds_a_spike_and_clips_what_lasts():
-    gate = GATE()
-    assert gate.check(0.0, 9000.0, -3000.0, 12000.0, 8000.0) == GATE.OK            # inside both axles' caps
-    assert gate.check(0.01, 22000.0, -9000.0, 12000.0, 8000.0) == GATE.HOLD        # front and rear over: a contact outside the tyres
-    assert gate.check(0.02, 0.0, 9000.0, 12000.0, 8000.0) == GATE.HOLD             # the rear alone
-    assert gate.check(0.01 + GATE.HOLD_S + 0.001, 22000.0, -9000.0, 12000.0, 8000.0) == GATE.CLIP     # it lasts: grip the estimate lacks
-    assert gate.check(0.2, 9000.0, -3000.0, 12000.0, 8000.0) == GATE.OK and gate.since is None
-    assert gate.check(0.3, float('nan'), 0.0, 1.0, 1.0) == GATE.OK                 # no reading, no verdict
+    gate, tau = GATE(), 0.05
+    assert gate.check(0.0, 9000.0, -3000.0, 12000.0, 8000.0, tau) == GATE.OK            # inside both axles' caps
+    assert gate.check(0.01, 22000.0, -9000.0, 12000.0, 8000.0, tau) == GATE.HOLD        # front and rear over: a contact outside the tyres
+    assert gate.check(0.02, 0.0, 9000.0, 12000.0, 8000.0, tau) == GATE.HOLD             # the rear alone
+    assert gate.check(0.01 + tau + 0.001, 22000.0, -9000.0, 12000.0, 8000.0, tau) == GATE.CLIP     # it lasts: grip the estimate lacks
+    assert gate.check(0.2, 9000.0, -3000.0, 12000.0, 8000.0, tau) == GATE.OK and gate.since is None
+    assert gate.check(0.3, float('nan'), 0.0, 1.0, 1.0, tau) == GATE.OK                 # no reading, no verdict
+
+
+def test_a_real_reversal_is_not_held():
+    gate, tau = GATE(), fz.relaxation_s(10.0)
+    assert gate.check(0.0, 9000.0, -3000.0, 12000.0, 8000.0, tau) == GATE.OK
+    assert gate.check(0.004, 40000.0, -3000.0, 12000.0, 8000.0, tau) == GATE.HOLD        # the spike
+    assert gate.check(0.008, -9000.0, 3000.0, 12000.0, 8000.0, tau) == GATE.OK           # the next sample is a reading inside the cap, of the other sign: played as it is
+    assert fz.relaxation_s(1.0) == fz.RELAX_LENGTH / fz.RELAX_V_MIN and fz.relaxation_s(40.0) < 0.011
+
+
+def test_the_ramp_gate_holds_a_jump_faster_than_the_tyre_follows_and_not_a_ramp_over_the_cap():
+    tau, cap = 0.02, 12000.0
+    gate = GATE(ramp=True)
+    gate.check(0.0, 11000.0, 0.0, cap, 9000.0, tau)
+    assert gate.check(0.016, 12500.0, 0.0, cap, 9000.0, tau) == GATE.OK                  # over the cap by a ramp (aero car): cap x dt / tau allows 9600 N
+    assert gate.check(0.032, 14500.0, 0.0, cap, 9000.0, tau) == GATE.OK
+    assert gate.check(0.048, 30000.0, 0.0, cap, 9000.0, tau) == GATE.HOLD                # 15500 N in 16 ms: not a tyre
+    plain = GATE()
+    plain.check(0.0, 11000.0, 0.0, cap, 9000.0, tau)
+    assert plain.check(0.016, 12500.0, 0.0, cap, 9000.0, tau) == GATE.HOLD
 
 
 def test_the_margin_covers_the_tyres_own_top_in_acr_data():
@@ -98,3 +118,36 @@ def test_the_engine_fading_out_plays_no_step_at_the_end_of_the_fade():
         rack._boost = boost
         out.append(rack.rim_torque(s))
     assert abs(out[-2] - out[-1]) < 0.1 * abs(out[-1])
+
+
+def test_rbr_a_noisy_tyre_load_does_not_trip_a_real_turn_in():
+    import random
+    rng = random.Random(3)
+    rack = derived_rack()
+    t, dt = 0.0, 1.0 / 236.0
+    static = fe.RbrRack.FLOOR_MASS * fz.front_share('awd') * fz.G
+    modes = []
+    for i in range(int(3.0 / dt)):
+        ay = 10.0 * min(1.0, i * dt / 0.5)
+        s = physics_sample(t, ay=ay, yaw=0.0, speed=11.0)
+        half = 0.5 * static * (1.0 + 0.45 * rng.uniform(-1, 1))         # the load at 620 Hz: 45 % noise
+        s.tyre_load = (half, half, 3000.0, 3000.0)
+        rack.feed(t, s, None)
+        modes.append(rack._imp_mode)
+        t += dt
+    assert set(modes) == {GATE.OK}
+
+
+def test_the_assist_is_unchanged_at_full_boost_and_continuous_when_the_engine_starts():
+    rack = fe.ForzaRack()
+    rack.reset('forza-fh/4259')
+    s = fsample(0.0, ay=12.0, dt='awd')
+    rack.feed(0.0, s, None)
+    rack._boost = 1.0
+    mz = rack._front(s, rack.trail, 0.0)
+    assert rack.rim_torque(s) == pytest.approx(fe.ffb_carprops.driver_from_column(mz / rack.ratio, s.speed, rack.assist * rack.assist_level(), True))
+    out = []
+    for boost in (0.0, 0.02, 0.05):                                      # the engine starting: the assist comes in from the column
+        rack._boost = boost
+        out.append(rack.rim_torque(s))
+    assert abs(out[1] - out[0]) < 0.1 * abs(out[0]) and abs(out[2] - out[1]) < 0.1 * abs(out[0])
