@@ -290,7 +290,7 @@ def replay_forces(items, texture_level=None):
             ours = s.game_ffb
         else:
             base = rack.force(s)
-            value = min(max(base + texture.force(t, s, base), -FULL), FULL) / FULL
+            value = min(max(base + texture.force(t, s, base, rack), -FULL), FULL) / FULL
             ours = value * gain + s.game_ffb * (1.0 - gain)     # the driver's crossfade with the game's force
         slip = front_slip(s, source)
         out['t'].append(t)

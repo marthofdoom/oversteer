@@ -14,7 +14,7 @@ only raise the amplitude in the same direction; an opposite one is ignored until
 its amplitude. A pulse ends under END of its amplitude; the next fresh one waits GAP more. A gap in the samples
 or a new car resets it.
 
-A caller with no Fx and contact normals (Forza) injects its own trigger: `update(..., trigger=dfx)` takes `dfx`, the
+A caller with no Fx and contact normals (Forza, RBR) injects its own trigger: `update(..., trigger=dfx)` takes `dfx`, the
 step of Fx_FL - Fx_FR (N, signed), for the event in place of the Fx and contact-normal test; `share` asks the rack's
 `kick_trigger(sample)` for it (None: no event, and then the Fx and normal test runs as usual).
 """
@@ -29,8 +29,32 @@ KICK_K = 0.20                            # share of the couple's step (1 - boost
 KICK_CAP = 0.25                          # share of full scale the pulse may add (rally setups keep steady cornering under the
                                          # peak: headroom for the spikes; the 12 ms rise and 60 ms decay keep the thermal mean small)
 TOTAL_CAP = 1.0                          # the steering share plus the pulse is clamped here: full scale
+HIT_SLOPE = -0.0492                      # Fx_FL - Fx_FR per N of Fz_FL - Fz_FR, over WINDOW: a wheel rolling over a bump or into a rut takes
+                                         # a longitudinal force of its load step times the tangent of the contact's slope, backwards (c = -tan, 2.8 deg).
+                                         # Fitted on ACR's true tyre_fx against tyre_load (scripts/ffb-hit-fit.py: five drives, held out by drive, c -0.038 to -0.055,
+                                         # sign right in 53-94 % of the steps, r2 0.0-0.2: the rest of Fx is the drive and brake torque); for a game with no Fx
+HIT_DIRECTION = False                    # OFF: the sign of a one-sided hit from the struts' load step is not reliable. ACR's sign agreement of
+                                         # c * dFz with the true dFx by step size: the Alpine 0.60 rising to 0.95 with size, the Fabia, the Quattro and
+                                         # 20261121-203413 0.51-0.65 at every size, and no gate by wheel or step type moves it more than 0.05. And as a Kickback
+                                         # trigger it is not derivable: RBR's strut force is not a contact-load step (12-19 % of the time on against ACR's 0-1 %).
+                                         # The code stays (hit_couple, RbrRack.kick_trigger, the impact pulse's sign) for a better estimate
 OVERALL_KICK = True                      # "Kickback" default
 OVERALL_KICK_LEVEL = 100                 # ... and its level, % of the amplitude (100 = the physically derived KICK_K)
+
+
+def hit_couple(sample):
+    """The front couple Fx_FL - Fx_FR (N) of a game that sends the wheels' vertical load and no Fx (RBR: the strut force): HIT_SLOPE times
+    Fz_FL - Fz_FR, so its step over a window is the one-sided hit's force. None without the loads, or while HIT_DIRECTION is off."""
+    if not HIT_DIRECTION:
+        return None
+    load = getattr(sample, 'tyre_load', None)
+    try:
+        left, right = float(load[0]), float(load[1])
+    except (TypeError, IndexError, ValueError):
+        return None
+    if not (math.isfinite(left) and math.isfinite(right)) or abs(left) > 1e6 or abs(right) > 1e6:
+        return None
+    return HIT_SLOPE * (left - right)
 
 
 class Kick:
@@ -102,10 +126,11 @@ class Kick:
             return self._v0 + (self._amp - self._v0) * 0.5 * (1.0 - math.cos(math.pi * tau / self.RISE))
         return self._amp * math.exp(-(tau - self.RISE) / self.DECAY)
 
-    def update(self, t, sample, car, ratio, slope, trigger=None):
+    def update(self, t, sample, car, ratio, slope, trigger=None, scrub=None):
         """The pulse (driver Nm, signed like the front torque) for this sample. `slope`: a callable returning the boost
         curve's slope at the sample's column torque (called only when a trigger is taken). `trigger`: an injected
-        step of Fx_FL - Fx_FR (N) standing for the event; given, the sample's own Fx and normals are not looked at."""
+        step of Fx_FL - Fx_FR (N) standing for the event; given, the sample's own Fx and normals are not looked at. `scrub`: the car's
+        scrub radius (m) where it is known (SCRUB otherwise)."""
         if car != self._car or self._t is None or not 0.0 <= t - self._t <= self.SAMPLE_GAP:
             self.reset()
             self._car = car
@@ -135,7 +160,7 @@ class Kick:
             else:
                 allowed = t >= self._quiet_until
             if allowed:
-                amp = KICK_K * SCRUB * abs(step) / ratio * (1.0 - slope()) * sign
+                amp = KICK_K * (SCRUB if scrub is None else scrub) * abs(step) / ratio * (1.0 - slope()) * sign
                 if self._active and sign * self._amp > 0:
                     if abs(amp) > abs(self._amp):
                         if t - self._t0 < self.RISE:
@@ -163,13 +188,14 @@ class Kick:
 
         def slope():
             mz = rack_front_torque(rack, sample)
-            if mz is None:
+            column = mz / ratio if mz is not None else getattr(rack, 'column', None)      # (RBR: the game's recovered column torque)
+            if column is None:
                 return 1.0
             c = 0.0 if rack.power_steering() == 'off' else cls * rack.assist_level()
-            return ffb_carprops.driver_slope(mz / ratio, speed, c, not rack.classic())
+            return ffb_carprops.driver_slope(column, speed, c, not rack.classic())
 
         kick_trigger = getattr(rack, 'kick_trigger', None)
-        nm = self.update(rack._now, sample, rack.car, ratio, slope, kick_trigger(sample) if kick_trigger else None)
+        nm = self.update(rack._now, sample, rack.car, ratio, slope, kick_trigger(sample) if kick_trigger else None, getattr(rack, 'kick_scrub', None))
         add = max(-KICK_CAP, min(KICK_CAP, nm / peak * rack.strength * level))
         if add == 0.0:
             return share

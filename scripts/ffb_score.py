@@ -247,7 +247,7 @@ def run(drive, hz=50.0, wheel_peak=None, texture_level=None, align_on=None, mapp
             base = tex = intended = shaped = 0.0
             if ready:
                 base = float(rack.force(s))
-                tex = float(texture.force(t, s, base))
+                tex = float(texture.force(t, s, base, rack))
                 intended = min(max(base + tex, -FULL), FULL)
                 shaped = float(fe.FfbEngine._shape(shape, t, intended))
             else:
