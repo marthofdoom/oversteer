@@ -41,11 +41,13 @@ Only what the telemetry shows happened is played (`docs/seat-shaker-physics.md` 
 `_Shifts` in `seat_shaker.py` learns each gear's overall ratio per car (rpm over the driven wheels' speed: RBR's wheels_speed,
 else the wheels' rotation, else the ground speed with the tyres not slipping; in gear, clutch engaged, median), and sees a
 shift as a gear change, through neutral (gear 0, the time kept, the engine unloaded) or direct. What the seat feels at a
-shift is the body's longitudinal jolt, so the clunk (32 Hz, decaying) is sized from the game's own acceleration: the largest
-|a_x - a_x before| (the median of the 0.28 to 0.03 s before the change) from the gear change to 0.1 s after the engagement,
-against the median of that car's own shift steps (a median step plays 0.6, the cap is 1.7: a car's clean shifts are small, its
-worst big). That is done only for a game whose steps at shifts exceed random stretches of driving (median over 1.5x); a game
-whose acceleration shows nothing there gets a small fixed clunk (0.3) where its gear changed. The engagement is the rpm
+shift is the body's longitudinal jolt, so the clunk (32 Hz, decaying) fires when the game's own acceleration jolts and is
+sized by it: |a_x - a_x before| (the median of the 0.28 to 0.03 s before the change) crossing the game's trigger within 0.3 s
+of the gear change, sized by the step 20 ms later against the median of that car's own jolts (a median jolt plays 0.6, the
+cap is 1.7: a car's clean shifts are small, its worst big); the jolt comes some 40 to 50 ms after the change (median), not
+at the engagement. Which games jolt at their shifts is a table shipped in `oversteer/seat_shaker_games.py` (built from
+recordings by `scripts/seat-shaker-table.py`: ACR and FH6 yes, RBR not clearly above its gravel noise); a game that shows
+nothing there gets a small fixed clunk (0.3) at the gear change itself. The engagement is the rpm
 tracking the new gear's input within 4 %, or the clutch, where it was used, back (at most 0.5 s: a slow, 'missed' shift).
 The rpm mismatch over the last 50 ms before it is only the class label in the log (clean, flat, missed, over-rev, unblipped
 down, rough, engage) and sizes nothing. The driveline surge is the game's own acceleration ringing afterwards: its 1.5 to 7

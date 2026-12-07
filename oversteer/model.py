@@ -1244,6 +1244,7 @@ class Model:
         self._set_shaker('seat_shaker_right_zone', lz)
         self._set_shaker('seat_shaker_right_level', ll)
         if self.ui is not None:
+            self.ui.set_seat_shaker_channels(self.get_seat_shaker_channels())      # (or the controls write the old values back)
             self.ui.controller.apply_seat_shaker()
 
     def get_seat_shaker_channels(self):

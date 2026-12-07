@@ -460,8 +460,9 @@ class Bridge:
         elif action == 'seat_shaker_test':
             if arg not in (0, 1) or isinstance(arg, bool):
                 raise Rejected(400, "the channel is 0 (left) or 1 (right)")
-            if not controller.seat_shaker_test(arg):
-                raise Rejected(409, "Turn the shaker on and choose the sound output first")
+            ok, why = controller.seat_shaker_test(arg)
+            if not ok:
+                raise Rejected(409, why)
         elif action == 'load_profile':
             if not isinstance(arg, str) or arg not in self.profiles():
                 raise Rejected(400, "unknown profile")

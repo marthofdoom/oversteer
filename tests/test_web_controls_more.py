@@ -261,6 +261,7 @@ def test_the_audio_channels_zone_strength_swap_and_test_work_from_the_web_with_n
     assert set_(rig, seat_shaker_left_zone='middle')[0] == 400
     assert rig.post({'do': 'seat_shaker_swap'})[0] == 200
     assert rig.model.get_seat_shaker_channels() == ('seat', 100, 'pedals', 40)
+    assert ('set_seat_shaker_channels', ('seat', 100, 'pedals', 40)) in rig.ui.calls      # the window's rows follow the swap
     assert rig.post({'do': 'seat_shaker_test', 'arg': 1})[0] == 409            # the shaker is off: nothing plays
     set_(rig, seat_shaker=True, seat_shaker_outputs=['audio'])
     assert rig.post({'do': 'seat_shaker_test', 'arg': 1})[0] == 200 and rig.controller.shaker_tests[-1] == 1

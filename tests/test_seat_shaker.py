@@ -5,12 +5,14 @@ import os
 import pickle
 import socket
 import threading
+import types
 import time
 
 import pytest
 from evdev import ecodes
 
 from oversteer import seat_shaker as ss
+from oversteer import seat_shaker_games as games
 from oversteer import seat_shaker_process as sp
 from oversteer.telemetry_formats import Sample
 
@@ -25,8 +27,26 @@ def _feeder(feed):
     return threading.Thread(target=run, daemon=True)
 
 
+@pytest.fixture(autouse=True)
+def _as_the_shaker_process_sees_it(monkeypatch):
+    """The synth is given what the shaker process gets (a Frame of FIELDS), so a field it reads that FIELDS lacks fails here
+    too; and each test has its own table of what the game 't' shows at shifts (_game)."""
+    update = ss.Synth.update
+
+    def framed(self, s):
+        return update(self, ss.Frame(ss.frame_of(s)) if isinstance(s, Sample) else s)
+    monkeypatch.setattr(ss.Synth, 'update', framed)
+    monkeypatch.setattr(games, 'GAMES', dict(games.GAMES))
+
+
+def _game(jolt=False, shift=False, lash=False, trigger=1.0):
+    """What the shipped table says of the game 't' (the games the tests' frames come from)."""
+    games.GAMES['t'] = {'jolt': jolt, 'trigger': trigger, 'rings': {k: True for k, v in (('shift', shift), ('lash', lash)) if v}}
+
+
 def frame(**kw):
     s = Sample(rpm=kw.pop('rpm', 3000.0))
+    s.game = 't'
     for k, v in kw.items():
         setattr(s, k, v)
     return s
@@ -126,16 +146,6 @@ def _learnt():
     return synth
 
 
-def _primed(synth, shift=0.8, lash=0.8, road=0.05):
-    """A synth that has seen this game's shift and lash windows ring `shift` / `lash` of the time over random stretches
-    that ring `road` of it."""
-    for flags, rate, n in ((synth.line._flags['road'], road, 40), (synth.line._flags['shift'], shift, 10),
-                           (synth.line._flags['lash'], lash, 10)):
-        flags.clear()
-        flags.extend([i < rate * n for i in range(n)])
-    return synth
-
-
 def test_gear_ratios_are_learnt_in_gear_as_the_median():
     synth = _learnt()
     for gear, ratio in RATIOS.items():
@@ -160,11 +170,9 @@ def test_gear_change_clunk_decays():
 
 
 def _moving(synth, median_step=2.0):
-    """A synth whose game has been seen to move at its shifts (steps of `median_step` m/s2) and not on the road (0.3)."""
-    synth.line._steps['shift'].clear()
-    synth.line._steps['shift'].extend([median_step] * 10)
-    synth.line._steps['road'].clear()
-    synth.line._steps['road'].extend([0.3] * 30)
+    """A synth of a game whose jolt shows at shifts (the table), whose car's own shifts have jolted `median_step` m/s2."""
+    _game(jolt=True, trigger=0.2)
+    synth.line._sizes.extend([median_step] * 10)
     return synth
 
 
@@ -184,10 +192,45 @@ def test_the_clunk_is_the_games_own_jolt_against_the_cars_shifts():
 
 
 def test_a_game_whose_acceleration_shows_nothing_at_shifts_gets_the_small_fixed_clunk():
+    _game(jolt=False)
     for ring in (0.0, None):
         synth = _learnt()
         ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, jolt=5.0 if ring is not None else 0.0, ring=ring)
-        assert ev['clunk'] == pytest.approx(ss._Shifts.CLUNK_FIXED) and not synth.line.moves()
+        assert ev['clunk'] == pytest.approx(ss._Shifts.CLUNK_FIXED) and ev['delay'] == 0.0      # at the gear change itself
+    _game(jolt=True)                                       # a game whose jolt shows but a car with no accel channel at all
+    ev = _shift(_learnt(), 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, ring=None)
+    assert ev['clunk'] == pytest.approx(ss._Shifts.CLUNK_FIXED) and ev['delay'] == 0.0
+
+
+def test_the_clunk_fires_when_the_jolt_crosses_the_trigger_not_at_the_engagement():
+    # the jolt grows from 40 ms after the gear change; the engagement (rpm tracking) is 0.2 s after it
+    def run_shift(slope):
+        _game(jolt=True, trigger=1.0)
+        synth = _learnt()
+        synth.line._sizes.extend([6.0] * 10)
+        base = dict(throttle=0.6, speed=14.0, max_rpm=8000.0, car='t/1')
+        _drive(synth, 0.6, gear=2, rpm=RATIOS[2] * 14.0, ring=0.0, **base)
+        n = synth.line.count
+        s = frame(gear=3, rpm=RATIOS[3] * 14.0 + 1400.0, **base)
+        s.wheels_speed = s.speed
+        fired_at = None
+        for i in range(60):
+            s.accel = (min(max(i - 4, 0) * slope, 8.0), 0.0, 0.0)
+            if i == 20:
+                s.rpm = RATIOS[3] * 14.0
+            synth.update(s)
+            synth.render(10)
+            if fired_at is None and synth.line.fired is not None:
+                fired_at = i * 0.01
+        return fired_at, list(synth.line.events)[-1]
+    at, ev = run_shift(0.5)                                # 50 m/s2 per s: crosses 1.0 at 60 ms, sized 20 ms later
+    assert at is not None and at < 0.15 and ev['delay'] < 0.15 and ev['size'] < 4.0
+    at, ev = run_shift(4.0)                                # a hard step: sized as it was within the 20 ms
+    assert ev['delay'] < 0.08 and ev['size'] > 4.0 and ev['clunk'] > run_shift(0.5)[1]['clunk']
+    _game(jolt=True, trigger=50.0)                         # nothing crosses: the data shows no jolt at this shift
+    synth = _learnt()
+    ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, jolt=5.0)
+    assert ev['clunk'] is None and synth.line.fired is None
 
 
 def test_the_mismatch_is_measured_to_the_engagement_for_the_label():
@@ -200,16 +243,18 @@ def test_the_mismatch_is_measured_to_the_engagement_for_the_label():
 
 
 def test_the_surge_is_the_games_own_ringing_and_absent_where_the_data_shows_none():
-    synth = _primed(_learnt())
+    _game(shift=True)
+    synth = _learnt()
     ringing = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, ring=12.0)
     assert ringing['surge'] > 0.1 and synth._surge > 0.01 and 2.0 < synth.line.surge_hz < 5.5     # (its measured frequency)
-    synth = _primed(_learnt())
+    synth = _learnt()
     quiet = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, ring=0.0)     # accel flat: nothing rang
     assert quiet['surge'] == 0.0 and quiet['clunk'] == pytest.approx(ringing['clunk'])
-    synth = _primed(_learnt())
+    synth = _learnt()
     none = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, ring=None)     # no accel channel
     assert none['surge'] == 0.0
-    synth = _primed(_learnt(), shift=0.1, road=0.1)                  # a game whose shifts ring no more than random stretches
+    _game(shift=False)                                               # a game whose shifts ring no more than random stretches
+    synth = _learnt()
     unproven = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, ring=12.0)
     assert unproven['surge'] == 0.0
 
@@ -237,8 +282,9 @@ def test_a_flat_upshift_is_labelled_and_a_slow_one_through_neutral_is_missed():
 
 
 def test_a_throttle_reversal_is_a_lash_clunk_only_where_the_acceleration_rings():
-    for ring, expect, lash in ((12.0, 1, 0.8), (0.0, 0, 0.8), (None, 0, 0.8), (12.0, 0, 0.05)):
-        synth = _primed(_learnt(), lash=lash)
+    for ring, expect, lash in ((12.0, 1, True), (0.0, 0, True), (None, 0, True), (12.0, 0, False)):
+        _game(lash=lash)
+        synth = _learnt()
         base = dict(gear=3, rpm=4000.0, speed=20.0, max_rpm=8000.0, car='t/1')
         _drive(synth, 1.0, throttle=0.9, ring=0.0 if ring is not None else None, **base)
         n = synth.line.count
@@ -922,6 +968,7 @@ def _run_child(monkeypatch, messages, seconds, **kw):
     monkeypatch.setattr(_signal, 'signal', lambda *a: None)
     monkeypatch.setattr(sp, 'pad_candidates', lambda devices=None, root=None: [('/dev/input/event28', 'pad')])
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    answers = kw.pop('answers', None)                 # a list to take what the child sent back
 
     def feed():
         for m in messages[:1]:
@@ -931,6 +978,11 @@ def _run_child(monkeypatch, messages, seconds, **kw):
             for m in messages[1:]:
                 parent.send(pickle.dumps(m))
             time.sleep(0.01)
+        while answers is not None:
+            try:
+                answers.append(pickle.loads(parent.recv(1 << 16, socket.MSG_DONTWAIT)))
+            except OSError:
+                break
         parent.close()
     t = _feeder(feed)
     t.start()
@@ -1042,8 +1094,13 @@ def test_audio_channel_settings_round_trip_default_to_mono_and_swap(tmp_path):
         model.set_seat_shaker_channel('left', 'pedals', 60)
         model.set_seat_shaker_channel('right', 'nonsense', 250)
         assert model.get_seat_shaker_channels() == ('pedals', 60, 'both', 100)
+        shown = []
+        model.reference_values = None
+        model.ui = types.SimpleNamespace(set_seat_shaker_channels=shown.append, disable_save_profile=lambda: None, controller=types.SimpleNamespace(apply_seat_shaker=lambda: None))
         model.swap_seat_shaker_channels()
         assert model.get_seat_shaker_channels() == ('both', 100, 'pedals', 60)
+        assert shown == [('both', 100, 'pedals', 60)]                                   # the window's rows show it (no write-back)
+        model.ui = None
         Model.load_shaker_store(store)                                                  # a new start: the app-wide copy
         other = Model.__new__(Model)
         other.data, other.ui = {'seat_shaker': None}, None
@@ -1249,12 +1306,37 @@ def test_the_test_signal_plays_on_a_running_audio_output_with_no_game_and_never_
     assert not opened                                                       # no audio output chosen: no test sound, no pad shake
 
 
+def test_the_test_says_why_it_did_not_play(monkeypatch):
+    def broken(device):
+        raise OSError('no sound server')
+    answers = []
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', None, ('audio',)), ('test', 0)], 0.3,
+               audio_opener=broken, answers=answers)
+    assert answers and set(answers) == {('test', "The audio output is not open.")}      # the output is not open: not "played"
+    answers.clear()
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', None, ('audio',)), ('test', 0)], 0.3,
+               audio_opener=lambda device: FakeAudio(device), answers=answers)
+    assert answers and answers[-1] == ('test', None)                  # (once the output is open)
+    answers.clear()
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'controller', None, ('pad:',)), ('test', 0)], 0.2,
+               opener=lambda path: FakeDev(path, 'pad', (ecodes.FF_RUMBLE,)), answers=answers)
+    assert answers and set(answers) == {('test', "Turn the shaker on and choose the sound output first.")}
+
+
 def test_the_shaker_process_validates_channels_and_only_tests_a_running_audio_output():
     assert sp.clean_channels('seat', 50, 'nonsense', 'x') == (('seat', 0.5), ('both', 1.0))
     assert sp.clean_channels('off', 200, 'pedals', -5) == (('off', 1.0), ('pedals', 0.0))
     shaker = sp.ShakerProcess()
-    assert shaker.test_channel(0) is False                                   # off: nothing to test
+    assert shaker.test_channel(0)[0] is False                                # off: nothing to test
     shaker.set_config(True, None, 100, 100, 'audio', None, ('pad:',))
-    assert shaker.test_channel(0) is False                                   # no audio chosen: never reaches a pad
+    assert shaker.test_channel(0)[0] is False                                # no audio chosen: never reaches a pad
     shaker.set_config(True, None, 100, 100, 'audio', None, ('audio',))
-    assert shaker.test_channel(2) is False and shaker.test_channel(0) is False   # (no process running here: nothing sent)
+    assert shaker.test_channel(2)[0] is False and shaker.test_channel(0)[0] is False   # (no process running here: nothing sent)
+
+
+def test_every_field_the_synth_reads_is_one_the_shaker_process_is_sent():
+    import re
+    source = open(ss.__file__).read()
+    read = set(re.findall(r"getattr\(\w+, '(\w+)'", source))
+    assert read - set(ss.FIELDS) == set()                    # (a field missing there is None live, whatever the tests feed)
+    assert {'accel', 'game', 'clutch'} <= set(ss.FIELDS)

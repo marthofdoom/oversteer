@@ -2982,7 +2982,7 @@ function buildCs() {
     select.addEventListener("change", () => { touch(); change(row.key, select.value); });
     test.addEventListener("click", async () => {
       const r = await send({do: "seat_shaker_test", arg: side === "left" ? 0 : 1});
-      note.textContent = r ? "" : "Turn the shaker on and choose the sound output first.";
+      note.textContent = r ? "" : "The test did not play.";
     });
     row.update = (spec, can, state) => {
       const out = state && state.settings && state.settings.seat_shaker_outputs;
@@ -2998,7 +2998,10 @@ function buildCs() {
   }
   const swap = el("button", "Swap channels", "btn ghost");
   swap.type = "button";
-  swap.addEventListener("click", () => act("seat_shaker_swap"));
+  swap.addEventListener("click", () => {
+    for (const row of CTL.rows) row.until = 0;                // the controls show the swapped values, not the ones just touched
+    act("seat_shaker_swap");
+  });
   shk.appendChild(reg({root: swap, update: (spec, can, state) => {
     const out = state && state.settings && state.settings.seat_shaker_outputs;
     swap.hidden = !out || !out.value.includes("audio");

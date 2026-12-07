@@ -25,9 +25,13 @@ from oversteer import seat_shaker as ss  # noqa: E402
 
 LOG = os.path.expanduser('~/.cache/seat-shaker-check/latest.log')
 FIRE = 0.05                 # a traction source's target amplitude at which it counts as firing
+STEP_GAIN = 2.0             # the shifts' median step over the random stretches' that shows a game's jolt (clear of its noise)
+RING_GAIN = 2.0             # a game rings after its events this many times as often as at random stretches
+RING_RATE = 0.25            # and after at least this share of them
+MIN_SHIFTS, MIN_ROAD = 8, 20
 
 
-def run(path, engine, traction, out, listing=False):
+def run(path, engine, traction, out, listing=False, fast=False):
     meta, samples = ffb_benchmark._walk(path)
     synth, mapper = ss.Synth(), ss.ErmMapper()
     synth.set_levels(engine, traction)
@@ -44,20 +48,27 @@ def run(path, engine, traction, out, listing=False):
         else:
             n = 0
         last_t = t
-        synth.update(s)
+        synth.update(ss.Frame(ss.frame_of(s)))          # what the shaker process sees, not the Sample
         if synth.line.ratios():
             kept = synth.line.ratios()
         if synth.line.count != seen:
             events.extend(list(synth.line.events)[-(synth.line.count - seen):])
             seen = synth.line.count
+        if fast:                                         # the shifts only: the clock is all the render gives them
+            synth._clock += n / ss.RATE
+            continue
         strong, weak = mapper.feed(synth.render(n)) if n else (mapper.p[0] ** 0.5, mapper.p[1] ** 0.5)
         tg = synth.target
         rows.append((t, s.speed or 0.0, s.throttle or 0.0, s.brake or 0.0, synth.engine_hz,
                      *mapper.magnitudes(strong, weak),
                      tg['spin'] > FIRE, tg['lock'] > FIRE, tg['abs'] > FIRE, tg['slide'] > FIRE))
+    if fast:
+        out('%s: %s' % (os.path.basename(path), game))
+        shifts(kept, events, 0.0, out, listing)
+        return game, flags, events
     if not rows:
         out('%s: no samples' % path)
-        return None, flags
+        return None, flags, events
     a = np.array(rows, dtype=float)
     t, speed, thr, brk, hz, strong, weak = a[:, 0], a[:, 1], a[:, 2], a[:, 3], a[:, 4], a[:, 5], a[:, 6]
     fires = a[:, 7:11]
@@ -83,7 +94,7 @@ def run(path, engine, traction, out, listing=False):
         else:
             out('    %-8s none' % name)
     shifts(kept, events, t[0], out, listing)
-    return game, flags
+    return game, flags, events
 
 
 def shifts(ratios, events, t0, out, listing):
@@ -96,30 +107,30 @@ def shifts(ratios, events, t0, out, listing):
         out('  ratio steps: %s' % ', '.join(steps))
     counts = {}
     for e in sh:
-        counts[e['class']] = counts.get(e['class'], 0) + 1
+        k = e['class'] or 'pending'; counts[k] = counts.get(k, 0) + 1
     out('  shifts %d: %s; lash clunks %d' % (len(sh), ', '.join('%s %d' % kv for kv in sorted(counts.items())) or 'none', len(lash)))
     if sh:
-        amp = np.array([e['clunk'] + e['surge'] for e in sh])
+        amp = np.array([(e['clunk'] or 0.0) + e['surge'] for e in sh])
         out('  clunk+surge amplitude (x ENGINE_PEAK): median %.2f  max %.2f; lash median %.2f'
-            % (np.median(amp), amp.max(), np.median([e['clunk'] for e in lash]) if lash else 0.0))
+            % (np.median(amp), amp.max(), np.median([e['clunk'] or 0.0 for e in lash]) if lash else 0.0))
         rung = [e for e in sh if e['surge'] > 0.0]
         out('  surge from the data: %d of %d shifts rang beyond the road (median peak %.1f m/s2, all shifts %.1f); lash clunks fired by ringing %d'
             % (len(rung), len(sh), np.median([e['ring'] for e in rung]) if rung else 0.0, np.median([e['ring'] for e in sh]), len(lash)))
     if listing:
         for e in events:
             if e['kind'] == 'shift':
-                out('    %7.1f s  %s>%d  neutral %.2f s  rpm %5.0f  input %s  mismatch %+5.0f  %-14s clunk %.2f surge %.2f ring %.1f'
-                    % (e['t'] - t0, '-' if e['from'] is None else e['from'], e['to'], e['neutral'], e['rpm'],
-                       '    -' if e['input'] is None else '%5.0f' % e['input'], e['mismatch'], e['class'], e['clunk'], e['surge'], e['ring']))
+                out('    %7.1f s  %s>%d  neutral %.2f s  rpm %5.0f  input %s  mismatch %+5.0f  %-14s clunk %s surge %.2f ring %.1f'
+                    % (e['t'] - t0, '-' if e['from'] is None else e['from'], e['to'], e['neutral'], e['rpm'] or 0.0,
+                       '    -' if e['input'] is None else '%5.0f' % e['input'], e['mismatch'], e['class'], 'none' if e['clunk'] is None else '%.2f' % e['clunk'], e['surge'], e['ring']))
             else:
                 out('    %7.1f s  lash        rpm %5.0f  size %.2f  clunk %.2f' % (e['t'] - t0, e['rpm'], e['load'], e['clunk']))
 
 
-def ring_result(game, kind, events, road, shuffles=2000):
-    """One line: the share of event windows that rang, of random stretches, and a shuffle test's p (the event and random
-    flags' labels permuted); passes where the synth's own rule (_Shifts.rings) would allow the surge and the p is under 0.01."""
-    if len(events) < 8 or len(road) < 20:
-        return '%-9s %-5s too few windows (%d events, %d random)' % (game, kind, len(events), len(road))
+def ring_passes(events, road, shuffles=2000):
+    """(passes, event rate, random rate, p): the share of event windows that rang against random stretches', and a shuffle
+    test (the flags' labels permuted); passes with RING_RATE, RING_GAIN and p under 0.01. None where too few windows."""
+    if len(events) < MIN_SHIFTS or len(road) < MIN_ROAD:
+        return None
     a, b = np.array(events, float), np.array(road, float)
     observed = a.mean() - b.mean()
     pool, rng, more = np.concatenate([a, b]), np.random.RandomState(1), 0
@@ -127,14 +138,14 @@ def ring_result(game, kind, events, road, shuffles=2000):
         rng.shuffle(pool)
         more += pool[:len(a)].mean() - pool[len(a):].mean() >= observed
     p = (more + 1) / (shuffles + 1)
-    passes = a.mean() >= ss._Shifts.RING_RATE and a.mean() >= ss._Shifts.RING_GAIN * b.mean() and p < 0.01
-    return '%-9s %-5s rang after %4.1f %% of %d events, %4.1f %% of %d random stretches, shuffle p %.4f: %s' % (
-        game, kind, 100 * a.mean(), len(a), 100 * b.mean(), len(b), p, 'PLAYS' if passes else 'none')
+    return (a.mean() >= RING_RATE and a.mean() >= RING_GAIN * b.mean() and p < 0.01), a.mean(), b.mean(), p
 
 
-def step_result(game, shifts, road, shuffles=2000):
-    if len(shifts) < 8 or len(road) < 20:
-        return '%-9s too few (%d shifts, %d random)' % (game, len(shifts), len(road))
+def jolt_passes(shifts, road, shuffles=2000):
+    """(passes, shifts' median step, random median, p, gain): the same step (0.3 s from a gear change, and from a random
+    start) at shifts against random stretches of driving; passes with STEP_GAIN and a shuffle p under 0.01."""
+    if len(shifts) < MIN_SHIFTS or len(road) < MIN_ROAD:
+        return None
     a, b = np.array(shifts), np.array(road)
     observed = np.median(a) - np.median(b)
     pool, rng, more = np.concatenate([a, b]), np.random.RandomState(1), 0
@@ -143,9 +154,36 @@ def step_result(game, shifts, road, shuffles=2000):
         more += np.median(pool[:len(a)]) - np.median(pool[len(a):]) >= observed
     p = (more + 1) / (shuffles + 1)
     gain = np.median(a) / max(np.median(b), 1e-6)
+    return gain >= STEP_GAIN and p < 0.01, np.median(a), np.median(b), p, gain
+
+
+def ring_result(game, kind, events, road):
+    r = ring_passes(events, road)
+    if r is None:
+        return '%-9s %-5s too few windows (%d events, %d random)' % (game, kind, len(events), len(road))
+    return '%-9s %-5s rang after %4.1f %% of %d events, %4.1f %% of %d random stretches, shuffle p %.4f: %s' % (
+        game, kind, 100 * r[1], len(events), 100 * r[2], len(road), r[3], 'PLAYS' if r[0] else 'none')
+
+
+def step_result(game, shifts, road):
+    r = jolt_passes(shifts, road)
+    if r is None:
+        return '%-9s too few (%d shifts, %d random)' % (game, len(shifts), len(road))
     return '%-9s shifts median %.2f (%d, p90 %.2f), random %.2f (%d), x%.1f, shuffle p %.4f: %s' % (
-        game, np.median(a), len(a), np.percentile(a, 90), np.median(b), len(b), gain, p,
-        'sized by the game\'s jolt' if gain >= ss._Shifts.STEP_GAIN and p < 0.01 else 'fixed small clunk')
+        game, r[1], len(shifts), np.percentile(shifts, 90), r[2], len(road), r[4], r[3],
+        'sized by the game\'s jolt' if r[0] else 'fixed small clunk')
+
+
+def timing_result(game, events):
+    """The clunk's delay from the gear change against the jolt's own peak (shifts the game's jolt sized)."""
+    sized = [e for e in events if e['kind'] == 'shift' and e.get('size') is not None]
+    if not sized:
+        return '%-9s no clunk sized by a jolt (%d shifts)' % (game, sum(e['kind'] == 'shift' for e in events))
+    d = np.array([e['delay'] for e in sized])
+    pk = np.array([e['peak_dt'] for e in sized if e.get('peak_dt') is not None])
+    return '%-9s %d jolt-sized clunks of %d shifts: delay median %.3f s p90 %.3f s; jolt peak median %.3f s p90 %.3f s' % (
+        game, len(sized), sum(e['kind'] == 'shift' for e in events), np.median(d), np.percentile(d, 90),
+        np.median(pk) if len(pk) else float('nan'), np.percentile(pk, 90) if len(pk) else float('nan'))
 
 
 def main():
@@ -154,15 +192,17 @@ def main():
     p.add_argument('--engine', type=float, default=100.0)
     p.add_argument('--traction', type=float, default=100.0)
     p.add_argument('--shifts', action='store_true', help='list every shift and lash clunk')
+    p.add_argument('--fast', action='store_true', help='the shifts only (no waveform, traction or motor shares)')
     args = p.parse_args()
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     with open(LOG, 'w') as log:
         def out(line):
             print(line)
             log.write(line + '\n')
-        pooled = {}
+        pooled, evs = {}, {}
         for c in args.captures:
-            game, flags = run(tools.capture_path(c), args.engine / 100.0, args.traction / 100.0, out, args.shifts)
+            game, flags, events = run(tools.capture_path(c), args.engine / 100.0, args.traction / 100.0, out, args.shifts, args.fast)
+            evs.setdefault(game, []).extend(events)
             for kind, values in flags.items():
                 pooled.setdefault(game, {}).setdefault(kind, []).extend(values)
         out('ring test per game (does the acceleration band ring after the event more often than at random stretches of driving?)')
@@ -172,6 +212,9 @@ def main():
         out('acceleration step at shifts against random stretches (median m/s2, shuffle test of the medians):')
         for game, kinds in sorted(pooled.items(), key=lambda kv: str(kv[0])):
             out('  %s' % step_result(game, kinds.get('stepshift', []), kinds.get('steproad', [])))
+        out('clunk timing against the jolt, with the shipped table (oversteer/seat_shaker_games.py):')
+        for game in sorted(evs, key=str):
+            out('  %s' % timing_result(game, evs[game]))
 
 
 if __name__ == '__main__':

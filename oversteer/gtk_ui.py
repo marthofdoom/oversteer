@@ -1759,7 +1759,7 @@ class GtkUi:
             self.seat_shaker_channel_level.append(scale)
             self.seat_shaker_channel_rows.append(row)
         swap = Gtk.Button(label=_("Swap"))
-        swap.connect('clicked', lambda w: self.controller.model.swap_seat_shaker_channels())
+        swap.connect('clicked', lambda w: self.controller.model.swap_seat_shaker_channels())      # (the model refreshes the rows)
         self.seat_shaker_swap_row = self._setting_row(_("Swap channels"), None, _("Left and right trade their zone and strength."),
                                                       (swap,))
         shaker.add(self.seat_shaker_swap_row)
@@ -1773,8 +1773,8 @@ class GtkUi:
 
     def _on_seat_shaker_test(self, index):
         """Test signal on one channel through the shaker process's audio path (nothing is started or restarted)."""
-        sent = self.controller.seat_shaker_test(index)
-        self.seat_shaker_channel_status[index].set_text("" if sent else _("Turn the shaker on and choose the sound output first."))
+        sent, why = self.controller.seat_shaker_test(index)
+        self.seat_shaker_channel_status[index].set_text("" if sent else _(why))
 
     def set_seat_shaker_channels(self, channels):
         """(left zone, left strength, right zone, right strength) from the model into the rows."""

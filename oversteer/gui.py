@@ -792,8 +792,8 @@ class Gui:
         return bool(self.model is not None and self.model.get_seat_shaker())
 
     def seat_shaker_test(self, channel):
-        """The Test button: a test signal on one audio channel (0 left, 1 right) through the shaker process; False where
-        the shaker is off or the sound output is not chosen."""
+        """The Test button: a test signal on one audio channel (0 left, 1 right) through the shaker process: (True, "") or
+        (False, why): the shaker is off, the sound output is not chosen or not open."""
         return self.seat_shaker.test_channel(channel)
 
     def apply_seat_shaker(self):

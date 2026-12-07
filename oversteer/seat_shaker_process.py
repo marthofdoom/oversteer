@@ -42,6 +42,7 @@ STALE = 0.5                     # s without a sample: silence
 KEEPALIVE = 20.0                # s: the effect's length is 65 s; sent again before it runs out
 EFFECT_MS = 0xFFFF
 MAX_MESSAGE = 1 << 16
+TEST_ANSWER_S = 0.5                                # s the Test button waits for the process to say whether it plays
 RESTART_DELAYS = (1.0, 5.0, 30.0)
 HEALTHY = 60.0                  # s a child lives before the restart count starts again
 PR_SET_PDEATHSIG = 1
@@ -280,14 +281,27 @@ class ShakerProcess:
 
     def test_channel(self, channel):
         """Play the identifiable test signal on one audio channel (0 left, 1 right) and nothing else: through the process's
-        audio output only (never a pad or the Switch HD rumble), where the shaker is on with Audio chosen. True where the
-        request was sent to a running process."""
+        audio output only (never a pad or the Switch HD rumble), where the shaker is on with Audio chosen. (True, "") where
+        the process started it; (False, why) where it did not (the process answers whether its audio output is open)."""
         if channel not in (0, 1) or not self._cfg[0] or 'audio' not in self._cfg[6]:
-            return False
+            return False, "Turn the shaker on and choose the sound output first."
         with self._lock:
-            sent = self._sock is not None
+            sock = self._sock
+            if sock is None:
+                return False, "The shaker is not running yet."
+            try:
+                while sock.recv(MAX_MESSAGE, socket.MSG_DONTWAIT):      # (an answer to an earlier test that came late)
+                    pass
+            except OSError:
+                pass
             self._send(('test', channel))
-        return sent
+            try:
+                if not select.select([sock], [], [], TEST_ANSWER_S)[0]:
+                    return False, "The shaker did not answer."
+                answer = pickle.loads(sock.recv(MAX_MESSAGE, socket.MSG_DONTWAIT))
+            except (OSError, pickle.UnpicklingError, EOFError):
+                return False, "The shaker did not answer."
+        return (True, "") if answer[1] is None else (False, answer[1])
 
     def offer(self, now, sample):
         """The listener thread: the sample's fields to the child, or dropped. Never waits."""
@@ -521,8 +535,17 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     if renderer is not None:
                         renderer.set_channels(channels)
                 elif message[0] == 'test':
-                    if renderer is not None and audio is not None and enabled and 'audio' in outputs:
+                    why = None
+                    if not enabled or 'audio' not in outputs:
+                        why = "Turn the shaker on and choose the sound output first."
+                    elif audio is None or renderer is None:
+                        why = "The audio output is not open."
+                    else:
                         renderer.start_test(message[1])
+                    try:
+                        sock.send(pickle.dumps(('test', why), pickle.HIGHEST_PROTOCOL), socket.MSG_DONTWAIT)
+                    except OSError:
+                        pass
                 elif message[0] == 'cfg':
                     _, enabled, device, engine, traction, *more = message
                     output, audio_device, outputs = (more + ['controller', None, None][len(more):])[:3]
