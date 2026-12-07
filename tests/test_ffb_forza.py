@@ -1361,6 +1361,15 @@ def _step(t, delta, v=0.0, n=30, hz=60.0, fz_axle=6000.0, **kw):
     return low
 
 
+def test_twist_uses_the_games_front_tyre_pressure_else_30_psi():
+    assert fz.SCRUB_PRESSURE == pytest.approx(206.84e3, rel=1e-4)
+    assert fz.scrub_pressure(None) == fz.SCRUB_PRESSURE and fz.scrub_pressure((math.nan, 200.0)) == fz.SCRUB_PRESSURE
+    assert fz.scrub_pressure((0.0, 0.0)) == fz.SCRUB_PRESSURE and fz.scrub_pressure((20.0, 30.0)) == fz.SCRUB_PRESSURE   # (not a tyre's)
+    assert fz.scrub_pressure((180.0, 220.0)) == pytest.approx(200e3)
+    base, hard = _step(0, 0.2).twist, _step(0, 0.2, pressure=(300.0, 300.0)).twist
+    assert hard == pytest.approx(base * math.sqrt(fz.SCRUB_PRESSURE / 300e3))        # a = sqrt(Fz / (pi p)): harder tyre, smaller patch
+
+
 def test_twist_is_a_friction_coefficient_not_a_force_of_the_steer_rate():
     twist = (2.0 / 3.0) * 6000.0 * math.sqrt(3000.0 / (math.pi * fz.SCRUB_PRESSURE))
     assert _step(0, 0.2).twist == pytest.approx(twist)                              # standing: the whole coefficient, whatever the angle or rate

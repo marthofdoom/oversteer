@@ -579,9 +579,12 @@ def kingpin(fy, s, tp_scale=1.0, caster=CASTER, mu=None, use=None, peak=None, bl
 # d the kingpin's lateral offset at the wheel (0.08 m: scrub radius ~0.02 m + wheel radius 0.3 m x tan KPI), so the kingpin term's lever is
 # J_KPI = d sin(12 deg) = 0.017 m on the axle load, and the caster term's J_CASTER = d sin(5 deg) = 0.007 m on the left-right load difference
 # (positive = left: it needs wheel loads: RBR sends them, FH6 does not, so FH6 has the kingpin term only).
-# ASSUMED: p = 220 kPa (inflation 200-250 kPa plus carcass), d, sigma, R, tau (typical values, no car's own).
+# The patch pressure p is the game's own tyre pressure where it sends one (telemetry's tyre_pressure, kPa, the front pair's mean: ACR and the
+# DiRT line do; RBR and FH6 send none), else a road tyre's 30 psi (SCRUB_PRESSURE, the usual cold inflation). ASSUMED: d, sigma, R, tau (typical
+# values, no car's own).
 SCRUB_K = 2.0 / 3.0
-SCRUB_PRESSURE = 2.2e5                   # Pa: the contact patch's mean pressure (ASSUMED)
+SCRUB_PRESSURE = 30.0 * 6894.757         # Pa: the contact patch's mean pressure where the game sends none: 30 psi (206.8 kPa)
+SCRUB_PRESSURE_RANGE = (100e3, 500e3)    # Pa: a sent pressure outside this is not a tyre's (unit or sign wrong): the 30 psi stands
 SCRUB_V0 = 0.5                           # m/s: the twist torque's fade with rolling speed
 SCRUB_END = 2.5                          # m/s: it is 0 from here (RbrRack's derived torque starts here: no step at the crossover)
 SCRUB_SLEW = 4.0                         # rad/s of road wheel: the angle the jacking reads follows the wheel's at most this fast (a reset or a
@@ -598,6 +601,18 @@ def _ramp(x, lo, hi):
     return min(max((x - lo) / (hi - lo), 0.0), 1.0)
 
 
+def scrub_pressure(front_kpa):
+    """The contact patch's pressure (Pa) from the game's front tyre pressures (kPa, a pair or None): their mean where both read inside
+    SCRUB_PRESSURE_RANGE, else SCRUB_PRESSURE."""
+    try:
+        vals = [float(v) * 1000.0 for v in front_kpa]
+    except (TypeError, ValueError):
+        return SCRUB_PRESSURE
+    if len(vals) < 2 or not all(finite(v) and SCRUB_PRESSURE_RANGE[0] <= v <= SCRUB_PRESSURE_RANGE[1] for v in vals[:2]):
+        return SCRUB_PRESSURE
+    return 0.5 * (vals[0] + vals[1])
+
+
 class LowSpeedTorque:
     """The front axle's torque at parking speed (see above), one instance per rack, `step` once per telemetry sample. `twist` is the twist
     torque's coefficient (Nm at the kingpins, >= 0: the driver's friction plays it); the return value is the jacking torque (Nm at the
@@ -611,9 +626,9 @@ class LowSpeedTorque:
         self.twist = self.jack = 0.0
         self.fade_in = 0.0
 
-    def step(self, t, delta, speed, fz_axle, mu, dfz=0.0):
+    def step(self, t, delta, speed, fz_axle, mu, dfz=0.0, pressure=None):
         """For the road wheel angle `delta` (rad), `speed` (m/s), the front axle's load `fz_axle` (N), the grip `mu` and the left-right load
-        difference `dfz` = Fz_L - Fz_R (N; 0 where the game sends none). No speed: nothing, and the fade-in starts again."""
+        difference `dfz` = Fz_L - Fz_R (N; 0 where the game sends none), the front tyres' pressures `pressure` (kPa pair; None: SCRUB_PRESSURE). No speed: nothing, and the fade-in starts again."""
         last, self.at = self.at, t
         if not (finite(delta) and finite(speed) and finite(fz_axle) and finite(mu)):
             self.prev, self.twist, self.jack, self.fade_in = None, 0.0, 0.0, 0.0
@@ -625,7 +640,7 @@ class LowSpeedTorque:
             self.prev += min(max(delta - self.prev, -SCRUB_SLEW * dt), SCRUB_SLEW * dt)
             self.fade_in = min(self.fade_in + dt / JACK_FADE_IN, 1.0)
         fz = max(fz_axle, 0.0)
-        a = math.sqrt(fz / 2.0 / (math.pi * SCRUB_PRESSURE))
+        a = math.sqrt(fz / 2.0 / (math.pi * scrub_pressure(pressure)))
         e0 = math.exp(-SCRUB_END / SCRUB_V0)
         self.twist = SCRUB_K * max(mu, 0.0) * fz * a * max((math.exp(-max(speed, 0.0) / SCRUB_V0) - e0) / (1.0 - e0), 0.0)
         lift = -JACK_ARM * fz * math.sin(self.prev) + JACK_CASTER * (dfz if finite(dfz) else 0.0) * math.cos(self.prev)

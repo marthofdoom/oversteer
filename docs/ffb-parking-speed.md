@@ -13,5 +13,5 @@ Both games send nothing under about 5 m/s that Newton's lateral force can use, s
   at 4 rad/s, faded in over 0.2 s after a start, a gap or a missing speed), fading out over 2.5-5 m/s (ACR's played force is explained by Mz and Fy alone, R2 0.90-0.97).
 
 ACR's tyre model has no twist torque (tyre_mz at v < 2.5 m/s, 23 captures, 7 cars: r2 of the law -0.05 .. 0.19, median 0), so the law is the real
-tyre's. ASSUMED, not measured: p = 220 kPa, d = 0.08 m, sigma = 12 deg. FH6 has the kingpin term only (no wheel loads).
+tyre's. p is the game's front tyre pressure where it sends one (neither RBR nor FH6 does), else 30 psi (206.8 kPa); ASSUMED, not measured: d = 0.08 m, sigma = 12 deg. FH6 has the kingpin term only (no wheel loads).
 FH6's rack is ready standing still (the car known and the steer angle read); Newton's torque is faded in over 0.3-1.39 m/s.

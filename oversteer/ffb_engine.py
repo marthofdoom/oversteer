@@ -2065,7 +2065,8 @@ class RbrRack(RackForce):
         else:
             fz = ffb_forza.front_share(getattr(sample, 'drivetrain', None)) * mass * ffb_forza.G
         delta = steer * self.lock if ffb_forza.finite(steer) else math.nan
-        self.low_kp = self._low.step(t, delta, speed if speed is not None else math.nan, fz, self._mu_work(), dfz)
+        self.low_kp = self._low.step(t, delta, speed if speed is not None else math.nan, fz, self._mu_work(), dfz,
+                                     getattr(sample, 'tyre_pressure', None) and sample.tyre_pressure[:2])
         self._low_speed = speed if ffb_forza.finite(speed) else None
 
     def _grip_trail(self, fy, fz, dt, speed, alpha=None, loaded=True):
@@ -2673,7 +2674,8 @@ class ForzaRack(RackForce):
         mu = self._limit_grip.mu() or 1.0
         # (the kingpin inclination's jacking only: FH6 sends no wheel loads, so the caster term's left-right difference is not known)
         self.low_kp = self._low.step(t, steer * self.lock if ffb_forza.finite(steer) else math.nan, sample.speed,
-                                     ffb_forza.front_share(sample.drivetrain) * self.mass * ffb_forza.G, mu)
+                                     ffb_forza.front_share(sample.drivetrain) * self.mass * ffb_forza.G, mu,
+                                     pressure=getattr(sample, 'tyre_pressure', None) and sample.tyre_pressure[:2])
         self._low_speed = sample.speed if ffb_forza.finite(sample.speed) else None
         corr = self._corr
         self.fit = corr.r()
