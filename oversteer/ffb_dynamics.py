@@ -105,10 +105,10 @@ def column_targets(scale, peak_nm, own=DEFAULT_WHEEL, removal=False, damping_sca
     friction = COLUMN_COULOMB_NM * (scale if friction_scale is None else friction_scale) / peak * 1e4
     if preload_nm > 0.0:                 # a hydraulic rack's rotating torque, as the hand feels it at this rim
         friction = preload_nm / peak * 1e4
-    if twist_nm > 0.0:
-        friction += twist_nm / peak * 1e4
     if not removal:
         friction = max(friction, own[2])
+    if twist_nm > 0.0:                   # (on top of whatever friction the wheel has: the tyres' twist is in no column's friction, so it never
+        friction += twist_nm / peak * 1e4    # shares the register's headroom with a column share the data does not show)
     if additive and damping > 0.0:
         damping += own[0]
     return (int(_clamp(round(damping), 0, COLUMN_DAMPING_MAX)), int(_clamp(round(friction), 0, COLUMN_FRICTION_MAX)))

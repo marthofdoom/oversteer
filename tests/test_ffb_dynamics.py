@@ -65,8 +65,8 @@ def test_added_friction_is_the_real_column_scaled_minus_the_wheels_own_and_never
     # the twist goes through the same subtraction: on top of the scaled column, as a total
     d, f = fd.column_targets(0.3, 3.5, own, friction_scale=rho, twist_nm=0.05)
     assert f == round((0.75 * rho + 0.05) / 3.5 * 1e4)
-    d, f = fd.column_targets(0.1, 3.5, own, friction_scale=0.05, twist_nm=0.1)      # a small column and twist under the wheel's own: 0 added
-    assert f == own[2]
+    d, f = fd.column_targets(0.1, 3.5, own, friction_scale=0.05, twist_nm=0.1)      # a small column under the wheel's own: the twist still goes on top of the wheel's own
+    assert f == own[2] + round(0.1 / 3.5 * 1e4)
 
 
 def test_column_targets_scale_with_s_and_the_peak_and_never_go_under_the_wheels_own(monkeypatch):
@@ -1377,4 +1377,4 @@ def test_the_shipped_column_has_no_coulomb_friction_beyond_the_wheels_own():
     own = (470, 670, 640, 1370, 5000)
     assert fd.COLUMN_COULOMB_NM == 0.0
     assert fd.column_targets(0.3, 3.5, own, friction_scale=0.8)[1] == own[2]            # nothing added; the twist is
-    assert fd.column_targets(0.3, 3.5, own, friction_scale=0.8, twist_nm=0.5)[1] == round(0.5 / 3.5 * 1e4)
+    assert fd.column_targets(0.3, 3.5, own, friction_scale=0.8, twist_nm=0.2)[1] == own[2] + round(0.2 / 3.5 * 1e4)                  # (the twist goes on top of the wheel's own friction)
