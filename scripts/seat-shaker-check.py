@@ -42,7 +42,7 @@ def run(path, engine, traction, out):
         strong, weak = mapper.feed(synth.render(n)) if n else (mapper.p[0] ** 0.5, mapper.p[1] ** 0.5)
         tg = synth.target
         rows.append((t, s.speed or 0.0, s.throttle or 0.0, s.brake or 0.0, synth.engine_hz,
-                     ss.ErmMapper.magnitude(strong), ss.ErmMapper.magnitude(weak),
+                     *mapper.magnitudes(strong, weak),
                      tg['spin'] > FIRE, tg['lock'] > FIRE, tg['abs'] > FIRE, tg['slide'] > FIRE))
     if not rows:
         out('%s: no samples' % path)

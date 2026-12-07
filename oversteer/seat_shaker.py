@@ -40,7 +40,7 @@ TRACTION_PEAK = 0.8
 # What a Sample must carry for the synth (Frame is those and nothing else, cheap to send to the shaker process)
 FIELDS = ('rpm', 'max_rpm', 'idle_rpm', 'throttle', 'brake', 'gear', 'speed', 'drivetrain', 'cylinders', 'torque',
           'running', 'handbrake', 'wheel_rot', 'wheels_speed', 'slip_ratio', 'slip_kind', 'slip_angle',
-          'tyre_slip_angle', 'combined_slip', 'surface_rumble', 'abs_active')
+          'tyre_slip_angle', 'tyre_slip_ratio', 'combined_slip', 'surface_rumble', 'abs_active', 'car', 'yaw_rate', 'steer')
 
 
 class Frame:
@@ -85,9 +85,8 @@ class Synth:
         self.engine_level = 1.0
         self.traction_level = 1.0
         self._radius = [None] * 4
-        self._torque_max = 0.0
-        self._rpm_max = 0.0
-        self._rpm_min = None
+        self._car = None
+        self._reset_car()
         self._gear = None
         self._thump = 0.0                  # the gear change's thump: its amplitude now (decays while rendering)
         self._thump_t = 0.0
@@ -101,6 +100,18 @@ class Synth:
         self._noise = 0x2545F491
         self._lp = 0.0
         self.traction = {'spin': 0.0, 'lock': 0.0, 'slide': 0.0}      # the last update's units of peak (diagnostics)
+
+    def _reset_car(self):
+        """What was learnt about the last car (its radius, torque, rpm range, limiter) does not carry to another."""
+        self._radius = [None] * 4
+        self._torque_max = 0.0
+        self._rpm_max = 0.0
+        self._rpm_min = None
+        self._limit = None                 # the limiter's rpm, learnt from cuts where the game sends no max_rpm
+        self._peaks = []                   # rpm of the recent cuts: a fall from a peak with the throttle held, no gear change
+        self._peak = 0.0
+        self._gear_at = -1e9
+        self._clock = 0.0
 
     def set_levels(self, engine, traction):
         """Each 0..1 (the settings' % / 100)."""
@@ -120,8 +131,25 @@ class Synth:
             self.limiter = False
             self._gear = None
             return
+        car = getattr(s, 'car', None)
+        if car != self._car:
+            if self._car is not None:
+                self._reset_car()
+            self._car = car
         self._engine(s)
         self._traction(s)
+
+    def _learn_limit(self, rpm, throttle, gear):
+        """A game that sends no max_rpm (RBR): the limiter is where the rpm is cut again and again with the throttle
+        held and no gear change: three cuts within 1 % of each other."""
+        if throttle > 0.9 and rpm >= self._peak:
+            self._peak = rpm
+        elif self._peak > 0.0:
+            if throttle > 0.9 and rpm < 0.99 * self._peak and gear == self._gear and self._clock - self._gear_at > 0.5:
+                self._peaks = (self._peaks + [self._peak])[-3:]
+                if len(self._peaks) == 3 and max(self._peaks) < 1.01 * min(self._peaks):
+                    self._limit = sum(self._peaks) / 3.0
+            self._peak = 0.0
 
     def _engine(self, s):
         t = self.target
@@ -135,7 +163,11 @@ class Synth:
         self._rpm_max = max(self._rpm_max, rpm)
         self._rpm_min = rpm if self._rpm_min is None else min(self._rpm_min, rpm)
         max_rpm = _num(getattr(s, 'max_rpm', None))
-        top = max_rpm if max_rpm and max_rpm > 1000.0 else (self._rpm_max if self._rpm_max > 3000.0 else None)
+        throttle0 = _num(getattr(s, 'throttle', None)) or 0.0
+        if not (max_rpm and max_rpm > 1000.0):
+            self._learn_limit(rpm, throttle0, getattr(s, 'gear', None))
+        limit = max_rpm if max_rpm and max_rpm > 1000.0 else self._limit
+        top = limit or (self._rpm_max if self._rpm_max > 3000.0 else None)
         idle = _num(getattr(s, 'idle_rpm', None)) or (self._rpm_min if self._rpm_min and self._rpm_min < 1500.0 else IDLE_DEFAULT)
         cylinders = _num(getattr(s, 'cylinders', None))
         cylinders = cylinders if cylinders and 1 <= cylinders <= 16 else CYLINDERS_DEFAULT
@@ -153,10 +185,11 @@ class Synth:
         self.idleness = _sat(1.0 - (rpm - idle) / (0.35 * idle)) if rpm < 1.35 * idle else 0.0
         t['hz'] = rpm / 60.0 * cylinders / 2.0
         t['engine'] = (0.06 + 0.14 * self.idleness + 0.08 * frac + 0.40 * load) / 0.72 * ENGINE_PEAK
-        self.limiter = bool(top and rpm >= 0.985 * top and throttle > 0.8)
+        self.limiter = bool(limit and rpm >= 0.985 * limit and throttle > 0.8)
         gear = getattr(s, 'gear', None)
         if self._gear is not None and gear is not None and gear != self._gear:
             self._thump, self._thump_t = 0.9, 0.0
+            self._gear_at = self._clock
         self._gear = gear
         self.engine_hz = t['hz']
 
@@ -194,6 +227,9 @@ class Synth:
         if isinstance(ratio, (tuple, list)) and len(ratio) == 4:
             scale = 1.0 if getattr(s, 'slip_kind', None) == 'normalised' else 1.0 / PEAK_RATIO
             return [None if _num(r) is None else r * scale for r in ratio]
+        ratio = getattr(s, 'tyre_slip_ratio', None)             # the game's own, raw (ACR): + wheelspin, - lock
+        if isinstance(ratio, (tuple, list)) and len(ratio) == 4:
+            return [None if _num(r) is None else r / PEAK_RATIO for r in ratio]
         rot = getattr(s, 'wheel_rot', None)
         if v is not None and isinstance(rot, (tuple, list)) and len(rot) == 4:
             free = throttle < 0.03 and brake < 0.03 and not getattr(s, 'handbrake', None) and v > 6.0
@@ -219,6 +255,10 @@ class Synth:
         wheels = _num(getattr(s, 'wheels_speed', None))
         if v is not None and wheels is not None:
             u = (wheels - v) / max(v, V_FLOOR) / PEAK_RATIO
+            if u < 0.0:                    # slower than the ground: a lock-up only on the brake and in a straight line;
+                yaw, steer = _num(getattr(s, 'yaw_rate', None)), _num(getattr(s, 'steer', None))   # sideways on gravel, it is the slide
+                if brake < 0.3 or (yaw is not None and abs(yaw) > 0.3) or (steer is not None and abs(steer) > 0.5):
+                    u = 0.0
             return [u] * 4
         return None
 
@@ -252,6 +292,7 @@ class Synth:
         kf = 1.0 - math.exp(-dt / 0.03)                           # the firing frequency's, 30 ms
         kn = 1.0 - math.exp(-dt / 0.0012)                         # the scrub noise's low-pass (~130 Hz)
         now, tgt, ph = self._now, self.target, self._phase
+        self._clock += n * dt
         tau = 2.0 * math.pi
         out = []
         for _ in range(n):
@@ -283,34 +324,65 @@ class Synth:
         return out
 
 
+class _Biquad:
+    """A 2nd-order Butterworth section (low or high pass) by the bilinear transform."""
+
+    def __init__(self, hz, rate, high):
+        k = math.tan(math.pi * hz / rate)
+        q = 1.0 / math.sqrt(2.0)
+        norm = 1.0 / (1.0 + k / q + k * k)
+        self.b0 = (1.0 if high else k * k) * norm
+        self.b1 = (-2.0 if high else 2.0) * self.b0
+        self.b2 = self.b0
+        self.a1 = 2.0 * (k * k - 1.0) * norm
+        self.a2 = (1.0 - k / q + k * k) * norm
+        self.z1 = self.z2 = 0.0
+
+    def __call__(self, x):
+        y = self.b0 * x + self.z1
+        self.z1 = self.b1 * x - self.a1 * y + self.z2
+        self.z2 = self.b2 * x - self.a2 * y
+        return y
+
+
 class ErmMapper:
     """The waveform to an ERM pad's two motors, magnitude only: strong (heavy rotor: slow) below SPLIT_HZ, weak
-    (light rotor: fast) above. Each band's amplitude is its smoothed power's root x sqrt 2; ERM_START lifts the small
-    values over the motor's stall (nothing below ERM_FLOOR)."""
+    (light rotor: fast) above, by a Linkwitz-Riley 4th-order split (two cascaded Butterworth sections each side: -6 dB
+    at SPLIT_HZ, the two bands sum flat). Each band's amplitude is its smoothed power's root x sqrt 2; ERM_START lifts
+    the small values over the motor's stall (nothing below ERM_FLOOR, with a hysteresis so a motor does not chatter)."""
 
     STEPS = 32                  # magnitudes are quantised to 1/STEPS: a change smaller than that is not sent
+    HYSTERESIS = 0.7            # a motor that is on stays on down to this share of ERM_FLOOR
 
     def __init__(self, rate=RATE, split=SPLIT_HZ, window=0.04):
-        self.a = 1.0 - math.exp(-2.0 * math.pi * split / rate)
         self.k = 1.0 - math.exp(-1.0 / (window * rate))
-        self.l1 = self.l2 = 0.0
+        self.low = (_Biquad(split, rate, False), _Biquad(split, rate, False))
+        self.high = (_Biquad(split, rate, True), _Biquad(split, rate, True))
         self.p = [0.0, 0.0]
+        self._on = [False, False]
 
     def feed(self, block):
         """Take a block of the waveform; (strong, weak) amplitudes 0..1 after it (before the stall lift)."""
-        a, k = self.a, self.k
+        k, p = self.k, self.p
+        l1, l2, h1, h2 = self.low[0], self.low[1], self.high[0], self.high[1]
         for x in block:
-            self.l1 += (x - self.l1) * a
-            self.l2 += (self.l1 - self.l2) * a
-            high = x - self.l2
-            self.p[0] += (self.l2 * self.l2 - self.p[0]) * k
-            self.p[1] += (high * high - self.p[1]) * k
-        return min(math.sqrt(2.0 * self.p[0]), 1.0), min(math.sqrt(2.0 * self.p[1]), 1.0)
+            low = l2(l1(x))
+            high = h2(h1(x))
+            p[0] += (low * low - p[0]) * k
+            p[1] += (high * high - p[1]) * k
+        return min(math.sqrt(2.0 * p[0]), 1.0), min(math.sqrt(2.0 * p[1]), 1.0)
 
     @classmethod
-    def magnitude(cls, amplitude):
-        """One band's amplitude to the motor's magnitude 0..1: off below ERM_FLOOR, else ERM_START up to 1, quantised."""
-        if amplitude < ERM_FLOOR:
+    def magnitude(cls, amplitude, on=False):
+        """One band's amplitude to the motor's magnitude 0..1: off below ERM_FLOOR (`on`: a motor already running goes
+        off only below HYSTERESIS of it), else ERM_START up to 1, quantised."""
+        if amplitude < ERM_FLOOR * (cls.HYSTERESIS if on else 1.0):
             return 0.0
         m = ERM_START + (1.0 - ERM_START) * min(amplitude, 1.0)
         return round(m * cls.STEPS) / cls.STEPS
+
+    def magnitudes(self, strong, weak):
+        """(strong, weak) amplitudes to the two motors' magnitudes, with this mapper's hysteresis state."""
+        out = [self.magnitude(a, self._on[i]) for i, a in enumerate((strong, weak))]
+        self._on = [m > 0.0 for m in out]
+        return out[0], out[1]
