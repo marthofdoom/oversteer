@@ -73,6 +73,23 @@ def _pattern(value, what):
     return value
 
 
+UNIQ_RE = re.compile(r'^[0-9A-Za-z:._-]{6,64}$')
+
+
+def usable_uniq(value):
+    """Whether a device's uniq tells it from another of its model and can stand in a udev rule: plain characters
+    only, and not a filler (a Switch Pro's USB serial is 000000000001 on every one)."""
+    return isinstance(value, str) and bool(UNIQ_RE.match(value)) and len(set(re.sub(r'[^0-9A-Za-z]', '', value))) >= 4
+
+
+def _uniq(value):
+    if value is None:
+        return None
+    if not usable_uniq(value):
+        raise SpecError("source.match.uniq: not a usable device address: {!r}".format(value))
+    return value
+
+
 def code_from_name(name, ev_type=None):
     """Resolve "ABS_Z" / "BTN_TRIGGER" / 300 / "0x12c" / "ABS:11" to (ev_type, code).
 
@@ -183,6 +200,7 @@ class SourceSpec:
     product: int = None
     name: str = None          # regular expression matched against the evdev name
     phys: str = None          # regular expression matched against phys
+    uniq: str = None          # the device's own address (evdev uniq), compared literally: that unit, not its model
     grab: bool = True         # take exclusive access so games don't see the events
     hide: bool = True         # make the real device root-only (udev rule) so games can't open it
     required: bool = True     # proxy stays down until this source is present
@@ -202,6 +220,7 @@ class SourceSpec:
             product=_hex(match.get('product'), 'source.match.product'),
             name=_pattern(match.get('name'), 'source.match.name'),
             phys=_pattern(match.get('phys'), 'source.match.phys'),
+            uniq=_uniq(match.get('uniq')),
             grab=bool(data.get('grab', True)),
             hide=bool(data.get('hide', True)),
             required=bool(data.get('required', True)),
@@ -220,6 +239,8 @@ class SourceSpec:
             match['name'] = self.name
         if self.phys is not None:
             match['phys'] = self.phys
+        if self.uniq is not None:
+            match['uniq'] = self.uniq
         return {'match': match, 'grab': self.grab, 'hide': self.hide, 'required': self.required}
 
     def matches(self, device):
@@ -238,6 +259,8 @@ class SourceSpec:
         if self.name is not None and not re.search(self.name, device.name or ''):
             return False
         if self.phys is not None and not re.search(self.phys, device.phys or ''):
+            return False
+        if self.uniq is not None and (getattr(device, 'uniq', None) or '') != self.uniq:
             return False
         return True
 
@@ -398,8 +421,8 @@ class Mapping:
 
 KIND_PROXY = 'proxy'            # a virtual device built from its sources (the default)
 KIND_SHAKER = 'shaker'          # seat-shaker outputs: hidden like a proxy's sources (the same udev rules), never combined,
-                                # never presented as a virtual device; the daemon hands the shaker process a write-only
-                                # descriptor to them (shaker_broker.py). Only 'sources' matter, each with vendor and product.
+                                # never presented as a virtual device; the daemon alone opens them, for the shaker process
+                                # (shaker_broker.py). Only 'sources' matter, each with vendor and product.
 
 
 @dataclass

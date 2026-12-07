@@ -11,7 +11,7 @@ import logging
 import re
 from evdev import ecodes
 
-from .spec import ProxySpec, SpecError, code_name, shaker_held, KIND_SHAKER, SHAKER_HD_ID
+from .spec import ProxySpec, SpecError, code_name, shaker_held, KIND_SHAKER
 from .. import wheel_ids as wid
 
 KIND_WHEEL = 'wheel'
@@ -84,30 +84,39 @@ SHAKER_SPEC_ID = 'seat-shaker'
 def hidden_shaker_outputs(outputs):
     """The seat-shaker outputs whose controller is hidden from games: the Switch Pro ('hd') and a pad ticked by name.
     Ticked is enough, whether or not the shaker is on: a controller strapped to the chair is no game's controller.
-    The unnamed first pad ('pad:') never is: it may be the one the user drives with."""
+    The unnamed 'pad:' is not one of them only because it names no controller: the app turns it into the pad it
+    picks as soon as there is one (gui.name_first_pad), and until then there is nothing to hide."""
     return tuple(o for o in outputs or () if o == 'hd' or (o.startswith('pad:') and o[4:]))
 
 
-def build_shaker_spec(outputs, pads, previous=None):
+def build_shaker_spec(outputs, pads, previous=None, hd=None):
     """The 'shaker' spec for the outputs to hide (hidden_shaker_outputs), or None where there is nothing to hide.
-    `pads`: {name: (vendor, product)} of the rumble pads here (seat_shaker_process.pad_ids); a named pad that is
-    not plugged in keeps the source it had in `previous` (the installed spec), so unplugging it changes nothing, and
-    one never seen is left out until it is here."""
+    `pads`: {name: (vendor, product, uniq)} of the rumble pads here that can be hidden (seat_shaker_process.pad_ids);
+    `hd`: the same three for the Switch Pro that is here, or None. A controller that is not plugged in keeps the
+    source it had in `previous` (the installed spec), so unplugging it changes nothing, and one never seen is left
+    out until it is here. `uniq` (None where the unit has none worth the name) narrows the hide to that unit."""
     sources = {}
-    carried = {src.name: src for src in previous.sources.values()} if previous is not None else {}
+    carried = {src.key if src.key == 'hd' else src.name: src for src in previous.sources.values()} if previous is not None else {}
+
+    def entry(vendor, product, uniq, pattern=None):
+        match = {'vendor': '{:04x}'.format(vendor), 'product': '{:04x}'.format(product)}
+        if pattern:
+            match['name'] = pattern
+        if uniq:
+            match['uniq'] = uniq
+        return {'match': match}
     for index, out in enumerate(hidden_shaker_outputs(outputs)):
         if out == 'hd':
-            sources['hd'] = {'match': {'vendor': '{:04x}'.format(SHAKER_HD_ID[0]), 'product': '{:04x}'.format(SHAKER_HD_ID[1])}}
+            if hd is not None:
+                sources['hd'] = entry(*hd)
+            elif 'hd' in carried:
+                sources['hd'] = entry(carried['hd'].vendor, carried['hd'].product, carried['hd'].uniq)
             continue
         name, pattern = out[4:], '^' + re.escape(out[4:]) + '$'
         if name in pads:
-            vendor, product = pads[name]
+            sources['pad{}'.format(index)] = entry(*pads[name], pattern=pattern)
         elif pattern in carried:
-            vendor, product = carried[pattern].vendor, carried[pattern].product
-        else:
-            continue
-        sources['pad{}'.format(index)] = {'match': {'vendor': '{:04x}'.format(vendor), 'product': '{:04x}'.format(product),
-                                                    'name': pattern}}
+            sources['pad{}'.format(index)] = entry(carried[pattern].vendor, carried[pattern].product, carried[pattern].uniq, pattern)
     if not sources:
         return None
     data = {'id': SHAKER_SPEC_ID, 'name': 'Seat shaker controllers', 'kind': KIND_SHAKER, 'enabled': True, 'sources': sources}
@@ -119,11 +128,23 @@ def build_shaker_spec(outputs, pads, previous=None):
         return ProxySpec.from_dict(data)
 
 
+def shaker_hides_model(spec, vendor, product):
+    """What an installed 'shaker' spec does to every controller of a model, beyond the one chosen: 'all' (no unit
+    is named: each one is hidden entirely), 'raw' (units are named: the others keep their buttons and sticks and
+    lose only their raw HID node, which a rule cannot tell apart) or None (the model is not in it)."""
+    if spec is None or not spec.enabled:
+        return None
+    mine = [src for src in spec.sources.values() if (src.vendor, src.product) == (vendor, product)]
+    if not mine:
+        return None
+    return 'raw' if all(src.uniq for src in mine) else 'all'
+
+
 def shaker_signature(spec):
-    """What a 'shaker' spec hides, to compare the wanted one with the installed one: {(vendor, product, name)}."""
+    """What a 'shaker' spec hides, to compare the wanted one with the installed one: {(vendor, product, name, uniq)}."""
     if spec is None or not spec.enabled:
         return frozenset()
-    return frozenset((src.vendor, src.product, src.name) for src in spec.sources.values())
+    return frozenset((src.vendor, src.product, src.name, src.uniq) for src in spec.sources.values())
 
 
 class Equipment:

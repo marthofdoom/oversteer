@@ -105,19 +105,32 @@ def pad_candidates(devices=None, root=SYSFS_INPUT):
                   if ecodes.FF_RUMBLE in codes and not codes & {ecodes.FF_CONSTANT, ecodes.FF_SPRING})
 
 
+def node_ids(path, root=SYSFS_INPUT):
+    """(vendor, product, uniq) of the controller behind an event node, from sysfs, where the proxy daemon can hide
+    and serve it: a real HID controller (shaker_broker.hid_base; not an xpad-type pad without a HID device, not a
+    virtual one). `uniq` is the unit's own address where it tells it from others of its model, else None. None
+    where it cannot be hidden."""
+    from .proxy.shaker_broker import hid_base
+    from .proxy.spec import usable_uniq
+    folder = os.path.dirname(os.path.realpath(os.path.join(root, os.path.basename(path))))       # .../input/inputN
+    ids = hid_base(os.path.dirname(os.path.dirname(folder)), os.path.dirname(os.path.dirname(os.path.abspath(root))))
+    if ids is None:
+        return None
+    try:
+        with open(os.path.join(folder, 'uniq')) as f:
+            uniq = f.read().strip()
+    except OSError:
+        uniq = ''
+    return ids[0], ids[1], uniq if usable_uniq(uniq) else None
+
+
 def pad_ids(candidates=None, root=SYSFS_INPUT):
-    """{name: (vendor, product)} of pad_candidates' pads, from sysfs (eventN/device/id): what a hide rule names."""
+    """{name: (vendor, product, uniq)} of pad_candidates' pads that can be hidden (node_ids): what a hide rule names."""
     out = {}
     for path, name in pad_candidates(root=root) if candidates is None else candidates:
-        base = os.path.join(root, os.path.basename(path), 'device', 'id')
-        try:
-            with open(os.path.join(base, 'vendor')) as f:
-                vendor = int(f.read().strip(), 16)
-            with open(os.path.join(base, 'product')) as f:
-                product = int(f.read().strip(), 16)
-        except (OSError, ValueError):
-            continue
-        out.setdefault(name, (vendor, product))
+        ids = node_ids(path, root)
+        if ids is not None:
+            out.setdefault(name, ids)
     return out
 
 
@@ -182,7 +195,7 @@ def output_options(selected=(), pads=None, hds=None, served=None):
         if item.startswith('pad:') and item not in [o[0] for o in options]:
             if item[4:]:
                 options.append((item, item[4:] + " (not connected)", ''))
-            else:                                       # the unnamed default: which pad that is now, and that it is not held
+            else:                                       # the unnamed default: no pad to name yet (gui.name_first_pad)
                 first = pick_pad([c for c in pads if c[0] not in taken])
                 name = next((n for path, n in pads if path == first), None)
                 options.append((item, "The first controller with rumble ({})".format(name or "none connected"), hd.FIRST_PAD_NOTE))

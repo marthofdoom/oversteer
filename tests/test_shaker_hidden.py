@@ -23,8 +23,11 @@ DS4_NAME = 'Sony Computer Entertainment Wireless Controller'
 DS4_HID, PRO_HID, WHEEL_HID = '0003:054C:05C4.01D1', '0003:057E:2009.01C7', '0003:046D:C24F.0016'
 
 
-def shaker_spec(outputs=('hd', 'pad:' + DS4_NAME), pads=None):
-    return eqm.build_shaker_spec(outputs, {DS4_NAME: (0x054c, 0x05c4)} if pads is None else pads)
+DS4_UNIQ, PRO_UNIQ = 'ac:fd:93:e8:4a:5f', '98:B6:E9:3F:DF:C8'
+
+
+def shaker_spec(outputs=('hd', 'pad:' + DS4_NAME), pads=None, hd=(0x057e, 0x2009, PRO_UNIQ)):
+    return eqm.build_shaker_spec(outputs, {DS4_NAME: (0x054c, 0x05c4, DS4_UNIQ)} if pads is None else pads, hd=hd)
 
 
 def make_tree(tmp_path):
@@ -35,19 +38,24 @@ def make_tree(tmp_path):
     (sys / 'class' / 'input').mkdir(parents=True)
     (dev / 'input').mkdir(parents=True)
 
-    def hid(port, hid_name, vendor, product, name, hidraw, inputs, leds, minor):
-        base = sys / 'devices' / 'usb1' / port / hid_name
+    (sys / 'dev' / 'char').mkdir(parents=True)
+
+    def hid(port, hid_name, vendor, product, name, hidraw, inputs, leds, minor, uniq='', top='usb1'):
+        base = sys / 'devices' / top / port / hid_name
         (base / 'hidraw' / hidraw).mkdir(parents=True)
         (base / 'uevent').write_text('DRIVER=x\nHID_ID=0003:0000{:04X}:0000{:04X}\nHID_NAME={}\n'.format(vendor, product, name))
         (base / 'hidraw' / hidraw / 'dev').write_text('235:{}\n'.format(minor))
         (base / 'hidraw' / hidraw / 'device').symlink_to(base)
         (sys / 'class' / 'hidraw' / hidraw).symlink_to(base / 'hidraw' / hidraw)
+        (sys / 'dev' / 'char' / '235:{}'.format(minor)).symlink_to(base / 'hidraw' / hidraw)
         (dev / hidraw).write_text('')
         for index, (input_name, label, event) in enumerate(inputs):
             folder = base / 'input' / input_name
             (folder / 'id').mkdir(parents=True)
             (folder / event).mkdir()
             (folder / 'name').write_text(label + '\n')
+            (folder / 'uniq').write_text(uniq + '\n')
+            (sys / 'dev' / 'char' / '13:{}'.format(minor * 10 + index)).symlink_to(folder / event)
             (folder / 'id' / 'vendor').write_text('{:04x}\n'.format(vendor))
             (folder / 'id' / 'product').write_text('{:04x}\n'.format(product))
             (folder / event / 'dev').write_text('13:{}\n'.format(minor * 10 + index))
@@ -62,23 +70,33 @@ def make_tree(tmp_path):
     ds4 = hid('1-1.3', DS4_HID, 0x054c, 0x05c4, DS4_NAME, 'hidraw24',
               [('input102', DS4_NAME, 'event265'), ('input103', DS4_NAME + ' Motion Sensors', 'event266'),
                ('input104', DS4_NAME + ' Touchpad', 'event267')],
-              [('input102:red', 255), ('input102:green', 255), ('input102:blue', 255), ('input102:global', 1)], 24)
+              [('input102:red', 255), ('input102:green', 255), ('input102:blue', 255), ('input102:global', 1)], 24, DS4_UNIQ)
     pro = hid('1-1.4', PRO_HID, 0x057e, 0x2009, 'Nintendo Co., Ltd. Pro Controller', 'hidraw22',
               [('input72', 'Nintendo Co., Ltd. Pro Controller', 'event264'),
                ('input73', 'Nintendo Co., Ltd. Pro Controller (IMU)', 'event263')],
-              [(PRO_HID + ':green:player-{}'.format(i), 1) for i in (1, 2, 3, 4)] + [(PRO_HID + ':blue:player-5', 1)], 22)
+              [(PRO_HID + ':green:player-{}'.format(i), 1) for i in (1, 2, 3, 4)] + [(PRO_HID + ':blue:player-5', 1)], 22, PRO_UNIQ)
     hid('1-1.1', WHEEL_HID, 0x046d, 0xc24f, 'G29 Wheel', 'hidraw3', [('input5', 'G29 Wheel', 'event25')],
         [(WHEEL_HID + '::RPM1', 1)], 3)
-    return SimpleNamespace(sys=str(sys), dev=str(dev), ds4=ds4, pro=pro)
+    return SimpleNamespace(sys=str(sys), dev=str(dev), ds4=ds4, pro=pro, hid=hid)
 
 
 def leds(base):
-    return {p.name.rsplit(':', 1)[1]: int((p / 'brightness').read_text())
-            for p in sorted((base / 'leds').iterdir())}
+    def value(path):
+        for _ in range(200):                                         # (the daemon may be writing it this instant)
+            text = path.read_text().strip()
+            if text:
+                return int(text)
+            time.sleep(0.001)
+        raise AssertionError("empty: {}".format(path))
+    return {p.name.rsplit(':', 1)[1]: value(p / 'brightness') for p in sorted((base / 'leds').iterdir())}
 
 
-def fake_open(node, expected):
-    return os.open(node, os.O_WRONLY | os.O_CLOEXEC)
+def fake_open(node, base, sysroot):
+    return os.open(node, os.O_WRONLY | os.O_CLOEXEC | os.O_APPEND)
+
+
+def hd_packet(counter=0, body=b'\x00\x01\x40\x40' * 2):
+    return (bytes((0x10, counter)) + body).ljust(49, b'\0')
 
 
 @pytest.fixture
@@ -139,15 +157,23 @@ def test_shaker_spec_round_trip_and_what_it_refuses():
 
 
 def test_which_outputs_are_hidden_and_absent_pads_are_carried():
-    assert eqm.hidden_shaker_outputs(('pad:', 'hd', 'audio', 'pad:Foo')) == ('hd', 'pad:Foo')    # the unnamed first pad never
-    assert eqm.build_shaker_spec(('pad:', 'audio'), {'Foo': (1, 2)}) is None
+    assert eqm.hidden_shaker_outputs(('pad:', 'hd', 'audio', 'pad:Foo')) == ('hd', 'pad:Foo')    # 'pad:' names no controller
+    assert eqm.build_shaker_spec(('pad:', 'audio'), {'Foo': (1, 2, None)}) is None
     assert eqm.build_shaker_spec(('pad:G29 Wheel',), {}) is None                 # typed by hand, no rumble pad of that name
+    assert eqm.build_shaker_spec(('hd',), {}) is None                            # no Switch Pro here, none known: later
     first = shaker_spec()
+    assert {(s.vendor, s.uniq) for s in first.sources.values()} == {(0x054c, DS4_UNIQ), (0x057e, PRO_UNIQ)}
     unplugged = eqm.build_shaker_spec(('hd', 'pad:' + DS4_NAME), {}, previous=first)
-    assert eqm.shaker_signature(unplugged) == eqm.shaker_signature(first)        # unplugging it asks for no install
+    assert eqm.shaker_signature(unplugged) == eqm.shaker_signature(first)        # unplugging them asks for no install
     assert eqm.shaker_signature(None) == frozenset()
-    odd = eqm.build_shaker_spec(('pad:Pad é',), {'Pad é': (0x1234, 0x5678)})         # a name the rules cannot carry
-    assert [(s.vendor, s.product, s.name) for s in odd.sources.values()] == [(0x1234, 0x5678, None)]
+    odd = eqm.build_shaker_spec(('pad:Pad é',), {'Pad é': (0x1234, 0x5678, None)})   # a name the rules cannot carry
+    assert [(s.vendor, s.product, s.name, s.uniq) for s in odd.sources.values()] == [(0x1234, 0x5678, None, None)]
+    with pytest.raises(SpecError):                                   # a uniq goes into a rules file: plain characters only
+        ProxySpec.from_dict(dict(first.to_dict(), sources={'x': {'match': {'vendor': '054c', 'product': '05c4',
+                                                                          'uniq': 'aa:bb", RUN+="/bin/sh'}}}))
+    from oversteer.proxy.spec import usable_uniq
+    assert usable_uniq(DS4_UNIQ) and usable_uniq(PRO_UNIQ)
+    assert not usable_uniq('000000000001') and not usable_uniq('') and not usable_uniq('00:00:00:00:00:00')
 
 
 def test_shaker_spec_makes_no_virtual_device():
@@ -165,18 +191,41 @@ def test_hide_rules_cover_every_node_and_the_desktop():
     specs = {spec.id: spec}
     mode = manager.hide_rules(specs).splitlines()
     tag = manager.hide_rules(specs, 'TAG-="uaccess"', desktop=True).splitlines()
-    for vendor, product in (('054c', '05c4'), ('057e', '2009')):
+    for vendor, product, uniq in (('054c', '05c4', DS4_UNIQ), ('057e', '2009', PRO_UNIQ)):
         usb = 'ATTRS{{idVendor}}=="{}", ATTRS{{idProduct}}=="{}"'.format(vendor, product)
         hid = 'KERNELS=="*:{}:{}.*"'.format(vendor.upper(), product.upper())
-        for match in (usb, hid):                                     # (by HID name too: Bluetooth has no idVendor)
-            assert 'SUBSYSTEM=="input", KERNEL=="event*|js*|mouse*", {}, MODE="0600", GROUP="root"'.format(match) in mode
+        # the input nodes of that unit only: the pad, its touchpad, its motion sensors (they share the uniq)
+        unit = 'ATTRS{{id/vendor}}=="{}", ATTRS{{id/product}}=="{}", ATTRS{{uniq}}=="{}"'.format(vendor, product, uniq)
+        assert 'SUBSYSTEM=="input", KERNEL=="event*|js*|mouse*", {}, MODE="0600", GROUP="root"'.format(unit) in mode
+        assert 'SUBSYSTEM=="input", KERNEL=="event*|js*|mouse*", {}, TAG-="uaccess"'.format(unit) in tag
+        assert 'SUBSYSTEM=="input", KERNEL=="event*", {}, ENV{{LIBINPUT_IGNORE_DEVICE}}="1"'.format(unit) in tag
+        for match in (usb, hid):                                     # the raw node by model (by HID name too: Bluetooth)
             assert 'SUBSYSTEM=="hidraw", {}, MODE="0600", GROUP="root"'.format(match) in mode
-            assert 'SUBSYSTEM=="input", KERNEL=="event*|js*|mouse*", {}, TAG-="uaccess"'.format(match) in tag
             assert 'SUBSYSTEM=="hidraw", {}, TAG-="uaccess"'.format(match) in tag
-            assert 'SUBSYSTEM=="input", KERNEL=="event*", {}, ENV{{LIBINPUT_IGNORE_DEVICE}}="1"'.format(match) in tag
+            assert not any(line.startswith('SUBSYSTEM=="input"') and match in line for line in mode + tag)
     assert not any('LIBINPUT' in line for line in mode)
     spec.enabled = False
     assert '054c' not in manager.hide_rules(specs)
+
+
+def test_hide_rules_take_the_whole_model_where_a_unit_has_no_uniq():
+    spec = shaker_spec(pads={DS4_NAME: (0x054c, 0x05c4, None)}, hd=(0x057e, 0x2009, None))
+    specs = {spec.id: spec}
+    mode = manager.hide_rules(specs).splitlines()
+    tag = manager.hide_rules(specs, 'TAG-="uaccess"', desktop=True).splitlines()
+    for match in ('ATTRS{idVendor}=="054c", ATTRS{idProduct}=="05c4"', 'KERNELS=="*:054C:05C4.*"'):
+        assert 'SUBSYSTEM=="input", KERNEL=="event*|js*|mouse*", {}, MODE="0600", GROUP="root"'.format(match) in mode
+        assert 'SUBSYSTEM=="hidraw", {}, MODE="0600", GROUP="root"'.format(match) in mode
+        assert 'SUBSYSTEM=="input", KERNEL=="event*", {}, ENV{{LIBINPUT_IGNORE_DEVICE}}="1"'.format(match) in tag
+    assert not any('uniq' in line for line in mode)
+    assert eqm.shaker_hides_model(spec, 0x054c, 0x05c4) == 'all'                 # the Devices tab: "hides every <model>"
+    assert eqm.shaker_hides_model(shaker_spec(), 0x054c, 0x05c4) == 'raw'        # units named: the others lose the raw node
+    assert eqm.shaker_hides_model(spec, 0x046d, 0xc24f) is None and eqm.shaker_hides_model(None, 1, 2) is None
+    # two of a model, one without a uniq: the model as a whole
+    a = shaker_spec().to_dict()
+    a['sources']['other'] = {'match': {'vendor': '054c', 'product': '05c4', 'name': '^Other$'}}
+    mixed = ProxySpec.from_dict(a)
+    assert {(v, p): u for v, p, _l, _k, u in manager.hidden_sources({mixed.id: mixed})}[(0x054c, 0x05c4)] is None
 
 
 def test_a_proxy_source_gets_no_desktop_rule_and_the_shaker_entry_wins():
@@ -186,11 +235,14 @@ def test_a_proxy_source_gets_no_desktop_rule_and_the_shaker_entry_wins():
     combined.enabled = True
     text = manager.hide_rules({combined.id: combined}, 'TAG-="uaccess"', desktop=True)
     assert '046d' in text and 'LIBINPUT' not in text and 'mouse*' not in text       # a combined source: the desktop keeps it
+    assert 'SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c24f", TAG-="uaccess"' in text
     both = {combined.id: combined, 'seat-shaker': shaker_spec(('hd',))}
     text = manager.hide_rules(both, 'TAG-="uaccess"', shaker=('hd',), desktop=True)
-    assert text.count('ENV{LIBINPUT_IGNORE_DEVICE}') == 2 and '046d' in text
-    kinds = {(v, p): kind for v, p, _label, kind in manager.hidden_sources(both)}
-    assert kinds[(0x057e, 0x2009)] == KIND_SHAKER                    # listed by both: hidden as the shaker's
+    assert text.count('ENV{LIBINPUT_IGNORE_DEVICE}') == 1 and '046d' in text
+    kinds = {(v, p): (kind, uniqs) for v, p, _label, kind, uniqs in manager.hidden_sources(both, ('hd',))}
+    assert kinds[(0x057e, 0x2009)] == (KIND_SHAKER, (PRO_UNIQ,))     # the app's pruned set: hidden as the shaker's unit
+    kinds = {(v, p): (kind, uniqs) for v, p, _label, kind, uniqs in manager.hidden_sources(both)}
+    assert kinds[(0x057e, 0x2009)] == (KIND_SHAKER, None)            # a proxy that lists the model too: the whole model
 
 
 def test_rules_file_order():
@@ -204,8 +256,12 @@ def test_rules_file_order():
 
 def test_the_service_may_reach_hidraw_and_the_leds():
     from oversteer.proxy import install
-    assert 'DeviceAllow=char-hidraw rw' in install.UNIT_TEMPLATE
-    assert 'ProtectKernelTunables=' not in install.UNIT_TEMPLATE                  # (it makes /sys read-only: no LED writes)
+    unit = install.UNIT_TEMPLATE
+    assert 'DeviceAllow=char-hidraw rw' in unit
+    # /sys stays read-only but for the devices' own attributes (the LED files), without CPU hot-plug and virtual devices
+    assert 'ProtectKernelTunables=yes' in unit and 'ReadWritePaths=/sys/devices\n' in unit
+    assert 'ReadOnlyPaths=-/sys/devices/system -/sys/devices/virtual\n' in unit
+    assert 'CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE\n' in unit
     assert 'proxy/shaker_broker.py' in install.DAEMON_FILES
     import ast
     import inspect
@@ -220,33 +276,100 @@ def test_scan_finds_only_shaker_devices_with_all_their_nodes(tmp_path):
     found = {d.name: d for d in sb.scan(list(shaker_spec().sources.values()), tree.sys, tree.dev)}
     assert set(found) == {DS4_NAME, 'Nintendo Co., Ltd. Pro Controller'}
     d = tree.dev
-    assert set(found[DS4_NAME].nodes) == {d + '/hidraw24', d + '/input/event265', d + '/input/event266', d + '/input/event267'}
-    assert found[DS4_NAME].nodes[d + '/hidraw24'] == '235:24'
+    assert found[DS4_NAME].nodes == {d + '/hidraw24': 'hidraw', d + '/input/event265': 'event', d + '/input/event266': 'event',
+                                     d + '/input/event267': 'event'}
+    assert found[DS4_NAME].base == str(tree.ds4) and found[DS4_NAME].uniqs == {DS4_UNIQ}
     assert set(found[DS4_NAME].leds) == {'red', 'green', 'blue', 'global'}
     assert set(found['Nintendo Co., Ltd. Pro Controller'].nodes) == {d + '/hidraw22', d + '/input/event264', d + '/input/event263'}
     assert sb.scan([], tree.sys, tree.dev) == []
-    other = eqm.build_shaker_spec(('pad:Some Other Pad',), {'Some Other Pad': (0x054c, 0x05c4)})
+    other = eqm.build_shaker_spec(('pad:Some Other Pad',), {'Some Other Pad': (0x054c, 0x05c4, None)})
     assert sb.scan(list(other.sources.values()), tree.sys, tree.dev) == []       # same ids, another name: not it
+    second = eqm.build_shaker_spec(('pad:' + DS4_NAME,), {DS4_NAME: (0x054c, 0x05c4, 'aa:bb:cc:dd:ee:ff')})
+    assert sb.scan(list(second.sources.values()), tree.sys, tree.dev) == []      # the same model, another unit: not it
 
 
-def test_open_checked_is_write_only_and_wants_the_listed_character_device(tmp_path):
+def test_virtual_devices_are_never_controllers(tmp_path):
+    """A uinput (or uhid) device can carry any vendor, product, name and uniq, and a user program may make one: it is
+    never a seat-shaker controller, and it does not drag the other virtual devices in with it."""
+    tree = make_tree(tmp_path)
+    sys = tmp_path / 'sys'
+    virtual = sys / 'devices' / 'virtual' / 'input'
+
+    def uinput(index, event, name, vendor, product, uniq=''):
+        folder = virtual / 'input{}'.format(index)
+        (folder / 'id').mkdir(parents=True)
+        (folder / event).mkdir()
+        (folder / 'name').write_text(name + '\n')
+        (folder / 'uniq').write_text(uniq + '\n')
+        (folder / 'id' / 'vendor').write_text('{:04x}\n'.format(vendor))
+        (folder / 'id' / 'product').write_text('{:04x}\n'.format(product))
+        (folder / event / 'dev').write_text('13:{}\n'.format(index))
+        (sys / 'class' / 'input' / event).symlink_to(folder / event)
+        (sys / 'dev' / 'char' / '13:{}'.format(index)).symlink_to(folder / event)
+        (tmp_path / 'dev' / 'input' / event).write_text('')
+    uinput(1, 'event900', 'Nintendo Co., Ltd. Pro Controller', 0x057e, 0x2009, PRO_UNIQ)    # the impostor, sorting first
+    uinput(2, 'event262', 'Logitech G29 Driving Force Racing Wheel', 0x046d, 0xc24f)      # the proxy's virtual wheel
+    uinput(3, 'event300', 'remapper keyboard', 0x0001, 0x0001)
+    # a uhid device: a HID directory with every right name, under /sys/devices/virtual
+    tree.hid('uhid', '0005:057E:2009.0001', 0x057e, 0x2009, 'Nintendo Co., Ltd. Pro Controller', 'hidraw90',
+             [('input950', 'Nintendo Co., Ltd. Pro Controller', 'event950')], [], 90, PRO_UNIQ, top='virtual/misc')
+    # a HID-named directory whose uevent says otherwise, and an xpad-type pad with no HID device
+    liar = tree.hid('1-1.9', '0003:057E:2009.0BAD', 0x1234, 0x5678, 'x', 'hidraw91', [('input960', 'x', 'event960')], [], 91)
+    spec = shaker_spec()
+    hd_only = [s for s in spec.sources.values() if s.key == 'hd']
+    for sources in (list(spec.sources.values()), [SimpleNamespace(vendor=0x057e, product=0x2009, name=None)], hd_only):
+        found = sb.scan(sources, tree.sys, tree.dev)
+        nodes = {n for d in found for n in d.nodes}
+        assert not {tree.dev + '/input/' + e for e in ('event900', 'event262', 'event300', 'event950', 'event960')} & nodes
+        assert tree.dev + '/hidraw90' not in nodes and tree.dev + '/hidraw91' not in nodes
+        assert all(d.base in (str(tree.ds4), str(tree.pro)) for d in found)       # each its own HID directory
+    assert sb.hid_base(str(sys / 'devices' / 'virtual'), tree.sys) is None
+    assert sb.hid_base(str(liar), tree.sys) is None
+    assert sb.hid_base(str(tree.pro), tree.sys) == (0x057e, 0x2009)
+    broker = sb.ShakerBroker(lambda: list(spec.sources.values()), path=str(tmp_path / 'v.sock'), uids={os.getuid()},
+                             sysroot=tree.sys, devroot=tree.dev, opener=fake_open)
+    broker.start()
+    try:
+        sock = connect(broker.path)
+        for node in ('event900', 'event262', 'event300', 'event950'):
+            assert call(sock, {'op': 'open', 'node': tree.dev + '/input/' + node}) == (
+                {'ok': False, 'error': 'not a seat-shaker device'}, None)
+        assert tree.dev + '/input/event900' not in call(sock, {'op': 'list'})[0]['nodes']
+        sock.close()
+    finally:
+        broker.stop()
+    # and the app never asks to hide one: nothing for a virtual pad, nothing for a pad without a HID device
+    root = str(sys / 'class' / 'input')
+    assert sp.node_ids(tree.dev + '/input/event900', root) is None
+    assert sp.node_ids(tree.dev + '/input/event950', root) is None
+    assert sp.node_ids(tree.dev + '/input/event265', root) == (0x054c, 0x05c4, DS4_UNIQ)
+
+
+def test_open_checked_is_write_only_and_wants_that_controllers_character_device(tmp_path):
     info = os.stat('/dev/null')
-    fd = sb._open_checked('/dev/null', '{}:{}'.format(os.major(info.st_rdev), os.minor(info.st_rdev)))
+    where = os.path.realpath('/sys/dev/char/{}:{}'.format(os.major(info.st_rdev), os.minor(info.st_rdev)))
+    fd = sb._open_checked('/dev/null', os.path.dirname(where))
     try:
         assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY
         assert fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC
     finally:
         os.close(fd)
+    before = set(os.listdir('/proc/self/fd'))
+    with pytest.raises(PermissionError):                             # the node number now belongs to another device
+        sb._open_checked('/dev/null', '/sys/devices/pci0000:00/usb1/1-1/0003:054C:05C4.0001')
     with pytest.raises(PermissionError):
-        sb._open_checked('/dev/null', '999:999')                     # not the device sysfs lists
+        sb._open_checked('/dev/null', where)                         # (under the controller's directory, not the directory)
+    with pytest.raises(PermissionError):
+        sb._open_checked('/dev/null', where[:-1])                    # (a name that only starts the same)
     plain = tmp_path / 'hidraw9'
     plain.write_text('')
     with pytest.raises(PermissionError):
-        sb._open_checked(str(plain), '235:9')                        # not a character device
+        sb._open_checked(str(plain), str(tmp_path))                  # not a character device
     link = tmp_path / 'hidraw8'
     link.symlink_to('/dev/null')
     with pytest.raises(OSError):
-        sb._open_checked(str(link), '1:3')                           # a link is not followed
+        sb._open_checked(str(link), os.path.dirname(where))          # a link is not followed
+    assert set(os.listdir('/proc/self/fd')) == before                # every refusal closed what it opened
 
 
 # -- the channel --
@@ -257,15 +380,15 @@ def test_socket_is_the_owners_alone(rig):
 
 def test_list_open_and_refusals(rig):
     sock = connect(rig.path)
-    answer, fd = call(sock, {'op': 'list'})
-    assert answer['ok'] and fd is None
+    answer, fd = call(sock, {'op': 'list', 'id': 7})
+    assert answer['ok'] and answer['id'] == 7 and fd is None         # the request's id comes back
     assert set(answer['nodes']) == {rig.dev + n for n in ('/hidraw22', '/hidraw24', '/input/event263', '/input/event264',
                                                           '/input/event265', '/input/event266', '/input/event267')}
-    answer, fd = call(sock, {'op': 'open', 'node': rig.dev + '/hidraw22'})
+    answer, fd = call(sock, {'op': 'open', 'node': rig.dev + '/input/event265'})
     assert answer == {'ok': True} and fd is not None
-    os.write(fd, b'\x10packet')
+    os.write(fd, b'effect')
     os.close(fd)
-    assert open(rig.dev + '/hidraw22', 'rb').read() == b'\x10packet'           # the shaker writes to the device itself
+    assert open(rig.dev + '/input/event265', 'rb').read() == b'effect'           # the shaker writes to the pad itself
     for node in (rig.dev + '/hidraw3', rig.dev + '/input/event25', '/etc/passwd', rig.dev + '/input/../hidraw22', None, 7):
         answer, fd = call(sock, {'op': 'open', 'node': node})                    # the wheel, any other path
         assert answer == {'ok': False, 'error': 'not a seat-shaker device'} and fd is None
@@ -275,6 +398,112 @@ def test_list_open_and_refusals(rig):
     assert call(sock, None, raw=b'[1]')[0]['ok'] is False
     assert call(sock, {'op': 'list'})[0]['ok']                       # (and it still answers)
     sock.close()
+
+
+def test_a_raw_hid_node_is_never_handed_over(rig):
+    """hidraw's ioctls ignore the open mode (feature reports: a DualShock's link key): the DualShock's raw node is
+    refused, the Switch Pro's is kept by the daemon behind a relay that passes HD rumble packets and nothing else."""
+    sock = connect(rig.path)
+    assert call(sock, {'op': 'open', 'node': rig.dev + '/hidraw24'}) == (
+        {'ok': False, 'error': 'a raw HID node is not handed over'}, None)
+    answer, fd = call(sock, {'op': 'open', 'node': rig.dev + '/hidraw22'})
+    assert answer == {'ok': True, 'relay': True}
+    import stat
+    assert stat.S_ISSOCK(os.fstat(fd).st_mode)                       # a socket to the relay, not the device
+    good, good2 = hd_packet(1), hd_packet(2, b'\x04\x80\x62\x48' * 2)
+    os.write(fd, good)
+    assert wait_for(lambda: open(rig.dev + '/hidraw22', 'rb').read() == good)
+    relay = rig.broker._relays[0]
+    for count, bad in enumerate((b'\x01' + good[1:],               # a subcommand report (LEDs, flash)
+                                 b'\x80\x05' + bytes(47),          # a USB command
+                                 good[:48], good + b'\0',           # the wrong length
+                                 good[:10] + b'\x01' + good[11:],   # something after the actuators' bytes
+                                 bytes((0x10, 0x10)) + good[2:]), 1):     # a packet number out of range
+        os.write(fd, bad)
+        assert wait_for(lambda: relay.refused == count)
+    os.write(fd, good2)
+    assert wait_for(lambda: relay.sent == 2)
+    assert open(rig.dev + '/hidraw22', 'rb').read() == good + good2  # nothing else reached the controller
+    assert sb.hd_packet_ok(good) and not sb.hd_packet_ok(b'\x01' + good[1:])
+    from oversteer import seat_shaker_hd as hd
+    assert sb.hd_packet_ok(hd.packet(15, (160.0, 0.5, 320.0, 0.5), (160.0, 1.0, 320.0, 1.0)))     # what the shaker sends
+    assert (sb.HD_REPORT, sb.HD_PACKET_LEN, sb.HD_ID) == (hd.REPORT_RUMBLE, hd.PACKET_LEN, (hd.VENDOR, hd.PRODUCT))
+    os.close(fd)                                                     # the shaker closes: the relay ends, the node is closed
+    assert wait_for(lambda: relay.done)
+    sock.close()
+
+
+def test_relay_tells_the_shaker_when_the_controller_is_gone_and_keeps_only_the_newest():
+    import threading
+    written, gate, fail = [], threading.Event(), []
+
+    def writer(fd, data):
+        gate.wait(2.0)
+        if fail:
+            raise OSError(19, 'No such device')
+        written.append(data)
+        return len(data)
+    r, w = os.pipe()
+    relay = sb.HdRelay(w, '/dev/hidraw22', writer=writer)
+    theirs = os.dup(relay.theirs.fileno())
+    relay.start()
+    os.write(theirs, hd_packet(0))
+    time.sleep(0.05)                                                 # the writer is in the device with packet 0
+    for n in range(1, 9):
+        os.write(theirs, hd_packet(n))
+    gate.set()
+    assert wait_for(lambda: len(written) == 2)
+    assert [p[1] for p in written] == [0, 8]                         # what queued behind the slow write: the newest only
+    fail.append(1)                                                   # unplugged
+    os.write(theirs, hd_packet(9))
+    assert wait_for(lambda: relay.done)
+    with pytest.raises(OSError):
+        os.write(theirs, hd_packet(10))                              # as a write to the unplugged node would fail
+    os.close(theirs)
+    os.close(r)
+
+
+def test_relay_adds_little_to_a_packet(rig):
+    """The relay's cost per packet, measured: the time from the shaker's write to the daemon's write to the node."""
+    stamps = []
+    relay_writer = lambda fd, data: stamps.append(time.perf_counter()) or len(data)       # noqa: E731
+    r, w = os.pipe()
+    relay = sb.HdRelay(w, '/dev/hidraw22', writer=relay_writer)
+    theirs = os.dup(relay.theirs.fileno())
+    relay.start()
+    delays = []
+    for n in range(200):
+        sent = time.perf_counter()
+        os.write(theirs, hd_packet(n & 15))
+        assert wait_for(lambda: len(stamps) == n + 1, 1.0)
+        delays.append(stamps[-1] - sent)
+        time.sleep(0.002)
+    os.close(theirs)
+    os.close(r)
+    delays.sort()
+    print("HD relay delay: median {:.0f} us, 95 % {:.0f} us, max {:.0f} us".format(
+        delays[100] * 1e6, delays[190] * 1e6, delays[-1] * 1e6))
+    assert delays[100] < 0.002                                       # a 12.5 ms period: well under a tenth of it
+
+
+def test_requests_are_answered_from_the_kept_list(rig, monkeypatch):
+    scans = []
+    real = sb.scan
+    monkeypatch.setattr(sb, 'scan', lambda *a, **kw: scans.append(1) or real(*a, **kw))
+    sock = connect(rig.path)
+    for _ in range(20):
+        call(sock, {'op': 'list'})
+        call(sock, {'op': 'lights', 'node': rig.dev + '/hidraw24', 'on': True})
+        os.close(call(sock, {'op': 'open', 'node': rig.dev + '/input/event264'})[1])
+    assert scans == []                                               # no sysfs walk per request
+    call(sock, {'op': 'open', 'node': rig.dev + '/input/event999'})
+    assert scans == [1]                                              # a node it does not know: one fresh look
+    monkeypatch.setattr(sb, 'SWEEPS', (0.01,))
+    rig.broker.poke()                                                # a udev event
+    assert wait_for(lambda: len(scans) == 2)
+    sock.close()
+    assert wait_for(lambda: leds(rig.ds4)['blue'] == 0)
+    assert len(scans) == 2                                           # (a client going is no scan either)
 
 
 def test_a_node_that_cannot_be_opened_is_an_error_not_a_descriptor(rig):
@@ -288,8 +517,8 @@ def test_a_node_that_cannot_be_opened_is_an_error_not_a_descriptor(rig):
 def test_another_user_is_turned_away(rig):
     rig.uid = 4242
     sock = connect(rig.path)
-    sock.send(json.dumps({'op': 'list'}).encode())
     try:
+        sock.send(json.dumps({'op': 'list'}).encode())
         assert sock.recv(4096) == b''                                # closed, nothing answered
     except ConnectionError:
         pass
@@ -389,16 +618,18 @@ def make_gate(rig, **kw):
 
 def test_gate_gets_the_daemons_descriptor(rig):
     g, direct = make_gate(rig)
-    fd = g.open_raw(rig.dev + '/hidraw22')
+    fd = g.open_raw(rig.dev + '/hidraw22')                           # the Switch Pro's raw node: the daemon's relay
     assert fd >= 0 and not direct
     assert fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC         # not inherited by anything the shaker starts
-    os.write(fd, b'hd')
+    assert os.write(fd, hd_packet(3)) == 49                          # written as HdOutput writes the node
+    assert wait_for(lambda: open(rig.dev + '/hidraw22', 'rb').read() == hd_packet(3))
     os.close(fd)
-    assert open(rig.dev + '/hidraw22', 'rb').read() == b'hd'
     dev = g.open_event(rig.dev + '/input/event264')
     assert dev.path == rig.dev + '/input/event264' and not direct
+    assert fcntl.fcntl(dev.fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC
     os.close(dev.fd)
     assert g.note(rig.dev + '/hidraw22') == '' and g.note(rig.dev + '/input/event264') == ''
+    assert g.open_raw(rig.dev + '/hidraw24') == -1 and direct == [rig.dev + '/hidraw24']     # a DualShock's raw node: never
     g.close()
 
 
@@ -440,12 +671,14 @@ def test_gate_does_not_hammer_a_missing_daemon(tmp_path):
 def test_gate_pending_until_the_daemon_lists_the_device(rig):
     spec = shaker_spec(('hd',))                                      # the DualShock's install has not gone through yet
     rig.broker.sources = lambda: list(spec.sources.values())
+    rig.broker.sweep()
     now = [10.0]
     g, direct = make_gate(rig, clock=lambda: now[0])
     node = rig.dev + '/input/event265'
     assert g.open_event(node) == 'direct:' + node
     assert g.note(node) == gate_mod.NOTE_PENDING
     rig.broker.sources = lambda: list(shaker_spec().sources.values())            # installed: hidden now
+    rig.broker.sweep()                                               # (the install restarts the daemon)
     assert g.note(node) == gate_mod.NOTE_PENDING                     # (the list is kept LIST_TTL)
     now[0] += gate_mod.LIST_TTL + 0.1
     assert g.note(node) == ''
@@ -480,15 +713,56 @@ def test_gate_lights_follow_and_are_told_again_to_a_new_daemon(rig):
     assert wait_for(lambda: leds(rig.ds4)['blue'] == 0)
 
 
-def test_gate_drops_a_daemon_that_does_not_answer(tmp_path, monkeypatch):
+def test_a_daemon_that_does_not_answer_is_said_so_and_not_asked_every_pass(tmp_path, monkeypatch):
     monkeypatch.setattr(gate_mod, 'TIMEOUT', 0.05)
     path = str(tmp_path / 'mute.sock')
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     listener.bind(path)
     listener.listen(1)
-    g, direct = make_gate(SimpleNamespace(path=path))
-    assert g.open_raw('/dev/hidraw5') == -1 and not g.connected()   # timed out: the direct open, the connection dropped
-    assert g.note('/dev/hidraw5') == gate_mod.NOTE_DOWN
+    now = [50.0]
+    g, direct = make_gate(SimpleNamespace(path=path), clock=lambda: now[0])
+    assert g.open_raw('/dev/hidraw5') == -1                          # timed out: the direct open
+    assert g.connected() and g.slow()                                # the connection (and its lights) is kept
+    assert g.note('/dev/hidraw5') == gate_mod.NOTE_SLOW == "visible to games: proxy daemon not answering"
+    started = time.monotonic()
+    for _ in range(100):                                             # the shaker's loop: not held up again each pass
+        g.sync_lights({'/dev/hidraw5': True})
+        g.note('/dev/hidraw5')
+    assert time.monotonic() - started < 0.04 and g.connected()
+    for _ in range(gate_mod.SILENT_MAX - 1):                         # still silent, asked again every RETRY: given up
+        now[0] += gate_mod.RETRY + 0.1
+        g.sync_lights({'/dev/hidraw5': True})
+    assert not g.connected()
+    listener.close()
+
+
+def test_a_late_answer_is_not_taken_for_the_next_requests(tmp_path, monkeypatch):
+    monkeypatch.setattr(gate_mod, 'TIMEOUT', 0.05)
+    path = str(tmp_path / 'slow.sock')
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener.bind(path)
+    listener.listen(1)
+    now = [50.0]
+    g, direct = make_gate(SimpleNamespace(path=path), clock=lambda: now[0])
+    assert g.open_event('/dev/input/event5') == 'direct:/dev/input/event5'       # no answer in time
+    conn, _ = listener.accept()
+    first = json.loads(conn.recv(4096))
+    r, w = os.pipe()                                                 # the answer to the open comes late, with a descriptor
+    conn.sendmsg([json.dumps({'ok': True, 'id': first['id']}).encode()], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack('i', w))])
+    os.close(w)
+    now[0] += gate_mod.RETRY + 0.1
+    import threading
+
+    def answer():
+        request = json.loads(conn.recv(4096))
+        conn.send(json.dumps({'ok': True, 'nodes': ['/dev/x'], 'id': request['id']}).encode())
+    t = threading.Thread(target=answer, daemon=True)
+    t.start()
+    assert g.serves('/dev/x') and not g.slow()                       # the list's own answer, not the stale open's
+    t.join(2)
+    assert os.read(r, 1) == b''                                      # the late descriptor was closed, not kept
+    os.close(r)
+    conn.close()
     listener.close()
 
 
@@ -637,12 +911,13 @@ def test_hidden_controller_is_listed_as_playable_and_says_so(tmp_path):
     assert dict((i, note) for i, _label, note in options)['pad:Pad B'] == hd.PAD_HELD_NOTE
 
 
-def test_pad_ids_from_sysfs(tmp_path):
-    base = tmp_path / 'event5' / 'device' / 'id'
-    base.mkdir(parents=True)
-    (base / 'vendor').write_text('054c\n')
-    (base / 'product').write_text('05c4\n')
-    assert sp.pad_ids([('/dev/input/event5', 'Pad A'), ('/dev/input/event6', 'Gone')], root=str(tmp_path)) == {'Pad A': (0x054c, 0x05c4)}
+def test_pad_ids_only_of_controllers_that_can_be_hidden(tmp_path):
+    tree = make_tree(tmp_path)
+    root = os.path.join(tree.sys, 'class', 'input')
+    pads = [(tree.dev + '/input/event265', DS4_NAME), (tree.dev + '/input/event264', 'Pro'), ('/dev/input/event6', 'Gone')]
+    assert sp.pad_ids(pads, root=root) == {DS4_NAME: (0x054c, 0x05c4, DS4_UNIQ), 'Pro': (0x057e, 0x2009, PRO_UNIQ)}
+    (tree.ds4 / 'input' / 'input102' / 'uniq').write_text('\n')      # a unit without an address: the model
+    assert sp.pad_ids(pads[:1], root=root) == {DS4_NAME: (0x054c, 0x05c4, None)}
 
 
 # -- the window --
@@ -766,3 +1041,54 @@ def test_daemon_starts_the_channel_for_the_installing_user(tmp_path, monkeypatch
         m.stop()
     assert m.shaker is None and not os.path.exists(path)
     assert daemon.start_shaker_broker(m, uid_file=str(uid_file), path=str(tmp_path / 'no' / 'dir' / 's.sock')) is None
+
+
+# -- the unnamed first pad becomes a named one --
+
+def test_first_pad_is_named_as_the_shaker_picks_it():
+    from oversteer.gui import name_first_pad
+    pads = [('/dev/input/event5', 'Pad A'), ('/dev/input/event6', 'Pad B')]
+    assert name_first_pad(('pad:',), pads) == ('pad:Pad A',)
+    assert name_first_pad(('audio', 'pad:', 'hd'), pads) == ('audio', 'pad:Pad A', 'hd')
+    assert name_first_pad(('pad:Pad A', 'pad:'), pads) == ('pad:Pad A', 'pad:Pad B')         # the first one no named output takes
+    assert name_first_pad(('pad:Pad A', 'pad:'), pads[:1]) == ('pad:Pad A', 'pad:')          # none left: stays as it is
+    assert name_first_pad(('pad:',), []) == ('pad:',)                # no pad here: nothing named, nothing hidden
+    assert name_first_pad(('hd', 'audio'), pads) == ('hd', 'audio')
+    assert eqm.hidden_shaker_outputs(name_first_pad(('pad:',), pads)) == ('pad:Pad A',)      # named: hidden like any other
+    assert eqm.hidden_shaker_outputs(name_first_pad(('pad:',), [])) == ()
+
+
+def _naming_gui(monkeypatch, outputs, on, pads, strengths=None):
+    from oversteer import gui, seat_shaker_hd
+    state = {'outputs': tuple(outputs), 'strengths': dict(strengths or {})}
+    model = SimpleNamespace(get_seat_shaker=lambda: on, get_seat_shaker_outputs=lambda: state['outputs'],
+                            get_seat_shaker_output_strengths=lambda: dict(state['strengths']))
+    model.set_seat_shaker_outputs = lambda new: state.update(outputs=tuple(new))
+    model.set_seat_shaker_output_strengths = lambda new: state['strengths'].update(new)
+    monkeypatch.setattr(sp, 'pad_candidates', lambda devices=None, root=None: list(pads))
+    monkeypatch.setattr(seat_shaker_hd, 'hd_candidates', lambda *a, **kw: [{'event': '/dev/input/event264'}])
+    g = SimpleNamespace(model=model, _naming=False)
+    gui.Gui._name_first_pad(g)
+    return state
+
+
+def test_default_pad_output_is_stored_by_name_while_the_shaker_is_on(monkeypatch):
+    pads = [('/dev/input/event264', 'Nintendo Co., Ltd. Pro Controller'), ('/dev/input/event265', DS4_NAME)]
+    state = _naming_gui(monkeypatch, ('pad:', 'hd'), True, pads, {'pad:': 60})
+    assert state['outputs'] == ('pad:' + DS4_NAME, 'hd')             # the DualShock, not the Switch Pro (that is 'hd')
+    assert state['strengths']['pad:' + DS4_NAME] == 60               # its strength goes with it
+    assert _naming_gui(monkeypatch, ('pad:',), False, pads)['outputs'] == ('pad:',)          # the shaker off: left alone
+    assert _naming_gui(monkeypatch, ('pad:',), True, pads[:1])['outputs'] == ('pad:',)       # no pad but the Switch: stays
+    assert _naming_gui(monkeypatch, ('pad:' + DS4_NAME,), True, pads)['outputs'] == ('pad:' + DS4_NAME,)
+    from oversteer import seat_shaker_hd
+    assert "nothing is hidden" in seat_shaker_hd.FIRST_PAD_NOTE      # the outputs' line for a 'pad:' that could not be named
+    options = sp.output_options(('pad:',), pads=[], hds=[], served=frozenset())
+    assert options[-1] == ('pad:', "The first controller with rumble (none connected)", seat_shaker_hd.FIRST_PAD_NOTE)
+
+
+def test_devices_tab_says_what_the_rules_do_to_the_model():
+    from oversteer import gui
+    import inspect
+    source = inspect.getsource(gui.Gui.refresh_equipment)
+    assert '"Used as a seat shaker (hidden from games; hides every {})"' in source
+    assert 'shaker_hides_model(installed_shaker, eq.vendor, eq.product)' in source

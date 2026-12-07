@@ -382,8 +382,9 @@ PAD_HELD_NOTE = ("While ticked, this controller's buttons and sticks are held: p
                  "and for Xbox controllers on Bluetooth. An Xbox-type pad on USB (the xpad driver) has no raw HID node.")
 HIDDEN_NOTE = ("Hidden from games, Steam and the desktop: only Countersteer plays it, through the proxy service "
                "(docs/seat-shaker.md). Its lights are on while it plays.")
-FIRST_PAD_NOTE = ("Not held: it may be the controller you drive with, so it stays visible to games. Tick a controller "
-                  "by its name to keep it for the shaker alone.")
+FIRST_PAD_NOTE = ("No controller is named yet, so nothing is hidden from games: with the shaker on, the first "
+                  "controller with rumble that is connected is taken by name, kept for the shaker alone and hidden "
+                  "like any other ticked controller. None is connected now, or the shaker is off.")
 
 
 def status_text(candidate):

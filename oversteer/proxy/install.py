@@ -41,14 +41,24 @@ RestartSec=3s
 StandardOutput=journal
 StandardError=journal
 # The daemon needs /dev/input and /dev/uinput; for the hidden seat-shaker
-# controllers also /dev/hidraw* (it hands the shaker a write-only descriptor)
-# and their LED files under /sys/devices. ProtectKernelTunables would make all
-# of /sys read-only, so the rest of what it covers is listed instead.
+# controllers also /dev/hidraw* (it relays the Switch Pro's rumble packets) and
+# their LED brightness files. Those sit under /sys/devices, in a directory
+# that changes with every plug (/sys/class/leds only holds links to them, so
+# allowing that path would change nothing): /sys stays read-only
+# (ProtectKernelTunables) but for /sys/devices, without its system and
+# virtual subtrees (CPU hot-plug, the virtual devices).
+# Capabilities: every file it opens is root's; it gives its socket to the
+# installing user (CAP_CHOWN) and may meet a device node a distribution's rule
+# gave another owner (CAP_DAC_OVERRIDE). Nothing else: no module loading, no
+# raw I/O, no mounts, no network administration, no ptrace.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
-ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/proc/irq -/proc/bus -/sys/kernel -/sys/fs -/sys/firmware -/sys/module -/sys/power
+ProtectKernelTunables=yes
+ReadWritePaths=/sys/devices
+ReadOnlyPaths=-/sys/devices/system -/sys/devices/virtual
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
@@ -152,7 +162,7 @@ def _reapply_permissions(specs):
     try:
         import pyudev
         context = pyudev.Context()
-        hidden = {('{:04x}'.format(vendor), '{:04x}'.format(product)) for vendor, product, _label, _kind in hidden_sources(specs)}
+        hidden = {('{:04x}'.format(entry[0]), '{:04x}'.format(entry[1])): entry[4] for entry in hidden_sources(specs)}
         for subsystem in ('input', 'hidraw'):
             for dev in context.list_devices(subsystem=subsystem):
                 node = dev.device_node
@@ -162,12 +172,24 @@ def _reapply_permissions(specs):
                 if usb is None:
                     continue
                 key = (usb.attributes.asstring('idVendor'), usb.attributes.asstring('idProduct'))
-                if key in hidden:
+                if key in hidden and _unit_hidden(dev, subsystem, hidden[key]):
                     _run(['setfacl', '-b', node])
                     os.chmod(node, 0o600)
                     os.chown(node, 0, 0)
     except Exception as e:  # best effort; a replug applies the rule anyway
         print("note: could not re-apply permissions to plugged devices: {}".format(e), file=sys.stderr)
+
+
+def _unit_hidden(dev, subsystem, uniqs):
+    """Whether the rules hide this node: every node of the model, or (`uniqs`, a seat-shaker controller named by
+    its uniq) the raw HID nodes of the model and the input nodes of those units."""
+    if not uniqs or subsystem != 'input':
+        return True
+    parent = dev.find_parent('input')
+    try:
+        return parent is not None and parent.attributes.asstring('uniq') in uniqs
+    except (KeyError, UnicodeDecodeError):
+        return False
 
 
 def install(spec_dirs=None):

@@ -176,8 +176,11 @@ controller's buttons and its motion sensors' node): no other program gets its bu
 /dev/input (evdev readers, SDL's evdev backend, joydev's /dev/input/js). Nothing is unbound, removed or re-created, so
 no program sees a device come or go; the hold ends when the output is unticked or the process ends (the kernel releases
 it when the node closes). If another program already holds the grab, the shaker plays on without it. The unnamed
-default (`pad:`, the first controller with rumble) is never held: it may be the pad the user drives with; its checkbox
-names the pad it picks and says so. In fallback the Switch controller's motion node is held as well.
+default (`pad:`, the first controller with rumble) does not stay unnamed: while the shaker is on and a rumble pad
+other than the Switch Pro is connected, the app stores it as that pad by name (`Gui._name_first_pad`, at load, when the
+shaker is switched on and at each Devices refresh; its strength goes with it), so it is held and hidden like any ticked
+controller. With no such pad connected it stays `pad:`, nothing is held or hidden, and its line in the outputs says
+so. In fallback the Switch controller's motion node is held as well.
 
 That hold is all there is where no proxy daemon runs. Where one does, the controller is hidden outright (next
 section), and what follows describes only the fallback. What stays visible in the fallback, and why:
@@ -193,9 +196,12 @@ Requirement: nothing but Countersteer sees a controller that is strapped to the 
 cannot be told apart by file permissions, so root has to hold the device: the proxy daemon
 (`oversteer-proxy.service`, the one behind the combined device) does.
 
-What is hidden: the Switch Pro (`hd`) and every pad ticked by name (`pad:NAME`), ticked being enough, whether the
-shaker's switch is on or off (`equipment.hidden_shaker_outputs`). The unnamed first pad (`pad:`) never is: it may be
-the pad the user drives with. A hidden controller is also never combined into the virtual wheel.
+What is hidden: the Switch Pro (`hd`) and every pad output, each by name (`pad:NAME`; the default `pad:` is turned
+into one as above), ticked being enough, whether the shaker's switch is on or off
+(`equipment.hidden_shaker_outputs`). A hidden controller is also never combined into the virtual wheel. Only a real
+HID controller can be hidden and served (USB, or Bluetooth where the kernel's own driver makes the HID device): an
+xpad-type pad without a HID device, or a controller that reaches the kernel through uhid, is left visible
+(`seat_shaker_process.node_ids`) and keeps the fallback above.
 
 How (decisions):
 - **A spec of kind `shaker`** (`~/.config/oversteer/proxies/seat-shaker.json`, installed to
@@ -203,8 +209,17 @@ How (decisions):
   nothing else. `ProxySpec` refuses an identity, mappings, a passthrough or capabilities on it, and the manager never
   starts a device for it, so it cannot become a virtual device or part of one.
 - **The same hide rules** (`manager.hide_rules`, both files): the controller's `event*`, `js*`, `mouse*` and `hidraw*`
-  nodes lose the `uaccess` tag and become `0600 root:root`. For a shaker source the lines are written twice, by USB
-  ids (`ATTRS{idVendor}`) and by HID name (`KERNELS=="*:054C:05C4.*"`, which also holds over Bluetooth).
+  nodes lose the `uaccess` tag and become `0600 root:root`.
+- **One unit, where udev can tell it** (a source's `uniq`): the input nodes are matched by the unit's own address
+  (`ATTRS{id/vendor}`, `ATTRS{id/product}`, `ATTRS{uniq}`; the pad, its touchpad and its motion sensors share it, and
+  both drivers set it before they register the input devices), so a second controller of the model keeps its buttons
+  and sticks. The raw HID node is matched by model (`ATTRS{idVendor}` and `KERNELS=="*:054C:05C4.*"`): when udev
+  announces a hidraw node the driver has not read the controller's address yet (HID_UNIQ is empty at that moment),
+  a DualShock 4 has no USB serial and every Switch Pro has the same one, so no rule can tell two apart there, and a
+  rule that misses now and then would leave the node to Steam. So another controller of the model loses its raw
+  HID node (Steam's own driver for it) and still works through evdev. A unit without a usable uniq is hidden by
+  model, all nodes. The Devices tab says which: "…hides every NAME" or "…every other NAME keeps its buttons but
+  loses its raw HID node".
 - **The desktop too**: every event node of a shaker source gets `ENV{LIBINPUT_IGNORE_DEVICE}="1"`. The compositor
   opens input through logind, as root, so a mode does not keep it off: a DualShock 4's touchpad pressed against the
   mount reported its button held and libinput swallowed the real mouse's clicks. This covers the pad, its Touchpad and
@@ -219,32 +234,51 @@ How (decisions):
   enumerate `/dev/input/event*` and `/dev/hidraw*` (udev or a directory scan) and open each node; one they cannot
   open is skipped. Steam's own rules only add `uaccess` and mode `0660` to the hidraw node, both overridden here.
   The USB device itself stays in `lsusb`; SDL's libusb backend handles neither pad by default.
-- **The channel is a handed-over descriptor**, not a relay (`proxy/shaker_broker.py`, the client is
-  `seat_shaker_gate.py`): a unix socket `/run/oversteer/shaker.sock` (SOCK_SEQPACKET, JSON), where the shaker process
-  asks `open` for a node and gets the open descriptor back (SCM_RIGHTS). It then writes FF_RUMBLE effects and HD
-  packets itself, exactly as before, with no extra latency.
+- **The channel** (`proxy/shaker_broker.py`; the client is `seat_shaker_gate.py`): a unix socket
+  `/run/oversteer/shaker.sock` (SOCK_SEQPACKET, JSON, each request's `id` echoed in its answer).
   - Who may connect: the socket is `0600` and owned by the user who installed the service
     (`/etc/oversteer/calibration.uid`), and each connection's SO_PEERCRED uid is checked against that user and root.
-  - What it may ask for: only a node of a device matching the installed `shaker` spec, found by the daemon in sysfs.
+  - What it may ask for: only a node of a real HID controller matching the installed `shaker` spec, found by the
+    daemon in sysfs and kept under that controller's own HID directory. Nothing under `/sys/devices/virtual` is ever
+    one: a uinput device can carry any vendor, product, name and uniq, and Steam's rules let the user create them.
     The node the client names is only looked up in that list; the daemon opens its own path without following links
-    and checks that it is the character device sysfs lists (major:minor).
-  - What it gets: write-only descriptors (`O_WRONLY`), close-on-exec at both ends. On hidraw that is output reports
-    and no reading; on evdev it is uploading and playing effects, the grab and writing events, and no reading.
-  - Does handing a writable descriptor to a user process break the hiding? No: the descriptor stays inside the shaker
-    process (it starts no other program), and a game finds controllers by scanning nodes, which it cannot open. It is
-    not a wall against a program of the same user written to speak this protocol; such a program could equally
-    ptrace the app. Hiding is from everything that looks for controllers, not from an attacker with the user's rights.
+    and, after the open, requires the descriptor to be a character device that `/sys/dev/char/M:m` places under that
+    controller's directory (a node number reused by another device in between is refused).
+  - **Event nodes are handed over** (SCM_RIGHTS, `O_WRONLY`, close-on-exec at both ends): the shaker uploads and
+    plays FF_RUMBLE itself, with no relay. Write-only stops `read()`, not ioctls: the holder can grab the node,
+    write events to it and query that controller's own button and axis state. That is the whole of an evdev node.
+  - **A raw HID node is never handed over**: hidraw's ioctls ignore the open mode, so any descriptor to one reads
+    and writes feature reports (a DualShock 4's paired host address and link key) and sends any output report (the
+    Switch's flash commands). A DualShock's raw node is refused outright. For the Switch Pro's HD rumble the daemon
+    keeps the node and hands over one end of a socket pair: every datagram must be exactly an HD rumble report
+    (0x10, 49 bytes, zeros after the two actuators' bytes) and is written to the node by a thread of that relay,
+    the newest only. Measured through the relay with a stand-in writer: median 0.07 ms, maximum 0.12 ms per packet,
+    against a 12.5 ms period. `HdOutput` writes to the socket as it wrote to the node; when the node fails the
+    daemon closes its end and the next write fails as on an unplugged controller.
+  - Does handing a descriptor to a user process break the hiding? No: it stays inside the shaker process (it
+    starts no other program), and a game finds controllers by scanning nodes, which it cannot open. It is not a
+    wall against a program of the same user written to speak this protocol; such a program could equally ptrace
+    the app. Hiding is from everything that looks for controllers, not from an attacker with the user's rights.
+  - Requests are answered from a list the daemon keeps (sysfs is read at start, after a udev add or remove, every
+    30 s and when a request names an unknown node), so an answer takes well under a millisecond. The client waits
+    1 s; a daemon that does not answer is asked again only every 2 s, its connection (and so the lights) is kept
+    for three tries, and the output's note says "proxy daemon not answering", not "not running".
 - **Lights** (marth: on while the shaker actually plays on the controller, off otherwise): the daemon writes the LED
   class files itself (`/sys/.../leds/*/brightness`; a brightness file is never handed over). The shaker process asks
   `lights` on or off per output: on while the output is open, the shaker on and telemetry live (a sample within 0.5 s
   from a game that says it is running). The daemon puts a controller's lights out when it first sees it (its start,
   a hot-plug: the driver lights them at probe), when the client says so or disconnects (exit, crash), and when it
   stops. On is the DualShock's blue light bar (`blue` 64, `global` 1) or the Switch's player 1 LED; other LED
-  layouts are left alone. The unit no longer sets `ProtectKernelTunables` (it makes `/sys` read-only); the paths it
-  covered other than `/sys/devices` are listed read-only instead, and `DeviceAllow=char-hidraw rw` is added.
-- **Devices tab**: "Used as a seat shaker (hidden from games)"; "(visible to games: proxy daemon not running)" or
-  "(visible to games: not hidden yet)" where it should be hidden and is not; plain "Used as a seat shaker" for the
-  unnamed first pad.
+  layouts are left alone. The unit keeps `ProtectKernelTunables=yes` (`/sys` read-only) and opens
+  `ReadWritePaths=/sys/devices` minus `/sys/devices/system` and `/sys/devices/virtual`: a LED's brightness file lives
+  in the controller's own directory there, which changes with every plug, and `/sys/class/leds` holds only links
+  into it, so no narrower static path exists. `/sys/bus`, `/sys/class`, `/sys/module` and the rest stay read-only.
+  `CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE` (the socket's owner; a device node a distribution's rule gave
+  another owner) and `DeviceAllow=char-hidraw rw` are added. To check on the rig after the install:
+  `systemd-analyze security oversteer-proxy`, and that a controller's lights go out when the service starts.
+- **Devices tab**: "Used as a seat shaker (hidden from games)", with what the rules do to the model (above);
+  "(visible to games: proxy daemon not running)" or "(visible to games: not hidden yet)" where it should be hidden
+  and is not.
 
 Order of operations and the races:
 - **Ticking an output** (`Gui.prune_shaker_holds`): the wanted `shaker` spec is compared with the installed one; a
@@ -269,10 +303,12 @@ Order of operations and the races:
   2 s, which rescans sysfs on each request; the daemon's udev monitor makes it put the new device's lights out.
 - **No daemon** (not installed, a Flatpak without the host service): the shaker opens the node directly as before,
   logs it, and the output's light is amber while it plays: "visible to games: proxy daemon not running"
-  ("…not hidden yet" where a daemon runs but the install has not gone through). Lights are not driven then.
+  ("…not hidden yet" where a daemon runs but the install has not gone through, "…proxy daemon not answering"
+  where it is there and silent). Lights are not driven then.
 
-Limits: the rules name a vendor and product, so a second controller of the same model is hidden too. Unticking an
-output gives the controller back through another install; the desktop takes it back at the next replug.
+Limits: a second controller of the same model loses its raw HID node (and everything, where the unit has no
+uniq). Only real HID controllers are hidden. Unticking an output gives the controller back through another install;
+the desktop takes it back at the next replug.
 
 Mounting: clamp each controller firmly to the chair's frame tube with a layer of rubber or cloth between, so nothing
 rattles or buzzes loose. A controller that only lies on the seat loses most of its force.

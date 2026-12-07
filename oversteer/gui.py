@@ -52,9 +52,27 @@ def resolve_shaker_outputs(on, outputs, pads):
     return tuple(out)
 
 
+def name_first_pad(outputs, pads):
+    """The outputs with the unnamed 'pad:' turned into the pad it stands for, by name: the first rumble pad
+    (`pads`: [(node, name)], pad_candidates without the Switch Pro) that no named output takes, as the shaker picks
+    it. Named, it is the shaker's alone and hidden from games like any other. Unchanged where no such pad is here."""
+    outputs = tuple(outputs)
+    if 'pad:' not in outputs:
+        return outputs
+    named = {o[4:] for o in outputs if o.startswith('pad:') and o[4:]}
+    free = [name for _path, name in pads if name not in named]
+    out = []
+    for o in outputs:
+        if o == 'pad:' and free:
+            o = 'pad:' + free[0]
+        if o not in out:
+            out.append(o)
+    return tuple(out)
+
+
 def shaker_state(hidden_output, readable, daemon):
-    """A seat-shaker device's line in the Devices tab, as a key of Gui.SHAKER_STATES: 'held' (the unnamed first pad:
-    kept out of the combined device, never hidden), 'hidden' (root-only: the proxy daemon alone opens it), 'down'
+    """A seat-shaker device's line in the Devices tab: 'held' (it plays for an unnamed 'pad:' that could not be named
+    yet: kept out of the combined device, not hidden), 'hidden' (root-only: the proxy daemon alone opens it), 'down'
     (it should be hidden, but no daemon runs) or 'pending' (the daemon runs; the hide rules are not installed yet)."""
     if not hidden_output:
         return 'held'
@@ -168,6 +186,7 @@ class Gui:
         self.combine_busy = False
         self._shaker_held = ()
         self._hide_asked = None           # the set of shaker devices to hide that an install was last started for
+        self._naming = False              # _name_first_pad is writing the outputs
         self._hide_seen = False           # prune_shaker_holds has looked once with the settings loaded
         self._shaker_added = False        # that install hides a controller that was not hidden before
         self.combine_timer = None
@@ -315,8 +334,10 @@ class Gui:
     def refresh_equipment(self):
         from .proxy.equipment import list_equipment, shaker_held, COMBINE_DEFAULT, KIND_WHEEL, KIND_GAMEPAD
         from .proxy.manager import ProxyManager
-        from .proxy.equipment import hidden_shaker_outputs
+        from .proxy.equipment import hidden_shaker_outputs, shaker_hides_model
+        self._name_first_pad()
         shaker = self._shaker_outputs()
+        installed_shaker = self._installed_shaker_spec()
         hidden_outputs = hidden_shaker_outputs(shaker)
         spec = self._load_combined_spec()
         wanted = None
@@ -361,6 +382,13 @@ class Gui:
                          'pending': _("Used as a seat shaker (visible to games: not hidden yet)"),
                          }[shaker_state(shaker_held(hidden_outputs, eq.vendor, eq.product, eq.name), eq.readable,
                                         isinstance(status.get('shaker'), dict))]
+                # the rules name a model: say what that does to another controller of it
+                scope = shaker_hides_model(installed_shaker, eq.vendor, eq.product) if not eq.readable else None
+                if scope == 'all':
+                    state = _("Used as a seat shaker (hidden from games; hides every {})").format(eq.name)
+                elif scope == 'raw':
+                    state = _("Used as a seat shaker (hidden from games; every other {} keeps its buttons "
+                              "but loses its raw HID node)").format(eq.name)
             elif eq.node in attached:
                 state = _("in combined device")
             elif not eq.readable:
@@ -502,11 +530,47 @@ class Gui:
     def _wanted_shaker_spec(self):
         """The 'shaker' spec for the outputs ticked now (None: nothing to hide)."""
         from .proxy.equipment import build_shaker_spec
-        from .seat_shaker_process import pad_ids
+        from .seat_shaker_process import pad_ids, node_ids
+        from .seat_shaker_hd import hd_candidates, pick_hd
         model = self.model
         if model is None:
             return None
-        return build_shaker_spec(model.get_seat_shaker_outputs(), pad_ids(), self._installed_shaker_spec())
+        outputs = model.get_seat_shaker_outputs()
+        switch = pick_hd(hd_candidates()) if 'hd' in outputs else None
+        hd = node_ids(switch['event']) if switch and switch['event'] else None
+        return build_shaker_spec(outputs, pad_ids(), self._installed_shaker_spec(), hd)
+
+    def _name_first_pad(self):
+        """The unnamed 'pad:' (the default, and what an older single choice reads as) becomes the pad it plays on,
+        by name, while the shaker is on and such a pad is here: it is then the shaker's alone and hidden from games
+        like any other ticked controller. Its strength goes with it. With no pad here it stays 'pad:', hidden
+        nowhere; its line in the outputs says so."""
+        from .seat_shaker_process import pad_candidates
+        from .seat_shaker_hd import hd_candidates
+        model = self.model
+        if model is None or self._naming or not model.get_seat_shaker():
+            return
+        outputs = tuple(model.get_seat_shaker_outputs())
+        if 'pad:' not in outputs:
+            return
+        try:
+            taken = {c['event'] for c in hd_candidates()}
+            named = name_first_pad(outputs, [c for c in pad_candidates() if c[0] not in taken])
+        except Exception:
+            logging.exception("seat shaker: naming the first pad")
+            return
+        if named == outputs:
+            return
+        self._naming = True
+        try:
+            new = next(o for o in named if o not in outputs)
+            strengths = model.get_seat_shaker_output_strengths()
+            if 'pad:' in strengths and new not in strengths:
+                model.set_seat_shaker_output_strengths({new: strengths['pad:']})
+            logging.info("Seat shaker: the first controller with rumble is %s; kept by name from now on", new[4:])
+            model.set_seat_shaker_outputs(named)
+        finally:
+            self._naming = False
 
     def _installed_shaker_spec(self):
         from .proxy.equipment import SHAKER_SPEC_ID
@@ -977,6 +1041,7 @@ class Gui:
         only the shaker needs it."""
         from .telemetry import NoLeds
         model = self.model
+        self._name_first_pad()
         wanted = self._shaker_wanted()
         self.seat_shaker.set_config(wanted, model.get_seat_shaker_device(), model.get_seat_shaker_engine(),
                                     model.get_seat_shaker_traction(), model.get_seat_shaker_output(),
