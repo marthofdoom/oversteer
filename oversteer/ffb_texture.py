@@ -562,20 +562,29 @@ class LockCue:
     def slip(self, sample, dt=0.0):
         """The fronts' lock as a ratio (0 rolling, 1 locked), the larger of
         the two, or None. `dt`: learn the radius from this sample too."""
-        if sample.car != self._car:
+        if sample.car is not None and sample.car != self._car:     # a pause or menu packet has no car: not a change
             self._car = sample.car
             self._forget()
         speed = self.ground(sample)
         if speed is None or speed < self.SPEED:
             return None
+        loaded = (True, True)
+        if sample.game in FORZA_GAMES:
+            # A wheel in the air (travel under ForzaImpact.AIR) has no tyre force: a braked one stops and would read
+            # locked, the driven pair spins up together and would pull the learnt radius low
+            travel = _finite(sample.susp_norm, 2)
+            if travel is not None:
+                loaded = tuple(x >= ForzaImpact.AIR for x in travel)
+                if not any(loaded):
+                    return None
         wheels = _finite(sample.wheel_speed, 2)
         if wheels is None:
             rot = _finite(sample.wheel_rot, 2)
             if rot is not None:
-                if dt > 0.0:
+                if dt > 0.0 and all(loaded):
                     self._learn(dt, sample, speed, rot)
                 if self.radius is not None and self._learnt >= self.LEARN_TIME:
-                    wheels = tuple(r * self.radius for r in rot)
+                    wheels = tuple(r * self.radius for r, up in zip(rot, loaded) if up)
         if wheels is not None:
             return max(1.0 - abs(w) / speed for w in wheels)
         ratio = _finite(sample.tyre_slip_ratio, 2)

@@ -1502,3 +1502,31 @@ def test_twist_reaches_the_driver_as_column_friction():
     twist = fd.column_targets(0.3, 3.5, twist_nm=0.2)
     assert twist[0] == base[0] and abs(twist[1] - base[1] - 0.2 / 3.5 * 1e4) <= 1
     assert fd.column_targets(0.3, 3.5, twist_nm=0.0) == base
+
+
+def test_forza_lock_is_off_in_the_air_and_does_not_learn_there():
+    cues = ft.ForzaCues()
+    for n in range(240):                                   # a second of the fronts spinning up together, both up
+        t = n / 60.0
+        cues.step(t, 0.001, fsample(t, brake=0.0, wheel_rot=(120.0, 120.0, 78.0, 78.0), susp_norm=(0.0, 0.0, 0.0, 0.0)))
+    assert cues.lock.radius is None
+    cues, out = lock_run(4.0, 3.0, rot=lambda t: 0.0)
+    assert max(out[3300:]) > 0.0
+    for n in range(240, 300):                              # braked and stopped in the air: both fronts unloaded
+        t = n / 60.0
+        sample = fsample(t, brake=1.0, wheel_rot=(0.0, 0.0, 78.0, 78.0), susp_norm=(0.0, 0.0, 0.5, 0.5))
+        for i in range(16):
+            cues.step(t + i * 0.001, 0.001, sample)
+    assert cues.lock.target(sample) == 0.0
+    assert abs(cues.lock.advance(0.5, 0.0)) < 1e-3 * FULL
+
+
+def test_lock_radius_survives_a_pause_packet_without_a_car():
+    lock = ft.LockCue()
+    for n in range(120):
+        lock.target(fsample(n / 60.0, brake=0.0, wheel_rot=(78.0,) * 4), 1 / 60.0)
+    radius = lock.radius
+    assert radius is not None
+    paused = fsample(2.0, car=None)
+    lock.target(paused, 1 / 60.0)
+    assert lock.radius == radius
