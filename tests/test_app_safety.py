@@ -133,6 +133,22 @@ def test_a_reversing_car_is_bounded_not_faded():
     assert small == pytest.approx(rack.force(front_sample(8.0, vel=(4.0, 0.0, 0.0))))     # a modest force is unfaded
 
 
+def test_the_reverse_bound_comes_in_with_speed_not_at_once():
+    # ACR, an Alpine A110 crawling backwards (20261120-163519, t 119.134-119.137): vel[0] -1.505 -> -1.498 m/s switched the bound off and the
+    # force stepped 0.69 Nm at the rim
+    rack = fe.RackForce()
+    rack.reset('acr/a')
+    rack.assist = 0.0
+    rack.wheel_peak = 3.5
+    big = 2000.0
+    forces = [rack.force(front_sample(big, vel=(v, 0.0, 0.0))) for v in (-1.0, -1.49, -1.51, -2.0, -2.49, -2.6, -4.0)]
+    assert forces[0] == pytest.approx(fe.FULL * wheel_torque.TOP, rel=0.01)
+    assert abs(forces[1] - forces[2]) < 0.02 * fe.FULL                  # no step at REVERSE_SPEED
+    assert all(a >= b for a, b in zip(forces, forces[1:]))              # brought in monotonically
+    assert forces[-1] == pytest.approx(fe.FULL * min(fe.REVERSE_MAX, wheel_torque.TOP), rel=0.01)
+    assert forces[-2] == pytest.approx(forces[-1], rel=0.01)           # fully in from REVERSE_SPEED + REVERSE_RAMP
+
+
 # -- the car properties file --
 
 def test_a_damaged_car_file_cannot_put_nan_or_huge_values_into_the_force(tmp_path):

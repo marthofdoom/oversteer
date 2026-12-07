@@ -38,7 +38,12 @@ ALIGN_TARGET_MAX = 32767
 # friction 0.9-1.6 N m, drivers prefer 0.5-1): the middle of what the wheel can carry, scaled by the car's
 # impedance scale s and the wheel's peak torque like the rest of the steering
 COLUMN_DAMPING_NMS_RAD = 0.17
-COLUMN_COULOMB_NM = 0.75
+# Coulomb friction: ACR's delivered force carries none. Parked (v < 1 m/s) and steering over 30 deg/s, the game's raw force along the steer rate
+# has a median of -0.006 .. +0.001 Nm at the column over 7 captures (n 108-1165 each), where the tyre model gives no twist; at speed a
+# friction term on the steer rate adds under 0.001 to R2 and changes sign between speed bands and cars (scripts: scratch fit, 2026-12-07).
+# The wheel's own friction (~0.2 Nm) is all the column friction the data shows, so none is added; the tyres' twist (twist_nm) is the
+# parked friction. (A game's separate friction effect would not show in game_ffb_raw: constant effects only.)
+COLUMN_COULOMB_NM = 0.0
 
 K_LIMIT_EVERY = 1.0                      # s between reads of ffb_align's k_limit and the wheel's range
 COLUMN_MIN_STEP = 0.02                   # share a column target must change by before it is written again
@@ -100,10 +105,10 @@ def column_targets(scale, peak_nm, own=DEFAULT_WHEEL, removal=False, damping_sca
     friction = COLUMN_COULOMB_NM * (scale if friction_scale is None else friction_scale) / peak * 1e4
     if preload_nm > 0.0:                 # a hydraulic rack's rotating torque, as the hand feels it at this rim
         friction = preload_nm / peak * 1e4
-    if twist_nm > 0.0:
-        friction += twist_nm / peak * 1e4
     if not removal:
         friction = max(friction, own[2])
+    if twist_nm > 0.0:                   # (on top of whatever friction the wheel has: the tyres' twist is in no column's friction, so it never
+        friction += twist_nm / peak * 1e4    # shares the register's headroom with a column share the data does not show)
     if additive and damping > 0.0:
         damping += own[0]
     return (int(_clamp(round(damping), 0, COLUMN_DAMPING_MAX)), int(_clamp(round(friction), 0, COLUMN_FRICTION_MAX)))

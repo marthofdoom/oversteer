@@ -433,24 +433,37 @@ PULL_SCRUB = 0.0094                     # m: Drive pull at 100 % where no scrub 
 # (rim_torque); the fit and the classifier read the game's Mz as it is.
 TP_MIN = -0.02                          # m
 TP_MAX = 0.05                           # m
-TP_FY_MIN = 500.0                       # N: under this |Fy| the implied trail means nothing (Mz over a near-zero Fy) and the game's Mz stands
+TP_FY_MIN = 500.0                       # N: under this |Fy| the implied trail means nothing (Mz over a near-zero Fy): the bounds stay what they are at
+                                        # TP_FY_MIN (not switched off, which stepped the force by the clamp's whole size as |Fy| crossed 500 N)
 
 
-def front_torque(sample, trail=CASTER_TRAIL, scrub=SCRUB, clamp=False):
+def front_torque(sample, trail=CASTER_TRAIL, scrub=SCRUB, clamp=False, forces=None):
     """Steering torque about the kingpins (Nm, front Mz's sign): FL + FR Mz plus the lateral forces' caster
     arm, -trail * (FL + FR Fy) (CASTER_TRAIL unless the car's own is known), and the scrub-radius couple of the driven or braked front axle,
     -scrub * (Fx_FL - Fx_FR) (SCRUB likewise). Terms without their forces are left out; None without Mz.
-    `clamp`: Mz is first limited to the implied pneumatic trail TP_MIN..TP_MAX of the front Fy (Mz ~ -tp * Fy)."""
-    mz = front_mz(sample)
+    `clamp`: Mz is first limited to the implied pneumatic trail TP_MIN..TP_MAX of the front Fy (Mz ~ -tp * Fy).
+    `forces`: (Mz, Fy, Fx) pairs to use in place of the sample's (ffb_forza.LoadRelax.step), None: the sample's own."""
+    if forces is not None:
+        mz = forces[0][0] + forces[0][1]
+    else:
+        mz = front_mz(sample)
     if mz is None:
         return None
-    fy, fx = sample.tyre_fy, sample.tyre_fx
+    fy, fx = (forces[1], forces[2]) if forces is not None else (sample.tyre_fy, sample.tyre_fx)
     if fy is not None:
         side = fy[0] + fy[1]
         if math.isfinite(side):
-            if clamp and abs(side) >= TP_FY_MIN:
-                lo, hi = sorted((-TP_MAX * side, -TP_MIN * side))
-                mz = min(max(mz, lo), hi)
+            if clamp:
+                # the bounds -TP_MAX * Fy .. -TP_MIN * Fy, written as a centre and a half-width in |Fy| so that under TP_FY_MIN the half-width stays
+                # that of TP_FY_MIN and the bounds change with Fy by the centre only: they are continuous through 500 N and through Fy = 0.
+                # At parking speed the game's Mz is the only carrier of the tyres' twist: the floor widens as the speed falls over
+                # ffb_forza.JACK_FADE (the parking model's fade) and the bound is off under it, continuous in speed too
+                speed = getattr(sample, 'speed', None)
+                keep = 1.0 if speed is None else ffb_forza._ramp(speed, *ffb_forza.JACK_FADE)
+                if keep > 0.0:
+                    centre = 0.5 * (TP_MAX + TP_MIN) * side
+                    half = 0.5 * (TP_MAX - TP_MIN) * max(abs(side), TP_FY_MIN / keep)
+                    mz = min(max(mz, -centre - half), -centre + half)
             mz -= trail * side
     if fx is not None:
         couple = fx[0] - fx[1]
@@ -603,6 +616,7 @@ class RackForce:
                                          # top end, damping at the same scale)
     pull_on = OVERALL_PULL               # "Drive pull": the scrub couple of the drive's left/right split in the force ...
     pull_level = OVERALL_PULL_LEVEL / 100.0     # ... at this share of the car's scrub
+    RELAX_LOAD = True                    # the front tyres' forces through the load's relaxation lag (ffb_forza.LoadRelax; BeamNG's is the hydros' stress)
     kick_on = ffb_kick.OVERALL_KICK      # "Kickback": the onset pulse of the scrub couple (ffb_kick) ...
     kick_level = ffb_kick.OVERALL_KICK_LEVEL / 100.0   # ... at this share of its amplitude
     COLUMN_SCALE = 0.30                  # the column damping, friction and stiffness scale on the G29 class (frozen: it
@@ -673,6 +687,8 @@ class RackForce:
         self.car = car
         self._grip = ffb_forza.GripScale()
         self._limit_grip = ffb_forza.LimitGrip()
+        self._relax = ffb_forza.LoadRelax()
+        self._low, self._low_speed = ffb_forza.LowSpeedTorque(), None     # (the tyres' twist at parking speed: ACR's force has none, twist_hands)
         self.trail, self.scrub = ffb_carprops.default_trail(CASTER_TRAIL), SCRUB    # (rally class: 26.4 mm until learnt)
         self.learner = None
         if self.LEARNS:
@@ -781,6 +797,7 @@ class RackForce:
         self._last = self._now = t
         self._engine(t, sample)
         mz = self._torque(sample)
+        self._twist_step(t, sample)
         if raw is not None and new:
             self._raw_at = t
             if mz is not None:
@@ -1071,8 +1088,10 @@ class RackForce:
 
     def _front(self, sample, trail, scrub):
         """The kingpin torque (Nm) the chain starts from: the front tyres' Mz plus the caster and scrub terms
-        (front_torque, Mz limited to the implied trail); None without Mz. A game without tyre forces overrides it."""
-        return front_torque(sample, trail, scrub, clamp=True)
+        (front_torque, Mz limited to the implied trail); None without Mz. A game without tyre forces overrides it. The forces go through
+        the load's relaxation lag (ffb_forza.LoadRelax) where RELAX_LOAD."""
+        forces = self._relax.step(self._now, sample) if self.RELAX_LOAD else None
+        return front_torque(sample, trail, scrub, clamp=True, forces=forces)
 
     def kick_trigger(self, sample):
         """An injected Kickback event (the step of Fx_FL - Fx_FR, N) for ffb_kick, None: the Fx and contact-normal test."""
@@ -1141,6 +1160,18 @@ class RackForce:
 
     def _low_ratio(self):
         return self.ratio
+
+    def _twist_step(self, t, sample):
+        """The tyres' twist at parking speed from the delivered front loads and the speed (ACR's tyre model has none: its force carries no twist,
+        and its jacking is not added here, only the friction coefficient `twist` is read, by twist_hands). 30 psi unless the game sends a pressure."""
+        load, speed = getattr(sample, 'tyre_load', None), getattr(sample, 'speed', None)
+        if load is None or len(load) < 2 or not (ffb_forza.finite(load[0]) and ffb_forza.finite(load[1])):
+            self._low.twist = 0.0
+            return
+        self._low.step(t, 0.0, speed if speed is not None else math.nan, load[0] + load[1], self._limit_grip.mu() or 1.0, 0.0,
+                       getattr(sample, 'tyre_pressure', None) and sample.tyre_pressure[:2])
+        self._low.jack = 0.0
+        self._low_speed = speed if ffb_forza.finite(speed) else None
 
     def twist_hands(self):
         """The tyres' twist torque (ffb_forza.LowSpeedTorque.twist) as the driver's column FRICTION, Nm of Coulomb friction at the rim in hand force
@@ -1277,7 +1308,9 @@ class RackForce:
         limit = FULL * self._ceiling()
         vel = getattr(sample, 'vel', None)
         if vel is not None and len(vel) and vel[0] is not None and vel[0] < -REVERSE_SPEED:
-            limit = min(limit, FULL * REVERSE_MAX)
+            # (the bound comes in over REVERSE_RAMP m/s: at the speed itself it was a step of the whole difference, 0.69 Nm at the rim in one Alpine A110 crawl)
+            ramp = min((-vel[0] - REVERSE_SPEED) / REVERSE_RAMP, 1.0)
+            limit = min(limit, limit + ramp * (FULL * REVERSE_MAX - limit))
         return min(max(FULL * share, -limit), limit)
 
 
@@ -1308,6 +1341,8 @@ class BeamNGRack(RackForce):
     soft lock never plays before that agreement. The same relation turning round on low-slip samples over the
     short window (r * centre_sign <= -CENTRE_FLIP for MISMATCH_FOR s) is a mismatch: the force stops and both
     are learnt again."""
+
+    RELAX_LOAD = False                   # (its force is the hydros' stress, not tyre forces)
 
     LEARNS = False                       # no tyre forces: nothing to learn the trail from
     FF_SCALE = FULL / 4000.0             # ext_force per N until the fit has any (a guess: the fit replaces it)
@@ -2044,7 +2079,8 @@ class RbrRack(RackForce):
         else:
             fz = ffb_forza.front_share(getattr(sample, 'drivetrain', None)) * mass * ffb_forza.G
         delta = steer * self.lock if ffb_forza.finite(steer) else math.nan
-        self.low_kp = self._low.step(t, delta, speed if speed is not None else math.nan, fz, self._mu_work(), dfz)
+        self.low_kp = self._low.step(t, delta, speed if speed is not None else math.nan, fz, self._mu_work(), dfz,
+                                     getattr(sample, 'tyre_pressure', None) and sample.tyre_pressure[:2])
         self._low_speed = speed if ffb_forza.finite(speed) else None
 
     def _grip_trail(self, fy, fz, dt, speed, alpha=None, loaded=True):
@@ -2235,12 +2271,13 @@ class ForzaRack(RackForce):
 
     - Torque (`_front`): m (b/L) (a_y + DI a rdot) through -(0.027 + tp), tp the axle law (ffb_forza.axle_trail): the no-slip
       value from the grip measured at the slip limit (ffb_forza.LimitGrip, trail_tp0; TP0 until it has a sample) times the fade
-      with the grip in use r / mu (r = Fy_f over m b/L g) and with the slip over FORZA_SLIP_PEAK, m the car's learnt mass (MassLearner, per car,
-      ffb_carprops.STORE; 1400 kg until learnt), rdot the yaw rate's central difference over the game's clock (known one
+      with the grip in use r / mu (r = Fy_f over m b/L g) and with the slip over FORZA_SLIP_PEAK, m the car's mass (MassLearner: live all the time, slewed to the estimate; the stored value
+      of the car and tune (ffb_carprops.STORE) or 1400 kg until it has one; a changed TuneFingerprint drops the stored one), rdot the yaw rate's central difference over the game's clock (known one
       packet late: the difference is centred on the packet before the newest). A puddle under both fronts halves tp; one
       under a single front adds Drive pull's couple, scrub x PULL_FRACTION m_f g / 2 (only while Drive pull is on, as the
       scrub passed in is 0 otherwise).
-    - Constants: ratio 14 (no lock table), the car's wheel FORZA_CAR_WHEEL_MM (the profile's countersteer_car_wheel_mm wins
+    - Constants: the ratio is the wheel's half range over the road wheels' lock (ForzaLock, live, slewed; the stored lock or ALIGN_LOCK
+      until it has one; 14 without the wheel's range), the car's wheel FORZA_CAR_WHEEL_MM (the profile's countersteer_car_wheel_mm wins
       once the user has set one), assist 1.0, power steering always the model's. Nothing is learnt from the game's force
       (LEARNS False: no TorqueLearner, AssistDetector, game-shaped assist or fit gate).
     - Ready: the car moving (hysteresis) and known. The game's force, where fresh, is a safety check only: r(game_ffb_raw,
@@ -2250,9 +2287,9 @@ class ForzaRack(RackForce):
       is added after the output filter (kick_force), so its edge stays sharp."""
 
     LEARNS = False
-    STEER_RATIO = 14.0                   # without the wheel's range; with it, the ratio is the half range over FORZA_LOCK
-    ALIGN_LOCK = 0.75                    # rad: Forza maps full steer to about 0.75 rad of road wheel (L r / v + slip, steady driving,
-                                         # three cars, 0.73-0.76 at every speed and load measured); its learner never closes on Forza
+    STEER_RATIO = 14.0                   # without the wheel's range; with it, the ratio is the half range over the lock
+    ALIGN_LOCK = 0.75                    # rad: Forza maps full steer to about 0.75 rad of road wheel until the car's own is learnt (ForzaLock:
+                                         # 13 cars 0.64-0.86 where the fit holds, most 0.72-0.85; RatioLearner never closes on Forza)
     ASSIST = 1.0
     car_wheel_mm = FORZA_CAR_WHEEL_MM
     MOVING_ON = MIN_SPEED                # m/s to start ...
@@ -2263,8 +2300,11 @@ class ForzaRack(RackForce):
     TRIGGER_HOLD = 0.1                   # s: an event not taken by Kickback in this long is dropped
     _pi = None                           # the tune's PI (the mass is kept per car and PI)
     MASS_SAVE_EVERY = 1.0                # s between hands of the learnt mass to the store
+    FP_CHECK_EVERY = 1.0                 # s between looks at the live fingerprint against the stored one
+    FP_WAIT = 60.0                       # s of looking after which a stored fingerprint that has not been contradicted is taken as this tune's
     PUDDLE_TP = 0.5                      # the pneumatic trail's share with a puddle under both fronts
     LOCK_SLEW = 0.02                     # rad/s: the road wheels' lock moves to the learnt one at this rate
+    LOCK_DISAGREE = 0.10                 # a stored lock this far from the live one is logged (the live one plays either way)
     spring_on = OVERALL_FORZA_SPRING     # the aligning spring (profile INI only: countersteer_forza_spring)
     SLIP_RAD = -0.2                    # rad of kinematic front slip per unit of Forza's normalised slip angle (corr -0.93 over 2 drives)
     AY_LEVEL_S = 0.5                     # s: what is slower than this comes from a_y, what is faster from v r
@@ -2281,8 +2321,9 @@ class ForzaRack(RackForce):
         return self.mass_l.mass
 
     def reset(self, car=None):
-        stored = ffb_carprops.STORE.get_mass(car, self._pi) if car is not None else None
-        self.mass_l = ffb_forza.MassLearner(stored)
+        self.mass_l = self._new_mass(car)
+        self._fp_reset(car)
+        self._lock_l = ffb_forza.ForzaLock()
         self._yaw = collections.deque(maxlen=3)         # (game time, yaw rate)
         self._lead = ffb_forza.SlipLead()
         self._ay_lp = self._fast_lp = self._ay_sample = self._ay_at = None
@@ -2301,30 +2342,101 @@ class ForzaRack(RackForce):
         self.moving = False
         self._low, self.low_kp, self._low_speed = ffb_forza.LowSpeedTorque(), 0.0, None      # (the parking-speed jacking torque, ffb_forza.LowSpeedTorque)
         super().reset(car)
+        self.lock_prior = ffb_carprops.STORE.get_flock(car) if car is not None else None      # (ForzaLock's only: RatioLearner's on a Forza car is noise)
+        self.lock, self.lock_known = self.lock_prior or self.ALIGN_LOCK, True        # (the stored or approximate lock plays at once; _learn_lock moves it)
+        self.lock_target, self.lock_live = self.lock, False
         self.ratio, self.assist = self._mapped_ratio(), self.ASSIST
         self.ratio_known = True
-        self.lock, self.lock_known = self.ALIGN_LOCK, True        # (the approximation plays at once; _learn_lock moves it)
         self.lock_learnt_at = None
 
+    def _new_mass(self, car, carry=None):
+        """A MassLearner for the car's tune: this tune's stored mass (sd 20 %), else the car's latest live one (sd 35 %: another tune), else
+        the live one carried over from the tune before, else the generic 1400 kg (sd 50 %)."""
+        store = ffb_carprops.STORE
+        exact = store.get_mass(car, self._pi, exact=True) if car is not None else None
+        if exact:
+            return ffb_forza.MassLearner(exact)
+        own = (store.get_mass(car, self._pi) if car is not None else None) or carry
+        return ffb_forza.MassLearner(own, sd=ffb_forza.MassLearner.PRIOR_SD_SWAP) if own else ffb_forza.MassLearner()
+
     def _mapped_ratio(self):
-        """The overall ratio as the hands feel it: the wheel's half range over the road wheels' lock (as ACR's is learnt from its
-        wheel mapping); STEER_RATIO without the range."""
+        """The overall ratio as the hands feel it: the wheel's half range over the road wheels' lock now (ForzaLock's, slewed; as ACR's is
+        learnt from its wheel mapping); STEER_RATIO without the range."""
         if not self.wheel_range:
             return self.STEER_RATIO
-        return min(max(math.radians(self.wheel_range / 2.0) / self.ALIGN_LOCK, ffb_carprops.RATIO_RANGE[0]), ffb_carprops.RATIO_RANGE[1])
+        return min(max(math.radians(self.wheel_range / 2.0) / self.lock, ffb_carprops.RATIO_RANGE[0]), ffb_carprops.RATIO_RANGE[1])
 
     def _learn_lock(self, t, sample, dt):
-        """The aligning spring's frame: the lock and ratio from the car's own motion (RackForce._learn_ratio: Ackermann
-        steer-to-road-wheel angle at low lateral acceleration; Forza has no tyre slip angles in rad, no lock, no ratio
-        table), the lock slewing from the start value at LOCK_SLEW rad/s so the spring does not step."""
-        before = self.lock
-        self._learn_ratio(sample, dt)
-        learnt, self.lock = self.lock, before
-        if learnt != before:
-            if self.lock_learnt_at is None:
-                self.lock_learnt_at = t
-            self.lock += min(max(learnt - before, -self.LOCK_SLEW * dt), self.LOCK_SLEW * dt)
+        """The road wheels' lock from the car's own motion (ffb_forza.ForzaLock), looked at once a second; the lock in use slews to it (or
+        to the prior it starts from) at LOCK_SLEW rad/s, so neither the ratio nor the aligning spring steps."""
+        self._lock_l.add(t, sample)
+        self._lock_since += dt
+        if self._lock_since >= 1.0:
+            self._lock_since = 0.0
+            learnt = self._lock_l.lock()
+            if learnt is not None:
+                if not self.lock_live:
+                    self.lock_live, self.lock_learnt_at = True, t
+                    if self.lock_prior and abs(learnt / self.lock_prior - 1.0) > self.LOCK_DISAGREE:
+                        logging.info("Countersteer FFB: %s lock %.2f rad (stored %.2f): the live one plays", self.car, learnt, self.lock_prior)
+                self.lock_target = learnt
+                ffb_carprops.STORE.set_flock(self.car, learnt)
+        self.lock += min(max(self.lock_target - self.lock, -self.LOCK_SLEW * dt), self.LOCK_SLEW * dt)
         self.ratio = self._mapped_ratio()          # the wheel's range can arrive or change after the reset
+
+    def _fp_reset(self, car):
+        self._fp = ffb_forza.TuneFingerprint()
+        self._fp_stored = ffb_carprops.STORE.get_fp(car, self._pi) if car is not None else None
+        self._fp_state = None                      # None: not checked; 'ok'; 'changed': the stored mass and lock are not this tune's
+        self._fp_at = None
+        self._fp_snap = None
+        self._fp_first = None
+        self._lock_since = 0.0
+
+    MASS_CHANGES = ('drivetrain', 'cylinders', 'class')     # what a fingerprint change can move: the mass (a swap), the lock (the class); gearing
+    LOCK_CHANGES = ('class',)                                # and tyres move neither (they are re-stored, nothing else)
+
+    def _fp_changed(self, why, sample):
+        self._fp_state = 'changed'
+        if why in self.MASS_CHANGES:
+            self.mass_l.widen_prior()                        # (the car's own stored mass stays the prior, with a wider sd)
+        if why in self.LOCK_CHANGES and not self.lock_live:
+            self.lock_prior, self.lock_target = None, self.ALIGN_LOCK
+        logging.info("Countersteer FFB: %s (PI %s) %s changed since its mass and lock were learnt%s", self.car, self._pi, why,
+                     ": the mass prior is wider" if why in self.MASS_CHANGES else "")
+
+    def _fingerprint(self, t, sample):
+        """The tune's fingerprint against the stored one: the static fields at once, the tyre radius and gear ratios once seen; a change
+        drops the stored mass and lock to the priors (the live estimates carry on). Saved with the mass."""
+        if self.car is None:
+            return
+        self._fp.add(t, sample)
+        if self._fp_state is None and self._fp_stored is not None and self._fp_at is None:
+            why = ffb_forza.TuneFingerprint.compare(self._fp_stored, self._fp.static(sample))
+            if why:
+                self._fp_changed(why, sample)
+        if self._fp_at is not None and t - self._fp_at < self.FP_CHECK_EVERY:
+            return
+        self._fp_at = t
+        snap = self._fp.snapshot(sample)
+        self._fp_snap = snap
+        if snap is not None and self._fp_state == 'ok' and self._fp_stored is not None:
+            why = ffb_forza.TuneFingerprint.compare(self._fp_stored, snap)         # (the ratios and radius seen later still count)
+            if why:
+                self._fp_changed(why, sample)
+        elif snap is not None and self._fp_state is None:
+            if self._fp_stored is None:
+                self._fp_state = 'ok'              # nothing stored to check (an old entry, or a new car): this is the tune's fingerprint now
+            else:
+                why = ffb_forza.TuneFingerprint.compare(self._fp_stored, snap)
+                if why:
+                    self._fp_changed(why, sample)
+                else:
+                    if self._fp_first is None:
+                        self._fp_first = t
+                    # (verified once the gears seen cover the stored ones, or FP_WAIT s of looking: a gear not driven yet can still differ)
+                    if len(snap['gears']) >= 2 and (set(self._fp_stored.get('gears') or ()) <= set(snap['gears']) or t - self._fp_first >= self.FP_WAIT):
+                        self._fp_state = 'ok'
 
     def _restart(self):
         super()._restart()
@@ -2610,9 +2722,11 @@ class ForzaRack(RackForce):
             self.reset(sample.car)
         elif pi is not None and pi != self._pi:         # a tune edit: the mass is the new tune's (the car's until it has one)
             self._pi = pi
-            stored = ffb_carprops.STORE.get_mass(self.car, pi)
-            self.mass_l = ffb_forza.MassLearner(stored or (self.mass_l.mass if self.mass_l.known else None))
+            played = self.mass_l.mass                     # (the played mass carries over: it slews to the new tune's)
+            self.mass_l = self._new_mass(self.car, self.mass_l.target if self.mass_l.known else None)
+            self.mass_l.mass = played
             self._mass_saved = None
+            self._fp_reset(self.car)
         dt = 0.0 if self._last is None else min(max(t - self._last, 0.0), 1.0)
         self._last = self._now = t
         self._engine(t, sample)
@@ -2626,12 +2740,13 @@ class ForzaRack(RackForce):
         moved, self.mass_l.moved = self.mass_l.moved, None
         if moved is not None and self.car is not None:
             logging.info("Countersteer FFB: %s (PI %s) mass %.0f -> %.0f kg (estimate %.0f)", self.car, self._pi, *moved)
+        self._fingerprint(t, sample)
+        self.mass_l.trusted = self._fp_state == 'ok' and self._fp_stored is not None       # (a car never seen is not trusted)
+        if self.car is not None and self.mass_l.live and (self._mass_saved is None or t - self._mass_saved >= self.MASS_SAVE_EVERY):
             self._mass_saved = t
-            ffb_carprops.STORE.set_mass(self.car, self.mass, self._pi)
-        elif self.car is not None and self.mass_l.accepted and not self.mass_l.holding \
-                and (self._mass_saved is None or t - self._mass_saved >= self.MASS_SAVE_EVERY):
-            self._mass_saved = t
-            ffb_carprops.STORE.set_mass(self.car, self.mass, self._pi)
+            ffb_carprops.STORE.set_mass(self.car, self.mass_l.target, self._pi)
+            if self._fp_snap is not None:
+                ffb_carprops.STORE.set_fp(self.car, self._pi, self._fp_snap)
         self._pull(t, sample)
         self._events(t, sample, ffb_forza.front_share(sample.drivetrain))
         self.rdot_tyre = self._tyre_rdot(t, sample)
@@ -2652,7 +2767,8 @@ class ForzaRack(RackForce):
         mu = self._limit_grip.mu() or 1.0
         # (the kingpin inclination's jacking only: FH6 sends no wheel loads, so the caster term's left-right difference is not known)
         self.low_kp = self._low.step(t, steer * self.lock if ffb_forza.finite(steer) else math.nan, sample.speed,
-                                     ffb_forza.front_share(sample.drivetrain) * self.mass * ffb_forza.G, mu)
+                                     ffb_forza.front_share(sample.drivetrain) * self.mass * ffb_forza.G, mu,
+                                     pressure=getattr(sample, 'tyre_pressure', None) and sample.tyre_pressure[:2])
         self._low_speed = sample.speed if ffb_forza.finite(sample.speed) else None
         corr = self._corr
         self.fit = corr.r()
@@ -2958,6 +3074,7 @@ SLEW = FULL / 0.010                      # ext_force units/s: the most the writt
                                          # being a step)
 REVERSE_SPEED = 1.5                      # m/s backwards: the car is reversing
 REVERSE_MAX = 0.6                        # share of full scale: the most a reversing car's rack force pushes
+REVERSE_RAMP = 1.0                       # m/s: the bound is brought in over this speed past REVERSE_SPEED (not at once)
 SOURCE_RETRY = 5.0                       # s before binding BeamNG's port again after it failed
 GAIN_POLL = 0.1                          # s between reads of the driver's master gain while playing
 GAIN_TAU = 0.15                          # s: the gain we divide by follows the driver's (no step in what is written)
@@ -2998,10 +3115,15 @@ class LockStop:
     degrees from the centre (positive toward increasing ABS_X)."""
 
     ONSET = 3.0                          # degrees past the lock over which the spring comes in
-    K = 0.075                            # share of full scale per degree past the lock (0.6 at 8 degrees)
-    DAMP = 0.005                         # share of full scale per degree/s (about critical for a light wheel: the driver's
-                                         # default inertia 670 gives 0.0045); applied both ways, the sum never pulls outward
-    MAX = 0.6                            # share of full scale: the most it pushes
+    K = 0.075                            # share of full scale per degree past the lock: MAX at 12 degrees. The stiffest that stays still at the
+                                         # real write rates (ACR 333/s, RBR >= 100/s, FH6 up to ~1 kHz; the position is read at each write):
+                                         # a hand pressed on the stop at 0.3-2.5 Nm moves 0.003 degrees at 100, 236, 333 and 1000 Hz in a
+                                         # simulation of the calibrated G29 (J 0.0103 kg m2, own damping 0.16 Nm s/rad, friction 0.2 Nm, 12 ms
+                                         # loop, 15 ms velocity low-pass); 0.1 and up cycles by 6-8 degrees at 100 Hz
+    DAMP = 0.003                         # share of full scale per degree/s (0.005 cycles by 5 degrees at 100 Hz; 0.0015 rebounds more); applied
+                                         # both ways, the sum never pulls outward. A slam at 600 degrees/s goes 14 degrees deep and keeps 68 % speed back
+    MAX = wheel_torque.TOP               # share of full scale: the most it pushes, the top the rim mapping uses (measured: the
+                                         # wheel's 3.08 Nm lies at 0.92); a real lock is as hard as the hardware can safely be
     VEL_TAU = 0.015                      # s: the speed's low-pass
     GAP = 0.1                            # s between samples past which the speed starts again
 
@@ -3924,7 +4046,7 @@ class FfbEngine:
         relief = self._fast_spin_relief and self._gear_drive == 'gear' and not model.classic()
         stage.column(t, model.impedance(), model.wheel_peak, model.rho() ** 2 if relief else model.damping_scale(),
                      not model.classic() and not relief, ffb_carprops.rack_preload() * model.rho(),
-                     model.twist_hands() if rbr or fz else 0.0, None if model.classic() else model.rho())
+                     model.twist_hands(), None if model.classic() else model.rho())
 
     def _align_write(self, theta_a_deg, k_fs, tau_fs):
         """RackForce's spring to the driver (its k already carries the overall steering strength, like the rest of the

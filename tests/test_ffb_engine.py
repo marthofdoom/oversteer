@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from oversteer import ffb_engine as fe, wheel_owner
+from oversteer import ffb_engine as fe, ffb_forza as fz, wheel_owner
 from oversteer.telemetry import NoLeds, Telemetry
 from oversteer.telemetry_formats import OVST4_SIZE, Sample, decode_sample
 from tests.sim import ovst_packet
@@ -339,11 +339,11 @@ def test_the_lock_stop_pushes_back_past_the_lock_and_not_inside_it():
     for i, pos in enumerate([0.0, 100.0, -200.0, 269.9, -269.9, 270.0]):
         assert _hold(stop, i, pos)[0] == 0
     forces, t = [], 10.0
-    for depth in range(0, 10):
+    for depth in range(0, 20):
         f, t = _hold(stop, t, 270.0 + depth)
         forces.append(f)
     assert all(a <= b for a, b in zip(forces, forces[1:]))              # smooth onset, growing with the depth
-    assert forces[0] == 0 and 0 < forces[1] < 0.04 and forces[-1] >= 0.5
+    assert forces[0] == 0 and 0 < forces[1] < 0.04 and forces[-1] >= 0.9
     assert max(forces) <= fe.LockStop.MAX + 1e-9
     # the other side pushes the other way (positive ext_force: toward decreasing ABS_X, back from the high side)
     assert _hold(fe.LockStop(), 0.0, -280.0)[0] < 0 < _hold(fe.LockStop(), 0.0, 280.0)[0]
@@ -1246,6 +1246,62 @@ def tyre_sample(mz, fy, speed=20.0):
     return s
 
 
+def relax_sample(load, ratio_fy=1.0, ratio_mz=-0.03, speed=20.0):
+    s = tyre_sample(0.0, 0.0, speed)
+    s.tyre_load = (load, load, 4000.0, 4000.0)
+    s.tyre_fy = (ratio_fy * load, ratio_fy * load, 0.0, 0.0)
+    s.tyre_mz = (ratio_mz * load, ratio_mz * load, 0.0, 0.0)
+    s.tyre_fx = (0.0, 0.0, 0.0, 0.0)
+    return s
+
+
+def relaxed_torque(lr, t, s):
+    return fe.front_torque(s, fe.CASTER_TRAIL, 0.0, forces=lr.step(t, s))
+
+
+def test_load_relax_bouncing_fz_at_constant_ratio_makes_no_spike():
+    lr, dt = fz.LoadRelax(), 0.0025
+    out_raw, out = [], []
+    for i in range(800):
+        load = 4000.0 + (4500.0 if i % 2 else -4000.0)       # hop: 0 and 8500 N in turn
+        s = relax_sample(load)
+        out_raw.append(fe.front_torque(s, fe.CASTER_TRAIL, 0.0))
+        out.append(relaxed_torque(lr, i * dt, s))
+    tail, raw = out[400:], out_raw[400:]
+    assert max(abs(a - b) for a, b in zip(tail, tail[1:])) < 0.15 * max(abs(a - b) for a, b in zip(raw, raw[1:]))      # (the lag's 8 ms share of 20 ms)
+
+
+def test_load_relax_slip_step_at_constant_fz_passes_in_the_same_sample():
+    lr, dt = fz.LoadRelax(), 0.0025
+    for i in range(100):
+        relaxed_torque(lr, i * dt, relax_sample(4000.0, ratio_fy=0.5, ratio_mz=-0.02))
+    s = relax_sample(4000.0, ratio_fy=1.2, ratio_mz=-0.03)
+    assert relaxed_torque(lr, 100 * dt, s) == pytest.approx(fe.front_torque(s, fe.CASTER_TRAIL, 0.0))
+
+
+def test_load_relax_sustained_load_change_arrives_within_the_relaxation_time():
+    lr, dt, v = fz.LoadRelax(), 0.0025, 20.0
+    for i in range(100):
+        relaxed_torque(lr, i * dt, relax_sample(4000.0, speed=v))
+    target = fe.front_torque(relax_sample(8000.0, speed=v), fe.CASTER_TRAIL, 0.0)
+    n = int(3 * fz.relaxation_s(v) / dt)
+    got = [relaxed_torque(lr, (100 + i) * dt, relax_sample(8000.0, speed=v)) for i in range(n)]
+    assert got[n - 1] == pytest.approx(target, rel=0.06)
+    assert abs(got[0]) < 0.6 * abs(target)
+
+
+def test_load_relax_airborne_holds_the_ratio_and_a_gap_restarts_the_lag():
+    lr, dt = fz.LoadRelax(), 0.0025
+    for i in range(100):
+        relaxed_torque(lr, i * dt, relax_sample(4000.0))
+    s = relax_sample(0.0)
+    s.tyre_fy, s.tyre_mz = (0.0,) * 4, (0.0,) * 4
+    held = relaxed_torque(lr, 100 * dt, s)
+    assert abs(held) > 0.8 * abs(fe.front_torque(relax_sample(4000.0), fe.CASTER_TRAIL, 0.0))     # (the lagged load carries the force down)
+    after_gap = relaxed_torque(lr, 5.0, relax_sample(2000.0))
+    assert after_gap == pytest.approx(fe.front_torque(relax_sample(2000.0), fe.CASTER_TRAIL, 0.0))
+
+
 def test_front_torque_adds_the_caster_arm_and_falls_back_to_mz():
     s = tyre_sample(-100.0, 3000.0)                          # grip: Mz = -tp * Fy
     assert fe.front_torque(s) == pytest.approx(-100.0 - fe.CASTER_TRAIL * 3000.0)
@@ -1358,6 +1414,33 @@ def test_the_steering_path_clamps_the_implied_pneumatic_trail():
     assert fe.front_torque(s, clamp=True) == pytest.approx(fe.front_torque(s))
     s = tyre_sample(30.0, 3000.0)                            # a small opposite sign (tp -10 mm) is within TP_MIN
     assert fe.front_torque(s, 0.0, 0.0, clamp=True) == pytest.approx(30.0)
+
+
+def test_the_trail_clamp_has_no_step_where_fy_crosses_its_floor():
+    # ACR, an Alpine A110 creeping (20261120-163519, t 119.514-119.517): Mz 16 Nm over Fy 484 -> 501 N; the clamp used to switch on at 500 N and
+    # cut the front torque by 6 Nm in one sample
+    below = fe.front_torque(tyre_sample(16.0, 499.0), 0.0, 0.0, clamp=True)
+    above = fe.front_torque(tyre_sample(16.0, 501.0), 0.0, 0.0, clamp=True)
+    assert abs(above - below) < 0.1
+    for fy in (-501.0, -499.0, -1.0, 0.0, 1.0, 499.0, 501.0):          # and the bounds are continuous in Fy over zero too
+        a = fe.front_torque(tyre_sample(40.0, fy), 0.0, 0.0, clamp=True)
+        b = fe.front_torque(tyre_sample(40.0, fy + 2.0), 0.0, 0.0, clamp=True)
+        assert abs(a - b) < 0.1
+    # over the floor the bounds are the implied trail's, as before; under it a modest Mz stands
+    assert fe.front_torque(tyre_sample(949.0, -8627.0), 0.0, 0.0, clamp=True) == pytest.approx(fe.TP_MAX * 8627.0)
+    assert fe.front_torque(tyre_sample(-8.0, 200.0), 0.0, 0.0, clamp=True) == pytest.approx(-8.0)
+
+
+def test_the_low_fy_bound_fades_out_at_parking_speed():
+    # a crawl: Mz 25 Nm over no lateral force is the tyres' twist, not garbage; at speed it is bounded
+    assert fe.front_torque(tyre_sample(25.0, 0.0, speed=1.5), 0.0, 0.0, clamp=True) == pytest.approx(25.0)
+    assert fe.front_torque(tyre_sample(25.0, 0.0, speed=10.0), 0.0, 0.0, clamp=True) < 18.0
+    assert fe.front_torque(tyre_sample(-647.0, 27.0, speed=10.8), 0.0, 0.0, clamp=True) > -30.0
+    last = None
+    for i in range(0, 61):                                   # no step across the fade
+        v = fe.front_torque(tyre_sample(25.0, 0.0, speed=2.0 + 0.1 * i), 0.0, 0.0, clamp=True)
+        assert last is None or abs(v - last) < 2.0
+        last = v
 
 
 def test_rim_torque_uses_the_clamped_mz():
@@ -1474,3 +1557,16 @@ def test_the_real_driver_detects_notification_and_gives_up_when_stuck(tmp_path):
     assert quiet.notify_fd() is None                       # and a later stuck read switches it off
     for d in (driver, stuck, quiet):
         d.close()
+
+
+def test_acr_has_a_parked_twist_from_its_front_loads_and_none_rolling():
+    from types import SimpleNamespace
+    rack = fe.RackForce()
+    rack.reset('car')
+    for i in range(10):
+        rack._twist_step(i / 60.0, SimpleNamespace(tyre_load=(3500.0, 3500.0), speed=0.0, tyre_pressure=None))
+    assert rack.twist_hands() > 0.5
+    rack._twist_step(1.0, SimpleNamespace(tyre_load=(3500.0, 3500.0), speed=3.0, tyre_pressure=None))
+    assert rack.twist_hands() == 0.0
+    rack._twist_step(1.1, SimpleNamespace(tyre_load=None, speed=0.0, tyre_pressure=None))
+    assert rack.twist_hands() == 0.0

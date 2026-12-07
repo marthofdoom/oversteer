@@ -38,7 +38,7 @@ TRAIL_RANGE = (0.0, 0.060)               # m
 # cars and a negative scrub is a known layout, so the bound admits all of them (and nothing past what a road wheel can have).
 SCRUB_RANGE = (-0.040, 0.140)
 TRAIL_DEFAULT, SCRUB_DEFAULT = 0.027, 0.0155    # m: ffb_engine.CASTER_TRAIL, SCRUB (a car stored for its mass alone)
-MASS_RANGE = (700.0, 2600.0)             # kg: a learnt mass (ffb_forza.MassLearner) is kept in this
+MASS_RANGE = (300.0, 4000.0)             # kg: a learnt mass (ffb_forza.MassLearner) is kept in this (a sanity bound: light cars and trucks exist)
 MASS_SAVE_STEP = 10.0                    # kg: a mass moved this far from what was saved is worth saving
 TRAIL_SLEW = 0.001                       # m per second at most
 SCRUB_SLEW = 0.0005
@@ -81,7 +81,9 @@ SAT_ORDER = 4
 P99_RANGE = (5.0, 4000.0)                # Nm: the front steering torque's p99 kept per car
 SAVE_P99_STEP = 0.03                     # a p99 moved this share from what was saved is worth saving
 FRAME_SLOPE_RANGE = (0.3, 2.0)           # the wheel's position per expected degree kept per car (ffb_dynamics.FrameCheck.SLOPE)
-LOCK_RANGE = (0.3, 0.8)                  # rad: the road wheels' steering lock per unit of steer, kept in this
+LOCK_RANGE = (0.3, 0.8)                  # rad: the road wheels' steering lock per unit of steer (RatioLearner's), believed in this
+FORZA_LOCK_RANGE = (0.35, 1.3)           # rad: what the store keeps as FH6's lock (`flock`, ffb_forza.ForzaLock's; FH6's cars measure 0.64-0.86)
+FP_KEEP = 8                              # tunes' fingerprints kept per car
 MIN_A = 0.05                             # share of the strength hint: a fit with a lower Mz weight says nothing
 
 
@@ -102,7 +104,10 @@ class Store:
         self._steer_lock = {}
         self._frame = {}
         self._mass = {}
+        self._last_mass = {}             # {car: kg}: the car's latest live mass whatever the tune (the prior of a tune not yet seen)
+        self._flock = {}                 # {car: rad}: FH6's lock, ForzaLock's only (an old RatioLearner lock on a Forza car is noise and is not read)
         self._pi_mass = {}               # {car: {pi: kg}}: a mass per tune (Forza's PI changes with it)
+        self._fp = {}                    # {car: {pi: fingerprint}}: ffb_forza.TuneFingerprint's snapshot of the tune the mass and lock were learnt on
         self._dirty = False
         self._lock = threading.Lock()
         self._saved = {}                 # what the file holds, to tell what changed
@@ -115,7 +120,8 @@ class Store:
     def _load(self):
         if self._cars is None:
             self._cars = {}
-            self._p99, self._rack, self._steer_lock, self._frame, self._mass, self._pi_mass = {}, {}, {}, {}, {}, {}
+            self._p99, self._rack, self._steer_lock, self._frame, self._mass, self._pi_mass, self._fp = {}, {}, {}, {}, {}, {}, {}
+            self._last_mass, self._flock = {}, {}
             try:
                 with open(self._file()) as f:
                     for car, v in json.load(f).items():
@@ -145,6 +151,21 @@ class Store:
                         lock = v.get('lock')
                         if isinstance(lock, (int, float)) and math.isfinite(lock) and LOCK_RANGE[0] <= lock <= LOCK_RANGE[1]:
                             self._steer_lock[car] = float(lock)
+                        last = v.get('last_mass')
+                        if isinstance(last, (int, float)) and math.isfinite(last) and MASS_RANGE[0] <= last <= MASS_RANGE[1]:
+                            self._last_mass[car] = float(last)
+                        flock = v.get('flock')
+                        if isinstance(flock, (int, float)) and math.isfinite(flock) and FORZA_LOCK_RANGE[0] <= flock <= FORZA_LOCK_RANGE[1]:
+                            self._flock[car] = float(flock)
+                        fps = v.get('fps')
+                        if isinstance(fps, dict):
+                            for pi, fp in fps.items():
+                                try:
+                                    fp, pi = self._valid_fp(fp), int(pi)
+                                except (TypeError, ValueError):
+                                    continue
+                                if fp is not None:
+                                    self._fp.setdefault(car, {})[pi] = fp
                         frames = v.get('frame')
                         if isinstance(frames, dict):
                             for key, slope in frames.items():
@@ -200,14 +221,17 @@ class Store:
                 self._dirty = True
             self._rack[car] = (float(ratio), float(assist))
 
-    def get_mass(self, car, pi=None):
+    def get_mass(self, car, pi=None, exact=False):
         """The car's learnt mass (kg, ForzaRack's MassLearner) for its tune (Forza's PI), else the car's own (an entry
-        from before masses were kept per tune, or a tune not yet seen); None if not learnt."""
+        from before masses were kept per tune), else its latest live one (a tune not yet seen); None if not learnt. `exact`: the
+        tune's own only (None when this PI has none)."""
         with self._lock:
             self._load()
             if pi is not None and pi in self._pi_mass.get(car, ()):
                 return self._pi_mass[car][pi]
-            return self._mass.get(car)
+            if exact and pi is not None:
+                return None
+            return self._last_mass.get(car) or self._mass.get(car)
 
     def set_mass(self, car, mass, pi=None):
         """Keeps a learnt mass (per tune when `pi` is given, else the car's); written (with the car's other values) when it moved
@@ -219,6 +243,9 @@ class Store:
             table = self._mass if pi is None else self._pi_mass.setdefault(car, {})
             key = car if pi is None else pi
             old = table.get(key)
+            if pi is not None and abs(self._last_mass.get(car, 0.0) - mass) >= MASS_SAVE_STEP:
+                self._last_mass[car] = float(mass)
+                self._dirty = True
             moved = old is None or abs(old - mass) >= MASS_SAVE_STEP
             if moved:
                 self._dirty = True
@@ -228,11 +255,95 @@ class Store:
         if pending:                      # (put() throttles to SAVE_EVERY: the next call after it flushes)
             self.put(car, trail, scrub)
 
+    def get_fp(self, car, pi=None):
+        """The fingerprint of the tune the car's mass and lock were learnt on (`pi`'s, else the latest kept: the car's own mass is what a
+        tune not yet seen starts from), None if none (an entry from before fingerprints: its values are a prior with nothing to check
+        against)."""
+        with self._lock:
+            self._load()
+            kept = self._fp.get(car)
+            if not kept:
+                return None
+            return kept.get(pi) or list(kept.values())[-1]
+
+    def set_fp(self, car, pi, fp):
+        """Keeps a tune's fingerprint (written with the car's next put when it moved: another radius by 1 %, another gear set or a ratio by 2 %)."""
+        fp = self._valid_fp(fp)
+        if car is None or pi is None or fp is None:
+            return
+        with self._lock:
+            self._load()
+            kept = self._fp.setdefault(car, {})
+            old = kept.get(pi)
+            if old is None or self._fp_moved(old, fp):
+                self._dirty = True
+                kept[pi] = dict(fp)
+                while len(kept) > FP_KEEP:
+                    kept.pop(next(iter(kept)))
+
+    @staticmethod
+    def _valid_fp(fp):
+        """A stored fingerprint cleaned to {cls, drv, cyl, rad, gears} with sane types, None if it is not one (a damaged file must not
+        reach the FFB loop)."""
+        if not isinstance(fp, dict):
+            return None
+        out = {}
+        for key in ('cls', 'cyl'):
+            x = fp.get(key)
+            if x is not None and not (isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= 64):
+                return None
+            if key in fp:
+                out[key] = x
+        drv = fp.get('drv')
+        if drv is not None and drv not in ('fwd', 'rwd', 'awd'):
+            return None
+        if 'drv' in fp:
+            out['drv'] = drv
+        rad = fp.get('rad')
+        if rad is not None:
+            if not (isinstance(rad, (int, float)) and not isinstance(rad, bool) and math.isfinite(rad) and 0.1 <= rad <= 1.0):
+                return None
+            out['rad'] = float(rad)
+        gears = fp.get('gears') or {}
+        if not isinstance(gears, dict):
+            return None
+        out['gears'] = {}
+        for g, x in gears.items():
+            if not (isinstance(g, str) and isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0.0):
+                return None
+            out['gears'][g] = float(x)
+        return out
+
+    @staticmethod
+    def _fp_moved(old, new):
+        if any(old.get(k) != new.get(k) for k in ('cls', 'drv', 'cyl')):
+            return True
+        if abs((new.get('rad') or 0.0) - (old.get('rad') or 0.0)) > 0.01 * (old.get('rad') or 1.0):
+            return True
+        og, ng = old.get('gears') or {}, new.get('gears') or {}
+        return set(og) != set(ng) or any(abs(ng[g] - og[g]) > 0.02 * og[g] for g in ng if og.get(g))
+
     def get_lock(self, car):
         """The road wheels' steering lock kept for the car (rad per unit of steer), None if not learnt."""
         with self._lock:
             self._load()
             return self._steer_lock.get(car)
+
+    def get_flock(self, car):
+        """FH6's road-wheel lock kept for the car (ForzaLock's), None if not learnt."""
+        with self._lock:
+            self._load()
+            return self._flock.get(car)
+
+    def set_flock(self, car, lock):
+        if car is None or not (math.isfinite(lock) and FORZA_LOCK_RANGE[0] <= lock <= FORZA_LOCK_RANGE[1]):
+            return
+        with self._lock:
+            self._load()
+            old = self._flock.get(car)
+            if old is None or abs(old - lock) > 0.02 * old:
+                self._dirty = True
+            self._flock[car] = float(lock)
 
     def set_lock(self, car, lock):
         with self._lock:
@@ -306,6 +417,12 @@ class Store:
                     data[c]['masses'] = {str(k): round(x, 1) for k, x in sorted(self._pi_mass[c].items())}
                 if c in self._steer_lock:
                     data[c]['lock'] = round(self._steer_lock[c], 4)
+                if c in self._last_mass:
+                    data[c]['last_mass'] = round(self._last_mass[c], 1)
+                if c in self._flock:
+                    data[c]['flock'] = round(self._flock[c], 4)
+                if self._fp.get(c):
+                    data[c]['fps'] = {str(k): x for k, x in self._fp[c].items()}
                 if self._frame.get(c):
                     data[c]['frame'] = {k: round(x, 4) for k, x in self._frame[c].items()}
         if ASYNC:

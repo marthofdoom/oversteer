@@ -416,6 +416,64 @@ def relaxation_s(speed):
     return RELAX_LENGTH / max(speed if finite(speed) else 0.0, RELAX_V_MIN)
 
 
+class LoadRelax:
+    """The front tyres' forces with the load through the relaxation lag. ACR's Fy, Fx and Mz follow the contact load at once, so wheel hop and
+    road-mesh jitter (0, 5118, 10849, 3836 N in consecutive packets on rough gravel, with the suspension travel smooth) reach the rim as one-sample
+    spikes; a real tyre's force builds over its relaxation length. Per wheel the instantaneous force over the load is kept (the slip-driven part,
+    which the game's own tyre model already relaxes, passes in the same sample) and multiplied by the load through a first-order lag
+    (tau = relaxation_s). The ratios are capped (no tyre makes more than RATIO_CAP of its load in Fy or Fx, nor MZ_CAP m of arm in Mz: ACR's p99.9
+    are 1.5, 1.4 and 0.038) and, with the load under HOP_N (hop or airborne), held at the last valid one so the lagged load carries the force down."""
+
+    RATIO_CAP = 2.0                      # |Fy / Fz|, |Fx / Fz|
+    MZ_CAP = 0.1                         # m: |Mz / Fz|
+    HOP_N = 100.0                        # N: under it the ratios are not read
+    GAP = 0.1                            # s without a sample: the lag starts again
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._t = None
+        self._lag = [None, None]
+        self._ratio = [(0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]       # (Mz, Fy, Fx) over Fz, per front wheel
+        self._sample = self._out = None
+
+    def step(self, t, sample):
+        """(Mz, Fy, Fx) of the two front wheels, each a pair (FL, FR), from the sample; its own forces where it has no usable loads. Once per sample."""
+        if self._sample is sample:
+            return self._out
+        out = None
+        load, mz, fy, fx = (getattr(sample, k, None) for k in ('tyre_load', 'tyre_mz', 'tyre_fy', 'tyre_fx'))
+        try:
+            ok = all(finite(v) for v in (load[0], load[1], mz[0], mz[1], fy[0], fy[1]))
+        except (TypeError, IndexError):
+            ok = False
+        if ok and (self._t is None or not 0.0 <= t - self._t <= self.GAP):
+            self._lag = [None, None]
+        if not ok:
+            self._lag = [None, None]
+            self._t = None
+        else:
+            dt = 0.0 if self._t is None else t - self._t
+            a = min(dt / relaxation_s(getattr(sample, 'speed', None)), 1.0)
+            self._t = t
+            fxs = fx if fx is not None and len(fx) > 1 and finite(fx[0]) and finite(fx[1]) else (0.0, 0.0)
+            res = ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0])
+            for i in (0, 1):
+                z = load[i]
+                if z >= self.HOP_N:
+                    r = (max(-self.MZ_CAP, min(self.MZ_CAP, mz[i] / z)), max(-self.RATIO_CAP, min(self.RATIO_CAP, fy[i] / z)),
+                         max(-self.RATIO_CAP, min(self.RATIO_CAP, fxs[i] / z)))
+                    self._ratio[i] = r
+                lag = self._lag[i]
+                self._lag[i] = lag = max(z, 0.0) if lag is None else lag + a * (max(z, 0.0) - lag)
+                for k in range(3):
+                    res[k][i] = self._ratio[i][k] * lag
+            out = (tuple(res[0]), tuple(res[1]), tuple(res[2]) if fx is not None else None)
+        self._sample, self._out = sample, out
+        return out
+
+
 class ImpactGate:
     """The Newton route reads the tyres' side force off the body's motion (front_lateral); in an impact the acceleration comes from a
     contact outside the tyres and the reading is not a tyre force. A tyre's side force is at most its grip times its load, so a reading
@@ -521,9 +579,12 @@ def kingpin(fy, s, tp_scale=1.0, caster=CASTER, mu=None, use=None, peak=None, bl
 # d the kingpin's lateral offset at the wheel (0.08 m: scrub radius ~0.02 m + wheel radius 0.3 m x tan KPI), so the kingpin term's lever is
 # J_KPI = d sin(12 deg) = 0.017 m on the axle load, and the caster term's J_CASTER = d sin(5 deg) = 0.007 m on the left-right load difference
 # (positive = left: it needs wheel loads: RBR sends them, FH6 does not, so FH6 has the kingpin term only).
-# ASSUMED: p = 220 kPa (inflation 200-250 kPa plus carcass), d, sigma, R, tau (typical values, no car's own).
+# The patch pressure p is the game's own tyre pressure where it sends one (telemetry's tyre_pressure, kPa, the front pair's mean: RBR and the
+# DiRT line do; ACR and FH6 send none), else a road tyre's 30 psi (SCRUB_PRESSURE, the usual cold inflation). ASSUMED: d, sigma, R, tau (typical
+# values, no car's own).
 SCRUB_K = 2.0 / 3.0
-SCRUB_PRESSURE = 2.2e5                   # Pa: the contact patch's mean pressure (ASSUMED)
+SCRUB_PRESSURE = 30.0 * 6894.757         # Pa: the contact patch's mean pressure where the game sends none: 30 psi (206.8 kPa)
+SCRUB_PRESSURE_RANGE = (100e3, 500e3)    # Pa: a sent pressure outside this is not a tyre's (unit or sign wrong): the 30 psi stands
 SCRUB_V0 = 0.5                           # m/s: the twist torque's fade with rolling speed
 SCRUB_END = 2.5                          # m/s: it is 0 from here (RbrRack's derived torque starts here: no step at the crossover)
 SCRUB_SLEW = 4.0                         # rad/s of road wheel: the angle the jacking reads follows the wheel's at most this fast (a reset or a
@@ -540,6 +601,18 @@ def _ramp(x, lo, hi):
     return min(max((x - lo) / (hi - lo), 0.0), 1.0)
 
 
+def scrub_pressure(front_kpa):
+    """The contact patch's pressure (Pa) from the game's front tyre pressures (kPa, a pair or None): their mean where both read inside
+    SCRUB_PRESSURE_RANGE, else SCRUB_PRESSURE."""
+    try:
+        vals = [float(v) * 1000.0 for v in front_kpa]
+    except (TypeError, ValueError):
+        return SCRUB_PRESSURE
+    if len(vals) < 2 or not all(finite(v) and SCRUB_PRESSURE_RANGE[0] <= v <= SCRUB_PRESSURE_RANGE[1] for v in vals[:2]):
+        return SCRUB_PRESSURE
+    return 0.5 * (vals[0] + vals[1])
+
+
 class LowSpeedTorque:
     """The front axle's torque at parking speed (see above), one instance per rack, `step` once per telemetry sample. `twist` is the twist
     torque's coefficient (Nm at the kingpins, >= 0: the driver's friction plays it); the return value is the jacking torque (Nm at the
@@ -553,9 +626,9 @@ class LowSpeedTorque:
         self.twist = self.jack = 0.0
         self.fade_in = 0.0
 
-    def step(self, t, delta, speed, fz_axle, mu, dfz=0.0):
+    def step(self, t, delta, speed, fz_axle, mu, dfz=0.0, pressure=None):
         """For the road wheel angle `delta` (rad), `speed` (m/s), the front axle's load `fz_axle` (N), the grip `mu` and the left-right load
-        difference `dfz` = Fz_L - Fz_R (N; 0 where the game sends none). No speed: nothing, and the fade-in starts again."""
+        difference `dfz` = Fz_L - Fz_R (N; 0 where the game sends none), the front tyres' pressures `pressure` (kPa pair; None: SCRUB_PRESSURE). No speed: nothing, and the fade-in starts again."""
         last, self.at = self.at, t
         if not (finite(delta) and finite(speed) and finite(fz_axle) and finite(mu)):
             self.prev, self.twist, self.jack, self.fade_in = None, 0.0, 0.0, 0.0
@@ -567,7 +640,7 @@ class LowSpeedTorque:
             self.prev += min(max(delta - self.prev, -SCRUB_SLEW * dt), SCRUB_SLEW * dt)
             self.fade_in = min(self.fade_in + dt / JACK_FADE_IN, 1.0)
         fz = max(fz_axle, 0.0)
-        a = math.sqrt(fz / 2.0 / (math.pi * SCRUB_PRESSURE))
+        a = math.sqrt(fz / 2.0 / (math.pi * scrub_pressure(pressure)))
         e0 = math.exp(-SCRUB_END / SCRUB_V0)
         self.twist = SCRUB_K * max(mu, 0.0) * fz * a * max((math.exp(-max(speed, 0.0) / SCRUB_V0) - e0) / (1.0 - e0), 0.0)
         lift = -JACK_ARM * fz * math.sin(self.prev) + JACK_CASTER * (dfz if finite(dfz) else 0.0) * math.cos(self.prev)
@@ -637,8 +710,11 @@ def _solve2(a, b, c, rhs0, rhs1):
     return ((c * rhs0 - b * rhs1) / det, (a * rhs1 - b * rhs0) / det)
 
 
+TRIM_R_MIN = 0.8                         # the fit's r over which its residuals are the trimming's yardstick
+
+
 class MassLearner:
-    """The car's mass from its own acceleration (see the module's docstring), updated with every sample.
+    """The car's mass from its own acceleration (see the module's docstring), updated with every sample and never held.
 
     Gates (a sample counts only when all hold, and its smoothing window of SMOOTH s is clean): speed over V_MIN;
     brake, clutch and handbrake 0; the gear unchanged within +-GEAR_WINDOW s (the samples wait that long before they
@@ -646,46 +722,85 @@ class MassLearner:
     SLIP_RATIO; every normalised suspension travel inside SUSP; |a_y| under AY_MAX_G; no gap over GAP s. P / v and
     a = dv/dt + g grade (grade from the height, clipped to +-0.3) are averaged causally over SMOOTH s. The moments
     are exponentially weighted over TAU s; [1, v^2] is partialled out, the engine's inertia J (w_e / v)^2 a taken
-    off, and m = sqrt(m_ols m_reverse). Accepted when r >= R_MIN, sd(a) >= SD_MIN and QUALIFY_S s have qualified (counted
-    without the decay);
-    clamped to LIMITS. Without a mass the car has not been learnt (from `prior`: PRIOR): the mass is slewed SLEW kg/s toward the
-    accepted estimate until it gets there. From then on, and from the start with a stored mass, the mass is held, and every
-    UPDATE_S s of driving (speed over V_MIN) the next accepted estimate moves it by at most UPDATE_STEP of itself toward the
-    estimate (`moved` then holds (old, new, estimate) for the caller to log and save): one bad stretch cannot swing it."""
+    off, and the estimate is eta sqrt(m_ols m_reverse), eta the driveline's efficiency (ETA: P is the engine's, the
+    regression's slope is m / eta; the slope cannot give eta and m apart, so eta is a stated constant by drivetrain),
+    clamped to LIMITS (a sanity bound, not a gate: light cars exist).
+    The mass played slews (SLEW_REL of itself per second) toward `target`. The target is a posterior: the prior (the stored mass of
+    the car, sd PRIOR_SD_OWN; else PRIOR, sd PRIOR_SD_GENERIC; widened to PRIOR_SD_SWAP when a swap changed the car; its sd grows with
+    the qualified time, so a wrong prior is not held for ever) combined in the log domain with the regression's evidence, whose sd
+    comes from its own residuals (sqrt((1 - r^2) / r^2) over the independent stretches, and MODEL_SD for what the regression does not
+    see: a drafting or pushed stretch looks clean), and a departure of the evidence from the prior over its sd widens the evidence's sd
+    in proportion (a big departure needs proportionally more). Samples whose residual from the last fit is over TRIM_SD of its rms,
+    and a stretch after a contact (an acceleration or yaw jump between packets), are left out. The target follows the posterior at rate
+    1 / TAU_M, ramped in over the qualified time (QUALIFY_FROM to QUALIFY_S s); no evidence (r under R_FLOOR, sd(a) under SD_FLOOR)
+    pauses it, it never goes back to the prior. `known` once the evidence has weighed over half (or from a stored mass); `moved` then
+    holds (prior, estimate, estimate) once, for the caller to log."""
 
     PRIOR = 1400.0
-    LIMITS = (700.0, 2600.0)
-    SLEW = 50.0                          # kg/s
+    LIMITS = (300.0, 4000.0)
+    SLEW_REL = 0.04                      # of the mass per second: the played mass never steps
+    TAU_M = 15.0                         # s: the target's time constant toward the estimate at full confidence
+    # ASSUMED, not in the data (the slope is m / eta; the two cannot be told apart): P is the engine's, so the wheels get a share of it
+    # (real drivelines: a front or rear drive, one gearbox and one diff, 0.88-0.92; AWD adds a transfer case and a second diff, 0.82-0.88).
+    # FH6 may model no loss at all: then every mass here reads 10-15 % light (and the force with it, linearly).
+    ETA = {'fwd': 0.90, 'rwd': 0.90, 'awd': 0.85}
+    ETA_DEFAULT = 0.88
+    PRIOR_SD_OWN, PRIOR_SD_GENERIC, PRIOR_SD_SWAP = 0.20, 0.50, 0.35     # relative sd of the prior: this car's own live mass, the generic one, after a swap
+    PRIOR_SD_GROW_S = 90.0               # s of qualified time over which the prior's sd doubles
+    MODEL_SD = 0.08                      # relative: what the regression's own residuals do not show (a draft, a push, a bias)
+    # The cut share that restarts the fit (the car changed, not the data): judged over TRIM_FAST's (window s, share, least s seen) while the tune is
+    # new or changed; with the fingerprint unchanged and verified (`trusted`) a weight change is not expected (a tune moves the PI and the
+    # fingerprint), a long draft is, so the share must persist: TRIM_TRUSTED.
+    TRIM_FAST, TRIM_TRUSTED = (30.0, 0.25, 10.0), (180.0, 0.5, 30.0)
+    MODEL_SD_TRUSTED = 0.2               # the same on a verified tune: a stretch that reads far off its own mass is a draft before it is a change
+    TRIM_SD = 5.0                        # a sample this many residual rms from the last fit is left out
+    JUMP_A, JUMP_YAW, CONTACT_S = 6.0, 1.5, 0.5     # m/s^2 per packet, rad/s per packet, s left out after: a contact, not the road
     TAU = 120.0                          # s: the moments' memory
     SMOOTH = 0.15                        # s
     J = 0.3                              # kg m^2: the engine's inertia, a prior
     V_MIN = 8.0                          # m/s
     SLIP_ANGLE = 0.5
-    SLIP_RATIO = 0.3
+    SLIP_RATIO = 0.3                     # normalised (1 = the tyre's limit): wheelspin and lock are out well before the limit. 0.2 instead: masses -7..+9 % on 10 of 11
+                                         # cars (3629 +29 %), but 2-5x less qualifying time (4090, 2470 and 323 would not qualify in a session): kept
     SUSP = (0.01, 0.99)
     AY_MAX_G = 6.0                       # m/s^2: (3 left 10 s of 20 qualifying in 215 s of 20261105-202640's car 2470 and 8 s of ACR's Fabia, 20261105-162134; the estimate is flat from 6 to 10: 2470 1417-1423 kg, ACR 925-940 kg on its tyre-force input with J 0.3, wrongly: tyre Fx is past the engine, and with J 0 three ACR drives read 1268-1314 kg against 1307 from the tyres' Fy over ay; 6 is the first to qualify both)
     GAP = 0.05                           # s
     GEAR_WINDOW = 0.15                   # s
     GRADE_MAX = 0.3
-    R_MIN = 0.75                         # (0.85 refused the 207, r 0.76, leaving it on the 1400 kg prior: 23 % heavy)
-    SD_MIN = 0.8                         # m/s^2: the spread of a (partialled): without it the slope is nothing
-    QUALIFY_S = 20.0                     # s of qualifying samples (weighted)
+    R_FLOOR = 0.5                        # r of the fit under which the estimate says nothing (the light 3852's 0.64-0.89 fits are in; the old
+                                         # gate was 0.75 as a switch, which left 3852 on 1400 kg for 440): above it the residuals set its weight
+    SD_FLOOR = 0.2                       # m/s^2: the spread of a (partialled): without it the slope is nothing (the weak cars' 0.35-0.45 is in)
+    QUALIFY_FROM, QUALIFY_S = 8.0, 20.0  # s of qualifying samples (weighted, not decayed): confidence ramps over them
     SOLVE_EVERY = 0.25                   # s
-    UPDATE_S = 300.0                     # s of driving between two updates of a held mass
-    UPDATE_STEP = 0.05                   # of the mass: the most one update moves it
 
-    def __init__(self, mass=None):
+    def __init__(self, mass=None, sd=None):
+        self.prior_sd = sd or (self.PRIOR_SD_OWN if mass else self.PRIOR_SD_GENERIC)
         self.mass = float(mass) if mass else self.PRIOR
+        self.target = self.mass
         self.known = bool(mass)
-        self._prior = float(mass) if mass else self.PRIOR
-        self.holding = bool(mass)        # the mass is held and moves only at the updates (a learnt car), else it slews to the first estimate
-        self.moved = None                # (old, new, estimate) of the last update, until the caller takes it
-        self.driven = 0.0                # s of driving since the last update (or the start)
+        self._prior = self.mass
+        self.moved = None                # (prior, target, estimate) when the car first becomes learnt, until the caller takes it
         self.r = self.sd = self.m_ols = self.m_rev = None
-        self.estimate = None             # sqrt(m_ols m_rev) of the last solve, accepted or not (diagnostic)
+        self.estimate = None             # eta sqrt(m_ols m_rev) of the last solve, whatever its quality (diagnostic)
         self.qualified = 0.0             # s of qualifying samples seen (not decayed)
-        self.accepted = False
+        self.conf = 0.0                  # the evidence's weight in the last posterior (0..1)
+        self.trimmed = 0                 # samples left out as outliers of the fit
+        self.trusted = False             # the tune's fingerprint is unchanged and verified (set by the caller)
+        self._seen = self._cut = 0.0     # s checked / left out, over the last TRIM_WINDOW_S
+        self._fit = None                 # (coefficients on a, 1, v^2 / 1000, rms) of the last solve, for the trimming
+        self._contact_until = None
+        self._last_motion = None
+        self.accepted = False            # conf over 0.5 at the last solve
+        self.live = False                # conf has been over 0.5: the target is the live estimate's, not the prior's
+        self.eta = self.ETA_DEFAULT
+        self._clock = None
         self.reset()
+
+    def widen_prior(self, sd=None):
+        """A swap changed the car (drivetrain, cylinders, class): the stored mass stays the prior (this car's own is the best guess)
+        with a wider sd, until the live estimate has taken over."""
+        if not self.live:
+            self.prior_sd = max(self.prior_sd, sd or self.PRIOR_SD_SWAP)
 
     def reset(self):
         """The window starts again (a gap, a new car's samples); the mass stays."""
@@ -723,7 +838,10 @@ class MassLearner:
     def add(self, t, sample):
         """One telemetry sample at time t (the game's clock where it has one); True when the mass was re-solved."""
         gt = sample.game_time if finite(sample.game_time) else t
+        self._slew(gt)
+        self.eta = self.ETA.get(sample.drivetrain, self.ETA_DEFAULT)
         v, pos, power, rpm = sample.speed, sample.pos, sample.power, sample.rpm
+        self._contact(gt, sample)
         if not (finite(v) and pos is not None and len(pos) > 1 and finite(pos[1]) and finite(power) and finite(rpm)):
             self._prev = None
             return False
@@ -734,12 +852,10 @@ class MassLearner:
             self._gear = sample.gear
             return False
         dt = gt - prev[0]
-        if v > self.V_MIN:
-            self.driven += dt
         if sample.gear != self._gear:
             self._gear, self._gear_at = sample.gear, gt
             self._pending.clear()        # the samples within GEAR_WINDOW before it do not count either
-        if not self._gates(sample, v):
+        if not self._gates(sample, v) or (self._contact_until is not None and gt < self._contact_until):
             self._clear_window(gt)
             return False
         boxes = self._boxes
@@ -760,7 +876,41 @@ class MassLearner:
             self._solve(gt)
         return solved
 
+    def _contact(self, gt, sample):
+        """A jump of the acceleration or the yaw rate between two packets is a contact (a wall, a car, a kerb's edge): the stretch after
+        it is left out for CONTACT_S."""
+        accel, yaw = sample.accel, sample.yaw_rate
+        if accel is None or len(accel) < 3 or not (finite(yaw) and all(finite(x) for x in accel[:3])):
+            self._last_motion = None
+            return
+        last, self._last_motion = self._last_motion, (accel[0], accel[1], accel[2], yaw)
+        if last is not None and (max(abs(accel[i] - last[i]) for i in range(3)) > self.JUMP_A or abs(yaw - last[3]) > self.JUMP_YAW):
+            self._contact_until = gt + self.CONTACT_S
+            self._clear_window(gt)
+
+    def _slew(self, gt):
+        """The played mass toward the target, SLEW_REL of itself per second at most."""
+        last, self._clock = self._clock, gt
+        if last is None or not 0.0 < gt - last <= 1.0:
+            return
+        step = self.SLEW_REL * self.mass * (gt - last)
+        self.mass += min(max(self.target - self.mass, -step), step)
+
     def _moments(self, gt, dt, z):
+        if self._fit is not None:
+            c, rms = self._fit
+            window, share, least = self.TRIM_TRUSTED if self.trusted else self.TRIM_FAST
+            decay = math.exp(-dt / window)
+            out = abs(z[3] - c[0] * z[0] - c[1] - c[2] * z[2]) > self.TRIM_SD * rms
+            self._seen, self._cut = self._seen * decay + dt, self._cut * decay + (dt if out else 0.0)
+            if self._seen >= least and self._cut > share * self._seen:
+                # over the share of the window far from the fit: the fit is old (the car changed), not the data. Start again from all samples.
+                self._fit, self._seen, self._cut = None, 0.0, 0.0
+                self._s = [[0.0] * 4 for _ in range(4)]
+                self._w, self.qualified = 0.0, 0.0
+            elif out:
+                self.trimmed += 1
+                return
         last, self._moment_t = self._moment_t, gt
         decay = math.exp(-min(max(gt - last, 0.0), 1.0) / self.TAU) if last is not None else 1.0
         s = self._s
@@ -779,11 +929,33 @@ class MassLearner:
             return None
         return s[i][j] - ci[0] * s[1][j] - ci[1] * s[2][j]
 
+    @staticmethod
+    def _ramp(x, lo, hi):
+        return min(max((x - lo) / (hi - lo), 0.0), 1.0)
+
+    def _regress(self):
+        """(coefficients of y on a, 1, v^2 / 1000, residual rms) from the moments, None when singular."""
+        s = self._s
+        m = [[s[i][j] for j in range(3)] + [s[i][3]] for i in range(3)]
+        for k in range(3):
+            piv = max(range(k, 3), key=lambda r: abs(m[r][k]))
+            if abs(m[piv][k]) < 1e-12:
+                return None
+            m[k], m[piv] = m[piv], m[k]
+            for r in range(3):
+                if r != k:
+                    f = m[r][k] / m[k][k]
+                    m[r] = [x - f * y for x, y in zip(m[r], m[k])]
+        c = [m[i][3] / m[i][i] for i in range(3)]
+        sse = s[3][3] - sum(c[i] * s[i][3] for i in range(3))
+        return c, math.sqrt(max(sse, 0.0) / max(self._w, 1e-9))
+
     def _solve(self, gt):
         last, self._last_solve = self._last_solve, gt
         elapsed = 0.0 if last is None else min(max(gt - last, 0.0), 1.0)
         self.accepted = False
-        if self.qualified < self.QUALIFY_S or self._w <= 0.0:
+        self.conf = 0.0
+        if self.qualified < self.QUALIFY_FROM or self._w <= 0.0:
             return
         saa, say, syy = self._partial(0, 0), self._partial(0, 3), self._partial(3, 3)
         if saa is None or say is None or syy is None or saa <= 0.0 or syy <= 0.0:
@@ -791,26 +963,165 @@ class MassLearner:
         self.r = say / math.sqrt(saa * syy)
         self.sd = math.sqrt(saa / self._w)
         self.m_ols, self.m_rev = say / saa, syy / say if say else None
-        if self.m_ols > 0.0 and self.m_rev and self.m_rev > 0.0:
-            self.estimate = math.sqrt(self.m_ols * self.m_rev)
-        if not (self.r >= self.R_MIN and self.sd >= self.SD_MIN and self.m_ols > 0.0 and self.m_rev and self.m_rev > 0.0):
+        if not (self.m_ols > 0.0 and self.m_rev and self.m_rev > 0.0):
             return
-        target = min(max(math.sqrt(self.m_ols * self.m_rev), self.LIMITS[0]), self.LIMITS[1])
-        self.accepted = True
-        if self.holding:
-            if self.driven >= self.UPDATE_S:
-                step = self.UPDATE_STEP * self.mass
-                old = self.mass
-                self.mass += min(max(target - old, -step), step)
-                self.driven = 0.0
-                self.moved = (old, self.mass, target)
+        fit = self._regress() if self.r >= TRIM_R_MIN and self.qualified >= self.QUALIFY_S else None
+        if fit is not None and fit[1] > 0.0:
+            self._fit = fit
+        self.estimate = self.eta * math.sqrt(self.m_ols * self.m_rev)
+        if self.r < self.R_FLOOR or self.sd < self.SD_FLOOR:
             return
-        step = self.SLEW * elapsed
-        self.mass += min(max(target - self.mass, -step), step)
-        self.known = True
-        if abs(target - self.mass) < 1e-6:
-            self.holding, self.driven = True, 0.0
-            self.moved = (self._prior, self.mass, target)
+        live = min(max(self.estimate, self.LIMITS[0]), self.LIMITS[1])
+        # evidence (log mass) against the prior, each with its sd
+        n_eff = max(self._w / 2.0, 1.0)                  # independent stretches: a is correlated over about 2 s
+        r2 = min(max(self.r * self.r, 0.05), 0.999)
+        model_sd, grow = (self.MODEL_SD_TRUSTED, self.PRIOR_SD_GROW_S * 4.0) if self.trusted else (self.MODEL_SD, self.PRIOR_SD_GROW_S)
+        se = math.sqrt((1.0 - r2) / r2 / n_eff + model_sd ** 2)
+        prior_sd = self.prior_sd * (1.0 + self.qualified / grow)
+        z = abs(math.log(live / self._prior)) / math.sqrt(se * se + prior_sd * prior_sd)
+        se *= max(1.0, z / 2.0)
+        w_e, w_p = 1.0 / (se * se), 1.0 / (prior_sd * prior_sd)
+        post = math.exp((w_e * math.log(live) + w_p * math.log(self._prior)) / (w_e + w_p))
+        self.conf = w_e / (w_e + w_p)
+        self.accepted = self.conf > 0.5
+        ramp = self._ramp(self.qualified, self.QUALIFY_FROM, self.QUALIFY_S)
+        self.target += (post - self.target) * min(ramp * elapsed / self.TAU_M, 1.0)
+        if self.accepted and not self.live:
+            self.live = self.known = True
+            self.moved = (self._prior, live, live)
+
+
+class ForzaLock:
+    """The road wheels' steering lock (rad per unit of the game's steer) from the car's own motion, for Forza (RatioLearner's
+    through-the-origin Ackermann fit does not close on it: with the slip scale and the wheelbase assumed it reads 0.24-0.98 across
+    sessions of one car). Kinematics: steer lock = alpha_f - alpha_r + L yaw / v, with Forza's normalised slip angles n = alpha / s:
+    steer = a (n_f - n_r) + b (yaw / v), a = s / lock, b = L / lock. Regressed on both (the slip scale s is the car's own, not assumed;
+    moments weighted over TAU s), lock = WHEELBASE / b: stable across the sessions of one car (4090 0.73-0.78, 3859 0.82-0.85, 615
+    0.76, 2470 0.64-0.67) where it fits (r2 >= R2_MIN); the wheelbase is the one assumed number (lock moves with it 1:1, the force with
+    lock). Gates: speed over V_MIN, both axles' mean slip under N_MAX, |yaw / v| under W_MAX, no brake or handbrake, steps under GAP s."""
+
+    TAU = 120.0                          # s
+    V_MIN = 10.0                         # m/s
+    N_MAX = 1.0                          # normalised slip: outside it the tyre is sliding and the yaw rate is not the steer's
+    W_MAX = 0.2                          # rad/m: |yaw / v|
+    GAP = 0.1                            # s
+    MIN_W = 30.0                         # s of gated samples before the fit is believed
+    R2_MIN = 0.75                        # of the steer: 2430, 3629, 3827 (0.25-0.66) say nothing reliable
+    A_RANGE = (-0.8, -0.05)              # s / lock: the slip's own scale (measured -0.14 to -0.40 per unit, over lock 0.75: Forza's slip is a tyre's)
+    RANGE = (0.35, 1.3)                  # rad
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._s = [0.0] * 6              # u u, u w, w w, u y, w y, y y
+        self._w = 0.0
+        self._last = None
+        self.r2 = self.a = self.b = None
+
+    def add(self, t, sample):
+        last, self._last = self._last, t
+        v, yaw, steer, sa = sample.speed, sample.yaw_rate, sample.steer, sample.slip_angle
+        if last is None or not 0.0 < t - last <= self.GAP or not (finite(v) and finite(yaw) and finite(steer)):
+            return
+        if v < self.V_MIN or sa is None or len(sa) < 4 or not all(finite(x) for x in sa[:4]) or sample.brake > 0.2 or sample.handbrake:
+            return
+        nf, nr, w = 0.5 * (sa[0] + sa[1]), 0.5 * (sa[2] + sa[3]), yaw / v
+        if abs(nf) > self.N_MAX or abs(nr) > self.N_MAX or abs(w) > self.W_MAX:
+            return
+        dt, u = t - last, nf - nr
+        decay = math.exp(-dt / self.TAU)
+        s = self._s
+        for i, x in enumerate((u * u, u * w, w * w, u * steer, w * steer, steer * steer)):
+            s[i] = s[i] * decay + dt * x
+        self._w = self._w * decay + dt
+
+    def lock(self):
+        """The lock (rad per unit of steer), None until the fit is good."""
+        suu, suw, sww, suy, swy, syy = self._s
+        if self._w < self.MIN_W or syy <= 0.0:
+            return None
+        co = _solve2(suu, suw, sww, suy, swy)
+        if co is None:
+            return None
+        self.a, self.b = co
+        self.r2 = 1.0 - (syy - co[0] * suy - co[1] * swy) / syy
+        if self.b <= 0.0 or not self.A_RANGE[0] <= self.a <= self.A_RANGE[1] or self.r2 < self.R2_MIN:
+            return None
+        lock = WHEELBASE / self.b
+        return lock if self.RANGE[0] <= lock <= self.RANGE[1] else None
+
+
+class TuneFingerprint:
+    """What identifies a car's tune in the packets, beside its ordinal and PI: the class, drivetrain and cylinders (every packet), the
+    tyre's rolling radius (speed over the wheels' mean speed, free-rolling) and each gear's engine-to-road ratio (rpm over speed). A swap or
+    a tune moves them (a drivetrain or cylinder change at once; the radius and the ratios once seen): a stored mass or lock is then not
+    this car's. The live values are medians over the last ~30 s of gated samples taken every SAMPLE_S."""
+
+    SAMPLE_S = 0.1
+    KEEP = 300                           # samples kept per quantity
+    MIN_N = 50                           # samples (5 s) before the radius is compared / stored
+    MIN_GEAR_N = 30                      # samples (3 s) before a gear's ratio is
+    RADIUS_TOL = 0.05                    # the DB's tyre radius spread 0.3 % across sessions of a tune; a compound or size change is 3 % and over
+    GEAR_TOL = 0.05                      # (shift_learner's RATIO_TOLERANCE is 4 % for a sample; a median is tighter)
+    V_MIN = 8.0
+
+    def __init__(self):
+        self.radius = collections.deque(maxlen=self.KEEP)
+        self.gears = {}
+        self._at = None
+
+    @staticmethod
+    def static(sample):
+        m = re.search(r'\bclass:(\d+)', sample.car_class or '')
+        return {'cls': int(m.group(1)) if m else None, 'drv': sample.drivetrain, 'cyl': sample.cylinders}
+
+    def add(self, t, sample):
+        if self._at is not None and t - self._at < self.SAMPLE_S:
+            return
+        v, rot, ratios = sample.speed, sample.wheel_rot, sample.slip_ratio
+        if not finite(v) or v < self.V_MIN or sample.brake > 0.05 or sample.clutch > 0.05 or rot is None or ratios is None \
+                or len(rot) < 4 or len(ratios) < 4 or max(abs(x) for x in ratios[:4]) > 0.1:
+            return
+        omega = sum(abs(x) for x in rot[:4]) / 4.0
+        if not omega > 1.0:
+            return
+        self._at = t
+        self.radius.append(v / omega)
+        if sample.gear and finite(sample.rpm) and sample.rpm > 500.0 and (sample.throttle or 0.0) > 0.5:
+            self.gears.setdefault(sample.gear, collections.deque(maxlen=self.KEEP)).append(sample.rpm * math.pi / 30.0 / v)
+
+    @staticmethod
+    def _median(values):
+        v = sorted(values)
+        return v[len(v) // 2]
+
+    def snapshot(self, sample):
+        """{cls, drv, cyl, rad, gears: {gear: rpm-rad/s per m/s}} of what has been seen, None until the radius has MIN_N samples."""
+        if len(self.radius) < self.MIN_N:
+            return None
+        snap = self.static(sample)
+        snap['rad'] = round(self._median(self.radius), 4)
+        snap['gears'] = {str(g): round(self._median(d), 2) for g, d in sorted(self.gears.items()) if len(d) >= self.MIN_GEAR_N}
+        return snap
+
+    @classmethod
+    def compare(cls, stored, live):
+        """None if the two agree (or share nothing to compare), else why not: 'drivetrain', 'cylinders', 'class', 'tyres' or 'gearing'.
+        Either may lack the radius and gears (a static-only live check); a field that is None on either side is not compared."""
+        if not stored or not live:
+            return None
+        for key, why in (('drv', 'drivetrain'), ('cyl', 'cylinders'), ('cls', 'class')):
+            if stored.get(key) is not None and live.get(key) is not None and stored[key] != live[key]:
+                return why
+        a, b = stored.get('rad'), live.get('rad')
+        if a and b and abs(b / a - 1.0) > cls.RADIUS_TOL:
+            return 'tyres'
+        for g, x in (stored.get('gears') or {}).items():
+            y = (live.get('gears') or {}).get(g)
+            if y and x and abs(y / x - 1.0) > cls.GEAR_TOL:
+                return 'gearing'
+        return None
 
 
 class SlipLead:
