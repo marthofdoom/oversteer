@@ -58,7 +58,9 @@ What you get, all from the game's telemetry (no overlay, nothing injected into t
 
 The Telemetry > Run view lines the run up against your best: speed, pedals, steering, gear and
 revs as strips over the stage, a stage map drawn from the game's positions, and where the time went
-with the coach's advice for each split. The Live view shows the delta to your best as you drive.
+with the coach's advice for each split. The Live view shows the delta to your best as you drive. The Data view browses every stored run
+(filter by game, car, stage, class, surface or date), opens one run's sectors and the coach's calls on it, and
+shows a stage's PB history and the trend of your times; a PB is never deleted.
 
 <p align="center">
   <img src="docs/images/telemetry-run.png" width="640" alt="Telemetry, Run view of the PB compared with the next best run: strips, the stage map coloured by time per split and where the time went, with the advice for one split (real output)">
@@ -67,6 +69,11 @@ with the coach's advice for each split. The Live view shows the delta to your be
 </p>
 <p align="center"><sub>Run view (left, the PB against the next best run) and Live view (right, a slower run against the PB), both from the
 author's own captures; the live image is a capture replayed through the live path.</sub></p>
+
+<p align="center">
+  <img src="docs/images/telemetry-data.png" width="640" alt="Telemetry, Data view: filters, the runs of one stage by session with the PB run expanded (sectors against the PB, the coach's calls) and beside it the stage's PB history and the trend of its times (real output)">
+</p>
+<p align="center"><sub>Data view: the stored runs of a stage, the PB run open, and the stage's PB history.</sub></p>
 
 ### Quick setup
 
