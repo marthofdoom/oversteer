@@ -156,6 +156,7 @@ class Gui:
             GLib.unix_signal_add(GLib.PRIORITY_HIGH, signum, self._quit_on_signal, signum)
 
         self.config_path = save_config_path('oversteer')
+        self.model.load_shaker_store(os.path.join(self.config_path, 'seat_shaker.ini'))     # (the seat shaker needs no wheel or profile)
 
         self.load_preferences()
 
@@ -575,6 +576,9 @@ class Gui:
             self.combine_timer = GLib.timeout_add_seconds(5, self.refresh_combine_status)
         self.populate_devices()
         self.populate_profiles()
+        m = self.model
+        self.ui.set_seat_shaker(m.get_seat_shaker(), m.get_seat_shaker_device(), m.get_seat_shaker_engine(), m.get_seat_shaker_traction())
+        self.apply_seat_shaker()
 
     def change_device(self, device_id):
         if self.calibration is not None:
@@ -602,6 +606,7 @@ class Gui:
             self.pedal_axes = {}
             self.ui.set_handbrake_visible(False)
             self.refresh_wheel_correction()
+            self.apply_seat_shaker()        # (no wheel: the seat shaker goes on all the same)
             return
 
         self.recover_wheel()                # an earlier run that died: put the wheel back before it is read
@@ -2244,6 +2249,7 @@ class Gui:
         self.apply_countersteer_texture()
         self.ffb_engine.set_enabled(self._countersteer_wanted())
         self.apply_rev_leds()
+        self.apply_seat_shaker()            # (the profile's switch, pad and levels: flush_ui finds them set already)
         self._remember_profile(profile_name)
 
     # Settings given on the command line: a start with any of them keeps

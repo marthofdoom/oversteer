@@ -234,3 +234,13 @@ def test_the_seat_shaker_switch_and_levels_work_from_the_web(rig):  # noqa: F811
     assert settings['seat_shaker']['value'] is True and settings['seat_shaker_engine'] == dict(
         value=40, min=0, max=100, step=1, enabled=True)
     assert set_(rig, seat_shaker='yes')[0] == 400
+
+
+def test_the_seat_shaker_works_from_the_web_with_no_wheel(rig):  # noqa: F811
+    rig.device.is_ready = lambda: False
+    rig.bridge.refresh()
+    assert not rig.bridge.caps
+    assert rig.state()['settings']['seat_shaker']['value'] is False
+    assert set_(rig, seat_shaker=True)[0] == 200
+    assert rig.model.get_seat_shaker() is True
+    assert set_(rig, sensitivity=60)[0] == 409                 # the wheel's settings still need the wheel

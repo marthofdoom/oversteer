@@ -85,3 +85,13 @@ def _own_rbr_strength(tmp_path, monkeypatch):
     """The RBR STRENGTH kept between sessions is a file of the test's own, never the user's."""
     from oversteer import ffb_rbr
     monkeypatch.setattr(ffb_rbr, 'STRENGTH_PATH', str(tmp_path / 'rbr_strength.json'))
+
+
+@pytest.fixture(autouse=True)
+def _seat_shaker_choice_is_not_shared():
+    """The seat shaker's app-wide choice (Model.shaker_global) is class state: a test's choice never reaches another."""
+    from oversteer.model import Model
+    old = Model.shaker_store, Model.shaker_global
+    Model.shaker_store, Model.shaker_global = None, {}
+    yield
+    Model.shaker_store, Model.shaker_global = old

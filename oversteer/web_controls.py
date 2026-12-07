@@ -179,7 +179,9 @@ class Bridge:
         try:
             if not self.caps:
                 self.refresh()
-            if not self.caps or self.controller.model is None:
+            shaker_only = isinstance(payload.get('set'), dict) and payload['set'] \
+                and all(k == 'seat_shaker' or k in SHAKER_NUMBERS for k in payload['set'])
+            if (not self.caps and not shaker_only) or self.controller.model is None:
                 raise Rejected(409, "No wheel is connected")
             kinds = [k for k in ('set', 'do') if k in payload]
             if len(kinds) != 1 or set(payload) - {'set', 'do', 'arg'}:
@@ -455,12 +457,22 @@ class Bridge:
         profile = getattr(model, 'profile', None) if model is not None else None
         return os.path.splitext(os.path.basename(profile))[0] if profile else None
 
+    @staticmethod
+    def _shaker_settings(model):
+        on = model.get_seat_shaker()
+        out = {'seat_shaker': {'value': on, 'enabled': True}}
+        for key, getter in (('seat_shaker_engine', model.get_seat_shaker_engine), ('seat_shaker_traction', model.get_seat_shaker_traction)):
+            out[key] = {'value': getter(), 'min': 0, 'max': 100, 'step': 1, 'enabled': on}
+        return out
+
     def state(self):
         """The page's view of the settings: JSON-ready, from the model's values."""
         c = self.controller
         model = c.model
         caps = self.caps
         out = {'writable': self.enabled, 'device': None, 'settings': {}, 'pedals': {}, 'profile': None, 'countersteer': None}
+        if model is not None and not caps:
+            out['settings'] = self._shaker_settings(model)         # the seat shaker needs no wheel
         if model is None or not caps:
             return out
         data = dict(model.data)
@@ -544,10 +556,7 @@ class Bridge:
                     settings['countersteer_gear_guard_level'].update(mark=round(delay['gear']['mark'], 1), mark_label='50 ms')
         for part in model.TEXTURE_PARTS:
             flag('countersteer_texture_' + part, on)
-        shaker_on = model.get_seat_shaker()                     # the seat shaker needs no wheel: always shown
-        settings['seat_shaker'] = {'value': shaker_on, 'enabled': True}
-        for key, getter in (('seat_shaker_engine', model.get_seat_shaker_engine), ('seat_shaker_traction', model.get_seat_shaker_traction)):
-            settings[key] = {'value': getter(), 'min': 0, 'max': 100, 'step': 1, 'enabled': shaker_on}
+        settings.update(self._shaker_settings(model))
         combined = bool(data.get('combine_pedals'))
         mask = data.get('invert_pedals')
         for name in PEDALS:

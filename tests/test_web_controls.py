@@ -276,7 +276,7 @@ def test_no_wheel_no_changes(tmp_path):
         r.controller.device = None
         r.bridge.refresh()
         state = r.state()
-        assert state['device'] is None and state['settings'] == {} and state['writable'] is True
+        assert state['device'] is None and set(state['settings']) == {'seat_shaker', 'seat_shaker_engine', 'seat_shaker_traction'} and state['writable'] is True
         assert set_(r, range=540)[0] == 409
     finally:
         r.stop()
