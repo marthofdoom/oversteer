@@ -416,6 +416,64 @@ def relaxation_s(speed):
     return RELAX_LENGTH / max(speed if finite(speed) else 0.0, RELAX_V_MIN)
 
 
+class LoadRelax:
+    """The front tyres' forces with the load through the relaxation lag. ACR's Fy, Fx and Mz follow the contact load at once, so wheel hop and
+    road-mesh jitter (0, 5118, 10849, 3836 N in consecutive packets on rough gravel, with the suspension travel smooth) reach the rim as one-sample
+    spikes; a real tyre's force builds over its relaxation length. Per wheel the instantaneous force over the load is kept (the slip-driven part,
+    which the game's own tyre model already relaxes, passes in the same sample) and multiplied by the load through a first-order lag
+    (tau = relaxation_s). The ratios are capped (no tyre makes more than RATIO_CAP of its load in Fy or Fx, nor MZ_CAP m of arm in Mz: ACR's p99.9
+    are 1.5, 1.4 and 0.038) and, with the load under HOP_N (hop or airborne), held at the last valid one so the lagged load carries the force down."""
+
+    RATIO_CAP = 2.0                      # |Fy / Fz|, |Fx / Fz|
+    MZ_CAP = 0.1                         # m: |Mz / Fz|
+    HOP_N = 100.0                        # N: under it the ratios are not read
+    GAP = 0.1                            # s without a sample: the lag starts again
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._t = None
+        self._lag = [None, None]
+        self._ratio = [(0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]       # (Mz, Fy, Fx) over Fz, per front wheel
+        self._sample = self._out = None
+
+    def step(self, t, sample):
+        """(Mz, Fy, Fx) of the two front wheels, each a pair (FL, FR), from the sample; its own forces where it has no usable loads. Once per sample."""
+        if self._sample is sample:
+            return self._out
+        out = None
+        load, mz, fy, fx = (getattr(sample, k, None) for k in ('tyre_load', 'tyre_mz', 'tyre_fy', 'tyre_fx'))
+        try:
+            ok = all(finite(v) for v in (load[0], load[1], mz[0], mz[1], fy[0], fy[1]))
+        except (TypeError, IndexError):
+            ok = False
+        if ok and (self._t is None or not 0.0 <= t - self._t <= self.GAP):
+            self._lag = [None, None]
+        if not ok:
+            self._lag = [None, None]
+            self._t = None
+        else:
+            dt = 0.0 if self._t is None else t - self._t
+            a = min(dt / relaxation_s(getattr(sample, 'speed', None)), 1.0)
+            self._t = t
+            fxs = fx if fx is not None and len(fx) > 1 and finite(fx[0]) and finite(fx[1]) else (0.0, 0.0)
+            res = ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0])
+            for i in (0, 1):
+                z = load[i]
+                if z >= self.HOP_N:
+                    r = (max(-self.MZ_CAP, min(self.MZ_CAP, mz[i] / z)), max(-self.RATIO_CAP, min(self.RATIO_CAP, fy[i] / z)),
+                         max(-self.RATIO_CAP, min(self.RATIO_CAP, fxs[i] / z)))
+                    self._ratio[i] = r
+                lag = self._lag[i]
+                self._lag[i] = lag = max(z, 0.0) if lag is None else lag + a * (max(z, 0.0) - lag)
+                for k in range(3):
+                    res[k][i] = self._ratio[i][k] * lag
+            out = (tuple(res[0]), tuple(res[1]), tuple(res[2]) if fx is not None else None)
+        self._sample, self._out = sample, out
+        return out
+
+
 class ImpactGate:
     """The Newton route reads the tyres' side force off the body's motion (front_lateral); in an impact the acceleration comes from a
     contact outside the tyres and the reading is not a tyre force. A tyre's side force is at most its grip times its load, so a reading

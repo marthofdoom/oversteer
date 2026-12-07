@@ -10,6 +10,7 @@
 - The Flatpak now has sound access (`--socket=pulseaudio`) for the audio output.
 
 ### Steering force
+- ACR: wheel hop and road-mesh jitter on rough gravel no longer make one-sample spikes at the rim: the front tyres' force follows the load through the tyre's relaxation lag, while slip-driven changes pass at once (rim spikes of 0.25 Nm or more on a Greece gravel drive: 21 a minute before, 0.8 after).
 - RBR: brake pull from pedal pressure and each wheel's load, with the car's own scrub from ACR (else 30 mm). FH6's brake pull and front-drive torque steer were tried and left off: FH6 sends no wheel loads, so its brake pull estimate stays too weak to feel (0.006 Nm), and torque steer needs the differential type, which no game sends.
 - RBR and FH6: impacts no longer flip the force; the tyre forces stay inside what grip and load allow. FH6's inferred force is smoother (about 10 % fewer steps at the rim, same level).
 - Tyre trail past the peak follows ACR's table per grip: the trail fades with the grip in use, then with slip past the peak. ACR cars play their own learnt scrub.

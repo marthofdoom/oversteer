@@ -437,15 +437,19 @@ TP_FY_MIN = 500.0                       # N: under this |Fy| the implied trail m
                                         # TP_FY_MIN (not switched off, which stepped the force by the clamp's whole size as |Fy| crossed 500 N)
 
 
-def front_torque(sample, trail=CASTER_TRAIL, scrub=SCRUB, clamp=False):
+def front_torque(sample, trail=CASTER_TRAIL, scrub=SCRUB, clamp=False, forces=None):
     """Steering torque about the kingpins (Nm, front Mz's sign): FL + FR Mz plus the lateral forces' caster
     arm, -trail * (FL + FR Fy) (CASTER_TRAIL unless the car's own is known), and the scrub-radius couple of the driven or braked front axle,
     -scrub * (Fx_FL - Fx_FR) (SCRUB likewise). Terms without their forces are left out; None without Mz.
-    `clamp`: Mz is first limited to the implied pneumatic trail TP_MIN..TP_MAX of the front Fy (Mz ~ -tp * Fy)."""
-    mz = front_mz(sample)
+    `clamp`: Mz is first limited to the implied pneumatic trail TP_MIN..TP_MAX of the front Fy (Mz ~ -tp * Fy).
+    `forces`: (Mz, Fy, Fx) pairs to use in place of the sample's (ffb_forza.LoadRelax.step), None: the sample's own."""
+    if forces is not None:
+        mz = forces[0][0] + forces[0][1]
+    else:
+        mz = front_mz(sample)
     if mz is None:
         return None
-    fy, fx = sample.tyre_fy, sample.tyre_fx
+    fy, fx = (forces[1], forces[2]) if forces is not None else (sample.tyre_fy, sample.tyre_fx)
     if fy is not None:
         side = fy[0] + fy[1]
         if math.isfinite(side):
@@ -612,6 +616,7 @@ class RackForce:
                                          # top end, damping at the same scale)
     pull_on = OVERALL_PULL               # "Drive pull": the scrub couple of the drive's left/right split in the force ...
     pull_level = OVERALL_PULL_LEVEL / 100.0     # ... at this share of the car's scrub
+    RELAX_LOAD = True                    # the front tyres' forces through the load's relaxation lag (ffb_forza.LoadRelax; BeamNG's is the hydros' stress)
     kick_on = ffb_kick.OVERALL_KICK      # "Kickback": the onset pulse of the scrub couple (ffb_kick) ...
     kick_level = ffb_kick.OVERALL_KICK_LEVEL / 100.0   # ... at this share of its amplitude
     COLUMN_SCALE = 0.30                  # the column damping, friction and stiffness scale on the G29 class (frozen: it
@@ -682,6 +687,7 @@ class RackForce:
         self.car = car
         self._grip = ffb_forza.GripScale()
         self._limit_grip = ffb_forza.LimitGrip()
+        self._relax = ffb_forza.LoadRelax()
         self.trail, self.scrub = ffb_carprops.default_trail(CASTER_TRAIL), SCRUB    # (rally class: 26.4 mm until learnt)
         self.learner = None
         if self.LEARNS:
@@ -1080,8 +1086,10 @@ class RackForce:
 
     def _front(self, sample, trail, scrub):
         """The kingpin torque (Nm) the chain starts from: the front tyres' Mz plus the caster and scrub terms
-        (front_torque, Mz limited to the implied trail); None without Mz. A game without tyre forces overrides it."""
-        return front_torque(sample, trail, scrub, clamp=True)
+        (front_torque, Mz limited to the implied trail); None without Mz. A game without tyre forces overrides it. The forces go through
+        the load's relaxation lag (ffb_forza.LoadRelax) where RELAX_LOAD."""
+        forces = self._relax.step(self._now, sample) if self.RELAX_LOAD else None
+        return front_torque(sample, trail, scrub, clamp=True, forces=forces)
 
     def kick_trigger(self, sample):
         """An injected Kickback event (the step of Fx_FL - Fx_FR, N) for ffb_kick, None: the Fx and contact-normal test."""
@@ -1319,6 +1327,8 @@ class BeamNGRack(RackForce):
     soft lock never plays before that agreement. The same relation turning round on low-slip samples over the
     short window (r * centre_sign <= -CENTRE_FLIP for MISMATCH_FOR s) is a mismatch: the force stops and both
     are learnt again."""
+
+    RELAX_LOAD = False                   # (its force is the hydros' stress, not tyre forces)
 
     LEARNS = False                       # no tyre forces: nothing to learn the trail from
     FF_SCALE = FULL / 4000.0             # ext_force per N until the fit has any (a guess: the fit replaces it)
