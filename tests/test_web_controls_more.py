@@ -276,3 +276,14 @@ def test_the_seat_shaker_works_from_the_web_with_no_wheel(rig):  # noqa: F811
     assert set_(rig, seat_shaker=True)[0] == 200
     assert rig.model.get_seat_shaker() is True
     assert set_(rig, sensitivity=60)[0] == 409                 # the wheel's settings still need the wheel
+
+
+def test_the_outputs_payload_carries_each_lights_colour_and_reason(rig):  # noqa: F811
+    rig.device.is_ready = lambda: False
+    rig.controller.seat_shaker_lights = lambda chosen=None: {'audio': ('green', "Playing."), 'hd': ('grey', "Not connected.")}
+    rig.bridge.refresh()
+    outputs = rig.state()['settings']['seat_shaker_outputs']
+    assert outputs['lights'] == {'audio': ['green', "Playing."], 'hd': ['grey', "Not connected."]}
+    rig.controller.seat_shaker_lights = lambda chosen=None: 1 / 0               # a failing read leaves the page without lights
+    rig.bridge.refresh()
+    assert rig.state()['settings']['seat_shaker_outputs']['lights'] == {}

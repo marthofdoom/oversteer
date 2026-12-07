@@ -1330,15 +1330,15 @@ def test_the_test_says_why_it_did_not_play(monkeypatch):
     answers = []
     _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', None, ('audio',)), ('test', 0)], 0.3,
                audio_opener=broken, answers=answers)
-    assert answers and set(answers) == {('test', 'closed', None)}      # the output is not open: not "played"
+    assert answers and {a for a in answers if a[0] == 'test'} == {('test', 'closed', None)}      # the output is not open: not "played"
     answers.clear()
     _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'audio', None, ('audio',)), ('test', 0)], 0.3,
                audio_opener=lambda device: FakeAudio(device), answers=answers)
-    assert answers and answers[-1] == ('test', None, None)                  # (once the output is open)
+    assert answers and [a for a in answers if a[0] == 'test'][-1] == ('test', None, None)                  # (once the output is open)
     answers.clear()
     _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'controller', None, ('pad:',)), ('test', 0)], 0.2,
                opener=lambda path: FakeDev(path, 'pad', (ecodes.FF_RUMBLE,)), answers=answers)
-    assert answers and set(answers) == {('test', 'off', None)}
+    assert answers and {a for a in answers if a[0] == 'test'} == {('test', 'off', None)}
 
 
 def test_the_shaker_process_validates_channels_and_only_tests_a_running_audio_output():
@@ -1399,5 +1399,85 @@ def test_two_tests_at_once_each_get_their_own_answer():
     stop.append(1)
     t.join(2)
     assert got == {0: (False, 'closed'), 1: (True, None)}
+    parent.close()
+    child.close()
+
+
+# -- the lights beside the output checkboxes --
+
+def test_light_colour_and_reason_from_detected_and_open():
+    assert sp.output_light(True, True) == ('green', "Playing.")
+    assert sp.output_light(False, True)[0] == 'green'                       # (open: it is there)
+    assert sp.output_light(True, False, "Cannot open /dev/input/event3: Permission denied.") == (
+        'amber', "Cannot open /dev/input/event3: Permission denied.")
+    assert sp.output_light(True, False)[0] == 'amber'
+    assert sp.output_light(False, False)[0] == 'grey'
+
+
+def _sound(tmp_path, cards):
+    root = tmp_path / 'sound'
+    root.mkdir()
+    for card in cards:
+        (root / card).mkdir()
+    return str(root)
+
+
+def test_output_lights_merge_sysfs_detection_with_the_process_state(tmp_path):
+    pads = [('/dev/input/event28', 'Pad A')]
+    hd = {'name': 'Pro Controller', 'hidraw': '/dev/hidraw4', 'event': '/dev/input/event9', 'raw': True, 'reason': '', 'others': []}
+    sound = _sound(tmp_path, ['card0', 'controlC0', 'timer'])
+    chosen = ('audio', 'hd', 'pad:Pad A', 'pad:Gone')
+    lights = sp.output_lights(chosen, True, {'audio': (True, ''), 'pad:Gone': (False, "Not connected, or another output plays it.")},
+                              pads=pads, hds=[hd], sound_root=sound)
+    assert lights['audio'] == ('green', "Playing.")
+    assert lights['hd'] == ('amber', "Opening (tried every 2 s).")           # detected, ticked, not reported open yet
+    assert lights['pad:Pad A'][0] == 'amber'
+    assert lights['pad:Gone'] == ('grey', "Not connected.")                    # unplugged: grey whatever the reason
+    off = sp.output_lights(chosen, False, {}, pads=pads, hds=[hd], sound_root=sound)
+    assert off['hd'] == ('amber', "The shaker is off.")
+    unticked = sp.output_lights((), True, {}, pads=pads, hds=[], sound_root=str(tmp_path / 'none'))
+    assert unticked['audio'] == ('grey', "Not connected.") and unticked['pad:Pad A'] == ('amber', "Not ticked.")
+    assert 'hd' not in unticked                                               # (no Switch controller, not chosen: not listed)
+    assert sp.output_lights(('pad:',), True, {}, pads=pads, hds=[], sound_root=sound)['pad:'][0] == 'amber'
+    assert sp.output_lights(('pad:',), True, {}, pads=[], hds=[], sound_root=sound)['pad:'][0] == 'grey'
+
+
+def test_the_reporter_sends_only_a_change():
+    r = sp.OutputReporter()
+    assert r.message(False, ('audio',), set(), {}) == ('out', {})            # the first state is sent, even empty
+    assert r.message(False, ('audio',), set(), {}) is None
+    assert r.message(True, ('audio', 'pad:'), set(), {'pad:': 'no'}) == ('out', {'audio': (False, ''), 'pad:': (False, 'no')})
+    assert r.message(True, ('audio', 'pad:'), set(), {'pad:': 'no'}) is None
+    assert r.message(True, ('audio', 'pad:'), {'pad:'}, {'pad:': 'no'}) == ('out', {'audio': (False, ''), 'pad:': (True, '')})
+    r.resend()                                                                # (the socket was full)
+    assert r.message(True, ('audio', 'pad:'), {'pad:'}, {}) is not None
+    assert r.message(False, ('audio', 'pad:'), {'pad:'}, {}) == ('out', {})   # off: nothing is open
+
+
+def test_the_child_reports_each_outputs_open_state_only_on_change(monkeypatch):
+    answers = []
+    def failing(path):
+        raise PermissionError(13, "Permission denied")
+    s = ('s', ss.frame_of(frame(rpm=3000.0, throttle=1.0, max_rpm=7000.0)))
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'controller', None, ('pad:', 'audio')), s], 0.5,
+               opener=failing, audio_opener=lambda d: FakeAudio(d), answers=answers)
+    reports = [a for a in answers if a[0] == 'out']
+    assert reports and reports[-1][1]['audio'] == (True, '')
+    assert reports[-1][1]['pad:'][0] is False and 'Permission denied' in reports[-1][1]['pad:'][1]
+    assert all(a[1] != b[1] for a, b in zip(reports, reports[1:]))           # never the same state twice in a row
+
+
+def test_the_parent_keeps_the_last_report_and_drops_it_with_the_child():
+    proc = sp.ShakerProcess()
+    assert proc.output_states() == {}
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    parent.setblocking(False)
+    proc._sock = parent
+    child.send(pickle.dumps(('out', {'hd': (True, '')})))
+    child.send(pickle.dumps(('out', {'hd': (False, 'gone')})))
+    child.send(b'not a pickle')
+    assert proc.output_states() == {'hd': (False, 'gone')}
+    proc._sock = None
+    assert proc.output_states() == {}
     parent.close()
     child.close()

@@ -15,6 +15,17 @@ controller is listed once, as HD). The older single choice still loads: a profil
 `seat_shaker_output` / `seat_shaker_device` reads as that one output, and those two keys keep following the first
 chosen output for an older version.
 
+Each output has a status light, in the window beside its checkbox and on the web page: **green** where its device is
+detected and open (playing), **amber** where it is detected but not open (not ticked, the shaker off, not opened yet, or a
+failed open: the tooltip says why, e.g. permission denied or busy), **grey** where it is not detected (unplugged). Detection
+is sysfs only and runs whether or not the shaker is on: a rumble pad by `capabilities/ff`, the Switch controller by its
+hidraw uevent (057e:2009), the audio output by a sound card in /sys/class/sound (a per-sink check would need the sound
+server; an open output is detected by definition). Open state comes from the shaker process: it reports each chosen output's
+`(open, why)` over the existing socket (`OutputReporter`, non-blocking, only when the state changes); the parent keeps the last
+report (`ShakerProcess.output_states`, read without waiting). The window polls every 1.5 s on the GLib main loop (it also
+refills the list when an output appears or goes), the web page reads the same lights from its 2 s refresh (`lights` in the
+`seat_shaker_outputs` setting). No device node is opened for it.
+
 Older single output: `seat_shaker_output` is `controller` (default), `audio` or `hd`; `seat_shaker_audio_device` is a sound sink name (empty: the
 system default; the window lists the sinks with Gst.DeviceMonitor, Audio/Sink). Both are profile keys with the app-wide
 fallback. Nothing plays unless the switch is on and Audio is chosen.

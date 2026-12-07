@@ -122,6 +122,7 @@ class Bridge:
         self.caps = {}
         self.handbrake = None                   # calibration state, read on the main thread
         self.countersteer = None                # the light and the read-only lines, read on the main thread
+        self.shaker_lights = {}                 # each seat shaker output's light, read on the main thread
 
     # -- what the server asks --
 
@@ -153,6 +154,11 @@ class Bridge:
             self.handbrake = None
         device = getattr(c, 'device', None)
         self._refresh_countersteer()
+        try:
+            self.shaker_lights = c.seat_shaker_lights() if c.model is not None else {}
+        except Exception as e:
+            logging.debug("web controls: no shaker lights: %s", e)
+            self.shaker_lights = {}
         try:
             if device is None or not device.is_ready():
                 self.caps = {}
@@ -489,7 +495,7 @@ class Bridge:
         return os.path.splitext(os.path.basename(profile))[0] if profile else None
 
     @staticmethod
-    def _shaker_settings(model):
+    def _shaker_settings(model, lights=None):
         on = model.get_seat_shaker()
         out = {'seat_shaker': {'value': on, 'enabled': True},
                'seat_shaker_output': {'value': model.get_seat_shaker_output(), 'options': list(SHAKER_OUTPUTS), 'enabled': True}}
@@ -502,7 +508,8 @@ class Bridge:
             logging.exception("seat shaker: listing the outputs")
             options = [(o, o, '') for o in chosen]
         out['seat_shaker_outputs'] = {'value': chosen, 'options': [[i, label] for i, label, _note in options],
-                                      'notes': {i: note for i, _label, note in options if note}, 'enabled': True}
+                                      'notes': {i: note for i, _label, note in options if note}, 'enabled': True,
+                                      'lights': {i: list(v) for i, v in (lights or {}).items()}}
         for key, getter in (('seat_shaker_engine', model.get_seat_shaker_engine), ('seat_shaker_traction', model.get_seat_shaker_traction)):
             out[key] = {'value': getter(), 'min': 0, 'max': 100, 'step': 1, 'enabled': on}
         lz, ll, rz, rl = model.get_seat_shaker_channels()
@@ -518,7 +525,7 @@ class Bridge:
         caps = self.caps
         out = {'writable': self.enabled, 'device': None, 'settings': {}, 'pedals': {}, 'profile': None, 'countersteer': None}
         if model is not None and not caps:
-            out['settings'] = self._shaker_settings(model)         # the seat shaker needs no wheel
+            out['settings'] = self._shaker_settings(model, self.shaker_lights)         # the seat shaker needs no wheel
         if model is None or not caps:
             return out
         data = dict(model.data)
@@ -602,7 +609,7 @@ class Bridge:
                     settings['countersteer_gear_guard_level'].update(mark=round(delay['gear']['mark'], 1), mark_label='50 ms')
         for part in model.TEXTURE_PARTS:
             flag('countersteer_texture_' + part, on)
-        settings.update(self._shaker_settings(model))
+        settings.update(self._shaker_settings(model, self.shaker_lights))
         combined = bool(data.get('combine_pedals'))
         mask = data.get('invert_pedals')
         for name in PEDALS:

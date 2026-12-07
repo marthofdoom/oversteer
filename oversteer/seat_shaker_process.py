@@ -170,6 +170,76 @@ def output_options(selected=(), pads=None, hds=None):
     return options
 
 
+SYSFS_SOUND = '/sys/class/sound'
+LIGHT_POLL_MS = 1500            # the window's poll of the lights (sysfs reads only)
+
+
+def sound_present(root=SYSFS_SOUND):
+    """Whether the machine has a sound card (sysfs: nothing is opened; a USB sound card appears and goes with its node)."""
+    try:
+        return any(n.startswith('card') and n[4:].isdigit() for n in os.listdir(root))
+    except OSError:
+        return False
+
+
+def output_light(detected, is_open, why=''):
+    """(colour, tooltip) of one output's light: green where it is detected and open, amber where it is detected but
+    not open (`why`: the reason), grey where it is not detected."""
+    if is_open:
+        return 'green', "Playing."
+    if not detected:
+        return 'grey', "Not connected."
+    return 'amber', why or "Connected, not open."
+
+
+def output_lights(selected, enabled, states, pads=None, hds=None, sound_root=SYSFS_SOUND):
+    """{id: (colour, tooltip)} for every output output_options lists. `states`: what the process reported, {id: (open, why)}
+    (empty where it is not running). Detection is sysfs only: a rumble pad (capabilities/ff), the Switch controller
+    (hidraw uevent), a sound card; a reported open output is detected whatever sysfs says."""
+    from . import seat_shaker_hd as hd
+    hds = hd.hd_candidates() if hds is None else hds
+    pads = pad_candidates() if pads is None else pads
+    taken = {c['event'] for c in hds}
+    names = {name for path, name in pads if path not in taken}
+    selected = tuple(selected)
+    sound = None
+    out = {}
+    for ident, _label, _note in output_options(selected, pads, hds):
+        if ident == 'audio':
+            if sound is None:
+                sound = sound_present(sound_root)
+            detected = sound
+        elif ident == 'hd':
+            detected = bool(hds)
+        else:
+            detected = bool(names) if not ident[4:] else ident[4:] in names
+        is_open, why = states.get(ident, (False, ''))
+        if not is_open and not why:
+            why = ("Not ticked." if ident not in selected else "The shaker is off." if not enabled
+                   else "Opening (tried every 2 s).")
+        out[ident] = output_light(detected or is_open, is_open, why)
+    return out
+
+
+class OutputReporter:
+    """The child's side of the lights: each output's open state, sent to the parent only when it changed."""
+
+    def __init__(self):
+        self._last = None
+
+    def resend(self):
+        """The last message did not go: the next call sends the state again."""
+        self._last = None
+
+    def message(self, enabled, outputs, open_ids, why):
+        """The message to send ('out', {id: (open, why)}), or None where nothing changed since the last one."""
+        state = {i: (i in open_ids, '' if i in open_ids else why.get(i, '')) for i in outputs} if enabled else {}
+        if state == self._last:
+            return None
+        self._last = state
+        return ('out', state)
+
+
 class PadOutput:
     """One FF_RUMBLE effect on a real device, updated in place. magnitudes 0..1; set() returns whether it wrote.
     `hold`: the node is grabbed while it is open (seat_shaker_hd.grab: no program reads the pad's buttons and sticks
@@ -255,6 +325,7 @@ class ShakerProcess:
         self._started_at = 0.0
         self.dropped = 0
         self.status = 'off'
+        self._out_state = {}                              # {output id: (open, why)} as the process last reported
 
     @property
     def enabled(self):
@@ -304,10 +375,33 @@ class ShakerProcess:
                     if left <= 0 or not select.select([sock], [], [], left)[0]:
                         return False, 'silent'
                     answer = pickle.loads(sock.recv(MAX_MESSAGE, socket.MSG_DONTWAIT))
+                    self._take_report(answer)
                     if len(answer) > 2 and answer[2] == ident:
                         return (True, None) if answer[1] is None else (False, answer[1])
             except (OSError, ValueError, pickle.UnpicklingError, EOFError):
                 return False, 'silent'
+
+    def output_states(self):
+        """{output id: (open, why)} as the child last reported (empty while it is not running). Reads what is waiting on
+        the socket without blocking; where a Test is waiting for its answer, that reads the reports itself."""
+        if self._test_lock.acquire(blocking=False):
+            try:
+                sock = self._sock
+                while sock is not None:
+                    try:
+                        answer = pickle.loads(sock.recv(MAX_MESSAGE, socket.MSG_DONTWAIT))
+                    except (BlockingIOError, InterruptedError):
+                        break
+                    except (OSError, ValueError, pickle.UnpicklingError, EOFError):
+                        break
+                    self._take_report(answer)
+            finally:
+                self._test_lock.release()
+        return dict(self._out_state) if self._sock is not None else {}
+
+    def _take_report(self, message):
+        if isinstance(message, tuple) and len(message) == 2 and message[0] == 'out' and isinstance(message[1], dict):
+            self._out_state = message[1]
 
     def offer(self, now, sample):
         """The listener thread: the sample's fields to the child, or dropped. Never waits."""
@@ -402,6 +496,7 @@ class ShakerProcess:
         logging.warning("Seat shaker: the process %s ended (code %s)", getattr(proc, 'pid', '?'), getattr(proc, 'returncode', '?'))
         self._close_sock()
         self._proc = None
+        self._out_state = {}
         self.status = 'restart'
 
     def _close_sock(self):
@@ -417,6 +512,7 @@ class ShakerProcess:
         proc = self._proc
         self._close_sock()
         self._proc = None
+        self._out_state = {}
         if proc is None:
             return
         try:
@@ -506,6 +602,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     channels = clean_channels()                       # the audio output's left and right (zone, strength)
     enabled, device, output, audio_device, outputs = False, None, 'controller', None, ('pad:',)
     engine = traction = 100
+    reasons = {}                                    # output id -> why it is not open (the lights' tooltip)
+    reporter = OutputReporter()
     last_sample = 0.0
     last_pass = clock()
     try:
@@ -563,6 +661,13 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             if eof:
                 return
             now = clock()
+            report = reporter.message(enabled, outputs, set(pads) | ({'hd'} if hd is not None else set())
+                                      | ({'audio'} if audio is not None else set()), reasons)
+            if report is not None:                         # (only on a change; a full socket drops it, the next change resends)
+                try:
+                    sock.send(pickle.dumps(report, pickle.HIGHEST_PROTOCOL), socket.MSG_DONTWAIT)
+                except OSError:
+                    reporter.resend()
             wanted = set(outputs) if enabled else set()
             use_audio, use_hd = 'audio' in wanted, 'hd' in wanted
             pad_ids = [i for i in outputs if i.startswith('pad:')] if enabled else []
@@ -586,13 +691,16 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 try:
                     audio = (audio_opener or _open_audio)(audio_device)
                     audio_for, audio_opened_at = audio_device, now
+                    reasons.pop('audio', None)
                     renderer.fade_in()
                     logging.info("Seat shaker: playing on sound output %s", audio_device or 'default')
                 except (ImportError, ValueError) as e:     # no gi or GStreamer here: not worth trying again
                     audio_unavailable = True
+                    reasons['audio'] = "No GStreamer here."
                     logging.warning("Seat shaker: no GStreamer, the audio output is unavailable: %s", e)
                 except Exception as e:                      # no sound server, no such sink
                     audio_logged = _warn_limited(audio_logged, "cannot open the sound output: {}".format(e), now)
+                    reasons['audio'] = "Cannot open the sound output: {}".format(e)
                     audio_delay = min(audio_delay * 2.0, AUDIO_RETRY[1])
                     audio_failed_at = now
             if audio is not None and (not use_audio or audio_device != audio_for):
@@ -623,27 +731,34 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                             from .seat_shaker_hd import HdMapper
                             hd_mapper = HdMapper()
                         hd_event = candidate['event']
+                        reasons.pop('hd', None)
                         logging.info("Seat shaker: HD rumble on %s (%s)", candidate['name'], candidate['hidraw'])
                     except OSError as e:               # sysfs said yes, the node said no: its ordinary rumble instead
                         hd_refused[candidate['hidraw']] = now
+                        reasons['hd'] = "{} could not be opened ({}).".format(candidate['hidraw'], e)
                         candidate = dict(candidate, raw=False, reason="{} could not be opened ({})".format(candidate['hidraw'], e))
                 if hd is not None or 'hd' in pads:
                     pass
                 elif candidate is None:
                     hd_logged = _warn_limited(hd_logged, "no Switch Pro Controller found", now)
+                    reasons['hd'] = "No Switch Pro Controller found."
                     failed['hd'] = now
                 elif candidate['event'] and candidate['event'] in [p.path for p in pads.values()]:
+                    reasons['hd'] = "A ticked controller plays it already."
                     failed['hd'] = now                 # (a chosen pad plays that controller already)
                 elif candidate['event']:               # no raw access: the same controller as an ordinary rumble pad
                     try:
                         pads['hd'] = PadOutput(candidate['event'], opener, hold=True, others=candidate.get('others'))
+                        reasons.pop('hd', None)
                         hd_logged = _warn_limited(hd_logged, "{}: no HD rumble, {}; playing its ordinary rumble"
                                                   .format(candidate['name'], candidate['reason']), now)
                     except OSError as e:
                         hd_logged = _warn_limited(hd_logged, "cannot open the Switch Pro Controller: {}".format(e), now)
+                        reasons['hd'] = "Cannot open the Switch Pro Controller: {}.".format(e)
                         failed['hd'] = now
                 else:
                     hd_logged = _warn_limited(hd_logged, "{}: {}".format(candidate['name'], candidate['reason']), now)
+                    reasons['hd'] = "{}: {}.".format(candidate['name'], candidate['reason'])
                     failed['hd'] = now
             if hd is not None and not use_hd:               # off or no longer chosen
                 hd.close()
@@ -655,19 +770,23 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     logging.warning("Seat shaker: the Switch Pro Controller is lost: %s", e)
                     hd.close()
                     hd, failed['hd'] = None, now
+                    reasons['hd'] = "Lost: {}.".format(e.strerror or e)
             for pid in pad_ids:
                 if pid in pads or now - failed.get(pid, -1e9) <= 2.0:
                     continue
                 busy = {p.path for p in pads.values()} | ({hd_event} if hd is not None else set())
                 path = pick_pad([c for c in pad_candidates() if c[0] not in busy], pid[4:] or None)
                 if path is None:
+                    reasons[pid] = "Not connected, or another output plays it."
                     failed[pid] = now
                     continue
                 try:
                     pads[pid] = PadOutput(path, opener, hold=bool(pid[4:]))     # (the unnamed first pad is never held)
+                    reasons.pop(pid, None)
                     logging.info("Seat shaker: playing on %s", path)
                 except OSError as e:
                     logging.warning("Seat shaker: cannot open %s: %s", path, e)
+                    reasons[pid] = "Cannot open {}: {}.".format(path, e.strerror or e)
                     failed[pid] = now
             for pid in [i for i in pads if i not in wanted]:        # no longer chosen, or off: let it go
                 pads.pop(pid).close()
@@ -679,6 +798,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     pad.close()
                     del pads[pid]
                     failed[pid] = now
+                    reasons[pid] = "Lost: {}.".format(e.strerror or e)
     except (SystemExit, KeyboardInterrupt):
         pass
     finally:

@@ -1544,6 +1544,8 @@ class GtkUi:
         self.seat_shaker_outputs_box.connect('map', lambda w: self._fill_seat_shaker_outputs(self._seat_shaker_chosen()))
         shaker.add(self._setting_row(_("Outputs"), None, _(self.SEAT_SHAKER_OUTPUT_TOOLTIP), (self.seat_shaker_outputs_box,)))
         self._fill_seat_shaker_outputs(('pad:',))
+        from .seat_shaker_process import LIGHT_POLL_MS
+        GLib.timeout_add(LIGHT_POLL_MS, self._poll_seat_shaker_lights)
         self.seat_shaker_audio_device = Gtk.ComboBoxText()
         self.seat_shaker_audio_device.set_size_request(220, -1)
         self._fill_seat_shaker_sinks(None, scan=False)         # (the list is read when the dropdown opens, not at build)
@@ -1816,17 +1818,38 @@ class GtkUi:
             for child in box.get_children():
                 box.remove(child)
             self._seat_shaker_checks = []
+            self._seat_shaker_lamps = {}
             for ident, label, note in options:
                 check = Gtk.CheckButton(label=label)
                 check.set_active(ident in chosen)
                 if note:
                     check.set_tooltip_text(note)
                 check.connect('toggled', lambda w: self._on_seat_shaker_outputs())
-                box.pack_start(check, False, False, 0)
+                lamp = Gtk.Label()
+                self._seat_shaker_lamps[ident] = lamp
+                line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                line.pack_start(lamp, False, False, 0)
+                line.pack_start(check, False, False, 0)
+                box.pack_start(line, False, False, 0)
                 self._seat_shaker_checks.append((ident, check))
             box.show_all()
         finally:
             self._seat_shaker_filling = False
+
+    SEAT_SHAKER_LIGHTS = {'green': '#2ea043', 'amber': '#d29922', 'grey': '#8b949e'}
+
+    def _poll_seat_shaker_lights(self):
+        """Every LIGHT_POLL_MS while the list is shown: refill it where an output appeared or went, and set each
+        light (sysfs reads and the process's reports; no device is opened)."""
+        if self.seat_shaker_outputs_box.get_mapped():
+            chosen = self._seat_shaker_chosen()
+            self._fill_seat_shaker_outputs(chosen)
+            lights = self.controller.seat_shaker_lights(chosen)
+            for ident, lamp in getattr(self, '_seat_shaker_lamps', {}).items():
+                colour, why = lights.get(ident, ('grey', ''))
+                lamp.set_markup('<span foreground="{}">\u25cf</span>'.format(self.SEAT_SHAKER_LIGHTS[colour]))
+                lamp.set_tooltip_text(_(why))
+        return True
 
     def _fill_seat_shaker_sinks(self, keep, scan=True):
         """The sound outputs: the system default, then each sink (and `keep`, a name that is not there now). scan False:

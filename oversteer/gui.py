@@ -796,6 +796,18 @@ class Gui:
         (False, reason): the shaker is off, the sound output is not chosen or not open (a key of TEST_REASONS)."""
         return self.seat_shaker.test_channel(channel)
 
+    def seat_shaker_lights(self, chosen=None):
+        """{output id: (colour, tooltip)}: each output's light (green open, amber detected but not open, grey not
+        connected) from sysfs and the process's reports; nothing is opened. {} on an error."""
+        from .seat_shaker_process import output_lights
+        try:
+            model = self.model
+            chosen = tuple(model.get_seat_shaker_outputs()) if chosen is None else tuple(chosen)
+            return output_lights(chosen, bool(model.get_seat_shaker()), self.seat_shaker.output_states())
+        except Exception:
+            logging.exception("seat shaker: reading the output lights")
+            return {}
+
     def apply_seat_shaker(self):
         """The seat shaker's switch, pad and levels (FFB tab) to its process; the listener started or stopped where
         only the shaker needs it."""

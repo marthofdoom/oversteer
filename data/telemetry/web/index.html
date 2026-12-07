@@ -452,6 +452,9 @@ tr.adv td { height: auto; padding: 6px 4px 10px; white-space: normal; text-align
 .cs-light .lamp.green { background: var(--good); border-color: var(--good); }
 .cs-light .lamp.amber { background: var(--warn); border-color: var(--warn); }
 .cs-light .lamp.grey { background: var(--ref); border-color: var(--ref); }
+.out-lamp { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid var(--ref); background: var(--ref); box-sizing: border-box; }
+.out-lamp.green { background: var(--good); border-color: var(--good); }
+.out-lamp.amber { background: var(--warn); border-color: var(--warn); }
 .cs-light .why { min-width: 0; font-size: 13.5px; line-height: 1.4; overflow-wrap: anywhere; }
 .cs-info { color: var(--dim); font-size: 12.5px; line-height: 1.35; margin-top: 6px; overflow-wrap: anywhere; }
 .cs-info:empty { display: none; }
@@ -2936,10 +2939,11 @@ function buildCs() {
       outsRow.shown = shape;
       outsList.textContent = "";
       outsRow.boxes = spec.options.map(([id, text]) => {
-        const label = el("label"), box = document.createElement("input");
+        const label = el("label"), box = document.createElement("input"), lamp = el("span", null, "out-lamp");
         box.type = "checkbox";
         label.style.cssText = "display:flex;align-items:center;gap:10px;min-height:34px";
-        label.append(box, el("span", text));
+        label.append(lamp, box, el("span", text));
+        box.lamp = lamp;
         box.addEventListener("change", () => {
           outsTouch();
           change("seat_shaker_outputs", outsRow.boxes.filter(([, b]) => b.checked).map(([i]) => i));
@@ -2950,6 +2954,9 @@ function buildCs() {
     }
     for (const [id, box] of outsRow.boxes) {
       box.disabled = spec.enabled === false;
+      const light = spec.lights && spec.lights[id];       // green: open; amber: found, not open (the reason); grey: not connected
+      box.lamp.className = "out-lamp " + (light ? light[0] : "grey");
+      box.lamp.title = light ? light[1] : "";
       if (!busy(outsRow)) box.checked = spec.value.includes(id);
     }
     const note = spec.value.includes("hd") && spec.notes && spec.notes.hd;
