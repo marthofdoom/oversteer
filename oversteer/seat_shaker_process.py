@@ -388,6 +388,8 @@ class ShakerProcess:
         """The crossover (Hz) between a rumble pad and the Switch controller where both play: live, no restart."""
         hz = clean_crossover(hz)
         with self._lock:
+            if hz == self._crossover:
+                return                                  # (apply_seat_shaker runs for every setting: send only a change)
             self._crossover = hz
             self._send(('xo', hz))
 
@@ -395,6 +397,8 @@ class ShakerProcess:
         """Each pad and Switch output's strength ({output id: 0..1 or 0..100 %}): live, no restart."""
         strengths = clean_strengths(strengths)
         with self._lock:
+            if strengths == self._strengths:
+                return
             self._strengths = strengths
             self._send(('str', strengths))
 
@@ -625,8 +629,8 @@ def clean_crossover(hz):
 
 
 def clean_strengths(strengths):
-    """{output id: share 0..1} for the pad and Switch outputs (never audio: it has its channels); others are dropped.
-    Values above 1 are percentages (0..100)."""
+    """{output id: share 0..1} from {output id: percent 0..100} for the pad and Switch outputs (never audio: it has its
+    channels); others are dropped. Percent only: 1 is 1 %."""
     out = {}
     for ident, value in (strengths or {}).items():
         if not isinstance(ident, str) or ident == 'audio' or not (ident == 'hd' or ident.startswith('pad:')):
@@ -635,7 +639,7 @@ def clean_strengths(strengths):
             value = float(value)
         except (TypeError, ValueError):
             continue
-        out[ident] = min(max(value / 100.0 if value > 1.0 else value, 0.0), 1.0)
+        out[ident] = min(max(value / 100.0, 0.0), 1.0)
     return out
 
 
@@ -719,9 +723,13 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         renderer.update(frame)
                     last_sample = clock()
                 elif message[0] == 'str':
-                    strengths = clean_strengths(message[1])
+                    strengths = {k: min(max(float(v), 0.0), 1.0) for k, v in dict(message[1]).items()}     # (shares)
                 elif message[0] == 'xo':
-                    crossover, xo_mapper = clean_crossover(message[1]), None
+                    new = clean_crossover(message[1])
+                    if new != crossover:
+                        crossover = new
+                        if xo_mapper is not None:
+                            xo_mapper.set_split(crossover)      # (new coefficients, the filters' state kept: no dropout)
                 elif message[0] == 'chan':
                     channels = message[1]
                     if renderer is not None:

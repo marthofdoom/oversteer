@@ -40,7 +40,7 @@ import os
 import threading
 import time
 
-from .seat_shaker import CLUNK_HZ, SPLIT_HZ, lr_weights
+from .seat_shaker import CLUNK_HZ, SPLIT_HZ, SURGE_HZ, TRACTION_HZ, lr_weights
 
 VENDOR, PRODUCT = 0x057E, 0x2009            # the Switch Pro Controller (Joy-Cons are Bluetooth only: not played raw)
 BUS_USB = 0x0003
@@ -218,24 +218,47 @@ class HdMapper:
         return x / 4294967296.0
 
     @staticmethod
-    def engine(parts, route='full', split=SPLIT_HZ):
-        """The low band (Hz, amplitude); None where the engine is silent. route 'high': this controller reproduces what
-        is above the crossover only (another output has the low end): the firing frequency's amplitude and the
-        gear thump's (CLUNK_HZ) are weighted by the crossover's high share."""
+    def _terms(parts):
+        """(played Hz, physical Hz, engine, clunk, surge, surge Hz): the engine's firing frequency as played (folded into
+        ENGINE_HZ) and as it physically is, and its amplitude, the clunk's and the surge's (before any weighting);
+        None where the engine is silent."""
         hz, engine, thump = parts.get('hz') or 0.0, parts.get('engine') or 0.0, parts.get('thump') or 0.0
         if hz < 1.0 or engine + thump < FLOOR:
             return None
+        physical = hz
         while hz > ENGINE_HZ[1]:
             hz *= 0.5
-        hz = max(hz, ENGINE_HZ[0])
-        if route == 'high':
-            engine, thump = engine * lr_weights(hz, split)[1], thump * lr_weights(CLUNK_HZ, split)[1]
-        amp = engine + thump
-        return (hz, min(amp, 1.0)) if amp >= FLOOR else None
+        surge = min(max(parts.get('surge') or 0.0, 0.0), thump)
+        return max(hz, ENGINE_HZ[0]), physical, engine, thump - surge, surge, parts.get('surge_hz') or 0.0
 
-    def traction(self, parts, now):
-        """(the pulse's amplitude now, the event's strength, the low band's carrier Hz or None for the resonance);
-        None where the tyres grip."""
+    @staticmethod
+    def _share(terms, route, split):
+        """The high share of the engine part (its amplitude-weighted LR4 share, each component at its own physical
+        frequency: the firing frequency, the clunk's CLUNK_HZ, the surge's own); 1 for the full mix."""
+        _played, physical, engine, clunk, surge, surge_hz = terms
+        total = engine + clunk + surge
+        if route != 'high' or total <= 0.0:
+            return 1.0
+        return (engine * lr_weights(physical, split)[1] + clunk * lr_weights(CLUNK_HZ, split)[1]
+                + surge * lr_weights(surge_hz or SURGE_HZ, split)[1]) / total
+
+    @staticmethod
+    def engine(parts, route='full', split=SPLIT_HZ):
+        """The low band (Hz played, amplitude); None where the engine is silent. route 'high': this controller
+        reproduces what is above the crossover only (another output has the low end): each component's amplitude is
+        weighted by the crossover's high share at its own physical frequency (before the fold into ENGINE_HZ)."""
+        terms = HdMapper._terms(parts)
+        if terms is None:
+            return None
+        amp = (terms[2] + terms[3] + terms[4]) * HdMapper._share(terms, route, split)
+        return (terms[0], min(amp, 1.0)) if amp >= FLOOR else None
+
+    def traction(self, parts, now, route='full', split=SPLIT_HZ):
+        """(the pulse's amplitude now, the event's strength, the low band's carrier Hz or None for the resonance, the
+        high share of the event for this output); None where the tyres grip. The share (1 for the full mix) is the
+        crossover's at the event's own frequency: the tread frequency where a rolling tyre gives one, else the
+        frequency the synth renders that part at (TRACTION_HZ); the pad plays the same part through its filter, which
+        gives the low share of that frequency, so the two add up to one part."""
         spin = parts.get('spin') or 0.0
         kind = max(CHATTER_RATE, key=lambda k: parts.get(k) or 0.0)
         chatter = parts.get(kind) or 0.0
@@ -244,37 +267,51 @@ class HdMapper:
         dt, self._last = (0.0 if self._last is None else min(max(now - self._last, 0.0), 0.1)), now
         if strength < FLOOR:
             return None
+
+        def share(speed, part):
+            if route != 'high':
+                return 1.0
+            hz = (speed or 0.0) / TREAD
+            return lr_weights(hz if hz >= BELIEVABLE else TRACTION_HZ[part], split)[1]
         if chatter >= spin and chatter >= slide:
             self._chatter = (self._chatter + dt * (parts.get('lock_rate') or CHATTER_RATE[kind])) % 1.0
-            return (strength if self._chatter < 0.5 else 0.0), strength, self.carrier(parts.get('v_braked'))
+            return ((strength if self._chatter < 0.5 else 0.0), strength, self.carrier(parts.get('v_braked')),
+                    share(parts.get('v_braked'), kind))
         if spin >= slide:
-            return (strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spinning'))
-        return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, None
+            return ((strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spinning')),
+                    share(parts.get('v_spinning'), 'spin'))
+        return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, None, share(None, 'slide')
 
     def bands(self, parts, now=0.0, route='full', split=SPLIT_HZ, scale=1.0):
         """(left, right), each (low Hz, low amplitude, high Hz, high amplitude), the two the same; None for silence.
-        route 'high': another output reproduces the low end (see engine); traction is above the crossover already."""
-        engine, traction = self.engine(parts, route, split), self.traction(parts, now)
-        if engine is not None:                          # this output's strength: on the requested amplitude, before the feel floor
-            engine = (engine[0], engine[1] * scale)
-        if traction is not None:
-            traction = (traction[0] * scale, traction[1], traction[2])
+        route 'high': another output reproduces the low end; each part is faded by its high share at its own frequency
+        after the level is felt (so a small share fades the part, it does not lift it to the floor). `scale`: this
+        output's strength, on the requested amplitude before the feel floor."""
+        terms, traction = self._terms(parts), self.traction(parts, now, route, split)
+        engine, share = None, 1.0
+        if terms is not None:
+            share = self._share(terms, route, split)
+            amp = min(terms[2] + terms[3] + terms[4], 1.0)
+            if amp * share >= FLOOR:
+                engine = (terms[0], amp * scale)
         if engine is None and traction is None:
             return None, None
+        comp = self.compensate
         low_hz, low = engine or (RESONANCE[0], 0.0)
         high_hz, high = RESONANCE[1], low * self.boost
-        comp = self.compensate
         if comp:
             low, high = feel(low_hz, low), feel(high_hz, high, band='high')
+        low, high = low * share, high * share
         if traction is not None:
-            pulse, strength, carrier = traction
-            high = feel(high_hz, pulse, band='high') if comp else pulse
+            pulse, strength, carrier, tshare = traction
+            pulse *= scale
+            high = (feel(high_hz, pulse, band='high') if comp else pulse) * tshare
             if strength >= STRONG:                      # both bands around resonance, nothing between the pulses
-                low_hz, low = RESONANCE[0], feel(RESONANCE[0], pulse) if comp else pulse
+                low_hz, low = RESONANCE[0], (feel(RESONANCE[0], pulse) if comp else pulse) * tshare
                 if carrier is not None:
-                    share = self.weights(carrier)
-                    level = feel(carrier, pulse) if comp else pulse     # (the event's level, felt: once, then shared)
-                    low_hz, low, high_hz, high = carrier, level * share[0], 2.0 * carrier, level * share[1]
+                    shares = self.weights(carrier)
+                    level = (feel(carrier, pulse) if comp else pulse) * tshare     # (the event's level, felt: once, then shared)
+                    low_hz, low, high_hz, high = carrier, level * shares[0], 2.0 * carrier, level * shares[1]
         side = (low_hz, low, high_hz, high)
         return side, side
 

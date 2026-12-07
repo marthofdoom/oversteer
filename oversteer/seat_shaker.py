@@ -48,6 +48,9 @@ TRACTION_PEAK = 0.8
 ZONES = ('seat', 'pedals')
 ZONE_WEIGHTS = {'engine': (1.0, 0.5), 'clunk': (1.0, 0.5), 'surge': (1.0, 0.3), 'spin': (1.0, 0.0), 'lock': (0.4, 1.0),
                 'abs': (0.25, 1.0), 'slide': (1.0, 0.0), 'road': (1.0, 0.0)}
+# The frequency each traction part is rendered at (render() below; slide and road are noise low-passed at about 130 Hz,
+# weighted at half that): what a crossover weighs a part by where no physical carrier is known
+TRACTION_HZ = {'spin': 38.0, 'lock': 17.0, 'abs': 14.0, 'slide': 65.0, 'road': 65.0}
 CLUNK_HZ = 32.0                  # the driveline's torque step (gear change, lash)
 SURGE_HZ = 4.5                   # the surge's frequency and decay where the ring's own were not measured (3 to 6 Hz in real cars)
 SURGE_TAU = 0.45                 # s: 2 to 3 visible cycles
@@ -868,6 +871,7 @@ class Synth:
         if n > 0:
             self.parts = {'hz': now['hz'], 'engine': amp_sum / n * el,
                           'thump': (self._thump + self._surge) * ENGINE_PEAK * el if self._thump + self._surge > 0.01 else 0.0,
+                          'surge': self._surge * ENGINE_PEAK * el if self._surge > 0.01 else 0.0, 'surge_hz': self._surge_hz,
                           'spin': now['spin'] * tl, 'lock': now['lock'] * tl, 'abs': now['abs'] * tl,
                           'slide': now['slide'] * tl, 'road': now['road'] * tl,
                           'v_spinning': self.motion['spinning'], 'v_braked': self.motion['braked'],
@@ -879,6 +883,11 @@ class _Biquad:
     """A 2nd-order Butterworth section (low or high pass) by the bilinear transform."""
 
     def __init__(self, hz, rate, high):
+        self.z1 = self.z2 = 0.0
+        self.tune(hz, rate, high)
+
+    def tune(self, hz, rate, high):
+        """New corner frequency; the delay lines are kept, so a running signal goes on without a click."""
         k = math.tan(math.pi * hz / rate)
         q = 1.0 / math.sqrt(2.0)
         norm = 1.0 / (1.0 + k / q + k * k)
@@ -887,7 +896,6 @@ class _Biquad:
         self.b2 = self.b0
         self.a1 = 2.0 * (k * k - 1.0) * norm
         self.a2 = (1.0 - k / q + k * k) * norm
-        self.z1 = self.z2 = 0.0
 
     def __call__(self, x):
         y = self.b0 * x + self.z1
@@ -920,11 +928,19 @@ class ErmMapper:
     HYSTERESIS = 0.7            # a motor that is on stays on down to this share of ERM_FLOOR
 
     def __init__(self, rate=RATE, split=SPLIT_HZ, window=0.04):
+        self.rate = rate
         self.k = 1.0 - math.exp(-1.0 / (window * rate))
         self.low = (_Biquad(split, rate, False), _Biquad(split, rate, False))
         self.high = (_Biquad(split, rate, True), _Biquad(split, rate, True))
         self.p = [0.0, 0.0]
         self._on = [False, False]
+
+    def set_split(self, split):
+        """Move the split live: new coefficients, the filters' and the power smoothers' state kept."""
+        for section in self.low:
+            section.tune(split, self.rate, False)
+        for section in self.high:
+            section.tune(split, self.rate, True)
 
     def feed(self, block):
         """Take a block of the waveform; (strong, weak) amplitudes 0..1 after it (before the stall lift)."""

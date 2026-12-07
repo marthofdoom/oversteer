@@ -1123,3 +1123,76 @@ def test_the_child_applies_each_outputs_strength_live_to_its_own_device(monkeypa
     proc = sp.ShakerProcess()
     proc.set_strengths({'hd': 40, 'audio': 90})
     assert proc._strengths == {'hd': 0.4}
+
+
+# -- review fixes: percent only, a live crossover that keeps the filters, traction and the engine routed by frequency --
+
+def test_strengths_are_percent_only_and_the_crossover_and_strengths_are_sent_only_on_a_change():
+    assert sp.clean_strengths({'hd': 1}) == {'hd': 0.01} and sp.clean_strengths({'hd': 100}) == {'hd': 1.0}
+    from oversteer.model import Model
+    model = Model.__new__(Model)
+    model.data, model.ui = {'seat_shaker_strengths': '{"hd": 1}'}, None
+    assert model.get_seat_shaker_output_strengths() == {'hd': 1}
+    proc = sp.ShakerProcess()
+    sent = []
+    proc._send = sent.append
+    proc.set_crossover(80.0)
+    proc.set_strengths({})
+    assert sent == []                                    # nothing changed: nothing sent
+    proc.set_crossover(120.0)
+    proc.set_crossover(120.0)
+    proc.set_strengths({'hd': 1})
+    proc.set_strengths({'hd': 1})
+    assert sent == [('xo', 120.0), ('str', {'hd': 0.01})]
+
+
+def test_moving_the_crossover_keeps_the_filters_running():
+    erm = ss.ErmMapper(split=80.0)
+    wave = [0.5 * math.sin(2 * math.pi * 50.0 * i / ss.RATE) for i in range(2000)]
+    steady = ss.ErmMapper(split=80.0)
+    for block in (wave[:1000],):
+        erm.feed(block)
+        steady.feed(block)
+    z = [(f.z1, f.z2) for f in erm.low + erm.high]
+    erm.set_split(80.0)
+    assert [(f.z1, f.z2) for f in erm.low + erm.high] == z and erm.p == steady.p           # state kept
+    assert erm.feed(wave[1000:1200]) == steady.feed(wave[1000:1200])                       # an unchanged value changes nothing
+    erm.set_split(120.0)
+    after = erm.feed(wave[1200:1400])
+    assert after[0] > 0.2                                                                     # no dropout: the strong motor plays on
+
+
+def test_the_engine_is_weighted_at_its_physical_frequency_and_the_surge_at_its_own():
+    idle = {'hz': 27.0, 'engine': 0.5, 'thump': 0.0}                                          # 27 Hz is played at 41
+    amp = hd.HdMapper.engine(idle, 'high')
+    assert amp is None or amp[1] == pytest.approx(0.5 * ss.lr_weights(27.0)[1])              # (not the 41 Hz share, 5 x more)
+    assert hd.HdMapper.engine(idle)[0] == 41.0
+    surge = {'hz': 200.0, 'engine': 0.0, 'thump': 0.5, 'surge': 0.5, 'surge_hz': 4.5}
+    assert hd.HdMapper.engine(surge, 'high') is None                                          # 4.5 Hz: nothing above the crossover
+    mixed = {'hz': 200.0, 'engine': 0.3, 'thump': 0.4, 'surge': 0.2, 'surge_hz': 4.5}
+    want = 0.3 * ss.lr_weights(200.0)[1] + 0.2 * ss.lr_weights(4.5)[1] + 0.2 * ss.lr_weights(ss.CLUNK_HZ)[1]
+    assert hd.HdMapper.engine(mixed, 'high')[1] == pytest.approx(want)
+
+
+def _tone_level(parts, route, split, v=None):
+    m = hd.HdMapper(compensate=True)
+    m._rand = lambda: 0.0
+    side = m.bands(dict(parts), 1.0, route, split)[0]
+    return side[1] + side[3] if side else 0.0
+
+
+def test_traction_is_routed_by_the_parts_own_frequency_and_the_two_devices_add_up_to_one_part():
+    spin = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'spin': 0.6}                              # no carrier: the synth's 38 Hz
+    full = _tone_level(spin, 'full', 80.0)
+    assert full > 0.5
+    for split in (40.0, 80.0, 200.0):
+        hd_share = _tone_level(spin, 'high', split) / full
+        pad_share = ss.lr_weights(ss.TRACTION_HZ['spin'], split)[0]                           # what the pad's filter keeps of 38 Hz
+        assert hd_share == pytest.approx(ss.lr_weights(38.0, split)[1], rel=1e-3)
+        assert hd_share + pad_share == pytest.approx(1.0, rel=1e-3)                           # not doubled
+    assert _tone_level(spin, 'high', 40.0) > 3 * _tone_level(spin, 'high', 200.0)            # the crossover moves the part
+    rolling = dict(spin, v_spinning=20.0)                                                      # 667 Hz tread: physical
+    assert _tone_level(rolling, 'high', 200.0) / _tone_level(rolling, 'full', 200.0) == pytest.approx(
+        ss.lr_weights(20.0 / hd.TREAD, 200.0)[1], rel=1e-3)
+    lock = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'lock': 0.6}
+    assert _tone_level(lock, 'high', 80.0) / _tone_level(lock, 'full', 80.0) == pytest.approx(ss.lr_weights(17.0, 80.0)[1], rel=1e-3)

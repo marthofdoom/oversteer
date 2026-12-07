@@ -197,7 +197,7 @@ rattles or buzzes loose. A controller that only lies on the seat loses most of i
 
 ## Recommended controllers
 
-Each pad output and the Switch controller has its own strength, 0 to 100 % (default 100; `seat_shaker_strengths`, a JSON map keyed by output id: `hd`, `pad:NAME`, `pad:`; app-wide; a slider on the output's row in the window and on the web page, sent live like the crossover). It scales the requested amplitude after routing and before the feel floor / `ERM_START`, so any strength above 0 is still lifted to what is felt and 0 is silent; it is the level match between the two devices. The audio output has its channels' strengths instead.
+Each pad output and the Switch controller has its own strength, 0 to 100 % (percent only: 1 is 1 %) (default 100; `seat_shaker_strengths`, a JSON map keyed by output id: `hd`, `pad:NAME`, `pad:`; app-wide; a slider on the output's row in the window and on the web page, sent live like the crossover). It scales the requested amplitude after routing and before the feel floor / `ERM_START`, so any strength above 0 is still lifted to what is felt and 0 is silent; it is the level match between the two devices. The audio output has its channels' strengths instead.
 
 A DualShock 4 (Sony 054c:05c4 / 09cc; any rumble pad works: Xbox-style, any FF_RUMBLE device that is not a wheel) for the
 low end plus a Switch Pro Controller on its USB cable for the higher frequencies. Each kind has a reproduction range: an
@@ -211,8 +211,7 @@ between 40 and 200 Hz (`seat_shaker_crossover`, app-wide with the other keys; a 
 shown only while a pad and the Switch controller are both ticked; it takes effect live, over the same socket as the other
 settings, the pad's motor split moving with it) (`ErmMapper(split=...)`, `lr_weights`; `route_outputs`, from which outputs are open now): the pad plays the part under
 it (its strong motor only; `route_magnitudes`), the Switch controller the part above it (`HdMapper.bands(..., route='high')`:
-the engine's firing frequency and the gear thump weighted by the high share at their frequencies, and all traction, whose
-carriers are above the crossover). The two cover the whole range, so nothing falls to the closest device; if one is lost
+each component of the engine part weighted by the high share at its own physical frequency (the firing frequency before any fold or clamp, the clunk's 32 Hz, the surge's own), and each traction part by the high share at its own frequency: the tread frequency where a rolling tyre gives one, else the frequency the synth renders that part at (`TRACTION_HZ`: 38, 17, 14 Hz, noise about 65 Hz). The pad plays the same part through its filter, which keeps the low share of that frequency, so the two shares add up to one part and nothing is doubled. The shares fade a part after its level is felt, so a small share fades it rather than lifting it to the feel floor). The two cover the whole range, so nothing falls to the closest device; if one is lost
 the other plays the full mix again at once. A single output, or several of one kind (two pads), keeps the full mix, and the
 audio output always gets the full mix. Nothing is invented: timing, size and frequency are the synth's, only which device
 plays which part. What each alone does: the pad alone plays everything its two motors can (no pitch, no content over ~80 Hz
