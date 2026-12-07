@@ -210,10 +210,22 @@ def test_hide_rules_cover_every_node_and_the_desktop():
     # the lights: without an owner nobody's (the mode file, an install that does not know the user)
     assert not any('leds' in line for line in mode + tag)
     lit = manager.hide_rules(specs, 'TAG-="uaccess"', desktop=True, owner=1000).splitlines()
-    for hid in ('KERNELS=="*:054C:05C4.*"', 'KERNELS=="*:057E:2009.*"'):
-        assert 'SUBSYSTEM=="leds", ACTION=="add", {}, ATTR{{brightness}}="0"'.format(hid) in lit       # out when it appears
-        assert 'SUBSYSTEM=="leds", ACTION!="remove", {}, RUN+="/bin/chown 1000 /sys$devpath/brightness"'.format(hid) in lit
-    assert sum('leds' in line for line in lit) == 4                  # the shaker controllers' LEDs and no others
+    # that unit's LEDs only, told by the address of the HID device's input devices, whichever appears first
+    for hid, uniq in (('KERNELS=="*:054C:05C4.*"', DS4_UNIQ), ('KERNELS=="*:057E:2009.*"', PRO_UNIQ)):
+        mine = "grep -qixF -e {} /sys$devpath/../../input/input*/uniq".format(uniq)
+        assert ('SUBSYSTEM=="leds", ACTION=="add", {}, RUN+="/bin/sh -c \'{} && echo 0 > /sys$devpath/brightness\'"'
+                .format(hid, mine)) in lit                           # out when it appears
+        assert ('SUBSYSTEM=="leds", ACTION!="remove", {}, RUN+="/bin/sh -c \'{} && chown 1000 /sys$devpath/brightness\'"'
+                .format(hid, mine)) in lit
+        unit = 'SUBSYSTEM=="input", KERNEL=="input*", {}, ATTR{{uniq}}=="{}|{}"'.format(hid, uniq.lower(), uniq.upper())
+        pads = '/sys$devpath/../../leds/*/brightness'
+        assert '{}, ACTION=="add", RUN+="/bin/sh -c \'for f in {}; do echo 0 > $$f; done\'"'.format(unit, pads) in lit
+        assert '{}, ACTION!="remove", RUN+="/bin/sh -c \'chown 1000 {}\'"'.format(unit, pads) in lit
+    assert sum('leds' in line for line in lit) == 8 and not any('ATTR{brightness}' in line for line in lit)
+    bare = shaker_spec(pads={DS4_NAME: (0x054c, 0x05c4, None)}, hd=None)          # a unit without an address: the model's
+    lit = manager.hide_rules({bare.id: bare}, 'TAG-="uaccess"', owner=1000).splitlines()
+    assert 'SUBSYSTEM=="leds", ACTION=="add", KERNELS=="*:054C:05C4.*", ATTR{brightness}="0"' in lit
+    assert 'SUBSYSTEM=="leds", ACTION!="remove", KERNELS=="*:054C:05C4.*", RUN+="/bin/chown 1000 /sys$devpath/brightness"' in lit
     for owner in (0, None, True, '1000; rm -rf /', -1):              # never root's, never anything but a uid
         assert 'leds' not in manager.hide_rules(specs, 'TAG-="uaccess"', owner=owner)
     spec.enabled = False
@@ -644,7 +656,8 @@ def test_gate_lights_follow_what_plays_and_go_out_at_the_end(rig):
 
 def test_gate_lights_need_no_daemon_and_a_file_that_is_not_ours_is_left(tmp_path, caplog):
     tree = make_tree(tmp_path)
-    g = gate_mod.Gate(str(tmp_path / 'none.sock'), sysroot=tree.sys, devroot=tree.dev)
+    g = gate_mod.Gate(str(tmp_path / 'none.sock'), sysroot=tree.sys, devroot=tree.dev,
+                      sources=lambda: list(shaker_spec().sources.values()))
     g.sync_lights({tree.dev + '/hidraw24': True})
     assert g.flush() and leds(tree.ds4)['blue'] == 64                # the files are the user's: written without the daemon
     if os.getuid() != 0:
@@ -660,20 +673,53 @@ def test_gate_lights_need_no_daemon_and_a_file_that_is_not_ours_is_left(tmp_path
     g.close()
 
 
-def test_lights_out_puts_out_only_what_is_the_users(tmp_path, monkeypatch):
+def test_lights_are_only_the_installed_shaker_units(tmp_path):
+    """A second pad of the model (the one marth plays with) and the unnamed first pad keep their lights: the gate and
+    the window write only the controllers of the installed spec, each by its address."""
     tree = make_tree(tmp_path)
-    folder = tmp_path / 'sys' / 'class' / 'leds'
-    folder.mkdir()
-    for led in (tree.ds4 / 'leds').iterdir():
-        (folder / led.name).symlink_to(led)
-    (folder / 'broken').symlink_to(tmp_path / 'nowhere')
-    monkeypatch.setattr(gate_mod.os, 'getuid', lambda: os.stat(str(tmp_path)).st_uid + 1)
-    assert gate_mod.lights_out(tree.sys) == 0 and leds(tree.ds4)['blue'] == 255       # another user's: not touched
-    monkeypatch.setattr(gate_mod.os, 'getuid', lambda: 0)
-    assert gate_mod.lights_out(tree.sys) == 0 and leds(tree.ds4)['blue'] == 255       # root owns every LED: never as root
-    monkeypatch.setattr(gate_mod.os, 'getuid', lambda: os.stat(str(tmp_path)).st_uid)
-    assert gate_mod.lights_out(tree.sys) == 4 and leds(tree.ds4) == OFF_DS4
-    assert gate_mod.lights_out(str(tmp_path / 'no-sys')) == 0
+    other = tree.hid('1-1.5', '0003:054C:05C4.01E0', 0x054c, 0x05c4, DS4_NAME, 'hidraw30',
+                     [('input200', DS4_NAME, 'event300')],
+                     [('input200:red', 255), ('input200:green', 255), ('input200:blue', 255), ('input200:global', 1)],
+                     30, 'aa:bb:cc:dd:ee:ff')
+    lit = leds(other)
+    sources = list(shaker_spec().sources.values())
+    g = gate_mod.Gate(str(tmp_path / 'none.sock'), sysroot=tree.sys, devroot=tree.dev, sources=lambda: sources)
+    g.sync_lights({tree.dev + '/input/event300': True, tree.dev + '/input/event265': True})
+    assert g.flush() and leds(other) == lit and leds(tree.ds4)['blue'] == 64
+    g.sync_lights({})
+    assert g.flush() and leds(other) == lit and leds(tree.ds4) == OFF_DS4
+    g.close()
+    nothing = gate_mod.Gate(str(tmp_path / 'none.sock'), sysroot=tree.sys, devroot=tree.dev, sources=lambda: [])
+    nothing.sync_lights({tree.dev + '/input/event265': True})       # no spec installed: no light is touched
+    assert nothing.flush() and leds(tree.ds4) == OFF_DS4
+    nothing.close()
+    # the window, after a shaker process that was killed
+    (tree.ds4 / 'leds' / 'input102:blue' / 'brightness').write_text('64\n')
+    assert gate_mod.lights_out(sources, tree.sys, tree.dev) == 9     # the DualShock's four, the Switch's five
+    assert leds(tree.ds4) == OFF_DS4 and leds(tree.pro) == OFF_PRO and leds(other) == lit
+    assert gate_mod.lights_out([], tree.sys, tree.dev) == 0 and gate_mod.lights_out(sources, str(tmp_path / 'no-sys')) == 0
+
+
+def test_close_puts_the_lights_out_without_waiting_for_the_daemon(tmp_path, monkeypatch):
+    monkeypatch.setattr(gate_mod, 'TIMEOUT', 0.4)
+    tree = make_tree(tmp_path)
+    path = str(tmp_path / 'mute.sock')
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener.bind(path)
+    listener.listen(1)
+    g, _ = make_gate(SimpleNamespace(path=path, sys=tree.sys, dev=tree.dev))
+    node = tree.dev + '/input/event265'
+    g.sync_lights({node: True})
+    assert g.flush() and leds(tree.ds4)['blue'] == 64
+    g.want([node])                                                   # the thread now waits for a silent daemon
+    time.sleep(0.05)
+    g.sync_lights({node: True, tree.dev + '/hidraw22': True})       # (queued behind that request)
+    started = time.monotonic()
+    g.close(wait=0.1)
+    assert time.monotonic() - started < 0.3 and leds(tree.ds4) == OFF_DS4 and leds(tree.pro) == OFF_PRO
+    time.sleep(0.6)                                                  # the thread got to the queued "on": too late, not written
+    assert leds(tree.pro) == OFF_PRO and leds(tree.ds4) == OFF_DS4
+    listener.close()
 
 
 def test_unknown_led_layouts_are_left_alone(tmp_path):
@@ -694,6 +740,7 @@ def make_gate(rig, **kw):
     kw.setdefault('wrap', lambda node, fd: SimpleNamespace(path=node, fd=fd))
     kw.setdefault('sysroot', getattr(rig, 'sys', None))
     kw.setdefault('devroot', getattr(rig, 'dev', None))
+    kw.setdefault('sources', lambda: list(shaker_spec().sources.values()))         # (the installed spec)
     g = gate_mod.Gate(rig.path, direct_event=lambda node: opened.append(node) or 'direct:' + node,
                       direct_raw=lambda node: opened.append(node) or -1, **kw)
     return g, opened

@@ -21,8 +21,10 @@ came back:
     sync_lights(wanted)   -> each change becomes a job
 
 The controllers' lights are this process's own: the hide rules give the LED brightness files of a seat-shaker
-controller to the user (and put them out when the controller appears), and the thread writes them. `close()` puts out
-what was lit; the window does the same when the process died without doing it (lights_out)."""
+controller to the user (and put them out when the controller appears), and the thread writes them, only for a
+controller of the installed 'shaker' spec (that unit, by its address: never another pad of the model, never the
+unnamed first pad). `close()` puts out what was lit, itself, without waiting for a request the thread is in; the
+window does the same for those controllers when the process died without doing it (lights_out)."""
 import json
 import logging
 import os
@@ -32,7 +34,7 @@ import struct
 import threading
 import time
 
-from .proxy.shaker_broker import SOCKET, MAX_MESSAGE, device_of, lights_values
+from .proxy.shaker_broker import SOCKET, MAX_MESSAGE, device_of, lights_values, scan
 
 STATUS_FILE = '/run/oversteer/proxies.json'
 TIMEOUT = 1.0                   # s the gate's thread waits for the daemon's answer (the shaker's loop does not wait)
@@ -106,27 +108,42 @@ def fd_input_device(path, fd):
         raise
 
 
-def lights_out(sysroot=None):
-    """Put out every LED whose brightness file is this user's: only the seat-shaker controllers' are (the hide
-    rules give them to the user). For the window, when the shaker process ended without doing it. Returns the count."""
-    uid, count = os.getuid(), 0
-    if uid == 0:
-        return 0
-    folder = os.path.join(sysroot or SYSROOT, 'class', 'leds')
+_sources = (-1e9, [])
+
+
+def shaker_sources(ttl=5.0):
+    """The sources of the installed 'shaker' spec (the controllers the hide rules were written for), kept `ttl` s;
+    [] where none is installed."""
+    global _sources
+    now = time.monotonic()
+    if now - _sources[0] < ttl:
+        return _sources[1]
+    found = []
     try:
-        names = os.listdir(folder)
-    except OSError:
-        return 0
-    for name in names:
-        path = os.path.join(folder, name, 'brightness')
-        try:
-            if os.stat(path).st_uid != uid:
+        from .proxy.equipment import SHAKER_SPEC_ID
+        from .proxy.manager import system_dir_readable
+        from .proxy.spec import ProxySpec
+        spec = ProxySpec.load(os.path.join(system_dir_readable(), SHAKER_SPEC_ID + '.json'))
+        found = list(spec.sources.values()) if spec.enabled else []
+    except Exception:
+        pass
+    _sources = (now, found)
+    return found
+
+
+def lights_out(sources=None, sysroot=None, devroot=None):
+    """Put out the lights of the seat-shaker controllers that are plugged in (those of the installed spec, each by
+    its address: another pad of the model keeps its lights). For the window, when the shaker process ended without
+    doing it. Returns the number of LEDs written."""
+    count = 0
+    for dev in scan(shaker_sources() if sources is None else sources, sysroot or SYSROOT, devroot or DEVROOT):
+        for path, value in lights_values(dev, False).items():
+            try:
+                with open(path, 'w') as f:
+                    f.write(str(value))
+                count += 1
+            except OSError:
                 continue
-            with open(path, 'w') as f:
-                f.write('0')
-            count += 1
-        except OSError:
-            continue
     return count
 
 
@@ -135,7 +152,7 @@ class Gate:
     The rest are the tests' seams."""
 
     def __init__(self, path=None, clock=time.monotonic, direct_event=None, direct_raw=None, wrap=fd_input_device,
-                 sysroot=None, devroot=None):
+                 sysroot=None, devroot=None, sources=None):
         self.path = path
         self.clock = clock
         self._direct_event, self._direct_raw, self._wrap = direct_event, direct_raw, wrap
@@ -152,6 +169,8 @@ class Gate:
         self._up, self._slow = False, False
         self._lit = {}                  # node -> the state last asked for
         self._light_logged = False
+        self._light_lock = threading.Lock()
+        self._sources = sources or shaker_sources
         # the thread's own
         self._sock = None
         self._tried_at = -1e9
@@ -273,12 +292,12 @@ class Gate:
         return done.wait(timeout)
 
     def close(self, wait=0.5):
-        """The process ends: what was lit is put out, the connection closed; `wait` s for the thread at most."""
-        for node, on in list(self._lit.items()):
-            if on:
-                self._post(('light', node, False))
-        self._lit = {}
+        """The process ends: what was lit is put out here and now (the thread may be waiting for the daemon, and no
+        light is switched on after this), the connection closed; `wait` s for the thread at most."""
+        lit, self._lit = [node for node, on in self._lit.items() if on], {}
         thread, self._closed = self._thread, True
+        for node in lit:
+            self._do_light(node, False)
         self._jobs.put(None)
         if thread is not None:
             thread.join(wait)
@@ -336,9 +355,14 @@ class Gate:
         are root's: said once, then left alone."""
         try:
             dev = device_of(node, self.sysroot, self.devroot)
-            for path, value in (lights_values(dev, on) if dev is not None else {}).items():
-                with open(path, 'w') as f:
-                    f.write(str(value))
+            if dev is None or not any(dev.matches(source) for source in self._sources()):
+                return                  # not a seat-shaker controller of the installed set: its lights are its own
+            with self._light_lock:
+                if on and self._closed:
+                    return
+                for path, value in lights_values(dev, on).items():
+                    with open(path, 'w') as f:
+                        f.write(str(value))
         except OSError as e:
             if not self._light_logged:
                 self._light_logged = True

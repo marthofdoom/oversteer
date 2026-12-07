@@ -106,4 +106,5 @@ def _no_real_shaker_daemon(tmp_path, monkeypatch):
     monkeypatch.setattr(seat_shaker_gate, 'SOCKET', str(tmp_path / 'no-shaker.sock'))
     monkeypatch.setattr(seat_shaker_gate, 'STATUS_FILE', str(tmp_path / 'no-proxies.json'))
     monkeypatch.setattr(seat_shaker_gate, '_served', (0.0, frozenset()))
+    monkeypatch.setattr(seat_shaker_gate, '_sources', (-1e9, []))
     monkeypatch.setattr(seat_shaker_gate, 'SYSROOT', str(tmp_path / 'no-sys'))     # (nor writes its LED files)

@@ -280,19 +280,27 @@ How (decisions):
     output is then opened directly and its note says "proxy daemon not answering", not "not running". A
     descriptor nobody took within 5 s is closed.
 - **Lights** (marth: on while the shaker actually plays on the controller, off otherwise): the shaker process writes
-  them itself, and the daemon writes nothing under `/sys`. The generated tag file carries two lines per shaker model
-  (`manager.hide_rules(owner=…)`; the owner is the installing user's uid, never root and only ever a number):
-  `SUBSYSTEM=="leds", ACTION=="add", KERNELS=="*:054C:05C4.*", ATTR{brightness}="0"` puts each LED out when it
-  appears (the driver lights them at probe), and `… ACTION!="remove", … RUN+="/bin/chown UID /sys$devpath/brightness"`
-  gives that one file to the user. Only the LED devices under a shaker model's HID device are matched, by model as
-  for the raw node (a LED device carries no address), and only `brightness`: lights are not sensitive, and nothing
-  else under `/sys` changes hands. The gate's thread writes the files (`/sys/…/<HID device>/leds/*/brightness`, found
-  from the output's node; a known layout only: the DualShock's blue light bar, `blue` 64 and `global` 1, or the
-  Switch's player 1 LED): on while the output is open, the shaker on and telemetry live (a sample within 0.5 s from
-  a game that says it is running), off otherwise, and off when the process ends. A process that was killed cannot:
-  the window then puts out every LED whose brightness file is the user's (`seat_shaker_gate.lights_out`; only these
-  rules make one so), and a replug does it through udev. Without the rules (before the first install, another
-  user) the files are root's: the shaker says so once in its log and leaves the lights alone.
+  them itself, and the daemon writes nothing under `/sys`. They are scoped to the shaker's own units, so a second
+  pad of the model that is played with keeps its lights:
+  - The rules (`manager.hide_rules(owner=…)`, the tag file; the owner is the installing user's uid, never root and
+    only ever a number) put that unit's LEDs out when it is plugged in and give their `brightness` files, and
+    nothing else, to the user. A LED device has no address and udev matches parents, not siblings, so the address
+    is read from the HID device's input devices, from both sides, whichever the driver registers first: a `leds`
+    rule runs `grep -qixF -e ADDRESS /sys$devpath/../../input/input*/uniq && …` (hid-playstation names a LED after
+    its input device, so that is there), and an `input` rule matched by `ATTR{uniq}` does the same to
+    `../../leds/*/brightness` (hid-nintendo may register the LEDs first). A unit without a usable address falls
+    back to the model (`ATTR{brightness}="0"` and a plain `chown`), as its nodes do: then another pad of the model
+    is put out when plugged in.
+  - The gate's thread writes the files (`/sys/…/<HID device>/leds/*/brightness`, found from the output's node; a
+    known layout only: the DualShock's blue light bar, `blue` 64 and `global` 1, or the Switch's player 1 LED), and
+    only for a controller matching a source of the installed `shaker` spec (vendor, product, name, address): never
+    the unnamed first pad, never another unit. On while the output is open, the shaker on and telemetry live (a
+    sample within 0.5 s from a game that says it is running), off otherwise.
+  - At the end `Gate.close()` puts out what was lit itself, before anything else and without waiting for a request
+    its thread may be in; a queued "on" is dropped. A process that was killed cannot: the window then puts out the
+    plugged controllers of the installed spec, by the same match (`seat_shaker_gate.lights_out`).
+  - Without the rules (before the first install, another user, a Flatpak) the files are root's or read-only: the
+    shaker says so once in its log and leaves the lights alone.
   The unit keeps `ProtectKernelTunables=yes` with no write path into `/sys` at all, plus
   `CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE` (the socket's owner; a device node a distribution's rule gave
   another owner) and `DeviceAllow=char-hidraw rw`. `systemd-analyze verify` and `udevadm verify` pass on the
@@ -331,7 +339,7 @@ Order of operations and the races:
   read-only there) and before the first install they are left as the driver set them.
 
 Limits: a second controller of the same model loses its raw HID node (and everything, where the unit has no
-uniq), and its lights are put out when it is plugged in (the LED rule is by model). Only real HID controllers are
+uniq, its lights put out at plug-in too). Only real HID controllers are
 hidden. Unticking an output gives the controller back through another install;
 the desktop takes it back at the next replug.
 
