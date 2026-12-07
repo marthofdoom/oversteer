@@ -6,11 +6,11 @@
 - Engine and traction rumble from telemetry for any game: through a controller's rumble motors, or as a sound for a tactile transducer (bass shaker) on any sound output, with advice on which transducer suits the seat.
 - Switch Pro controllers play HD rumble: engine pitch on the low band and traction as pulses around the actuators' resonance, with the lock cycle felt on braking.
 - Several outputs at once: a checkbox per output found, each opened (and lost) on its own; older single-output settings still read.
-- Pads used for the shaker are hidden from games, and a mounting tip shows how to fix the shaker to the seat.
+- A pad you tick by name is hidden from games while the shaker uses it (Steam can still see a Switch Pro through its raw device; the app says so), and a mounting tip shows how to fix it to the seat.
 - The Flatpak now has sound access (`--socket=pulseaudio`) for the audio output.
 
 ### Steering force
-- RBR: brake pull from pedal pressure and each wheel's load, with the car's own scrub from ACR (else 30 mm). FH6's brake pull and torque steer were tried and left off: they could not be told apart from the force the game's tyres already give.
+- RBR: brake pull from pedal pressure and each wheel's load, with the car's own scrub from ACR (else 30 mm). FH6's brake pull and front-drive torque steer were tried and left off: FH6 sends no wheel loads, so its brake pull estimate stays too weak to feel (0.006 Nm), and torque steer needs the differential type, which no game sends.
 - RBR and FH6: impacts no longer flip the force; the tyre forces stay inside what grip and load allow. FH6's inferred force is smoother (about 10 % fewer steps at the rim, same level).
 - Tyre trail past the peak follows ACR's table per grip: the trail fades with the grip in use, then with slip past the peak. ACR cars play their own learnt scrub.
 - Parking speed (RBR, FH6): the weight at the wheel is played as friction from the tyres' twist, plus the kingpin's centring; both fade out by 2.5-5 m/s. Column friction is scaled like the torque, so only what your wheel lacks is added. Forza's rack is ready standing still. See `docs/ffb-parking-speed.md`.
