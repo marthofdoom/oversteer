@@ -107,6 +107,7 @@ class Model:
         'seat_shaker_left_zone': None,
         'seat_shaker_left_level': None,
         'seat_shaker_crossover': None,
+        'seat_shaker_strengths': None,
         'seat_shaker_right_zone': None,
         'seat_shaker_right_level': None,
         'countersteer_gear_guard': None,
@@ -191,6 +192,7 @@ class Model:
         'seat_shaker_left_zone': 'string',
         'seat_shaker_left_level': 'integer',
         'seat_shaker_crossover': 'integer',
+        'seat_shaker_strengths': 'string',
         'seat_shaker_right_zone': 'string',
         'seat_shaker_right_level': 'integer',
         'countersteer_gear_guard': 'boolean',
@@ -1060,7 +1062,8 @@ class Model:
     SHAKER_LEVEL = 100
     SHAKER_KEYS = ('seat_shaker', 'seat_shaker_device', 'seat_shaker_engine', 'seat_shaker_traction', 'seat_shaker_output',
                    'seat_shaker_audio_device', 'seat_shaker_outputs', 'seat_shaker_left_zone', 'seat_shaker_left_level',
-                   'seat_shaker_right_zone', 'seat_shaker_right_level', 'seat_shaker_crossover')
+                   'seat_shaker_right_zone', 'seat_shaker_right_level', 'seat_shaker_crossover',
+                   'seat_shaker_strengths')
     SHAKER_CROSSOVER = (80, 40, 200)      # Hz: default, lowest, highest (seat_shaker.SPLIT_HZ: the Linkwitz-Riley split between a pad and the Switch controller)
     SHAKER_ZONES = ('both', 'seat', 'pedals', 'off')      # what an audio channel plays (seat_shaker.ZONES, the mono mix, nothing)
     SHAKER_OUTPUTS = ('controller', 'audio', 'hd')
@@ -1081,8 +1084,9 @@ class Model:
                                  'seat_shaker_traction': int(section.get('seat_shaker_traction', cls.SHAKER_LEVEL)),
                                  'seat_shaker_output': section.get('seat_shaker_output', 'controller'),
                                  'seat_shaker_audio_device': section.get('seat_shaker_audio_device', '')}
-            if 'seat_shaker_outputs' in section:
-                cls.shaker_global['seat_shaker_outputs'] = section['seat_shaker_outputs']
+            for key in ('seat_shaker_outputs', 'seat_shaker_strengths'):
+                if key in section:
+                    cls.shaker_global[key] = section[key]
             for key in ('seat_shaker_left_zone', 'seat_shaker_right_zone'):
                 if key in section:
                     cls.shaker_global[key] = section[key]
@@ -1248,6 +1252,23 @@ class Model:
         self._set_shaker('seat_shaker_right_level', ll)
         if self.ui is not None:
             self.ui.set_seat_shaker_channels(self.get_seat_shaker_channels())      # (or the controls write the old values back)
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker_output_strengths(self):
+        """{output id: 0..100 %} of the pad and Switch outputs that were set (an id not there plays at 100 %)."""
+        try:
+            raw = json.loads(self._shaker_value('seat_shaker_strengths') or '{}')
+        except (ValueError, TypeError):
+            raw = {}
+        from .seat_shaker_process import clean_strengths
+        return {k: int(round(v * 100)) for k, v in clean_strengths(raw if isinstance(raw, dict) else {}).items()}
+
+    def set_seat_shaker_output_strengths(self, strengths):
+        """Merge {output id: 0..100 %} into the per-output strengths (pad:NAME, pad:, hd; each output is 100 % until set)."""
+        from .seat_shaker_process import clean_strengths
+        merged = dict(self.get_seat_shaker_output_strengths())
+        merged.update({k: int(round(v * 100)) for k, v in clean_strengths(strengths).items()})
+        if self._set_shaker('seat_shaker_strengths', json.dumps(merged, sort_keys=True)) and self.ui is not None:
             self.ui.controller.apply_seat_shaker()
 
     def set_seat_shaker_crossover(self, value):

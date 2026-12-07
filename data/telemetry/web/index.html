@@ -2944,6 +2944,15 @@ function buildCs() {
         label.style.cssText = "display:flex;align-items:center;gap:10px;min-height:34px";
         label.append(lamp, box, el("span", text));
         box.lamp = lamp;
+        if (id !== "audio") {                                   // a pad's or the Switch controller's own strength, 0 to 100 %
+          const range = document.createElement("input"), shown = el("span", "100 %", "val num");
+          range.type = "range"; range.min = 0; range.max = 100; range.step = 5; range.value = 100;
+          range.title = "This output's strength on top of the engine and traction levels: the level match between a pad and the Switch controller. 0 is silent; anything above it is still felt.";
+          range.setAttribute("aria-label", text + " strength");
+          range.addEventListener("input", () => { shown.textContent = range.value + " %"; outsTouch(); change("seat_shaker_output_strengths", {[id]: Number(range.value)}); });
+          label.append(range, shown);
+          box.range = range; box.shown = shown;
+        }
         box.addEventListener("change", () => {
           outsTouch();
           change("seat_shaker_outputs", outsRow.boxes.filter(([, b]) => b.checked).map(([i]) => i));
@@ -2957,6 +2966,10 @@ function buildCs() {
       const light = spec.lights && spec.lights[id];       // green: open; amber: found, not open (the reason); grey: not connected
       box.lamp.className = "out-lamp " + (light ? light[0] : "grey");
       box.lamp.title = light ? light[1] : "";
+      if (box.range && !busy(outsRow)) {
+        const pct = spec.strengths && spec.strengths[id] !== undefined ? spec.strengths[id] : 100;
+        box.range.value = pct; box.shown.textContent = pct + " %";
+      }
       if (!busy(outsRow)) box.checked = spec.value.includes(id);
     }
     const note = spec.value.includes("hd") && spec.notes && spec.notes.hd;

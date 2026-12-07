@@ -1832,6 +1832,7 @@ class GtkUi:
                 box.remove(child)
             self._seat_shaker_checks = []
             self._seat_shaker_lamps = {}
+            self._seat_shaker_scales = {}
             for ident, label, note in options:
                 check = Gtk.CheckButton(label=label)
                 check.set_active(ident in chosen)
@@ -1843,11 +1844,41 @@ class GtkUi:
                 line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 line.pack_start(lamp, False, False, 0)
                 line.pack_start(check, False, False, 0)
+                if ident != 'audio':                         # a pad's or the Switch controller's own strength (the sound output has its channels')
+                    scale = self._response_scale(0, 100, 5)
+                    scale.set_size_request(110, -1)
+                    scale.set_tooltip_text(_(self.SEAT_SHAKER_STRENGTH_TOOLTIP))
+                    scale.connect('value-changed', lambda w, ident=ident: self._on_seat_shaker_strength(ident, w))
+                    self._seat_shaker_scales[ident] = scale
+                    line.pack_end(self._response_row(scale), False, False, 0)
                 box.pack_start(line, False, False, 0)
                 self._seat_shaker_checks.append((ident, check))
             box.show_all()
         finally:
             self._seat_shaker_filling = False
+        self._sync_seat_shaker_strengths()
+
+    SEAT_SHAKER_STRENGTH_TOOLTIP = ("This output's strength, 0 to 100 %, on top of the engine and traction levels: the level match between "
+                                    "a pad and the Switch controller. 0 is silent; anything above it is still felt.")
+
+    def _sync_seat_shaker_strengths(self):
+        """The per-output strength scales from the model."""
+        try:
+            strengths = self.controller.model.get_seat_shaker_output_strengths()
+        except Exception:
+            strengths = {}
+        self._seat_shaker_filling_strength = True
+        try:
+            for ident, scale in getattr(self, '_seat_shaker_scales', {}).items():
+                value = strengths.get(ident, 100)
+                if int(scale.get_value()) != value:
+                    scale.set_value(value)
+        finally:
+            self._seat_shaker_filling_strength = False
+
+    def _on_seat_shaker_strength(self, ident, scale):
+        if not getattr(self, '_seat_shaker_filling_strength', False):
+            self.controller.model.set_seat_shaker_output_strengths({ident: int(scale.get_value())})
 
     SEAT_SHAKER_LIGHTS = {'green': '#2ea043', 'amber': '#d29922', 'grey': '#8b949e'}
 
@@ -1938,6 +1969,7 @@ class GtkUi:
         self._fill_seat_shaker_outputs(outputs)
         self._show_seat_shaker_outputs(tuple(outputs))
         self.set_seat_shaker_channels(channels)
+        self._sync_seat_shaker_strengths()
         if crossover is not None and int(self.seat_shaker_crossover.get_value()) != int(crossover):
             self._seat_shaker_filling_xo = True
             self.seat_shaker_crossover.set_value(int(crossover))

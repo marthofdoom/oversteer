@@ -191,7 +191,7 @@ class Bridge:
                 self.refresh()
             shaker_only = (isinstance(payload.get('set'), dict) and payload['set']
                            and all(k in ('seat_shaker', 'seat_shaker_output', 'seat_shaker_outputs', 'seat_shaker_left_zone',
-                                         'seat_shaker_right_zone', 'seat_shaker_crossover') or k in SHAKER_NUMBERS for k in payload['set'])) \
+                                         'seat_shaker_right_zone', 'seat_shaker_crossover', 'seat_shaker_output_strengths') or k in SHAKER_NUMBERS for k in payload['set'])) \
                 or payload.get('do') in SHAKER_ACTIONS
             if (not self.caps and not shaker_only) or self.controller.model is None:
                 raise Rejected(409, "No wheel is connected")
@@ -289,6 +289,12 @@ class Bridge:
             if isinstance(value, bool) or not isinstance(value, int):
                 raise Rejected(400, "{} must be a whole number".format(key))
             return min(max(value, 0), 100)
+        if key == 'seat_shaker_output_strengths':
+            from .seat_shaker_process import clean_strengths
+            if not isinstance(value, dict) or len(value) > 16 or any(isinstance(v, bool) or not isinstance(v, int) for v in value.values()) \
+                    or len(clean_strengths(value)) != len(value):
+                raise Rejected(400, "seat_shaker_output_strengths must map pad and Switch outputs (hd, pad:NAME) to whole percentages")
+            return {k: min(max(v, 0), 100) for k, v in value.items()}
         if key == 'seat_shaker_crossover':
             return _int(value, key, *Model.SHAKER_CROSSOVER[1:])
         if key == 'seat_shaker':
@@ -511,7 +517,8 @@ class Bridge:
             options = [(o, o, '') for o in chosen]
         out['seat_shaker_outputs'] = {'value': chosen, 'options': [[i, label] for i, label, _note in options],
                                       'notes': {i: note for i, _label, note in options if note}, 'enabled': True,
-                                      'lights': {i: list(v) for i, v in (lights or {}).items()}}
+                                      'lights': {i: list(v) for i, v in (lights or {}).items()},
+                                      'strengths': model.get_seat_shaker_output_strengths()}
         for key, getter in (('seat_shaker_engine', model.get_seat_shaker_engine), ('seat_shaker_traction', model.get_seat_shaker_traction)):
             out[key] = {'value': getter(), 'min': 0, 'max': 100, 'step': 1, 'enabled': on}
         low, high = Model.SHAKER_CROSSOVER[1:]

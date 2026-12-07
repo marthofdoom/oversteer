@@ -197,6 +197,8 @@ rattles or buzzes loose. A controller that only lies on the seat loses most of i
 
 ## Recommended controllers
 
+Each pad output and the Switch controller has its own strength, 0 to 100 % (default 100; `seat_shaker_strengths`, a JSON map keyed by output id: `hd`, `pad:NAME`, `pad:`; app-wide; a slider on the output's row in the window and on the web page, sent live like the crossover). It scales the requested amplitude after routing and before the feel floor / `ERM_START`, so any strength above 0 is still lifted to what is felt and 0 is silent; it is the level match between the two devices. The audio output has its channels' strengths instead.
+
 A DualShock 4 (Sony 054c:05c4 / 09cc; any rumble pad works: Xbox-style, any FF_RUMBLE device that is not a wheel) for the
 low end plus a Switch Pro Controller on its USB cable for the higher frequencies. Each kind has a reproduction range: an
 ERM pad's heavy (strong) motor reproduces what is low (the gear change's 32 Hz clunk, the engine's firing frequency at low

@@ -1057,3 +1057,69 @@ def test_changing_the_crossover_takes_effect_live_in_the_running_shaker_process(
     proc = sp.ShakerProcess()
     proc.set_crossover(5)
     assert proc._crossover == 40.0
+
+
+# -- each output's own strength --
+
+def test_output_strengths_round_trip_clamp_and_ignore_audio(tmp_path):
+    from oversteer.model import Model
+    store = str(tmp_path / 'seat_shaker.ini')
+    old = Model.shaker_store, Model.shaker_global
+    try:
+        Model.load_shaker_store(store)
+        model = Model.__new__(Model)
+        model.data, model.ui = {'seat_shaker': None}, None
+        assert model.get_seat_shaker_output_strengths() == {}                        # every output 100 % until set
+        model.set_seat_shaker_output_strengths({'hd': 60, 'pad:': 250, 'audio': 10, 'pad:DualShock 4': -5})
+        assert model.get_seat_shaker_output_strengths() == {'hd': 60, 'pad:': 100, 'pad:DualShock 4': 0}
+        model.set_seat_shaker_output_strengths({'hd': 30})                            # merged
+        Model.load_shaker_store(store)
+        other = Model.__new__(Model)
+        other.data, other.ui = {'seat_shaker': None}, None
+        assert other.get_seat_shaker_output_strengths()['hd'] == 30 and other.get_seat_shaker_output_strengths()['pad:'] == 100
+    finally:
+        Model.shaker_store, Model.shaker_global = old
+    assert sp.clean_strengths({'hd': 50, 'audio': 50, 'x': 1, 'pad:': 'a'}) == {'hd': 0.5}
+
+
+def test_strength_scales_the_requested_amplitude_before_the_floor_and_zero_is_silent():
+    parts = {'hz': 200.0, 'engine': 0.8, 'thump': 0.0}
+    for compensate in (False, True):
+        m = hd.HdMapper(compensate=compensate)
+        full = m.bands(parts, 0.0)[0][1]
+        half = m.bands(parts, 0.0, scale=0.5)[0][1]
+        off = m.bands(parts, 0.0, scale=0.0)[0]
+        assert off[1] == 0.0 and off[3] == 0.0                                    # 0 %: silent (zero amplitudes: set() sends neutral)
+        assert half < full
+        assert half == pytest.approx(hd.feel(200.0, 0.4) if compensate else 0.4)
+    low = hd.HdMapper(compensate=True).bands(parts, 0.0, scale=0.05)[0][1]           # a small strength is still lifted to the floor
+    assert low >= hd.feel_floor(200.0)
+    texture = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'spin': 0.6, 'v_spinning': 20.0}
+    m = hd.HdMapper(compensate=True)
+    m._rand = lambda: 0.0
+    side = m.bands(texture, 1.0, scale=0.0)[0]
+    assert side[1] == 0.0 and side[3] == 0.0
+
+
+def test_the_child_applies_each_outputs_strength_live_to_its_own_device(monkeypatch):
+    def run(strengths):
+        pads, opened = [], []
+
+        def opener(path):
+            pads.append(FakeDev(path, 'pad', (ecodes.FF_RUMBLE,)))
+            return pads[-1]
+
+        def hd_opener(candidate, o):
+            opened.append(FakeHd(candidate))
+            return opened[-1]
+        cfg = ('cfg', True, None, 100, 100, 'controller', None, ('pad:', 'hd'))
+        _run_child(monkeypatch, [(0.1, cfg, None), (0.5, ('xo', 200.0), None), (0.5, ('str', strengths), S)], opener=opener,
+                   hd_opener=hd_opener, hd_finder=lambda d: RAW)
+        return [u[1] for p in pads for u in p.uploads if u[1] or u[2]], [s[0][1] for o in opened for s in o.sets if s[0] is not None]
+    pad_full, hd_full = run({})
+    pad_off, hd_half = run({'pad:': 0.0, 'hd': 0.5})
+    assert pad_full and max(pad_full) > 0.0 and not pad_off                          # the pad at 0 %: nothing
+    assert hd_full and hd_half and max(hd_half) < max(hd_full)                       # the Switch controller at 50 %: weaker, still played
+    proc = sp.ShakerProcess()
+    proc.set_strengths({'hd': 40, 'audio': 90})
+    assert proc._strengths == {'hd': 0.4}

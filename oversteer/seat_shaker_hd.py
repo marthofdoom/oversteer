@@ -251,10 +251,14 @@ class HdMapper:
             return (strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spinning'))
         return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, None
 
-    def bands(self, parts, now=0.0, route='full', split=SPLIT_HZ):
+    def bands(self, parts, now=0.0, route='full', split=SPLIT_HZ, scale=1.0):
         """(left, right), each (low Hz, low amplitude, high Hz, high amplitude), the two the same; None for silence.
         route 'high': another output reproduces the low end (see engine); traction is above the crossover already."""
         engine, traction = self.engine(parts, route, split), self.traction(parts, now)
+        if engine is not None:                          # this output's strength: on the requested amplitude, before the feel floor
+            engine = (engine[0], engine[1] * scale)
+        if traction is not None:
+            traction = (traction[0] * scale, traction[1], traction[2])
         if engine is None and traction is None:
             return None, None
         low_hz, low = engine or (RESONANCE[0], 0.0)

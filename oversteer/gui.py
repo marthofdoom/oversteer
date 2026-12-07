@@ -825,6 +825,7 @@ class Gui:
                                     model.get_seat_shaker_audio_device(), model.get_seat_shaker_outputs())
         self.seat_shaker.set_channels(*model.get_seat_shaker_channels())
         self.seat_shaker.set_crossover(model.get_seat_shaker_crossover())
+        self.seat_shaker.set_strengths(model.get_seat_shaker_output_strengths())
         telemetry = self.telemetry
         if wanted and telemetry is None:
             self.apply_rev_leds()
