@@ -51,7 +51,8 @@ def test_a_result_without_the_figures_gives_none(bad):
     assert fd.wheel_values(bad) is None
 
 
-def test_added_friction_is_the_real_column_scaled_minus_the_wheels_own_and_never_below_0():
+def test_added_friction_is_the_real_column_scaled_minus_the_wheels_own_and_never_below_0(monkeypatch):
+    monkeypatch.setattr(fd, 'COLUMN_COULOMB_NM', 0.75)                  # (a column with friction: the shipped value is 0, ACR's force shows none)
     own = (470, 670, 640, 1370, 5000)                        # the G29's stored 0.064 FS
     rho = 0.797
     d, f = fd.column_targets(0.3, 3.5, own, friction_scale=rho)
@@ -68,7 +69,8 @@ def test_added_friction_is_the_real_column_scaled_minus_the_wheels_own_and_never
     assert f == own[2]
 
 
-def test_column_targets_scale_with_s_and_the_peak_and_never_go_under_the_wheels_own():
+def test_column_targets_scale_with_s_and_the_peak_and_never_go_under_the_wheels_own(monkeypatch):
+    monkeypatch.setattr(fd, 'COLUMN_COULOMB_NM', 0.75)                  # (a column with friction: the shipped value is 0, ACR's force shows none)
     d, f = fd.column_targets(0.4, 3.5, (470, 670, 500, 1250, 5000))
     assert d == round(0.17 * math.pi / 180 * 0.4 / 3.5 * 1e6) and f == round(0.75 * 0.4 / 3.5 * 1e4)
     # a light scale: friction held at the wheel's own unless removal is asked for; damping is the car's (the driver
@@ -150,7 +152,8 @@ def test_the_device_reads_hands_and_live_friction(tmp_path):
     assert Device.get_ffb_hands(SimpleNamespace(dev_path=wheel_dir(tmp_path / 'x', ext_force='0'))) is None
 
 
-def test_the_stage_writes_the_column_when_it_changes_and_zero_when_off(tmp_path):
+def test_the_stage_writes_the_column_when_it_changes_and_zero_when_off(tmp_path, monkeypatch):
+    monkeypatch.setattr(fd, 'COLUMN_COULOMB_NM', 0.75)                  # (a column with friction: the shipped value is 0, ACR's force shows none)
     path = wheel_dir(tmp_path, ffb_dyn_damping='0\n', ffb_dyn_friction='0\n', ffb_align='0 0 0 60000\n', range='900\n')
     seen = []
     stage = fd.DynStage(path, lambda t, name, *v: seen.append((name, v)))
@@ -1368,3 +1371,10 @@ def test_fast_spin_relief_setting_round_trips(tmp_path):
     fresh.load(profile)
     assert fresh.get_countersteer_fast_spin_relief() is True
     assert fresh.get_countersteer_dynamics() == (True, True, False)
+
+
+def test_the_shipped_column_has_no_coulomb_friction_beyond_the_wheels_own():
+    own = (470, 670, 640, 1370, 5000)
+    assert fd.COLUMN_COULOMB_NM == 0.0
+    assert fd.column_targets(0.3, 3.5, own, friction_scale=0.8)[1] == own[2]            # nothing added; the twist is
+    assert fd.column_targets(0.3, 3.5, own, friction_scale=0.8, twist_nm=0.5)[1] == round(0.5 / 3.5 * 1e4)
