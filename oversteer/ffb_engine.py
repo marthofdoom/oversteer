@@ -2174,6 +2174,7 @@ class ForzaRack(RackForce):
         self._lead_fy = None
         self._sa_lp = self._sa_sample = None             # (the front slip angle through the tyre's relaxation lag: [game time, value], the sample it is for)
         self._impact, self._imp_mode, self._imp_cap = ffb_forza.ImpactGate(ramp=True), ffb_forza.ImpactGate.OK, math.inf
+        self._tyre, self._tyre_fy, self._xf, self._xf_at = ffb_forza.SlipLead(), None, 0.0, None   # (the tyres' own Fy_f for the impacts, its share played)
         self._fy_last = [0.0, 0.0]                      # (the last good Fy_f of _front and of the lead)
         self.rdot = self.rdot_tyre = 0.0
         self._rdot_lp = None                            # (the yaw acceleration through the tyres' relaxation lag: [game time, value])
@@ -2256,8 +2257,41 @@ class ForzaRack(RackForce):
             mode = self._impact.check(t, fy_f, fy_r, cap_f, k * (1.0 - bl), ffb_forza.relaxation_s(sample.speed))
         self._imp_mode, self._imp_cap = mode, cap_f
 
+    def _tyre_update(self, t, sample):
+        """What the front tyres are doing from their own slip, for the samples the impact gate does not pass: the slip through its relaxation
+        lag (_lagged_slip) on the curve (ffb_forza.SlipLead.curve) at the slope learnt against Newton's Fy_f while the gate says OK, within the
+        grip's mu x the static front load. `_xf` is the share of it played, moved over the relaxation time sigma / V: up while the gate holds
+        or clips Newton (a contact force, not a tyre's), down when it passes again, so neither edge is a step."""
+        self._tyre_fy = None
+        sa, accel = sample.slip_angle, sample.accel
+        if sa is not None and len(sa) > 1 and ffb_forza.finite(sa[0]) and ffb_forza.finite(sa[1]) and self.mass > 0.0:
+            slip = self._lagged_slip(sample, 0.5 * (sa[0] + sa[1]))
+            bl = ffb_forza.front_share(sample.drivetrain)
+            if self._imp_mode == ffb_forza.ImpactGate.OK and accel is not None and len(accel) > 1 and ffb_forza.finite(accel[1]):
+                self._tyre.step(t, ffb_forza.front_lateral(self.mass, bl, accel[1], self.rdot_tyre, di=self.YAW_WEIGHT), slip)
+            if self._tyre.g:
+                cap = (self._limit_grip.mu() or ffb_forza.TP0_MU_RANGE[1]) * self.mass * bl * ffb_forza.G
+                self._tyre_fy = min(max(self._tyre.g * self._tyre.curve(slip), -cap), cap)
+        g = sample.game_time if ffb_forza.finite(sample.game_time) else t
+        dt = 0.0 if self._xf_at is None or not 0.0 <= g - self._xf_at <= self.YAW_GAP else g - self._xf_at
+        self._xf_at = g
+        if self._tyre_fy is None:
+            self._xf = 0.0
+        else:
+            step = dt / ffb_forza.relaxation_s(sample.speed)
+            self._xf = min(self._xf + step, 1.0) if self._imp_mode != ffb_forza.ImpactGate.OK else max(self._xf - step, 0.0)
+
     def _bounded(self, fy, slot):
-        """Newton's Fy_f through the impact verdict: as it is, the last good one (HOLD), or held to the cap (CLIP)."""
+        """Newton's Fy_f through the impact verdict. While the gate holds or clips it, the tyres' own (_tyre_update) where there is a slip
+        channel, faded in and out over the relaxation time from the last good Newton; without one: the last good one (HOLD), or held to
+        the cap (CLIP)."""
+        tyre, w = self._tyre_fy, self._xf
+        if tyre is not None and (w > 0.0 or self._imp_mode != ffb_forza.ImpactGate.OK):
+            if self._imp_mode == ffb_forza.ImpactGate.OK:
+                self._fy_last[slot] = fy
+            else:
+                fy = self._fy_last[slot]
+            return (1.0 - w) * fy + w * tyre
         if self._imp_mode == ffb_forza.ImpactGate.HOLD:
             return self._fy_last[slot]
         if self._imp_mode == ffb_forza.ImpactGate.CLIP:
@@ -2449,6 +2483,7 @@ class ForzaRack(RackForce):
             ffb_carprops.STORE.set_mass(self.car, self.mass, self._pi)
         self._events(t, sample, ffb_forza.front_share(sample.drivetrain))
         self.rdot_tyre = self._tyre_rdot(t, sample)
+        self._tyre_update(t, sample)
         self._lead_update(t, sample)
         if self.car is not None and self.moving:
             self._learn_lock(t, sample, dt)

@@ -193,3 +193,32 @@ def test_forza_yaw_acceleration_follows_the_tyres_lag_not_a_single_sample():
     assert abs(jit[0]) < abs(rack.rdot) and abs(jit[0]) < 0.8 * 0.02 / dt  # the lagged reading is under the raw one
     after = _yawing(rack, 31 * dt, dt, 2, lambda i: 0.0)
     assert max(abs(x) for x in after) < abs(rack.rdot) + 1.0 and still[-1] == 0.0
+
+
+def test_forza_a_held_impact_plays_the_tyres_own_force_from_their_slip_without_a_step():
+    import math
+    rack = fe.ForzaRack()
+    rack.reset('forza-fh/4259')
+    t, dt = 0.0, 1.0 / 60.0
+
+    def sample(i, ay=None):
+        slip = 0.4 * math.sin(i / 20.0)
+        return fsample(t, speed=30.0, ay=-12.0 * slip / 0.4 if ay is None else ay, yaw=0.0, dt='awd', slip_angle=(slip,) * 4)
+    for i in range(600):                                   # a slalom: the slip and Newton's force agree, the slope is learnt
+        rack.feed(t, sample(i), None)
+        t += dt
+    assert rack._tyre.g and rack._xf == 0.0
+    last = rack._front(sample(600), None, None)
+    modes, outs = [], []
+    for i in range(600, 606):                              # a wall: a_y -134.9 for six samples
+        s = sample(i, ay=-134.9)
+        rack.feed(t, s, None)
+        modes.append(rack._imp_mode)
+        outs.append(rack._front(s, None, None))
+        t += dt
+    assert any(m != GATE.OK for m in modes) and rack._xf > 0.0
+    assert all(abs(b - a) < 0.5 * abs(last) + 50.0 for a, b in zip([last] + outs, outs))
+    for i in range(606, 700):                              # and back to Newton: the share played falls to 0
+        rack.feed(t, sample(i), None)
+        t += dt
+    assert rack._xf == 0.0
