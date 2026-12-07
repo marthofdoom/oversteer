@@ -157,6 +157,23 @@ class Identity:
         return data
 
 
+SHAKER_HD_ID = (0x057e, 0x2009)        # the Switch Pro Controller (seat_shaker_hd's 'hd' output)
+
+
+def shaker_held(outputs, vendor, product, name):
+    """Whether a device is chosen as a seat-shaker output ('hd': the Switch Pro, 'pad:NAME': that pad by name; the
+    caller resolves a bare 'pad:' to the pad the shaker would pick, see Controller._shaker_outputs). Such a device is
+    neither combined nor hidden: the shaker has to open it. `name` is the evdev name, or a source's name pattern
+    (a combined spec's '^name$'); both are compared literally."""
+    for out in outputs or ():
+        if out == 'hd' and (vendor, product) == SHAKER_HD_ID:
+            return True
+        pad = out[4:] if out.startswith('pad:') else ''
+        if pad and name in (pad, '^' + re.escape(pad) + '$'):
+            return True
+    return False
+
+
 @dataclass
 class SourceSpec:
     """A physical device the proxy reads from."""

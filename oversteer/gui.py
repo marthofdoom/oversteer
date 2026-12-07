@@ -33,6 +33,25 @@ from . import handbrake_calibration as hbcal
 from .linear_chart import LinearChart
 from .performance_chart import PerformanceChart
 
+def resolve_shaker_outputs(on, outputs, pads):
+    """The seat-shaker outputs that hold a device, by name: none while the shaker is off; a bare 'pad:' becomes the
+    first rumble pad (pad_candidates, never a wheel) the named ones don't take, as the shaker picks it."""
+    if not on:
+        return ()
+    here = {name for _path, name in pads}
+    named = {o[4:] for o in outputs if o.startswith('pad:') and o[4:] in here}
+    out = []
+    for o in outputs:
+        if o.startswith('pad:') and o != 'pad:' and o[4:] not in here:
+            continue                # only a rumble pad that is here can be held, never a wheel typed in by name
+        if o == 'pad:':
+            free = [name for _path, name in pads if name not in named]
+            o = 'pad:' + free[0] if free else None
+        if o and o != 'audio' and o not in out:
+            out.append(o)
+    return tuple(out)
+
+
 class Gui:
 
     button_labels = [
@@ -136,6 +155,7 @@ class Gui:
         self.pedal_axes = {}
         self.pedals_defaulted = set()     # device ids whose pedals we already straightened
         self.combine_busy = False
+        self._shaker_held = ()
         self.combine_timer = None
         self.button_config = [-1] * 9
         self.button_config[0] = [-1]
@@ -271,14 +291,18 @@ class Gui:
         if not os.path.exists(path):
             return None
         try:
-            return ProxySpec.load(path)
+            spec = ProxySpec.load(path)
         except SpecError as e:
             logging.warning("combined spec: %s", e)
             return None
+        from .proxy.equipment import drop_shaker_sources
+        return drop_shaker_sources(spec, self._shaker_outputs())
 
     def refresh_equipment(self):
-        from .proxy.equipment import list_equipment, COMBINE_DEFAULT, KIND_WHEEL
+        from .proxy.equipment import list_equipment, shaker_held, COMBINE_DEFAULT, KIND_WHEEL, KIND_GAMEPAD
         from .proxy.manager import ProxyManager
+        self.prune_shaker_holds()
+        shaker = self._shaker_outputs()
         spec = self._load_combined_spec()
         wanted = None
         if spec is not None:
@@ -303,22 +327,28 @@ class Gui:
         self.equipment = list_equipment()
         wheel_seen = False
         for eq in self.equipment:
-            if eq.sys_path in previous:
+            held = shaker_held(shaker, eq.vendor, eq.product, eq.name)
+            if held:
+                include = False
+            elif eq.sys_path in previous:
                 include = previous[eq.sys_path]
             elif wanted is not None:
-                include = (eq.vendor, eq.product) in wanted
+                # a pad that can rumble is only ever combined by an explicit tick, never carried over
+                include = (eq.vendor, eq.product) in wanted and not (eq.kind == KIND_GAMEPAD and eq.ff)
             else:
                 include = eq.kind in COMBINE_DEFAULT and (eq.kind != KIND_WHEEL or not wheel_seen)
             if eq.kind == KIND_WHEEL and include:
                 wheel_seen = True
-            if eq.node in attached:
+            if held:
+                state = _("Used as a seat shaker")
+            elif eq.node in attached:
                 state = _("in combined device")
             elif not eq.readable:
                 state = _("hidden from games")
             else:
                 state = _("visible to games")
             rows.append((include, eq.kind, eq.name, eq.usb_id, state, eq.sys_path))
-        self.ui.set_equipment(rows)
+        self.ui.set_equipment(rows, {eq.sys_path for eq in self.equipment if shaker_held(shaker, eq.vendor, eq.product, eq.name)})
         from .proxy.manager import system_dir_readable
         installed = None
         try:
@@ -416,6 +446,32 @@ class Gui:
         self.refresh_combine_status()
         return False
 
+    def prune_shaker_holds(self):
+        """A device the shaker now uses leaves the combined device and the hide rules (a reinstall through
+        equipment_changed). Never while a Wine game runs: that would pop a dialog and restart the proxy; it waits
+        (the held set is left as it was) and refresh_equipment tries again once the game has exited."""
+        held = self._shaker_outputs()
+        if held == self._shaker_held:
+            return
+        if held and self._combined_lists(held):
+            from .proxy.manager import wine_running
+            if wine_running():
+                return
+            self._shaker_held = held
+            self.equipment_changed()
+        else:
+            self._shaker_held = held
+
+    def _combined_lists(self, held):
+        """Whether the saved combined spec still has a source of a device in `held`."""
+        from .proxy.spec import ProxySpec, SpecError, shaker_held
+        path = self._combined_spec_path()
+        try:
+            spec = ProxySpec.load(path) if os.path.exists(path) else None
+        except SpecError:
+            return False
+        return spec is not None and any(shaker_held(held, s.vendor, s.product, s.name) for s in spec.sources.values())
+
     def equipment_changed(self):
         spec = self._load_combined_spec()
         if spec is not None and spec.enabled:
@@ -434,7 +490,10 @@ class Gui:
         if self.combine_busy:
             return
         included = set(self.ui.get_included_equipment())
-        selected = [eq for eq in self.equipment if eq.sys_path in included]
+        from .proxy.equipment import shaker_held
+        shaker = self._shaker_outputs()
+        selected = [eq for eq in self.equipment if eq.sys_path in included
+                    and not shaker_held(shaker, eq.vendor, eq.product, eq.name)]
         path = self._combined_spec_path()
         if state:
             wheel = next((eq for eq in selected if eq.kind == KIND_WHEEL), None)
@@ -445,7 +504,7 @@ class Gui:
             others = [eq for eq in selected if eq is not wheel]
             try:
                 identity = 'generic' if self.ui.get_combine_generic() else 'wheel'
-                specs = [build_combined_spec(wheel, others, spec_id=self.COMBINED_ID, identity=identity)]
+                specs = [build_combined_spec(wheel, others, spec_id=self.COMBINED_ID, identity=identity, shaker=shaker)]
                 previous = [s for s in [self._load_combined_spec()] if s is not None]
                 specs = carry_calibration(specs, previous)
             except Exception as e:
@@ -788,6 +847,15 @@ class Gui:
         """Kickback's switch and level (FFB tab, under the Countersteer switch) to the engine."""
         self.ffb_engine.set_kick(self.model.get_countersteer_kick(), self.model.get_countersteer_kick_level())
 
+    def _shaker_outputs(self):
+        """The outputs the shaker holds now (the switch is on; a bare 'pad:' resolved to the pad it would pick)."""
+        from .seat_shaker_process import pad_candidates
+        model = self.model
+        if model is None or not model.get_seat_shaker():
+            return ()
+        outputs = model.get_seat_shaker_outputs()
+        return resolve_shaker_outputs(True, outputs, pad_candidates() if 'pad:' in outputs else [])
+
     def _shaker_wanted(self):
         return bool(self.model is not None and self.model.get_seat_shaker())
 
@@ -826,6 +894,7 @@ class Gui:
         self.seat_shaker.set_channels(*model.get_seat_shaker_channels())
         self.seat_shaker.set_crossover(model.get_seat_shaker_crossover())
         self.seat_shaker.set_strengths(model.get_seat_shaker_output_strengths())
+        self.prune_shaker_holds()
         telemetry = self.telemetry
         if wanted and telemetry is None:
             self.apply_rev_leds()
