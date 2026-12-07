@@ -87,18 +87,22 @@ and an audio channel set to "both") is the parts at weight 1, exactly as before 
 from 1.5 to 1.17); FH6 309, 199, 149, 117, 100, 90 (steps 1.55 to 1.12). A first gear with few samples (FH6: 22, 13) is
 poor, since a car is rarely over 3 m/s in it.
 
-| Game (captures) | Shifts | Classes |
+| Game (captures) | Shifts | Classes (log label only) |
 | --- | --- | --- |
-| ACR (3) | 375 | clean 24, rough 198, unblipped down 126, missed 21, engage 6 |
-| RBR (2) | 284 | clean 103, rough 120, unblipped down 38, flat 13, engage 5, missed 4, over-rev 1 |
-| FH6 (2) | 564 | clean 267, flat 194, rough 60, missed 27, over-rev 4, unblipped down 11, engage 1 |
+| ACR (3) | 372 | clean 29, rough 273, unblipped down 44, missed 20, engage 6 |
+| RBR (2) | 284 | clean 98, flat 13, rough 121, unblipped 45 |
+| FH6 (2) | 558 | clean 262, flat 195, rough 61, missed 27 |
 
-The mismatch is the largest |rpm - the new gear's input rpm| from the gear change to the engagement (rpm within 4 % of the
-input, or the clutch back; at most 0.5 s, past that 'missed'). Measured that way every game looks rougher than from one
-reading at 40 ms (ACR: 198 rough, 126 unblipped of 375), because the gear index flips before the rpm settles, so the
-excursion that comes first is counted. Whether that excursion is a jolt at engagement or the game's gear index leading its
-own dogs is not in the data; the clunk amplitudes (median 0.6 to 0.8, max 1.35 x ENGINE_PEAK, against 0.9 for the old thump)
-are not louder than the old ones, but the class labels over-call rough.
+The clunk is sized from the game's own jolt (the largest |a_x - a_x before| from the gear change to 0.1 s after the
+engagement, against the car's own median step: median 0.6, cap 1.7); the rpm mismatch over the last 50 ms before the
+engagement is only the class label (it sizes nothing: the gear index can lead the dogs, so it is ambiguous). Step at shifts
+against random stretches of driving, pooled per game, median m/s2, shuffle test of the medians (2000):
+
+| Game | At shifts | Random | Ratio | p | Clunk |
+| --- | --- | --- | --- | --- | --- |
+| ACR | 6.16 (367) | 2.27 | 2.7x | 0.0005 | the game's jolt |
+| FH6 | 2.85 (557) | 1.07 | 2.7x | 0.0005 | the game's jolt |
+| RBR | 3.85 (282) | 3.03 | 1.3x | 0.0005 | fixed small 0.3 at the gear change |
 
 Does the data show the shunt? The ring test (the 1.5 to 7 Hz band of the longitudinal acceleration shows at least two
 alternating half-cycles over 3 times its noise rms of the 0.5 s before, within 0.4 s of the event) against the same test at

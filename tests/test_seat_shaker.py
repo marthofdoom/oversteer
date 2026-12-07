@@ -85,7 +85,7 @@ def test_levels_scale_each_group():
     assert n == 0.0
 
 
-def _drive(synth, seconds, ring=0.0, **kw):
+def _drive(synth, seconds, ring=0.0, ax=0.0, **kw):
     """Samples at 100 Hz for `seconds` (a wheel speed that is the ground's, so the gearing is rigid). `ring`: m/s2 of a
     4 Hz decaying oscillation in the longitudinal acceleration from the first sample (None of it: no accel channel
     when `ring` is None)."""
@@ -93,13 +93,13 @@ def _drive(synth, seconds, ring=0.0, **kw):
     s.wheels_speed = s.speed
     for i in range(int(seconds * 100)):
         if ring is not None:
-            s.accel = (ring * math.sin(2 * math.pi * 4.0 * i / 100.0) * math.exp(-i / 30.0) if ring else 0.0, 0.0, 0.0)
+            s.accel = ((ring * math.sin(2 * math.pi * 4.0 * i / 100.0) * math.exp(-i / 30.0) if ring else 0.0) + ax, 0.0, 0.0)
         synth.update(s)
         synth.render(10)
     return s
 
 
-def _shift(synth, frm, to, speed, rpm, throttle=0.3, neutral=0.0, after=0.65, ring=0.0, hold=0.1, **kw):
+def _shift(synth, frm, to, speed, rpm, throttle=0.3, neutral=0.0, after=0.8, ring=0.0, hold=0.1, jolt=0.0, **kw):
     """In `frm` for a second at the rpm its ratio gives, optionally `neutral` s in gear 0, then `to` at `rpm`."""
     base = dict(throttle=throttle, speed=speed, max_rpm=8000.0, car='t/1', **kw)
     _drive(synth, 0.6, gear=frm, rpm=RATIOS[frm] * speed, ring=ring, **base)
@@ -107,10 +107,10 @@ def _shift(synth, frm, to, speed, rpm, throttle=0.3, neutral=0.0, after=0.65, ri
     if neutral:
         _drive(synth, neutral, gear=0, rpm=rpm, ring=ring, **base)
     if hold is None:                                                   # the engine never gets to the new gear's rpm
-        _drive(synth, after, gear=to, rpm=rpm, ring=ring, **base)
+        _drive(synth, after, gear=to, rpm=rpm, ring=ring, ax=jolt, **base)
     else:                                                              # `hold` s at `rpm`, then it tracks the input (engaged)
-        _drive(synth, hold, gear=to, rpm=rpm, ring=ring, **base)
-        _drive(synth, after - hold, gear=to, rpm=RATIOS[to] * speed, ring=ring, **base)
+        _drive(synth, hold, gear=to, rpm=rpm, ring=ring, ax=jolt, **base)
+        _drive(synth, after - hold, gear=to, rpm=RATIOS[to] * speed, ring=ring, ax=jolt, **base)
     new = list(synth.line.events)[len(synth.line.events) - (synth.line.count - n):] if synth.line.count > n else []
     return [e for e in new if e['kind'] == 'shift'][-1]
 
@@ -149,22 +149,54 @@ def test_gear_change_clunk_decays():
     s = frame(rpm=3000.0, throttle=0.8, gear=2, max_rpm=7000.0)
     run(synth, s, 0.5)
     s.gear = 3
-    for _ in range(8):                                                   # (a shift is measured a few samples after)
+    for _ in range(40):                                                  # (a shift is measured 0.14 s after the change)
         synth.update(s)
         synth.render(10)
+        if synth._thump > 0.01:
+            break
     first = synth._thump
     run(synth, s, 0.4)
-    assert first > 0.3 and synth._thump < 0.5 * first
+    assert first > 0.2 and synth._thump < 0.5 * first
 
 
-def test_a_matched_shift_is_small_and_a_big_mismatch_is_a_hard_jolt():
+def _moving(synth, median_step=2.0):
+    """A synth whose game has been seen to move at its shifts (steps of `median_step` m/s2) and not on the road (0.3)."""
+    synth.line._steps['shift'].clear()
+    synth.line._steps['shift'].extend([median_step] * 10)
+    synth.line._steps['road'].clear()
+    synth.line._steps['road'].extend([0.3] * 30)
+    return synth
+
+
+def test_the_clunk_is_the_games_own_jolt_against_the_cars_shifts():
+    clunks = []
+    for jolt in (0.5, 2.0, 8.0, 80.0):
+        synth = _moving(_learnt())
+        ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, jolt=jolt)   # the rpm mismatch sizes nothing
+        clunks.append(ev['clunk'])
+    assert clunks == sorted(clunks) and clunks[0] < 0.4
+    assert clunks[1] == pytest.approx(0.6, abs=0.1) and clunks[-1] == pytest.approx(1.7)       # median 0.6, the cap 1.7
+    synth = _moving(_learnt())
+    flat = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, jolt=2.0)
+    big = _moving(_learnt())
+    rough = _shift(big, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, jolt=2.0)
+    assert rough['class'] == 'rough' and flat['clunk'] == pytest.approx(rough['clunk'])        # a label only
+
+
+def test_a_game_whose_acceleration_shows_nothing_at_shifts_gets_the_small_fixed_clunk():
+    for ring in (0.0, None):
+        synth = _learnt()
+        ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, jolt=5.0 if ring is not None else 0.0, ring=ring)
+        assert ev['clunk'] == pytest.approx(ss._Shifts.CLUNK_FIXED) and not synth.line.moves()
+
+
+def test_the_mismatch_is_measured_to_the_engagement_for_the_label():
     synth = _learnt()
-    good = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6)
-    assert good['class'] == 'clean' and abs(good['mismatch']) < 50
+    ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, hold=None)
+    assert ev['class'] == 'missed'                                                           # it never settled: a slow shift
     synth = _learnt()
-    bad = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6)         # the engine well above the new gear
-    assert bad['class'] == 'rough' and bad['clunk'] > good['clunk'] + 0.4
-    assert bad['clunk'] < 1.6                                                         # (the worst is about twice a good one)
+    ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, hold=0.1)
+    assert abs(ev['mismatch']) < 50 and ev['class'] in ('clean', 'flat')
 
 
 def test_the_surge_is_the_games_own_ringing_and_absent_where_the_data_shows_none():
@@ -194,18 +226,6 @@ def test_a_downshift_without_a_blip_and_an_over_rev_downshift():
     assert ev['class'] == 'over-rev'
 
 
-def test_a_mismatch_that_never_settles_is_a_slow_shift_and_the_measure_is_the_largest_before_engagement():
-    synth = _learnt()
-    ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, hold=None)
-    assert ev['class'] == 'missed' and ev['mismatch'] == pytest.approx(1400.0, abs=60)
-    synth = _learnt()
-    ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, hold=0.1)       # settles after 0.1 s
-    assert ev['mismatch'] == pytest.approx(1400.0, abs=60) and ev['class'] == 'rough'
-    synth = _learnt()
-    ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, hold=0.1)                # tracking from the start
-    assert abs(ev['mismatch']) < 50
-
-
 def test_a_flat_upshift_is_labelled_and_a_slow_one_through_neutral_is_missed():
     synth = _learnt()
     ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=1.0)
@@ -214,21 +234,6 @@ def test_a_flat_upshift_is_labelled_and_a_slow_one_through_neutral_is_missed():
     ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.4, neutral=0.8, after=0.3)
     assert ev['class'] == 'missed' and ev['neutral'] == pytest.approx(0.8, abs=0.05)
     assert synth.target['engine'] > 0                                                # (the engine ran unloaded in neutral)
-
-
-def test_a_clutch_dumped_makes_a_bigger_jolt_than_one_let_out_slowly():
-    amps = []
-    for seconds in (0.02, 0.5):
-        synth = _learnt()
-        base = dict(throttle=0.6, speed=14.0, max_rpm=8000.0, car='t/1')
-        _drive(synth, 0.6, gear=2, rpm=RATIOS[2] * 14.0, **base)
-        steps = max(int(seconds * 100), 1)
-        for i in range(steps):
-            _drive(synth, 0.01, gear=3, rpm=RATIOS[3] * 14.0 + 1000.0, clutch=1.0 - (i + 1) / steps, **base)
-        _drive(synth, 0.15, gear=3, rpm=RATIOS[3] * 14.0 + 1000.0, clutch=0.0, **base)
-        ev = [e for e in synth.line.events if e['kind'] == 'shift'][-1]
-        amps.append(ev['clunk'] + ev['surge'])
-    assert amps[0] > amps[1]
 
 
 def test_a_throttle_reversal_is_a_lash_clunk_only_where_the_acceleration_rings():

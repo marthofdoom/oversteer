@@ -158,6 +158,12 @@ class _Shifts:
     LASH_GAP = 0.4               # s between lash clunks, and after a gear change
     BAND_FAST, BAND_SLOW = 0.03, 0.25      # s: the acceleration band's two means
     WINDOW_S = 0.4               # s after a shift or reversal in which its ringing is looked for
+    HIST_S = 1.5
+    STEP_PRE = (0.28, 0.03)      # s before the change: the acceleration before it
+    STEP_AFTER = 0.10            # s after the engagement that the step is looked for
+    STEP_GAIN = 1.5              # the shifts' median step over the random stretches' that shows the game moves at shifts
+    CLUNK_MEDIAN, CLUNK_MAX = 0.6, 1.7      # the clunk of a median step of the car, and the most
+    CLUNK_FIXED = 0.3            # where the acceleration shows nothing at shifts: the gear change alone
     RING_GAIN = 2.0              # a game rings after its events this many times as often as at random stretches
     RING_RATE = 0.25             # and after at least this share of them
     RING_MIN = (8, 20)           # windows of events and of random stretches seen before the test is made
@@ -185,6 +191,10 @@ class _Shifts:
         self.events = deque(maxlen=256)
         self.count = 0
         self._fast = self._slow_a = None   # the acceleration's means
+        self._a = None                     # the longitudinal acceleration now
+        self._hist = deque()               # (time, longitudinal acceleration) of the last HIST_S
+        self._steps = {'shift': deque(maxlen=60), 'road': deque(maxlen=120)}    # the acceleration steps at shifts, at random
+        self._rand_step = None             # (start, the acceleration before it, the largest step since): a random stretch
         self._noise = 0.0                  # the band's mean square on the road (m/s2)^2
         self._block = None                 # a random stretch being watched with the same test as after an event
         self._flags = {'shift': deque(maxlen=60), 'lash': deque(maxlen=60), 'road': deque(maxlen=120)}   # which rang
@@ -207,7 +217,9 @@ class _Shifts:
         acc = getattr(s, 'accel', None)
         a = _num(acc[0]) if isinstance(acc, (tuple, list)) and acc else None
         if a is None:
+            self._a = None
             return None
+        self._a = a
         if self._fast is None:
             self._fast = self._slow_a = a
         if dt > 0.0:
@@ -264,6 +276,7 @@ class _Shifts:
         self._clutch = clutch
         self._rpm, self._t = rpm, t
         self._watch(self._band(s, dt), t, dt, v)
+        self._track_steps(t, v)
         if g is None:
             self.gear = None
             return None
@@ -277,14 +290,20 @@ class _Shifts:
             waited = t - p['t']
             ratio = self.ratio(g)
             inp = ratio * v if ratio is not None and v is not None and v >= 2.0 else None
-            if inp is not None:
-                p['mm'] = max(p['mm'], rpm - inp, key=abs) if p.get('mm') is not None else rpm - inp
+            if inp is not None:                                   # (the last 50 ms before the engagement: for the label)
+                p.setdefault('mm_hist', []).append((t, rpm - inp))
+                p['mm_hist'] = [x for x in p['mm_hist'] if t - x[0] <= 0.05]
             if clutch is not None and clutch > 0.3:
                 p['clutch_in'] = True
             tracking = inp is not None and abs(rpm - inp) <= max(self.TRACK * inp, 100.0)
             back = p.get('clutch_in') and clutch is not None and clutch < 0.15
-            if waited >= self.WAIT_S or (waited >= self.SETTLE_S and (tracking or back or (inp is None and (clutch is None or clutch < 0.15)))):
-                event = self._measure(p, s, c, v, rpm, thr, clutch, waited >= self.WAIT_S and not (tracking or back))
+            if p.get('eng') is None and (waited >= self.WAIT_S or (waited >= self.SETTLE_S and (
+                    tracking or back or (inp is None and (clutch is None or clutch < 0.15))))):
+                p['eng'] = t
+                p['slow'] = waited >= self.WAIT_S and not (tracking or back)
+                p['mm'] = max((m for _, m in p.get('mm_hist', [])), key=abs, default=None)
+            if p.get('eng') is not None and t >= p['eng'] + self.STEP_AFTER:
+                event = self._measure(p, s, c, v, rpm, thr, clutch, p['slow'])
                 self.pending = None
         elif self.pending is None and g >= 1 and v is not None and v >= 3.0 and (clutch is None or clutch < 0.1) \
                 and (rigid or (c['spin'] < 0.3 and c['lock'] < 0.3)) and rate < 2500.0 and t - self.change_at > 0.3:
@@ -294,6 +313,47 @@ class _Shifts:
         if event is None and g >= 1 and self.pending is None and self.window is None and t - self.change_at > self.LASH_GAP:
             self._lash(s, c, t, clutch, v)
         return event
+
+    def _before(self, t):
+        """The longitudinal acceleration before t: the median over STEP_PRE s before (None where none was sent)."""
+        vals = [a for ta, a in self._hist if t - self.STEP_PRE[0] <= ta <= t - self.STEP_PRE[1]]
+        return median(vals) if len(vals) >= 3 else None
+
+    def _track_steps(self, t, v):
+        """The acceleration's history, the step a pending shift shows so far, and the same step over random stretches of
+        driving (the control the shifts' steps are compared with)."""
+        a = self._a
+        if a is None:
+            return
+        self._hist.append((t, a))
+        while self._hist and t - self._hist[0][0] > self.HIST_S:
+            self._hist.popleft()
+        p = self.pending
+        if p is not None and p.get('before') is not None:
+            p['step'] = max(p.get('step', 0.0), abs(a - p['before']))
+        if self.window is None and v is not None and v >= 3.0 and self.pending is None:
+            if self._rand_step is None:
+                before = self._before(t)
+                self._rand_step = (t, before, 0.0) if before is not None else None
+            else:
+                t0, before, step = self._rand_step
+                step = max(step, abs(a - before))
+                if t - t0 >= 0.4:
+                    self._steps['road'].append(step)
+                    if self.sink is not None:
+                        self.sink('steproad', step)
+                    self._rand_step = None
+                else:
+                    self._rand_step = (t0, before, step)
+        else:
+            self._rand_step = None
+
+    def moves(self):
+        """Whether this game's longitudinal acceleration moves at its shifts more than at random stretches of driving: the
+        median step at shifts over STEP_GAIN times the random median (8 shifts and 20 stretches seen). A game that shows
+        nothing keeps only the small fixed clunk at its gear change."""
+        mine, road = self._steps['shift'], self._steps['road']
+        return len(mine) >= 8 and len(road) >= 20 and median(mine) >= self.STEP_GAIN * max(median(road), 1e-6)
 
     def rings(self, kind):
         """Whether this game's `kind` windows ('shift', 'lash') ring after the event more often than random stretches of
@@ -363,6 +423,7 @@ class _Shifts:
         if self.pending is not None:
             self.pending['to'], self.pending['t'] = new, t
             self.pending['thr'] = max(self.pending['thr'], thr)
+            self.pending.pop('eng', None)
             self._open(t)
             return None
         came, dwell, from_thr = None, 0.0, thr
@@ -372,7 +433,7 @@ class _Shifts:
             came, dwell, from_thr = self.neutral[1], t - self.neutral[0], max(thr, self.neutral[2])
         if new >= 1 and self.neutral is not None and old == 0:
             self.neutral = None
-        self.pending = {'from': came, 'to': new, 't': t, 'neutral': dwell, 'thr': from_thr}
+        self.pending = {'from': came, 'to': new, 't': t, 'neutral': dwell, 'thr': from_thr, 'before': self._before(t)}
         self._open(t)
         return None
 
@@ -403,16 +464,20 @@ class _Shifts:
             cls = 'flat'
         else:
             cls = 'clean'
-        torque = max(load, 0.5) if cls in ('over-rev', 'unblipped down', 'rough', 'missed') else load
-        m1 = min(abs(mm) / self.REF_RPM, 1.0)
-        release = 0.5 + 0.5 * min(p['release'] / 6.0, 1.0) if p['release'] > 0.0 else 1.0       # a clutch dumped is a jolt
-        if cls == 'engage':
-            clunk = 0.15 + 0.4 * load
+        step = p.get('step')
+        if step is not None and self.moves():                # the game's own jolt, against this car's shifts
+            seen = self._steps['shift']
+            z = step / max(median(seen), 1e-6) if len(seen) >= 8 else 1.0
+            clunk = min(self.CLUNK_MEDIAN * z ** 0.6, self.CLUNK_MAX)
         else:
-            clunk = 0.15 + 0.6 * load + 0.6 * m1 * (0.5 + 0.5 * torque) * release
+            clunk = self.CLUNK_FIXED
+        if step is not None:
+            self._steps['shift'].append(step)
+            if self.sink is not None:
+                self.sink('stepshift', step)
         ev = {'t': p['t'], 'kind': 'shift', 'from': frm, 'to': to, 'neutral': p['neutral'], 'class': cls, 'rpm': rpm,
               'input': inp, 'mismatch': mm, 'load': load, 'release': p['release'], 'clunk': clunk, 'surge': 0.0,
-              'tau': 0.11, 'ring': 0.0}
+              'tau': 0.11, 'ring': 0.0, 'step': step}
         ev['ring_hz'] = None
         w = self.window
         if w is not None and w['lash'] is None:

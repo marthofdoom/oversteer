@@ -31,8 +31,8 @@ def run(path, engine, traction, out, listing=False):
     meta, samples = ffb_benchmark._walk(path)
     synth, mapper = ss.Synth(), ss.ErmMapper()
     synth.set_levels(engine, traction)
-    flags = {'shift': [], 'lash': [], 'road': []}
-    synth.line.sink = lambda kind, ok: flags[kind].append(bool(ok))
+    flags = {'shift': [], 'lash': [], 'road': [], 'stepshift': [], 'steproad': []}
+    synth.line.sink = lambda kind, ok: flags[kind].append(ok if kind.startswith('step') else bool(ok))
     rows = []
     last_t = None
     seen, events, kept, game = 0, [], {}, None
@@ -132,6 +132,22 @@ def ring_result(game, kind, events, road, shuffles=2000):
         game, kind, 100 * a.mean(), len(a), 100 * b.mean(), len(b), p, 'PLAYS' if passes else 'none')
 
 
+def step_result(game, shifts, road, shuffles=2000):
+    if len(shifts) < 8 or len(road) < 20:
+        return '%-9s too few (%d shifts, %d random)' % (game, len(shifts), len(road))
+    a, b = np.array(shifts), np.array(road)
+    observed = np.median(a) - np.median(b)
+    pool, rng, more = np.concatenate([a, b]), np.random.RandomState(1), 0
+    for _ in range(shuffles):
+        rng.shuffle(pool)
+        more += np.median(pool[:len(a)]) - np.median(pool[len(a):]) >= observed
+    p = (more + 1) / (shuffles + 1)
+    gain = np.median(a) / max(np.median(b), 1e-6)
+    return '%-9s shifts median %.2f (%d, p90 %.2f), random %.2f (%d), x%.1f, shuffle p %.4f: %s' % (
+        game, np.median(a), len(a), np.percentile(a, 90), np.median(b), len(b), gain, p,
+        'sized by the game\'s jolt' if gain >= ss._Shifts.STEP_GAIN and p < 0.01 else 'fixed small clunk')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('captures', nargs='+')
@@ -153,6 +169,9 @@ def main():
         for game, kinds in sorted(pooled.items(), key=lambda kv: str(kv[0])):
             for kind in ('shift', 'lash'):
                 out('  %s' % ring_result(game, kind, kinds.get(kind, []), kinds.get('road', [])))
+        out('acceleration step at shifts against random stretches (median m/s2, shuffle test of the medians):')
+        for game, kinds in sorted(pooled.items(), key=lambda kv: str(kv[0])):
+            out('  %s' % step_result(game, kinds.get('stepshift', []), kinds.get('steproad', [])))
 
 
 if __name__ == '__main__':
