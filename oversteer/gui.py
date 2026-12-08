@@ -1018,7 +1018,7 @@ class Gui:
     _shaker_cal = None              # {'stage': 'stopping' or 'running', 'proc', 'since'} while one runs
     SHAKER_CAL_CODE = ("import sys, pickle, base64; sys.path[:] = pickle.loads(base64.b64decode(sys.argv[1])); "
                        "from oversteer.seat_shaker_calrun import main; sys.exit(main(sys.argv[2:]))")
-    SHAKER_CAL_LINES = ('Strong motor', 'Weak motor', 'Gear-change', 'Crossover', 'Switch amplitude limits', 'Stopped', 'Wear watch', 'Note', 'No ', 'Neither', 'The seat')
+    SHAKER_CAL_LINES = ('PASS', 'FAIL', 'Check', '  ->', 'Strong motor', 'Weak motor', 'Gear-change', 'Crossover', 'Switch amplitude limits', 'Stopped', 'Wear watch', 'Note', 'No ', 'Neither', 'The seat')
 
     def calibrate_seat_shaker(self):
         """Start the calibration: the shaker's process is stopped first (seat_shaker_calibration_poll goes on from
@@ -1044,7 +1044,8 @@ class Gui:
             outputs = self.model.get_seat_shaker_outputs() if self.model is not None else ()
             pad = next((o[4:] for o in outputs if o.startswith('pad:') and o[4:]), None)
             args = (['--pad', pad] if pad else []) + ([] if 'hd' in outputs else ['--no-hd']) \
-                + ([] if any(o.startswith('pad:') for o in outputs) else ['--no-pad'])
+                + ([] if any(o.startswith('pad:') for o in outputs) else ['--no-pad']) \
+                + ['--check-first']                     # (the short check runs first; a calibration only if it passed)
             try:
                 state['proc'] = subprocess.Popen([sys.executable, '-c', self.SHAKER_CAL_CODE,
                                                   base64.b64encode(pickle.dumps(list(sys.path))).decode()] + args,
@@ -1094,6 +1095,8 @@ class Gui:
             logging.exception("seat shaker: naming the calibrated outputs")
         strengths = {keys[k]: v for k, v in (pending.get('strengths') or {}).items()
                      if k in keys and keys[k] in model.get_seat_shaker_outputs()}
+        # (the first calibration whose response curve levels the actuators: a strength an older one set is taken back)
+        strengths.update({keys[k]: 100 for k in pending.get('reset') or () if k in keys and keys[k] in model.get_seat_shaker_outputs()})
         if strengths:
             model.set_seat_shaker_output_strengths(strengths)
         if pending.get('crossover') is not None:

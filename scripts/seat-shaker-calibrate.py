@@ -2,7 +2,18 @@
 """Calibrate the seat shaker with the controllers' own motion sensors (oversteer/seat_shaker_calrun.py has the run,
 oversteer/seat_shaker_cal.py the analysis and the stored file).
 
-    scripts/seat-shaker-calibrate.py [--list] [--pad NAME] [--no-pad] [--no-hd] [--no-store]
+    scripts/seat-shaker-calibrate.py [--list] [--check [--interact] | --interact | --check-first | --no-check] [--pad NAME] [--no-pad] [--no-hd] [--no-store]
+
+--check: the check a calibration needs first, about 15 s, gentle, nothing stored: both sensors at rest (rate, noise,
+gravity), the pad's strong motor at 0.30, 0.45, 0.60 and its weak at 0.45, 0.70, the Switch at about 60, 120 and
+250 Hz at 0.3 through the daemon's relay (the path the shaker plays), then PASS or FAIL per item: the Switch's input
+reports kept coming, no sensor overruns, silence after every step, the controllers hidden, their lights off. A
+calibration starts only within ten minutes of a passed check (--check-first runs both; --no-check overrides).
+--interact (after a passed check; --check --interact runs both): about 25 s, how the actuators act together, each
+combination played alone and together: whether the pad's two motors, the pad and the Switch near and away from the
+motor's speed, and a split between them add in amplitude, in power or cancel, any beat, each one's delay from the
+command to motion, and whether the pad's light motor fills in under a Switch tone. Verdicts in the log; the summing
+law, the delay and the fill are stored for the shaker (not with --no-store).
 
 Chair EMPTY, seat shaker switched off in the app, no game running. About three minutes: each motor in short bursts with
 rests, then the Switch Pro's actuators. --list only says which controllers and sensors would be used (sysfs: nothing is

@@ -637,6 +637,15 @@ def test_a_hung_controller_is_rebound_only_when_hidden_and_not_twice_in_a_row(tm
         assert not broker.recover(relay) and len(rebound) == 1       # again at once: left alone
         now[0] += 2.0
         assert broker.recover(relay) and len(rebound) == 2
+    # a write that fails with no report for HANG_S is a hang too (the OUT side dies first); with reports it is not
+    for third in range(2):
+        now[0] += sb.REBIND_EVERY + 1.0
+        assert broker.recover(relay) == (third == 0)                 # the third rebind in a row, then no more
+    assert len(rebound) == 3 and 'left alone until it is unplugged' in caplog.text
+    now[0] += sb.REBIND_EVERY + 1.0
+    played = SimpleNamespace(**dict(relay.__dict__, started=now[0] - sb.REBIND_HEALTHY - 1.0))
+    assert broker.recover(played) and len(rebound) == 4              # it played a long while since: counted afresh
+    broker._rebinds.clear()
     # another device under that node's name by now, or the DualShock: never
     assert not broker.recover(SimpleNamespace(**dict(relay.__dict__, base='/sys/devices/elsewhere')))
     assert not broker.recover(SimpleNamespace(node=tree.dev + '/hidraw24', base=str(tree.ds4), started=0.0, sent=0, late=0, reports=0))
@@ -644,10 +653,10 @@ def test_a_hung_controller_is_rebound_only_when_hidden_and_not_twice_in_a_row(tm
     now[0] += 2 * sb.REBIND_EVERY
     import shutil
     shutil.rmtree(tree.pro / 'input')
-    assert not broker.recover(relay) and len(rebound) == 2
+    assert not broker.recover(relay) and len(rebound) == 4
 
 
-def test_after_a_rebind_the_new_nodes_are_checked_hidden_and_an_old_unit_is_said(tmp_path, caplog):
+def test_after_a_rebind_the_new_nodes_are_checked_hidden_and_an_old_unit_is_said(tmp_path, caplog, monkeypatch):
     tree = make_tree(tmp_path)
     spec = shaker_spec()
     hidden = [True]
@@ -667,6 +676,53 @@ def test_after_a_rebind_the_new_nodes_are_checked_hidden_and_an_old_unit_is_said
     # what "hidden" is: every node root's alone (the tests' files are the user's, so never here)
     dev = next(d for d in sb.scan(list(spec.sources.values()), tree.sys, tree.dev) if d.base == str(tree.pro))
     assert not sb.nodes_hidden(dev)
+    # its js and mouse nodes count too (found, never served)
+    (tree.pro / 'input' / 'input72' / 'js3').mkdir()
+    (tree.pro / 'input' / 'input72' / 'mouse2').mkdir()
+    dev = next(d for d in sb.scan(list(spec.sources.values()), tree.sys, tree.dev) if d.base == str(tree.pro))
+    assert dev.others == {tree.dev + '/input/js3', tree.dev + '/input/mouse2'} and not set(dev.nodes) & dev.others
+    real = os.stat
+    seen = []
+    monkeypatch.setattr(sb.os, 'stat', lambda path: seen.append(path) or SimpleNamespace(st_uid=0, st_mode=0o020600 if 'js3' not in path else 0o020660))
+    assert not sb.nodes_hidden(dev) and tree.dev + '/input/mouse2' in seen      # one js node open to a group: not hidden
+    monkeypatch.setattr(sb.os, 'stat', lambda path: SimpleNamespace(st_uid=0, st_mode=0o020600))
+    assert sb.nodes_hidden(dev)
+    monkeypatch.setattr(sb.os, 'stat', real)
+    # the daemon says whether it may write the bind file (the unit's ReadWritePaths), and the status carries it
+    assert sb.can_rebind(tree.sys) == (False, tree.sys + '/bus/hid/drivers')      # (no such folder here)
+    _bind_files(tree, tree.pro)
+    assert sb.can_rebind(tree.sys) == (True, tree.sys + '/bus/hid/drivers/nintendo/bind') and broker.status()['rebind'] is True
+
+
+def test_a_failed_write_with_no_reports_is_a_hang_and_bluetooth_gets_no_relay(rig, monkeypatch):
+    monkeypatch.setattr(sb, 'HANG_S', 0.2)
+    hung = []
+
+    def writer(fd, data):
+        time.sleep(0.3)                                              # the write itself hangs, then fails
+        raise OSError(110, 'Connection timed out')
+    node, far = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    node.setblocking(False)
+    relay = sb.HdRelay(os.dup(node.fileno()), '/dev/hidraw22', writer=writer, watch=True, on_hang=hung.append, base='base')
+    node.close()
+    theirs = os.dup(relay.theirs.fileno())
+    relay.start()
+    os.write(theirs, hd_packet(0))
+    assert wait_for(lambda: relay.done) and relay.hung and hung == [relay]
+    alive = sb.HdRelay(os.pipe()[1], '/dev/hidraw22', writer=lambda fd, data: 0, watch=False, on_hang=hung.append)
+    theirs2 = os.dup(alive.theirs.fileno())
+    alive.start()
+    os.write(theirs2, hd_packet(0))
+    assert wait_for(lambda: alive.done) and not alive.hung and len(hung) == 1      # a short write alone: the node failed
+    for fd in (theirs, theirs2):
+        os.close(fd)
+    far.close()
+    # over Bluetooth (bus 0005) the raw node is not relayed: the shaker plays FF_RUMBLE there
+    sock = connect(rig.path)
+    monkeypatch.setattr(sb.os.path, 'basename', lambda path, real=os.path.basename: real(path).replace('0003:057E', '0005:057E'))
+    answer, fd = call(sock, {'op': 'open', 'node': rig.dev + '/hidraw22'})
+    assert answer == {'ok': False, 'error': "HD rumble is relayed over USB only"} and fd is None
+    sock.close()
 
 
 def test_requests_are_answered_from_the_kept_list(rig, monkeypatch):

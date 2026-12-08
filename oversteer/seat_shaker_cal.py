@@ -44,8 +44,8 @@ What is found (seat_shaker_calrun for how it is played):
 - Motor start, per ERM motor: the magnitude at which the motor, started from rest, delivers FEEL_MG at the seat,
   between the two steps either side of it. The noise at rest only says which steps count: those from the smallest
   ('turns') from which the motor shows on the sensor above DETECT times the noise, with every larger step doing so
-  too. A motor over the threshold at its first turn starts there; one that never reaches it plays its most (both
-  flagged). And the seat's level at each step up to 1.0 (mg, noise power taken off): the curve the shaker then
+  too. A motor over the threshold at its first turn starts there; one that never reaches it plays from its first
+  turn without a curve, as an uncalibrated motor (both flagged). And the seat's level at each step up to 1.0 (mg, noise power taken off): the curve the shaker then
   plays through, by the response curve every actuator shares (seat_shaker.feel_curve).
 - Rise and fall, per ERM motor: the time from the command to 10 %, 63 % and 90 % of the settled vibration, and from
   the stop to 37 %. From those, whether the gear change's clunk can be played by that motor at all (`clunk_view`).
@@ -412,6 +412,127 @@ def peak_hz(stream, rate):
     return float(freqs[k])
 
 
+def beat(stream, rate, low=1.0, high=30.0, smooth_s=0.02):
+    """The slow throb of a window's vibration: (Hz, depth) of the strongest line between `low` and `high` in its
+    power (the three axes' squares together, smoothed over `smooth_s`), the depth as that line's swing over the mean
+    power (0: steady; 1: the power goes to nothing and back). Two motors turning at different speeds throb at the
+    difference. (None, 0.0) with too few samples."""
+    import numpy as np
+    x = None if stream is None else _detrended(stream, 'a')
+    if x is None or not rate or len(x) < 64:
+        return None, 0.0
+    power = (x * x).sum(axis=1)
+    k = max(int(round(rate * smooth_s)), 1)
+    power = np.convolve(power, np.ones(k) / k, mode='valid')
+    mean = float(power.mean())
+    if not mean > 0.0:
+        return None, 0.0
+    window = np.hanning(len(power))
+    lines = np.abs(np.fft.rfft((power - mean) * window)) * 2.0 / window.sum()
+    freqs = np.fft.rfftfreq(len(power), 1.0 / rate)
+    keep = (freqs >= low) & (freqs <= high)
+    if not keep.any():
+        return None, 0.0
+    i = int(np.argmax(np.where(keep, lines, 0.0)))
+    return float(freqs[i]), float(lines[i] / mean)
+
+
+def summing(a, b, both):
+    """How two outputs add, from what each delivers alone and both together (the same measure for all three):
+    ('amplitude' | 'power' | 'less' | 'cancel' | 'unclear', both over the power sum). 'amplitude': the levels add
+    (in step); 'power': their powers add (unrelated vibrations: what the load sharing assumes); 'less': under the
+    power sum; 'cancel': under the stronger one alone; 'unclear': the weaker is under a quarter of the stronger, where
+    the laws are within 3 % of each other. (None, None) where one is missing."""
+    if not (a and b and both) or a <= 0.0 or b <= 0.0:
+        return None, None
+    power, top = math.hypot(a, b), max(a, b)
+    ratio = both / power
+    if min(a, b) < 0.25 * top:
+        return 'unclear', ratio
+    if both < 0.9 * top:
+        return 'cancel', ratio
+    if both >= 0.5 * (a + b + power):
+        return 'amplitude', ratio
+    return ('power' if ratio >= 0.85 else 'less'), ratio
+
+
+# The two kinds of vibration actuator in controllers, and what is known of the devices that carry them. The
+# measuring (check, interaction, calibration) goes by the KIND, the device is data:
+#   'erm': eccentric rotating mass. Speed and strength are one thing (the magnitude sets both), it spins up and down
+#          (tens of ms), and it is played through the kernel's FF_RUMBLE: two motors, strong and weak.
+#   'lra': linear resonant actuator / voice coil. Frequency and amplitude are apart, it answers within a period, and
+#          it needs a protocol of its own (here: the Switch's HD rumble, over hidraw through the daemon's relay).
+# 'imu': the motion sensor's (accelerometer counts per g, gyro counts per deg/s) where the kernel's node does not
+# say; 'verified': how it was measured on hardware (None: never).
+DEVICES = {
+    (0x054c, 0x05c4): {'name': 'DualShock 4', 'kind': 'erm', 'protocol': 'ff_rumble', 'imu': (8192, 1024), 'verified': 'USB'},
+    (0x054c, 0x09cc): {'name': 'DualShock 4 (v2)', 'kind': 'erm', 'protocol': 'ff_rumble', 'imu': (8192, 1024), 'verified': None},
+    (0x057e, 0x2009): {'name': 'Switch Pro Controller', 'kind': 'lra', 'protocol': 'switch_hd', 'imu': (4096, 14247), 'verified': 'USB'},
+}
+UNKNOWN_IMU = (8192, 1024)       # (only where the node gives no resolution; the gravity scale then corrects the size)
+
+
+def device_info(vendor, product, kind='erm'):
+    """What is known of a controller (DEVICES); an unknown one is taken by what it offers: FF_RUMBLE is an 'erm' pad
+    whatever its make, and is measured the same way where it has a motion sensor."""
+    known = DEVICES.get((vendor, product))
+    if known is not None:
+        return known
+    return {'name': None, 'kind': kind, 'protocol': 'ff_rumble' if kind == 'erm' else None, 'imu': UNKNOWN_IMU, 'verified': None}
+
+
+def imu_resolution(vendor, product=None):
+    """The fallback (accelerometer, gyro) resolution of a controller's motion sensor: its own entry, else another
+    device's of that maker, else UNKNOWN_IMU."""
+    if (vendor, product) in DEVICES:
+        return DEVICES[(vendor, product)]['imu']
+    return next((d['imu'] for (v, _p), d in sorted(DEVICES.items()) if v == vendor), UNKNOWN_IMU)
+
+
+EXPONENT = {'amplitude': 1.0, 'power': 2.0}
+DELAY_MAX = 0.06                 # s: the most an output is held back to start with the other
+DELAY_MIN = 0.02                 # s: under one packet period a difference is not worth a delay
+
+
+def interaction_use(entry):
+    """What the synth takes from a stored interaction pass (seat_shaker_calrun.interact; None: nothing measured):
+    {'motors': the exponent the pad's two motors add by (2: powers, 1: amplitudes), 'pair': the same between the
+    pad and the other controller, 'delay': s the other controller starts ahead of the pad (negative: behind; 0
+    where under DELAY_MIN or not found; at most DELAY_MAX), 'fill': whether the pad's weak motor adds under the
+    other controller's tone without taking it over}. A law that was not clearly measured ('less', 'cancel',
+    'unclear': what one place of the chair saw) stays the power sum of unrelated vibrations."""
+    use = {'motors': 2.0, 'pair': 2.0, 'delay': 0.0, 'fill': False}
+    if not isinstance(entry, dict):
+        return use
+    try:
+        laws = entry.get('sum') or {}
+        for key in ('motors', 'pair'):
+            use[key] = EXPONENT.get((laws.get(key) or [None])[0], 2.0)
+        gap = (entry.get('delay') or {}).get('gap')
+        if isinstance(gap, (int, float)) and math.isfinite(gap) and abs(gap) >= DELAY_MIN:
+            use['delay'] = max(min(float(gap), DELAY_MAX), -DELAY_MAX)
+        use['fill'] = (entry.get('fill') or {}).get('useful') is True
+    except (TypeError, AttributeError, IndexError):
+        return {'motors': 2.0, 'pair': 2.0, 'delay': 0.0, 'fill': False}
+    return use
+
+
+def interaction_of(data, erm_key):
+    """The stored interaction pass of a pad (store_interaction), or None."""
+    entry = ((data or {}).get('interactions') or {}).get(erm_key)
+    return entry if isinstance(entry, dict) else None
+
+
+def store_interaction(erm_key, hd_key, found, now=None):
+    """Write an interaction pass (seat_shaker_calrun.interact's result) under the pad it was measured with; `hd_key`
+    the other controller's or None. Apart from the devices' and pairs' entries: a later calibration leaves it."""
+    data = dict(load(fresh=True))
+    data['interactions'] = dict(data.get('interactions') or {})
+    data['interactions'][erm_key] = dict(found, hd=hd_key, date=time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now)))
+    save(data)
+    return data
+
+
 def resolve_hz(views, low=5.0, high=400.0, tolerance=4.0):
     """A motor's real speed (Hz) from the lines the sensors saw: `views` is [(line Hz, the sensor's rate)]. Each line
     stands for the frequencies k x rate +/- line; with two sensors of different rates the lowest frequency both agree
@@ -578,7 +699,7 @@ def erm_motor(steps, noise, repeat=None):
     values as measured; None where that sensor is missing), and the sensors' noise ({'own': noise_of, 'far': ...}).
     Returns the motor's entry: 'turns' (the smallest step from which every larger one shows above the noise; None: it
     never showed), 'start' (the magnitude that delivers FEEL_MG at the seat, between two steps; 'turns' where it is
-    over that already, the top step where it never gets there: 'flags'), 'reached' (the first step at or over
+    over that already or it never gets there, the latter with no curve: 'flags'), 'reached' (the first step at or over
     FEEL_MG), 'curve' ((magnitude, mg at the seat) from the start up), 'steps' (each with 'seat'), 'sensors' (those
     the seat's level is from: the ones the motor shows on at its top step) and 'full'."""
     own, far = noise.get('own'), noise.get('far')
@@ -610,8 +731,10 @@ def erm_motor(steps, noise, repeat=None):
             break
         reached = row['m']
     if valid and reached is None:
-        start = valid[-1]['m']
-        flags.append('under the feel threshold at its most: plays its most')
+        # (it cannot deliver the threshold: held at its most it would run at full for any level. It plays from its
+        # first turn in equal steps of magnitude, as an uncalibrated motor does, under what the others deliver.)
+        start = turns
+        flags.append('under the feel threshold at its most: plays from its first turn, without the response curve')
     elif valid:
         below = [r for r in valid if r['m'] < reached]
         at = next(r for r in valid if r['m'] == reached)
@@ -625,8 +748,6 @@ def erm_motor(steps, noise, repeat=None):
     points = []
     if start is not None and reached is not None:
         points = ([(start, ss.FEEL_MG)] if start < reached else []) + [(r['m'], r['seat']) for r in valid if r['m'] >= reached]
-    elif start is not None:
-        points = [(r['m'], r['seat']) for r in valid]
     curve = ss.clean_curve(points)
     if len(sensors) == 1 and len(scales) > 1:
         flags.append("seen by one sensor only: the seat's level is that sensor's")
@@ -889,6 +1010,11 @@ def store(results, pair=None, now=None):
     data['pairs'] = dict(data.get('pairs') or {})
     date = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now))
     pending = {'date': date, 'crossover': None, 'strengths': {}}
+    if not data.get('levelled'):
+        # the first run whose curves level the actuators: strengths an older calibration set would stack on them,
+        # so the app puts the calibrated outputs' back to 100 %, this once
+        pending['reset'] = sorted(results)
+        data['levelled'] = True
     for key, item in results.items():
         item = dict(item, date=date)
         history = list((data['devices'].get(key) or {}).get('history') or ())

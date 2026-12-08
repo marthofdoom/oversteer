@@ -6,6 +6,60 @@ traction from telemetry. FFB tab, "Seat shaker" list (also the web page's Counte
 FF_CONSTANT/FF_SPRING), engine and traction level in % (`seat_shaker_engine`, `seat_shaker_traction`). It needs no wheel: the choice is also kept app-wide in `seat_shaker.ini` in the config folder, which a profile without the keys falls back to.
 The pad list reads /sys/class/input/eventN/device/capabilities/ff (no device node is opened until a pad is chosen).
 
+## The recommended setup: one ERM controller and one LRA controller, both under the seat, calibrated
+
+Controllers carry two kinds of vibration actuator, and one of each covers what a seat shaker has to play:
+
+- **ERM** (eccentric rotating mass, the classic rumble motor; two per pad, a heavy "strong" and a light "weak" one):
+  strong and low, but speed and strength are one thing and it needs tens of ms to spin up. Played through the kernel's
+  FF_RUMBLE, so any rumble pad is one.
+- **LRA** (linear resonant actuator / voice coil, "HD rumble"): frequency and amplitude are set apart and it answers
+  within a period, but it is weak at the bottom. It needs a protocol of its own; the one implemented is the Switch
+  Pro Controller's, over USB.
+
+How it works: the synth makes one signal from telemetry; a crossover gives the low part to the ERM pad and the part
+above to the LRA controller (below, "Recommended controllers"); each controller's own motion sensor then measures
+what its actuators really deliver on this chair, and the calibration turns that into one response curve for the whole
+rig, so the same amplitude is the same vibration (mg at the seat) whichever actuator plays it. The measuring goes by
+the KIND of actuator; the device is data (`seat_shaker_cal.DEVICES`: kind, protocol, the sensor's fallback
+resolution, whether we measured that model).
+
+The three steps, all from the window's Calibrate button (`scripts/seat-shaker-calibrate.py`), chair empty:
+
+| Step | Time | What it measures | Stored |
+| --- | --- | --- | --- |
+| Check (`--check`) | 15 s | Both sensors' rate, noise and gravity; that each ERM motor and the LRA's tones show; that the LRA controller keeps reporting, no sensor overruns, silence after every step; hiding and lights | nothing (a time stamp: a calibration needs a pass within ten minutes) |
+| Interaction (`--interact`) | 25 s | How the rig's actuators add (amplitudes, powers, or cancel) and beat; each controller's delay from command to motion; whether the ERM's light motor fills in under an LRA tone | the summing laws, the delay, the fill result |
+| Calibration | minutes | Each ERM motor's first turn, 100 mg start and response curve, its speeds; the LRA's response per frequency and its linear limit; the transfer between the two; a crossover | all of it, per unit |
+
+What the synth takes from the interaction pass (`seat_shaker_cal.interaction_use`; without one, or where a result was
+not clear, it plays as before):
+- **The summing law.** Where a guard holds one ERM motor and the other makes it up (`share_load`), and where what is
+  still missing goes to the LRA (`_missing`), the amounts are worked out by the measured law: exponent 2 (powers add,
+  unrelated vibrations) or 1 (amplitudes add). 'Less', 'cancel' and 'unclear' are what one place on the chair saw, not
+  a law: they leave the power sum.
+- **The delay.** The controller that starts first is held back by the measured difference (`Delay`; 20 ms up to
+  60 ms, `DELAY_MIN`/`DELAY_MAX`), so a clunk or a bump played on both is one event.
+- **The fill.** Where the ERM's weak motor was measured to add level under an LRA tone without taking the tone over
+  (the seat gets 1.1 x or more, the tone's own size within 15 %, the strongest line still the LRA's), it may make up
+  what the LRA's protection takes off its low band (`hand_back` -> `_fill`), only while it already turns.
+
+What each kind needs from a device for this to work:
+- **ERM:** FF_RUMBLE on its event node, and a motion-sensor node of the same device (an accelerometer the kernel
+  exposes as an input device with INPUT_PROP_ACCELEROMETER). The sensor's scale is taken from the node, else from
+  the device table, else guessed, and corrected by gravity at rest (within 0.7 to 1.4). A pad without a motion
+  sensor still plays, uncalibrated (shipped starts), or is measured by the other controller's sensor where there is
+  one. The weak motor usually turns faster than a sensor's Nyquist frequency: its level is measured, its speed is not.
+- **LRA:** a way to play a tone of a chosen frequency and amplitude (so far only the Switch protocol: hidraw, relayed
+  by the daemon at the driver's 20 ms pace), and its motion sensor. A device whose driver offers only FF_RUMBLE for
+  its voice coils (a DualSense) is played, measured and calibrated as an ERM pad: it works, without its pitch.
+
+**Verified on hardware: only a DualShock 4 (054c:05c4) with a Switch Pro Controller (057e:2009), both on USB, on one
+chair.** Not verified: any other ERM pad (Xbox, DualShock 4 v2, DualSense as rumble), Bluetooth for either (the
+Switch's HD rumble is refused there), a pad without a motion sensor in a calibrated rig, two pads of one kind. The
+check, the interaction pass and this round's pacing, curve and rebind changes are tested on a simulated chair and have
+not yet run on the hardware; the figures they print on the first run are the evidence.
+
 Outputs are a set, any number at once (`seat_shaker_outputs`, a JSON list of ids: `pad:NAME` a rumble controller by
 name, `pad:` the first one, `audio`, `hd` the Switch Pro Controller's HD rumble; profile key with the app-wide fallback).
 The window and the web page show one checkbox per output found on the machine (and per chosen one that is not connected).
@@ -375,8 +429,15 @@ driver's own LED writes. So:
   (**install the proxy service again once**; an older unit logs that it cannot and asks for a replug). Only: a
   controller of a seat-shaker source bound to hid-nintendo; while every node of it is root-only (`nodes_hidden`), so
   no game or Steam can have it open and none sees it come back, whether a game is running or not (a controller that
-  is not hidden is never rebound); once its input devices exist (a probe under way is silent too); at most once a
-  minute per controller.
+  is not hidden is never rebound; js and mouse nodes count); on USB only (on Bluetooth the raw node is not relayed
+  at all: the driver's gap there is 60 ms, and the shaker plays FF_RUMBLE); once its input devices exist (a probe
+  under way is silent too); at most once a minute per controller and three times in a row, after which it is left
+  until it is plugged in again (said in the log; ten minutes of playing start the count afresh). A write to the
+  node that fails while no report has come for 1 s counts as a hang too. At its start the daemon logs whether it
+  can write the bind file ("a hung Switch Pro can be rebound" or "CANNOT"), and `proxies.json` carries it
+  (`rebind`): that is how to confirm the unit after installing. The unit names the drivers' folder, not
+  `nintendo` under it, because a path that does not exist when the service starts (the module not loaded yet) would
+  never become writable.
 - **After it.** The nodes are new (the hide rules match them as at a replug: by model for the raw node, by address
   for the input nodes; nodes are root-only from the moment the kernel makes them). Five seconds later the daemon
   checks every new node is root-only and logs either result. The relay has ended, so the shaker opens the controller
@@ -423,6 +484,36 @@ outputs are only compared as ratios on the same sensors (a sensor's gain cancels
 so does where they sit), and a figure that had to use a folded view, or one sensor only, is marked and can only LOWER
 a floor under its shipped default.
 
+**The check first** (`--check`, and the window's button runs it before anything else: `--check-first`). About
+15 s, gentle, nothing stored but the time it passed (`~/.cache/seat-shaker-calibrate/check-passed`); a calibration
+and an interaction pass start only within ten minutes of it (`--no-check` overrides). 2 s of rest (both sensors'
+rate, noise and gravity), the ERM pad's strong motor at 0.30, 0.45, 0.60 and its weak at 0.45, 0.70, the LRA
+controller at about 60, 120 and 250 Hz at 0.3 through the path the shaker plays (the Switch: the daemon's relay at
+its 20 ms pace, not FF_RUMBLE); 0.7 s each with as long a rest. PASS or FAIL per item with the numbers, in the log:
+the sensors stream (100 Hz or more, gravity within 0.7 to 1.4 g); each motor's largest step and at least one tone
+show; the LRA controller's input reports kept coming (no gap of 0.25 s in its sensor's samples, which arrive in
+those reports, and its output did not fail); no sensor overruns (SYN_DROPPED); silence after every step, measured;
+every node of the controllers root-only; every light off as the driver has it. The relay's own count of input
+reports stays in the daemon: the check sees them through the sensor.
+
+**How the actuators act together** (`--interact`, needs a passed check; also between the check and the calibration
+from the window). About 25 s, the same gentle levels (the strong motor at 0.6 and 0.45, the weak at 0.7, the LRA at
+0.3 and 0.2, 0.9 s each with as long a rest). Each combination is played alone and together and the whole compared
+with its parts at both sensors; the law is judged on the sensor that sees the two parts most alike (a mean over two
+places does not keep a law; `seat_shaker_cal.summing`: 'amplitude' from halfway between the power sum and the plain
+sum, 'power' from 0.85 of the power sum, 'cancel' under 0.9 of the stronger alone, 'unclear' where one part is under
+a quarter of the other). It reports, each with a verdict and what the synth does with it:
+1. the ERM pad's two motors together, and a beat (`beat`: the strongest 1 to 30 Hz line in the vibration's power,
+   its depth) at the difference of their speeds;
+2. the strong motor with an LRA tone at its measured speed, and with one at 160 Hz;
+3. a share on each (what a split at the crossover plays) against the power sum the sharing counts on, in percent;
+4. each one's delay from the command to 10 % and 63 % of its vibration on its own sensor, and the difference;
+5. the ERM's light motor under an LRA tone: how much more the seat gets, whether the tone's own fitted size and the
+   strongest line stay the LRA's.
+Stored under the pad's key (`interactions` in the calibration file, apart from the devices and pairs: a later
+calibration leaves it; `--no-store` keeps it out) and used as the top of this page says. The split (3) and the
+near-speed result (2) are reported only: nothing reads them yet.
+
 What is played, gently: nothing longer than 1.5 s; an ERM motor rests as long as it ran after every burst; full
 magnitude twice per motor, a second each.
 
@@ -454,8 +545,10 @@ What is found, and what the shaker does with it (stored per controller under `ve
   0.45, which was felt as its start, measures 101 mg so). Every actuator starts at the command that delivers it.
 - **Start** of each motor: the magnitude that delivers 100 mg, between the two steps either side. The noise at rest
   only says which steps count (those from the first that shows above twice the largest noise, every larger one
-  showing too). A motor already over 100 mg when it first turns starts there; one that never reaches it plays its
-  most; both are flagged. Replaces `ERM_STARTS` for that unit.
+  showing too). A motor already over 100 mg when it first turns starts there. One that never reaches 100 mg gets no
+  curve: it plays from its first turn in equal steps of magnitude, as an uncalibrated motor does, under what the
+  others deliver (held at its most it would run at full for any level, which is duty for nothing). Both are flagged.
+  Replaces `ERM_STARTS` for that unit.
 - **Response curve** of each motor from its start to 1.0, in mg at the seat, and **the curve every actuator plays
   through** (`seat_shaker.feel_curve`): the smallest amplitude delivers the threshold; from there a straight line
   with one slope for every actuator of the rig, so the same amplitude is the same vibration at the seat whichever
@@ -464,12 +557,14 @@ What is found, and what the shaker does with it (stored per controller under `ve
   knee at the line's slope and arriving at the actuator's most exactly at amplitude 1. Nothing clips, and the largest
   events still differ. The logarithm because it reaches the top with a slope left (a tanh or an exponential only
   approaches it: unused range or a flat top) and because steps of equal ratio are how a vibration's strength is told
-  apart. The slope is the rig's strongest motor's: its knee is at amplitude 0.67 (`KNEE_AT`). Why there: over the 13
+  apart. The slope is one for the whole rig, the strongest calibrated motor's among all the pads playing
+  (`seat_shaker_process.rig_slope`; the Switch alone plays its own line per frequency): its knee is at amplitude
+  0.67 (`KNEE_AT`). Why there: over the 13
   captures the strong motor's amplitudes are two groups, the engine and clunks under 0.45 and traction events at 0.7
   to 0.87; with the knee at 0.67 three quarters of its playing time is on the line (74.5 %; 61 % with the knee at
   half the range and 0.4), the line is 12 % steeper than equal steps were, and the duty changes little (below). A
   weaker actuator has the same line and reaches its knee earlier (at 0.67 x its range over the strongest's); one
-  whose most is under the threshold plays its most. An uncalibrated controller plays as before.
+  that never reaches the threshold has no curve (above). An uncalibrated controller plays as before.
 - **Rise and fall** of each motor (10, 63, 90 % of the settled vibration from the command; back to 37 % after the
   stop), and from them the gear change's clunk: it keeps a motor on for about 0.12 s (the fixed clunk decaying with
   0.11 s down to the motor's off threshold). If the strong motor, from rest at its start magnitude, has reached less
@@ -485,7 +580,9 @@ What is found, and what the shaker does with it (stored per controller under `ve
   measured value is the default.
 - **Strengths** are no longer set by a calibration: the shared response curve already gives the same vibration for
   the same amplitude on every calibrated actuator, and a strength on top would take one under the other. The run
-  still reports the Switch at full against the pad at full; the per-output strength settings stay the user's.
+  still reports the Switch at full against the pad at full; the per-output strength settings stay the user's. The
+  first calibration of this kind puts the calibrated outputs' strengths back to 100 %, once (an older calibration's
+  would stack on the curve).
 - **Amplitude limit per frequency** of the Switch (`seat_shaker_cal.hd_onset`): on its own sensor, the amplitude from
   which the fitted sine falls 10 % (or 3 x the unit's repeat spread, where that is more) under the line through the steps
   before it, or from which what there is beside the

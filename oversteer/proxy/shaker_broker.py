@@ -66,8 +66,11 @@ Which of the candidates stopped it is not proven; the relay now keeps the driver
 - Recovery (rebind): the daemon writes that one HID device's name to its driver's unbind and bind files
   (/sys/bus/hid/drivers/nintendo, the one part of /sys the unit lets it write). Only a device of a 'shaker' source
   under that driver, only while every node of it is root-only (nodes_hidden: no game can have it open, and the
-  nodes that come back are matched by the same rules), only once the driver has made its input devices (a probe
-  under way is silent too), and at most once per REBIND_EVERY per controller. The relay ends, the shaker opens the
+  nodes that come back are matched by the same rules), only on USB (a raw relay is refused on Bluetooth, where the
+  driver's gap is 60 ms), only once the driver has made its input devices (a probe under way is silent too), at
+  most once per REBIND_EVERY per controller and REBIND_MAX times in a row (then it waits for a replug). A write
+  that fails with no report for HANG_S counts as a hang too. The daemon says at start whether it can write the
+  bind file (can_rebind). The relay ends, the shaker opens the
   new nodes as after a replug and writes the lights again; REBIND_CHECK later the new nodes are checked to be
   root-only, and said so in the log either way.
 
@@ -107,6 +110,8 @@ HD_GAP = 0.020                  # s between two packets to the node at least: th
 HD_SILENCE = bytes((HD_REPORT, 0, 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40)) + bytes(HD_PACKET_LEN - 10)
 HANG_S = 1.0                    # s without an input report from a controller that is played: it hangs
 REBIND_EVERY = 60.0             # s between two rebinds of one controller at least
+REBIND_MAX = 3                  # rebinds in a row of one controller; after that it is left until it is plugged in again
+REBIND_HEALTHY = 600.0          # s a relay played before its hang for the count to start again
 REBIND_PAUSE = 0.2              # s between the unbind and the bind
 REBIND_CHECK = 5.0              # s after a rebind the new nodes are checked to be hidden
 HD_DRIVER = 'nintendo'          # the one HID driver a device is ever rebound to
@@ -166,6 +171,7 @@ class Device:
         self.names = []
         self.uniqs = set()          # its input devices' 'uniq' (the controller's own address, where the driver sets one)
         self.nodes = {}             # device node path -> 'event' or 'hidraw'
+        self.others = set()         # its js and mouse nodes: never opened here, but hidden with the rest (nodes_hidden)
         self.motion = set()         # its event nodes that are motion sensors (is_motion): what may be opened to read
         self.leds = {}              # LED name after the prefix -> (brightness file, max_brightness)
 
@@ -230,6 +236,8 @@ def _device(base, devroot, ids):
                 dev.nodes[os.path.join(devroot, 'input', node)] = 'event'
                 if is_motion(folder):
                     dev.motion.add(os.path.join(devroot, 'input', node))
+            elif re.match(r'^(js|mouse)\d+$', node):
+                dev.others.add(os.path.join(devroot, 'input', node))
     for line in _read(os.path.join(base, 'uevent')).splitlines():
         if line.startswith('HID_NAME=') and line[9:]:
             dev.names.append(line[9:])
@@ -321,12 +329,23 @@ def _open_checked(node, base, sysroot='/sys', read=False, both=False):
 
 
 def nodes_hidden(dev):
-    """Whether every device node of the controller is root's alone (mode 0600, as the hide rules leave them): nothing
-    but the daemon can have one open, and no game sees the controller."""
+    """Whether every device node of the controller (event, js, mouse, hidraw) is root's alone (mode 0600, as the hide
+    rules leave them): nothing but the daemon can have one open, and no game sees the controller."""
     try:
-        return bool(dev.nodes) and all(os.stat(node).st_uid == 0 and not os.stat(node).st_mode & 0o077 for node in dev.nodes)
+        modes = [os.stat(node) for node in list(dev.nodes) + sorted(dev.others)]
     except OSError:
         return False
+    return bool(dev.nodes) and all(info.st_uid == 0 and not info.st_mode & 0o077 for info in modes)
+
+
+def can_rebind(sysroot='/sys'):
+    """Whether this process may write the bind file a rebind needs (the unit's ReadWritePaths; the HID drivers'
+    folder where hid-nintendo is not loaded yet), and the path looked at."""
+    folder = os.path.join(sysroot, 'bus', 'hid', 'drivers')
+    path = os.path.join(folder, HD_DRIVER, 'bind')
+    if not os.path.exists(path):
+        path = folder
+    return os.access(path, os.W_OK), path
 
 
 def rebind(base, sysroot='/sys', sleep=time.sleep):
@@ -399,6 +418,10 @@ class HdRelay:
         clock, closed = self._clock, False
         self.started = heard = clock()
         wrote, pending = -1e9, None
+
+        def dead():
+            """A write that failed: with no input report for HANG_S either, the controller hangs (its OUT side first)."""
+            self.hung = self.watch and clock() - heard >= HANG_S
         try:
             while True:
                 now = clock()
@@ -406,7 +429,12 @@ class HdRelay:
                     self.hung = True
                     break
                 if pending is not None and now - wrote >= HD_GAP:
-                    if self._writer(self.fd, pending) != len(pending):
+                    try:
+                        if self._writer(self.fd, pending) != len(pending):
+                            raise OSError("short write")
+                    except OSError:
+                        # (a synchronous write to a controller that stopped answering can itself take seconds)
+                        dead()
                         break
                     self.sent, wrote, pending = self.sent + 1, clock(), None
                     continue
@@ -485,6 +513,7 @@ class ShakerBroker:
         self._hidden, self._rebinder, self._clock = hidden, rebinder, clock
         self._rebound = {}              # HID directory -> when it was last rebound
         self._hang_said = {}            # HID directory -> when its hang was last logged
+        self._rebinds = {}              # HID directory -> rebinds in a row (a replugged controller is another directory)
         self._said = set()              # what was logged once
         self._recovering = threading.Lock()
         self.rebinds = 0
@@ -518,6 +547,9 @@ class ShakerBroker:
         listener.setblocking(False)
         self._listener = listener
         self.sweep()
+        ok, where = can_rebind(self.sysroot)
+        logging.info("seat shaker: a hung Switch Pro %s be rebound (%s is %s)", "can" if ok else "CANNOT", where,
+                     "writable" if ok else "not writable: install the proxy service again")
         self._thread = threading.Thread(target=self._run, name='shaker-broker', daemon=True)
         self._thread.start()
 
@@ -547,7 +579,7 @@ class ShakerBroker:
 
     def status(self):
         with self._lock:
-            return {'socket': self.path,
+            return {'socket': self.path, 'rebind': can_rebind(self.sysroot)[0],
                     'devices': [{'name': dev.name, 'id': '{:04x}:{:04x}'.format(dev.vendor, dev.product),
                                  'nodes': sorted(dev.nodes)}
                                 for dev in self._known]}
@@ -626,6 +658,12 @@ class ShakerBroker:
                 self._once(('often', dev.base), "seat shaker: %s hangs again within %.0f s of its rebind: left alone",
                            dev.name, REBIND_EVERY)
                 return False
+            if now - getattr(relay, 'started', now) >= REBIND_HEALTHY and relay.reports:
+                self._rebinds.pop(dev.base, None)       # it played for a long while since: not the same trouble
+            if self._rebinds.get(dev.base, 0) >= REBIND_MAX:
+                self._once(('given up', dev.base), "seat shaker: %s still hangs after %d rebinds: left alone until it is "
+                           "unplugged and plugged in again", dev.name, REBIND_MAX)
+                return False
             if not self._hidden(dev):
                 self._once(('visible', dev.base), "seat shaker: %s is not hidden (a node of it is open to others): "
                            "not rebound, a game could be reading it. Unplug it and plug it in again", dev.name)
@@ -639,6 +677,7 @@ class ShakerBroker:
                            "controller and plug it in again", dev.name, e.strerror or e)
                 return False
             self.rebinds += 1
+            self._rebinds[dev.base] = self._rebinds.get(dev.base, 0) + 1
             logging.warning("seat shaker: %s rebound to its driver", dev.name)
         self.poke()
         timer = threading.Timer(REBIND_CHECK, self.check_hidden, (dev.base,))
@@ -767,6 +806,10 @@ class ShakerBroker:
         raw = dev.nodes[node] == 'hidraw'
         if raw and (dev.vendor, dev.product) != HD_ID:
             return {'ok': False, 'error': "a raw HID node is not handed over"}, None
+        if raw and not os.path.basename(dev.base).startswith('0003:'):
+            # (over Bluetooth the driver's own gap is 60 ms and a rebind is no replug: the shaker plays FF_RUMBLE there)
+            self._once(('bus', dev.base), "seat shaker: %s is not on USB: its HD rumble is not relayed", dev.name)
+            return {'ok': False, 'error': "HD rumble is relayed over USB only"}, None
         if raw:
             for old in [r for r in self._relays if r.conn is conn and r.node == node]:
                 old.stop()                  # one relay per node and connection: a new one replaces it

@@ -2,9 +2,11 @@
 (folded frequencies, noise, a missing sensor), the whole run on a simulated chair, the stored file, what the live path
 takes from it (starts, response curves, floors, the clunk's route, the crossover's default), the protection against
 sustained high output, and the wear watch. No device: a simulated rig and pipes."""
+import json
 import math
 import os
 import struct
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -178,14 +180,15 @@ def test_the_start_is_where_the_seat_gets_100_mg_on_one_scale_for_both_sensors(m
     assert motor['start'] == pytest.approx(0.069 + 10.0 / 26.4, abs=0.005) and motor['reached'] == 0.45
     assert motor['curve'][0][1] == 100.0 and motor['curve'][-1][1] == pytest.approx(level(1.0), rel=0.01)
     assert cal.erm_starts({'motors': {'strong': motor}})[0] == motor['start']
-    # a motor that is over the threshold when it first turns starts there; one that never gets there plays its most
+    # a motor that is over the threshold when it first turns starts there; one that never gets there has no curve
     strong = cal.erm_motor([dict(s, own=4.0 * s['own'], far=4.0 * s['far']) for s in steps], {'own': own, 'far': far})
     assert strong['start'] == 0.3 and strong['curve'][0][1] > 100.0 and 'over the feel threshold from its first turn' in strong['flags']
     weak = cal.erm_motor([dict(s, own=0.1 * s['own'], far=0.1 * s['far']) for s in steps], {'own': own, 'far': far})
-    assert weak['start'] == 1.0 and weak['reached'] is None and weak['flags'] == ['under the feel threshold at its most: plays its most']
-    curve = ss.clean_curve(weak['curve'])
-    assert ss.curve_magnitude(curve, 0.1, feel=100.0) == 1.0 and ss.curve_magnitude(curve, 1.0, feel=100.0) == 1.0
-    assert cal.erm_starts({'motors': {'strong': weak}})[0] == 1.0
+    # (held at its most it would run at full for any level: it plays from its first turn as an uncalibrated motor)
+    assert weak['start'] == weak['turns'] == 0.4 and weak['reached'] is None and weak['curve'] is None
+    assert weak['flags'] == ['under the feel threshold at its most: plays from its first turn, without the response curve']
+    assert cal.erm_starts({'motors': {'strong': weak}})[0] == 0.4 and cal.erm_curves({'motors': {'strong': weak}})[0] is None
+    assert ss.ErmMapper.magnitude(0.1, start=0.4) < ss.ErmMapper.magnitude(0.5, start=0.4) < 1.0
     lone = cal.erm_motor([dict(s, far=0.004) for s in steps], {'own': own, 'far': far})    # nothing reaches the other sensor
     assert lone['sensors'] == ['own'] and "seen by one sensor only: the seat's level is that sensor's" in lone['flags']
 
@@ -559,7 +562,10 @@ def test_store_keeps_each_controller_by_its_address_and_the_live_path_reads_it()
     floors = cal.hd_floors(cal.entry(data, 0x057e, 0x2009))
     assert floors == {'low': ((41.0, 0.7), (80.0, 0.2))}              # (a band with a floor out of range is left out)
     assert cal.crossover() == 112
-    assert cal.take_pending() == {'date': item['date'], 'crossover': 112, 'strengths': {}}   # (levelled by the response curve)
+    # (levelled by the response curve; strengths an older calibration set are taken back, by the first such run only)
+    pending = cal.take_pending()
+    assert pending == {'date': item['date'], 'crossover': 112, 'strengths': {}, 'reset': sorted(pending['reset'])}
+    assert key in pending['reset'] and cal.load(fresh=True)['levelled'] is True
     assert cal.take_pending() is None and cal.crossover() == 112     # taken once; the calibration itself stays
     assert cal.erm_starts(None) == (None, None) and cal.erm_curves({'motors': {'strong': {'curve': 'x'}}}) == (None, None)
 
@@ -700,6 +706,19 @@ def test_the_response_curve_is_one_line_for_every_actuator_and_bends_into_each_o
     assert ss.curve_response(hot, ss.curve_magnitude(hot, 0.5, slope, 10.0)) == pytest.approx(10.0 * ss.feel_curve(0.5, 6.0, slope))
 
 
+def test_one_line_for_the_whole_rig_from_its_strongest_motor():
+    pads = [SimpleNamespace(top=3.0), SimpleNamespace(top=6.0), SimpleNamespace(top=0.0)]
+    assert sp.rig_slope(pads) == ss.feel_slope(6.0) and sp.rig_slope(pads[::-1]) == ss.feel_slope(6.0)
+    assert sp.rig_slope([]) is None and sp.rig_slope([SimpleNamespace(top=0.0), SimpleNamespace()]) is None
+    # so the weaker pad and the stronger deliver the same for the same amplitude, up to the weaker one's knee
+    slope = sp.rig_slope(pads)
+    weak = ss.clean_curve([[0.3, 100.0], [1.0, 300.0]])
+    strong = ss.clean_curve([[0.4, 100.0], [1.0, 600.0]])
+    for x in (0.0, 0.1, 0.2):
+        assert ss.curve_response(weak, ss.curve_magnitude(weak, x, slope, 100.0)) == pytest.approx(
+            ss.curve_response(strong, ss.curve_magnitude(strong, x, slope, 100.0)))
+
+
 # -- protection --
 
 def test_duty_guard_leaves_events_alone_and_holds_only_a_sustained_high_level():
@@ -780,8 +799,11 @@ def test_the_app_sets_what_a_calibration_found_once_and_leaves_it_adjustable(mon
     cal.store({pad_key: _entry()}, ((pad_key, hd_key), {'crossover': 112, 'crossover_how': 'measured',
                                                          'strengths': {'erm': 60, 'hd': 100, 'ratio': 0.6}}))
     gui.Gui.apply_shaker_calibration(g)
-    assert state['strengths'] == {} and state['crossover'] == 112     # the strengths are the user's: the curve levels the actuators
+    assert state['strengths'] == {'pad:DS4': 100} and state['crossover'] == 112   # the curve levels the actuators: an older run's strength is taken back, once
     state.update(crossover=90, strengths={'pad:DS4': 80})             # the user's own change afterwards
+    cal.store({pad_key: _entry()}, ((pad_key, hd_key), {'crossover': 112, 'crossover_how': 'measured', 'strengths': {}}))
+    assert 'reset' not in cal.load(fresh=True)['pending']             # a later calibration leaves the strengths alone
+    cal.take_pending()
     gui.Gui.apply_shaker_calibration(g)
     assert state['crossover'] == 90 and state['strengths'] == {'pad:DS4': 80}                # not set again
 
@@ -821,7 +843,7 @@ def test_the_window_stops_the_shaker_runs_the_calibration_and_starts_it_again(mo
     assert gui.Gui.seat_shaker_calibration_poll(g) is None and not spawned       # the shaker's process is still there
     g.seat_shaker._proc = None
     assert gui.Gui.seat_shaker_calibration_poll(g) is None
-    assert spawned[0][-3:] == ['--pad', 'DS4', '--no-hd']                        # the ticked outputs, and only those
+    assert spawned[0][-4:] == ['--pad', 'DS4', '--no-hd', '--check-first']                        # the ticked outputs, and only those
     assert gui.Gui.seat_shaker_calibration_poll(g) is None                       # running
     proc.code = 0
     assert gui.Gui.seat_shaker_calibration_poll(g) == (0, "Strong motor: starts at 0.350\nCrossover: 112 Hz")
@@ -1361,7 +1383,12 @@ def test_every_way_out_of_the_run_silences_the_motors_and_stores_nothing(monkeyp
     monkeypatch.setattr(run, 'find', lambda *a: {'erm': target, 'hd': None})
     monkeypatch.setattr(run, 'shaker_running', lambda: False)
     monkeypatch.setattr(run, 'open_rig', lambda found: rig)
+    monkeypatch.setattr(run, 'CHECK_STAMP', str(tmp_path / 'check-passed'))
     before = signal.getsignal(signal.SIGTERM)
+    assert run.main([]) == 3 and rig.calls == []                      # no check passed: not even opened
+    assert 'no check passed' in (tmp_path / 'latest.log').read_text()
+    (tmp_path / 'check-passed').write_text('x')
+    assert run.check_passed() and not run.check_passed(now=os.stat(run.CHECK_STAMP).st_mtime + run.CHECK_VALID + 1.0)
     assert run.main([]) == code
     assert rig.calls == ['silent', 'sensor closed', 'gate closed']
     assert signal.getsignal(signal.SIGTERM) is before                 # the handler is ours only while it runs
@@ -1541,3 +1568,204 @@ def test_the_tap_drops_a_batch_the_kernel_overran():
     assert [round(a[2] / cal.G, 3) for _t, a in tap.read()] == [0.25] and tap.dropped == 2
     tap.close()
     os.close(write_end)
+
+
+# -- the check before a calibration, and how the actuators act together --
+
+def test_the_check_passes_on_a_healthy_chair_and_is_short_and_gentle():
+    rig = FakeRig()
+    lines = []
+    items = run.check(rig, lines.append, lambda: ((True, "every node root-only"), (True, "all off")))
+    assert [name for name, _ok, _text in items] == ["Sensors at rest", "ERM motors", "LRA tones (played path)", "LRA input reports",
+                                                   "Sensor overruns", "Silent after each step", "Hidden from games", "Lights"]
+    assert all(ok for _name, ok, _text in items), [i for i in items if not i[1]]
+    assert all(line.startswith('PASS  ') for line in lines) and 'gravity 1.000 g' in lines[0] and 'mg at the seat' in lines[1]
+    driven = [(s, a, b, side) for s, a, b, side in rig.holds if a or b or side]
+    assert sum(s for s, *_r in rig.holds) < 30.0 and max(s for s, *_r in driven) == run.CHECK_ON
+    assert [(a, b) for _s, a, b, side in driven if not side] == [(0.30, 0.0), (0.45, 0.0), (0.60, 0.0), (0.0, 0.45), (0.0, 0.70)]
+    tones = [side for _s, _a, _b, side in driven if side]
+    assert len(tones) == 3 and all(side[1] == run.CHECK_HD_AMP <= 0.4 and side[3] == 0.0 for side in tones)
+    assert all(abs(side[0] - hz) < 15.0 for side, hz in zip(tones, run.CHECK_HD))    # (moved off the sensors' folds)
+    for (s, a, b, side), after in zip(rig.holds, rig.holds[1:]):      # a rest as long as each step
+        if a or b or side:
+            assert after[1:] == (0.0, 0.0, None) and after[0] >= s
+
+
+def test_the_check_fails_by_item():
+    def failed(rig, state=None):
+        return {name for name, ok, _text in run.check(rig, lambda line: None, state) if not ok}
+    assert failed(FakeRig(sensors=('erm',))) == {"Sensors at rest", "LRA input reports"}       # the Switch's sensor silent: its reports are not seen
+    assert "Sensors at rest" in failed(FakeRig(sensors=()))
+
+    class Stuck(FakeRig):                                             # a motor that does not stop
+        def hold(self, seconds, strong=0.0, weak=0.0, side=None):
+            self.ran = getattr(self, 'ran', False) or bool(strong)
+            return FakeRig.hold(self, seconds, strong or (0.6 if self.ran else 0.0), weak, side)
+    assert "Silent after each step" in failed(Stuck())
+
+    class Dead(FakeRig):                                              # the Switch's output fails (the relay ended)
+        def hold(self, seconds, strong=0.0, weak=0.0, side=None):
+            if side:
+                raise OSError(32, 'Broken pipe')
+            return FakeRig.hold(self, seconds, strong, weak, side)
+    assert "LRA tones (played path)" in failed(Dead())
+    assert failed(FakeRig(lowpass={'erm': 1.0, 'hd': 1.0})) >= {"ERM motors", "LRA tones (played path)"}      # nothing shows
+    rig = FakeRig()
+    rig.imus = {'erm': SimpleNamespace(dropped=2), 'hd': SimpleNamespace(dropped=0)}
+    assert failed(rig, lambda: ((False, "open to others: Pad"), (False, "lit: Pro player-1"))) == {
+        "Sensor overruns", "Hidden from games", "Lights"}
+
+
+def test_beat_and_the_summing_laws():
+    rate = 250.0
+    t = np.arange(int(2.0 * rate)) / rate
+    def stream(*lines):
+        a = np.zeros((len(t), 3))
+        for hz, size in lines:
+            a[:, 0] += size * np.cos(2 * math.pi * hz * t)
+            a[:, 1] += size * np.sin(2 * math.pi * hz * t)
+        return cal.Stream(t, a, np.zeros((len(t), 3)))
+    hz, depth = cal.beat(stream((40.0, 1.0), (46.0, 1.0)), rate)     # two rotors 6 Hz apart, the same size: a full beat
+    assert hz == pytest.approx(6.0, abs=0.5) and depth > 0.8
+    assert cal.beat(stream((40.0, 1.0)), rate)[1] < 0.05 and cal.beat(None, rate) == (None, 0.0)
+    assert cal.beat(stream((40.0, 1.0), (46.0, 0.2)), rate)[1] == pytest.approx(2 * 0.2 / 1.04, abs=0.08)
+    assert cal.summing(1.0, 1.0, 2.0)[0] == 'amplitude' and cal.summing(1.0, 1.0, 1.41) == ('power', pytest.approx(1.0, abs=0.01))
+    assert cal.summing(1.0, 1.0, 1.05)[0] == 'less' and cal.summing(1.0, 0.8, 0.5)[0] == 'cancel'
+    assert cal.summing(1.0, 0.1, 1.0)[0] == 'unclear' and cal.summing(None, 1.0, 1.0) == (None, None)
+
+
+def test_interact_measures_how_the_actuators_add_and_when_they_start():
+    rig = FakeRig(tau=(0.08, 0.04), full=(2.0, 3.0))
+    lines = []
+    found = run.interact(rig, lines.append)
+    text = '\n'.join(lines)
+    assert set(found['sum']) == {'motors', 'near', 'pair', 'split', 'fill'}
+    assert found['sum']['motors'][0] == 'power'           # two rotors at different speeds: unrelated vibrations
+    assert found['sum']['motors'][1] == pytest.approx(1.0, abs=0.1)
+    assert found['delay']['erm'][0] > found['delay']['hd'][0] >= 0.0 and found['delay']['gap'] > run.DELAY_STEP    # the rotor spins up; the actuator is there at once
+    assert "the LRA is" in text and "ms ahead" in text and "holds it back" in text
+    assert found['fill']['gain'] > 1.1 and found['fill']['useful'] and lines[-1].startswith("For the synth: ")
+    assert sum(line.startswith('  -> ') for line in lines) >= 5      # a verdict for each
+    driven = [(s, a, b, side) for s, a, b, side in rig.holds if a or b or side]
+    assert sum(s for s, *_r in rig.holds) < 45.0 and max(s for s, *_r in driven) <= run.MAX_ON
+    assert max(a for _s, a, _b, _side in driven) <= 0.6 and max(side[1] for *_r, side in driven if side) <= 0.3
+    for (s, a, b, side), after in zip(rig.holds, rig.holds[1:]):
+        if a or b or side:
+            assert after[1:] == (0.0, 0.0, None) and after[0] >= s
+    # a pad alone, or the Switch alone: what there is
+    assert set(run.interact(FakeRig(hd_out=False), lambda line: None)['sum']) == {'motors'}
+    assert run.interact(FakeRig(erm=False), lambda line: None)['sum'] == {}
+    assert run.interact(FakeRig(sensors=()), lambda line: None)['sum'] == {}
+
+
+def test_the_interaction_is_stored_and_read_for_the_synth(tmp_path, monkeypatch):
+    monkeypatch.setattr(cal, 'path', lambda: str(tmp_path / 'cal.json'))
+    found = run.interact(FakeRig(tau=(0.08, 0.04), full=(2.0, 3.0)), lambda line: None)
+    json.dumps(found)                                                 # what is stored is plain data
+    data = cal.store_interaction('pad', 'hd', found)
+    entry = cal.interaction_of(cal.load(fresh=True), 'pad')
+    assert entry['hd'] == 'hd' and entry['sum']['motors'][0] == 'power' and cal.interaction_of(data, 'other') is None
+    use = cal.interaction_use(entry)
+    assert use['motors'] == use['pair'] == 2.0 and use['fill'] is True
+    assert cal.DELAY_MIN <= use['delay'] <= cal.DELAY_MAX and use['delay'] == pytest.approx(min(found['delay']['gap'], cal.DELAY_MAX))
+    # nothing measured, or not clearly: what the synth did before
+    plain = {'motors': 2.0, 'pair': 2.0, 'delay': 0.0, 'fill': False}
+    assert cal.interaction_use(None) == plain and cal.interaction_use({'sum': 'x', 'delay': 3}) == plain
+    assert cal.interaction_use({'sum': {'motors': ['cancel', 0.4], 'pair': ['unclear', 1.0]}, 'delay': {'gap': 0.01}}) == plain
+    assert cal.interaction_use({'sum': {'motors': ['amplitude', 1.4]}, 'delay': {'gap': -0.5}, 'fill': {'useful': 1}}) == {
+        'motors': 1.0, 'pair': 2.0, 'delay': -cal.DELAY_MAX, 'fill': False}
+    # a calibration stored afterwards leaves it
+    cal.store({'pad': {'erm': []}})
+    assert cal.interaction_of(cal.load(fresh=True), 'pad')['sum'] == entry['sum']
+
+
+def test_devices_are_data_and_an_unknown_pad_is_taken_by_what_it_plays():
+    assert cal.device_info(0x054c, 0x05c4)['kind'] == 'erm' and cal.device_info(0x057e, 0x2009)['protocol'] == 'switch_hd'
+    unknown = cal.device_info(0x045e, 0x0b12)                         # some pad with FF_RUMBLE
+    assert unknown['kind'] == 'erm' and unknown['protocol'] == 'ff_rumble' and unknown['verified'] is None
+    assert cal.imu_resolution(0x057e) == (4096, 14247) and cal.imu_resolution(0x054c, 0x0ce6) == (8192, 1024)
+    assert cal.imu_resolution(0x1234) == cal.UNKNOWN_IMU
+    assert {d['kind'] for d in cal.DEVICES.values()} == {'erm', 'lra'}
+
+
+def test_the_synth_uses_the_measured_laws_delay_and_fill():
+    curve = ((0.25, 1.0), (1.0, 4.0))
+    class Guard:
+        def __init__(self, top): self.top = top
+        def ceiling(self): return self.top
+        def account(self, *a): pass
+    # the strong motor held at half: the weak one makes it up, by less where the two add as amplitudes
+    by_power, info2 = ss.share_load((1.0, 0.25), [Guard(0.5), Guard(1.0)], (curve, curve), 0.01)
+    by_amplitude, info1 = ss.share_load((1.0, 0.25), [Guard(0.5), Guard(1.0)], (curve, curve), 0.01, law=1.0)
+    assert by_power[0] == by_amplitude[0] == 0.5 and by_power[1] > by_amplitude[1] > 0.25
+    assert ss.add_by(3.0, 4.0) == pytest.approx(5.0) and ss.add_by(3.0, 4.0, 1.0) == pytest.approx(7.0)
+    # what is still missing, for the other controller: the same with powers as before
+    pad = SimpleNamespace(curves=(curve, curve), rig=None)
+    info = {'wanted': 17.0, 'lost': 8.0, 'blind': False}
+    assert sp._missing(pad, info) == pytest.approx(8.0 ** 0.5 / 4.0)
+    assert sp._shortfall(pad, info, sp._missing(pad, info)) == pytest.approx(1.0 - (9.0 / 17.0) ** 0.5)
+    pad.rig = {'motors': 1.0, 'pair': 1.0}
+    assert sp._missing(pad, {'wanted': 5.0, 'lost': 2.0, 'blind': False}) == pytest.approx(2.0 / 4.0)
+    assert sp._shortfall(pad, {'wanted': 5.0, 'lost': 2.0, 'blind': False}, 0.5) == pytest.approx(0.4)
+    # the delay: the faster output's commands come out that much later, silence until then
+    delay = sp.Delay(0.04, idle=None)
+    assert [delay.step(v, t) for v, t in (('a', 0.0), ('b', 0.02), ('c', 0.04), ('d', 0.06))] == [None, None, 'a', 'b']
+    assert sp.Delay(0.0).step('x', 1.0) == 'x'
+    assert sp.delays([SimpleNamespace(rig={'delay': 0.03})]) == (0.0, 0.03)
+    assert sp.delays([SimpleNamespace(rig=None), SimpleNamespace(rig={'delay': -0.03})]) == (0.03, 0.0) and sp.delays([]) == (0.0, 0.0)
+    # the fill: the weak motor takes what the other controller lost, only where measured useful and while it turns
+    pad = SimpleNamespace(curves=(curve, curve), speeds=None, rig={'fill': True})
+    assert sp.hand_back([0.5, 0.5], pad, 0.5, 100.0)[1] > 0.5 and sp.hand_back([0.5, 0.5], pad, 0.5, 100.0)[0] == 0.5
+    assert sp.hand_back([0.5, 0.0], pad, 0.5, 100.0) == [0.5, 0.0]                # (not started for it)
+    pad.rig = {'fill': False}
+    assert sp.hand_back([0.5, 0.5], pad, 0.5, 100.0) == [0.5, 0.5]
+
+
+def test_main_runs_the_check_alone_and_the_interaction_only_after_it(tmp_path, monkeypatch):
+    class Rig(FakeRig):
+        def __init__(self):
+            FakeRig.__init__(self, tau=(0.08, 0.04), full=(2.0, 3.0))
+            self.imus = {'erm': SimpleNamespace(dropped=0, fuzz=None), 'hd': SimpleNamespace(dropped=0, fuzz=None)}
+            self.gate = SimpleNamespace(close=lambda: None)
+        def close(self):
+            pass
+    target = lambda key, ids: {'name': key, 'event': '/dev/input/event17', 'imu': '/dev/input/event24', 'ids': ids, 'key': key}
+    monkeypatch.setattr(cal, 'path', lambda: str(tmp_path / 'cal.json'))
+    monkeypatch.setattr(run, 'LOG', str(tmp_path / 'latest.log'))
+    monkeypatch.setattr(run, 'CHECK_STAMP', str(tmp_path / 'check-passed'))
+    monkeypatch.setattr(run, 'find', lambda *a: {'erm': target('pad', (0x045e, 0x0b12, 'aa')), 'hd': target('hd', (0x057e, 0x2009, 'bb'))})
+    monkeypatch.setattr(run, 'shaker_running', lambda: False)
+    monkeypatch.setattr(run, 'open_rig', lambda found: Rig())
+    state = [((True, "every node root-only"), (False, "lit with the shaker off: hd player-1"))]
+    monkeypatch.setattr(run, '_sysfs_state', lambda found: state[0])
+    assert run.main(['--interact']) == 3                              # no check passed yet
+    assert run.main(['--check']) == 3 and not run.check_passed()      # a light is on: FAIL, and no stamp
+    log = (tmp_path / 'latest.log').read_text()
+    assert 'FAIL  Lights: lit with the shaker off' in log and 'Check FAILED (Lights)' in log
+    assert 'this model was never measured by us' in log and 'measured on this model over USB' in log
+    state[0] = ((True, "every node root-only"), (True, "all off"))
+    assert run.main(['--check']) == 0 and run.check_passed()
+    assert not os.path.exists(cal.path())                             # the check stores nothing in the calibration
+    assert run.main(['--interact']) == 0
+    stored = cal.interaction_of(cal.load(fresh=True), 'pad')
+    assert stored['hd'] == 'hd' and stored['sum']['motors'][0] == 'power' and not cal.load(fresh=True).get('devices')
+
+
+def test_the_check_reads_hiding_and_lights_from_sysfs_without_opening_a_node(tmp_path, monkeypatch):
+    from oversteer.proxy import shaker_broker as sb
+    files = {}
+    for name, value in (('player-1', '0'), ('player-2', '1'), ('odd', '1')):
+        (tmp_path / name).mkdir()
+        files[name] = tmp_path / name / 'brightness'
+        files[name].write_text(value + '\n')
+    dev = SimpleNamespace(leds={n: (str(f), 1) for n, f in files.items()})
+    monkeypatch.setattr(sb, 'device_of', lambda event: dev)
+    monkeypatch.setattr(sb, 'nodes_hidden', lambda d: True)
+    monkeypatch.setattr(sb, 'lights_values', lambda d, on: {str(files['player-1']): 0, str(files['player-2']): 0})
+    found = {'erm': None, 'hd': {'name': 'Pro', 'event': '/dev/input/event9'}}
+    (hidden, _text), (lights, text) = run._sysfs_state(found)
+    assert hidden and not lights and text == "lit with the shaker off: Pro player-2"     # ('odd' is not ours: not judged)
+    files['player-2'].write_text('0\n')
+    assert run._sysfs_state(found)[1] == (True, "all off")
+    monkeypatch.setattr(sb, 'nodes_hidden', lambda d: False)
+    assert run._sysfs_state(found)[0] == (False, "open to others: Pro")

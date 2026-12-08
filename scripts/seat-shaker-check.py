@@ -51,7 +51,8 @@ class Rig:
         self.starts, self.curves, self.transfer, self.limits, self.source = starts, curves, transfer, limits, source
         self.floors = floors or {}
         self.feel = ss.FEEL_MG if any(curves) else None
-        self.slope = ss.feel_slope(max([ss.curve_top(c, self.feel) for c in curves if c], default=0.0))
+        self.top = max([ss.curve_top(c, self.feel) for c in curves if c], default=0.0)
+        self.slope = sp.rig_slope([self])
 
 
 # The stand-in's motors, from the bursts of 2026-12-08 on the chair (the seat's level, seat_shaker_cal.seat: both

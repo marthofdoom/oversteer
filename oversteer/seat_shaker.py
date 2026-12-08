@@ -1444,36 +1444,42 @@ class DutyGuard:
         return self.account(level, min(level, self.ceiling()), dt)
 
 
-def share_load(levels, guards, curves, dt, steps=32):
+def add_by(a, b, law=2.0):
+    """Two vibrations' levels together by the exponent they add with (2: powers, unrelated vibrations; 1: amplitudes)."""
+    return (max(a, 0.0) ** law + max(b, 0.0) ** law) ** (1.0 / law)
+
+
+def share_load(levels, guards, curves, dt, steps=32, law=2.0):
     """A pad's two motors' magnitudes ((strong, weak), after all mapping) through their DutyGuards, the load shared:
     what a guard takes off one motor is given to the other where both have a measured response curve (`curves`:
     clean_curve or None each, in the same units: the pad's own sensor), so that the vibration delivered is the same.
-    Two motors' vibrations add as powers (they do not turn in step), so the other motor is raised until its response
-    squared has grown by what the held one's lost; never over its own ceiling, and a motor that is off is only
+    Two motors' vibrations add as powers (they do not turn in step; `law` 2, or 1 where this pad's were measured to
+    add as amplitudes: seat_shaker_cal.interaction_use), so the other motor is raised until its response to that
+    power has grown by what the held one's lost; never over its own ceiling, and a motor that is off is only
     started where the missing vibration is at least what it delivers at its start (nothing is added). Returns
     (magnitudes, info): info['engaged'] a guard held a motor, info['wanted'] the vibration asked for and
-    info['lost'] what is still missing after the sharing (both as power, in the curves' units squared: the caller may
+    info['lost'] what is still missing after the sharing (both to the power `law`, in the curves' units: the caller may
     hand the rest to another output), info['blind'] a held motor has no curve (its loss cannot be made up)."""
     ceilings = [g.ceiling() for g in guards]
     out = [int(min(l, c) * steps) / steps if l > c else l for l, c in zip(levels, ceilings)]
     engaged = [o < l for o, l in zip(out, levels)]
     lost, blind = 0.0, False
-    wanted = sum(curve_response(c, l) ** 2 for c, l in zip(curves, levels) if c)
+    wanted = sum(curve_response(c, l) ** law for c, l in zip(curves, levels) if c)
     for i in (0, 1):
         if engaged[i] and curves[i]:
-            lost += curve_response(curves[i], levels[i]) ** 2 - curve_response(curves[i], out[i]) ** 2
+            lost += curve_response(curves[i], levels[i]) ** law - curve_response(curves[i], out[i]) ** law
         elif engaged[i]:
             blind = True
     for j in (0, 1):
         if lost <= 0.0 or engaged[j] or not curves[j]:
             continue
         have = curve_response(curves[j], out[j])
-        want = min(math.sqrt(have * have + lost), curve_response(curves[j], min(ceilings[j], 1.0)))
+        want = min((have ** law + lost) ** (1.0 / law), curve_response(curves[j], min(ceilings[j], 1.0)))
         m = response_magnitude(curves[j], want)
         if m is None:
             continue
         m = min(int(m * steps + 1e-9) / steps, int(min(ceilings[j], 1.0) * steps) / steps)      # (down: never more than was lost)
-        gained = curve_response(curves[j], m) ** 2 - have * have
+        gained = curve_response(curves[j], m) ** law - have ** law
         if m > out[j] and gained > 0.0:
             out[j] = m
             lost = max(lost - gained, 0.0)
