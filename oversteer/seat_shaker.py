@@ -24,6 +24,7 @@ What is synthesised, and why (reality is the baseline; the pad's motors only dec
 - Band split: below SPLIT_HZ goes to the strong (heavy, slow) motor, above it to the weak (light, fast) one. Each
   band's amplitude is the root mean square of the band times sqrt 2 (the amplitude of the sine of that power)."""
 import math
+import time
 from collections import deque
 from statistics import median
 
@@ -607,13 +608,15 @@ class Synth:
         # 0: none, or it stands still), and the lock-and-release cycle's rate (Hz; None: none measured)
         self.motion = {'ground': 0.0, 'spinning': 0.0, 'braked': 0.0, 'lock_rate': None}
 
+    idle_time = staticmethod(time.monotonic)    # the idle learner's clock (tests set an instance's)
+
     def _reset_car(self):
         """What was learnt about the last car (its radius, torque, rpm range, limiter) does not carry to another."""
         self._radius = [None] * 4
         self._torque_max = 0.0
         self._rpm_max = 0.0
         self._idle_seen = deque(maxlen=IDLE_KEEP)   # rpm of the recent settled idling samples (the idle the game does not send)
-        self._rpm_recent = deque()                  # (clock, rpm) of the last IDLE_STEADY_S (by time, whatever the packet rate)
+        self._rpm_recent = deque(maxlen=2048)       # (time, rpm) of the last IDLE_STEADY_S (pruned by time; the bound is a safety)
         self._idle_at = -1e9
         self._limit = None                 # the limiter's rpm, learnt from cuts where the game sends no max_rpm
         self._peaks = []                   # rpm of the recent cuts: a fall from a peak with the throttle held, no gear change
@@ -668,9 +671,10 @@ class Synth:
     def _learn_idle(self, s, rpm):
         """A game that sends no idle_rpm (RBR): the idle is where the engine settles with the throttle off and the car
         standing or out of gear: a steady rpm (a stall's restart, a bog and engine braking are not)."""
+        now = self.idle_time()           # not the render clock: nothing renders where no output is open
         recent = self._rpm_recent
-        recent.append((self._clock, rpm))
-        while recent and self._clock - recent[0][0] > IDLE_STEADY_S:
+        recent.append((now, rpm))
+        while recent and now - recent[0][0] > IDLE_STEADY_S:
             recent.popleft()
         throttle = _num(getattr(s, 'throttle', None))
         clutch = _num(getattr(s, 'clutch', None))
@@ -680,8 +684,8 @@ class Synth:
             return
         lo, hi = min(r for _, r in recent), max(r for _, r in recent)
         if recent[-1][0] - recent[0][0] >= 0.5 * IDLE_STEADY_S and hi - lo <= 2.0 * IDLE_STEADY * rpm:
-            if self._clock - self._idle_at >= 1.0 / IDLE_RATE:      # decimated: the store spans seconds at any packet rate
-                self._idle_at = self._clock
+            if now - self._idle_at >= 1.0 / IDLE_RATE:      # decimated: the store spans seconds at any packet rate
+                self._idle_at = now
                 self._idle_seen.append(rpm)
 
     def _engine(self, s):

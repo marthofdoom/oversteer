@@ -1659,9 +1659,13 @@ def test_pad_output_knows_its_motors_starts():
 
 def _idle_feed(synth, seconds, rpm, throttle=0.0, speed=0.0, car='c', **kw):
     s = frame(rpm=rpm, throttle=throttle, speed=speed, car=car, **kw)
+    now = getattr(synth, '_fake', 0.0)
     for _ in range(int(seconds * 100)):
+        now += 0.01
+        synth.idle_time = lambda now=now: now
         synth.update(s)
         synth.render(10)
+    synth._fake = now
     return s
 
 
@@ -1715,6 +1719,7 @@ def test_the_captured_stall_keeps_the_idle_response():
         t0 = t0 or t
         n = 0 if last is None else int(round(min(max(t - last, 0), 0.2) * ss.RATE))
         last = t
+        synth.idle_time = lambda t=t: t
         synth.update(ss.Frame(ss.frame_of(x)))
         if n:
             synth.render_parts(n)
@@ -1729,3 +1734,16 @@ def test_the_captured_stall_keeps_the_idle_response():
     assert min(early) >= 0.1 and min(late) >= 0.1
     assert min(idl) >= 0.9
     assert min(late) >= 0.9 * min(early)
+
+
+def test_idle_is_learnt_with_no_render_and_its_window_stays_bounded():
+    synth = ss.Synth()
+    s = frame(rpm=1210.0, throttle=0.0, speed=0.0, car='c')
+    now = 0.0
+    for _ in range(50000):
+        now += 0.001
+        synth.idle_time = lambda now=now: now
+        synth.update(s)
+    assert len(synth._rpm_recent) <= 2048
+    assert len(synth._idle_seen) > 100
+    assert synth.idleness == pytest.approx(1.0, abs=0.05)
