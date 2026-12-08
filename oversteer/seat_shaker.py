@@ -1246,8 +1246,9 @@ class ErmMapper:
         m = start + (1.0 - start) * min(amplitude, 1.0)
         return round(m * cls.STEPS) / cls.STEPS
 
-    def magnitudes(self, strong, weak):
-        """(strong, weak) amplitudes to the two motors' magnitudes, with this mapper's hysteresis state."""
-        out = [self.magnitude(a, self._on[i]) for i, a in enumerate((strong, weak))]
+    def magnitudes(self, strong, weak, starts=(ERM_START, ERM_START)):
+        """(strong, weak) amplitudes to the two motors' magnitudes, with this mapper's hysteresis state; `starts`: each
+        motor's start (erm_start of the device)."""
+        out = [self.magnitude(a, self._on[i], start=starts[i]) for i, a in enumerate((strong, weak))]
         self._on = [m > 0.0 for m in out]
         return out[0], out[1]

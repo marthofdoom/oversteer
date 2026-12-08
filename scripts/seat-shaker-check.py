@@ -29,6 +29,8 @@ MIN_R = 0.7                 # the correlation with the game's real jolt at which
 RING_GAIN = 2.0             # a game rings after its events this many times as often as at random stretches
 RING_RATE = 0.25            # and after at least this share of them
 MIN_SHIFTS, MIN_ROAD = 8, 20
+PAD = (0x054c, 0x09cc)        # the motor starts the magnitudes are reported with: the recommended setup's DualShock 4
+STARTS = (ss.erm_start(PAD, 0), ss.erm_start(PAD, 1))
 
 
 def run(path, engine, traction, out, listing=False, fast=False):
@@ -61,7 +63,7 @@ def run(path, engine, traction, out, listing=False, fast=False):
         strong, weak = mapper.feed(synth.render(n)) if n else (mapper.p[0] ** 0.5, mapper.p[1] ** 0.5)
         tg = synth.target
         rows.append((t, s.speed or 0.0, s.throttle or 0.0, s.brake or 0.0, synth.engine_hz,
-                     *mapper.magnitudes(strong, weak),
+                     *mapper.magnitudes(strong, weak, STARTS),
                      tg['spin'] > FIRE, tg['lock'] > FIRE, tg['abs'] > FIRE, tg['slide'] > FIRE))
     if fast:
         out('%s: %s' % (os.path.basename(path), game))
