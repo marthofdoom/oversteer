@@ -841,7 +841,7 @@ class Synth:
         b the axles' distances to the centre of mass. delta is steer x the road wheels' lock (the car table's steering lock
         over its ratio, else RbrRack's ALIGN_LOCK), a + b the assumed wheelbase (ffb_carprops.WHEELBASE: telemetry has none)
         split by the drivetrain's weight prior (ffb_forza.front_share), as the FFB engine's own front slip. Checked
-        against ACR's sent tyre slip angles (rear r2 0.99+, front 0.96-0.999); None under 2 m/s or without the channels."""
+        against ACR's sent tyre slip angles (per wheel r2 0.87-0.99, worst axle p95 0.013-0.034 rad, firing agreement 97 %; the front with a fitted lock, so the lock itself is unvalidated); None under 2 m/s or without the channels."""
         vel, yaw, steer = getattr(s, 'vel', None), _num(getattr(s, 'yaw_rate', None)), _num(getattr(s, 'steer', None))
         if not isinstance(vel, (tuple, list)) or len(vel) < 2 or yaw is None or steer is None:
             return None
