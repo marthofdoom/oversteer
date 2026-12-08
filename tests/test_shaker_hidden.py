@@ -8,6 +8,7 @@ import os
 import socket
 import struct
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -92,7 +93,7 @@ def leds(base):
     return {p.name.rsplit(':', 1)[1]: value(p / 'brightness') for p in sorted((base / 'leds').iterdir())}
 
 
-def fake_open(node, base, sysroot):
+def fake_open(node, base, sysroot, both=False):
     return os.open(node, os.O_WRONLY | os.O_CLOEXEC | os.O_APPEND)
 
 
@@ -278,14 +279,15 @@ def test_rules_file_order():
     assert '/etc/udev/rules.d/71-oversteer-proxy-hide.rules' in manager.STALE_RULES_FILES
 
 
-def test_the_service_may_reach_hidraw_and_writes_nothing_under_sys():
+def test_the_service_may_reach_hidraw_and_writes_only_the_hid_drivers_bind_files_under_sys():
     from oversteer.proxy import install
     unit = install.UNIT_TEMPLATE
     assert 'DeviceAllow=char-hidraw rw' in unit
-    # /sys is read-only for the daemon, all of it: the lights are the shaker process's (a udev rule gives them to it)
-    assert 'ProtectKernelTunables=yes' in unit and '/sys' not in ''.join(
-        line for line in unit.splitlines() if not line.startswith('#'))
-    assert 'ReadWritePaths' not in unit
+    # /sys is read-only for the daemon but for the HID drivers' folder (a hung Switch Pro is rebound: sb.rebind); the
+    # lights are the shaker process's (a udev rule gives them to it)
+    assert 'ProtectKernelTunables=yes' in unit
+    assert [line for line in unit.splitlines() if '/sys' in line and not line.startswith('#')] == [
+        'ReadWritePaths=-/sys/bus/hid/drivers']
     assert 'CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE\n' in unit
     assert 'proxy/shaker_broker.py' in install.DAEMON_FILES
     import ast
@@ -293,7 +295,8 @@ def test_the_service_may_reach_hidraw_and_writes_nothing_under_sys():
     tree = ast.parse(inspect.getsource(sb))                          # the daemon's copy has no GUI modules: stdlib only
     assert not [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
     source = inspect.getsource(sb)
-    assert "'w')" not in source and 'write_lights' not in source     # it writes no file under /sys
+    assert "'w')" not in source and 'write_lights' not in source     # it writes no file under /sys but those two:
+    assert source.count('os.write(') == 1 and "for step in ('unbind', 'bind'):" in source
 
 
 # -- what the daemon finds --
@@ -524,18 +527,146 @@ def test_relay_adds_little_to_a_packet(rig):
     theirs = os.dup(relay.theirs.fileno())
     relay.start()
     delays = []
-    for n in range(200):
+    for n in range(100):
         sent = time.perf_counter()
         os.write(theirs, hd_packet(n & 15))
         assert wait_for(lambda: len(stamps) == n + 1, 1.0)
         delays.append(stamps[-1] - sent)
-        time.sleep(0.002)
+        time.sleep(sb.HD_GAP + 0.002)                                # (a packet per gap, as the shaker sends them)
     os.close(theirs)
     os.close(r)
     delays.sort()
     print("HD relay delay: median {:.0f} us, 95 % {:.0f} us, max {:.0f} us".format(
-        delays[100] * 1e6, delays[190] * 1e6, delays[-1] * 1e6))
-    assert delays[100] < 0.002                                       # a 12.5 ms period: well under a tenth of it
+        delays[50] * 1e6, delays[95] * 1e6, delays[-1] * 1e6))
+    assert delays[50] < 0.002                                        # a 20 ms period: a tenth of it
+
+
+def test_relay_keeps_the_drivers_gap_and_writes_silence_when_the_shaker_is_gone():
+    stamps, written = [], []
+    relay_writer = lambda fd, data: (stamps.append(time.perf_counter()), written.append(data)) and len(data)   # noqa: E731
+    r, w = os.pipe()
+    relay = sb.HdRelay(w, '/dev/hidraw22', writer=relay_writer)
+    theirs = os.dup(relay.theirs.fileno())
+    relay.start()
+    body = b'\x00\x01\x60\x60' * 2
+    for n in range(40):                                              # every 5 ms, four times the driver's rate
+        os.write(theirs, hd_packet(n & 15, body))
+        time.sleep(0.005)
+    assert wait_for(lambda: relay.sent + relay.late == 40)
+    gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+    assert min(gaps) >= sb.HD_GAP - 1e-4 and 8 <= relay.sent <= 12   # the newest one each gap, the others replaced
+    assert relay.late == 40 - relay.sent
+    os.close(theirs)                                                 # the shaker killed mid-play: no silence of its own
+    assert wait_for(lambda: relay.done)
+    assert written[-2:] == [sb.HD_SILENCE, sb.HD_SILENCE] and sb.hd_packet_ok(sb.HD_SILENCE)
+    from oversteer import seat_shaker_hd as hd
+    assert sb.HD_SILENCE == hd.packet(0) and sb.HD_GAP == hd.PERIOD  # the shaker sends at the gap the relay keeps
+    os.close(r)
+
+
+def _hung_relay(reports, on_hang, clock=time.monotonic):
+    """A watched relay on a socket pair standing in for the node: `reports` writes what the controller sends."""
+    node, far = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    node.setblocking(False)
+    relay = sb.HdRelay(os.dup(node.fileno()), '/dev/hidraw22', writer=lambda fd, data: len(data), watch=True,
+                       on_hang=on_hang, base='base', clock=clock)
+    node.close()
+    return relay, far
+
+
+def test_relay_reads_input_reports_and_calls_a_silent_controller_hung(monkeypatch):
+    monkeypatch.setattr(sb, 'HANG_S', 0.3)
+    hung = []
+    relay, far = _hung_relay(None, hung.append)
+    theirs = os.dup(relay.theirs.fileno())
+    relay.start()
+    end = time.monotonic() + 0.8
+    while time.monotonic() < end:                                    # a report every 15 ms: alive, well past HANG_S
+        far.send(b'\x30' + bytes(48))
+        os.write(theirs, hd_packet(0))
+        time.sleep(0.015)
+    assert not relay.done and not hung and relay.reports > 30 and relay.sent > 20
+    assert wait_for(lambda: relay.done, 1.0)                         # then nothing: HANG_S later it is hung
+    assert relay.hung and hung == [relay]
+    with pytest.raises(OSError):
+        os.write(theirs, hd_packet(1))                               # the shaker learns as from an unplugged controller
+    os.close(theirs)
+    far.close()
+
+
+def _bind_files(tree, base, driver='nintendo'):
+    folder = Path(tree.sys) / 'bus' / 'hid' / 'drivers' / driver
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / 'bind').write_text('')
+    (folder / 'unbind').write_text('')
+    (folder / base.name).symlink_to(base)
+    (base / 'driver').symlink_to(folder)
+    return folder
+
+
+def test_rebind_writes_that_one_device_to_its_drivers_unbind_and_bind(tmp_path):
+    tree = make_tree(tmp_path)
+    folder = _bind_files(tree, tree.pro)
+    pauses = []
+    sb.rebind(str(tree.pro), tree.sys, sleep=pauses.append)
+    assert (folder / 'unbind').read_text() == PRO_HID and (folder / 'bind').read_text() == PRO_HID
+    assert pauses == [sb.REBIND_PAUSE]
+    other = _bind_files(tree, tree.ds4, 'playstation')               # never another driver's device
+    with pytest.raises(PermissionError):
+        sb.rebind(str(tree.ds4), tree.sys, sleep=pauses.append)
+    assert (other / 'unbind').read_text() == '' and len(pauses) == 1
+    (folder / PRO_HID).unlink()                                      # nor one the driver does not list
+    with pytest.raises(PermissionError):
+        sb.rebind(str(tree.pro), tree.sys, sleep=pauses.append)
+
+
+def test_a_hung_controller_is_rebound_only_when_hidden_and_not_twice_in_a_row(tmp_path, caplog):
+    tree = make_tree(tmp_path)
+    spec = shaker_spec()
+    now, hidden, rebound = [1000.0], [False], []
+    broker = sb.ShakerBroker(lambda: list(spec.sources.values()), path=str(tmp_path / 's.sock'), sysroot=tree.sys,
+                             devroot=tree.dev, opener=fake_open, hidden=lambda dev: hidden[0],
+                             rebinder=lambda base, sysroot: rebound.append(base), clock=lambda: now[0])
+    relay = SimpleNamespace(node=tree.dev + '/hidraw22', base=str(tree.pro), started=990.0, sent=500, late=3, reports=640)
+    with caplog.at_level('WARNING'):
+        assert not broker.recover(relay) and not rebound             # a node open to others: a game could read it
+        assert 'not hidden' in caplog.text and '500 packets written' in caplog.text
+        hidden[0] = True
+        assert broker.recover(relay) and rebound == [str(tree.pro)] and broker.rebinds == 1
+        now[0] += sb.REBIND_EVERY - 1.0
+        assert not broker.recover(relay) and len(rebound) == 1       # again at once: left alone
+        now[0] += 2.0
+        assert broker.recover(relay) and len(rebound) == 2
+    # another device under that node's name by now, or the DualShock: never
+    assert not broker.recover(SimpleNamespace(**dict(relay.__dict__, base='/sys/devices/elsewhere')))
+    assert not broker.recover(SimpleNamespace(node=tree.dev + '/hidraw24', base=str(tree.ds4), started=0.0, sent=0, late=0, reports=0))
+    # a probe under way (no input device yet) is silent too: not hung
+    now[0] += 2 * sb.REBIND_EVERY
+    import shutil
+    shutil.rmtree(tree.pro / 'input')
+    assert not broker.recover(relay) and len(rebound) == 2
+
+
+def test_after_a_rebind_the_new_nodes_are_checked_hidden_and_an_old_unit_is_said(tmp_path, caplog):
+    tree = make_tree(tmp_path)
+    spec = shaker_spec()
+    hidden = [True]
+
+    def refused(base, sysroot):
+        raise OSError(30, 'Read-only file system')
+    broker = sb.ShakerBroker(lambda: list(spec.sources.values()), path=str(tmp_path / 's.sock'), sysroot=tree.sys,
+                             devroot=tree.dev, opener=fake_open, hidden=lambda dev: hidden[0], rebinder=refused)
+    relay = SimpleNamespace(node=tree.dev + '/hidraw22', base=str(tree.pro), started=0.0, sent=1, late=0, reports=0)
+    with caplog.at_level('INFO'):
+        assert not broker.recover(relay)                             # the unit from before this: /sys read-only
+        assert 'install it again' in caplog.text and broker.rebinds == 0
+        assert broker.check_hidden(str(tree.pro)) and 'is back and hidden' in caplog.text
+        hidden[0] = False
+        assert not broker.check_hidden(str(tree.pro)) and 'open to others' in caplog.text
+        assert not broker.check_hidden('/sys/devices/gone') and 'did not come back' in caplog.text
+    # what "hidden" is: every node root's alone (the tests' files are the user's, so never here)
+    dev = next(d for d in sb.scan(list(spec.sources.values()), tree.sys, tree.dev) if d.base == str(tree.pro))
+    assert not sb.nodes_hidden(dev)
 
 
 def test_requests_are_answered_from_the_kept_list(rig, monkeypatch):
@@ -645,6 +776,15 @@ def test_gate_lights_follow_what_plays_and_go_out_at_the_end(rig):
     for _ in range(20):
         g.sync_lights({pad: True, raw: True})
     assert g.flush() and len(writes) == count                        # only a change is written
+    # the Switch's driver was bound again (the daemon's rebind lights player 1 and the node comes back under its old
+    # name): once the node is opened anew its lights are written again, whatever was last asked for
+    for led in (rig.pro / 'leds').iterdir():
+        (led / 'brightness').write_text('1\n')
+    g.sync_lights({pad: True, raw: True})
+    assert g.flush() and leds(rig.pro)['player-2'] == 1              # (nothing changed for the gate: not written)
+    assert g.fetch(raws=[raw]) and g.open_raw(raw) is not None
+    g.sync_lights({pad: True, raw: True})
+    assert g.flush() and leds(rig.pro) == dict(OFF_PRO, **{'player-1': 1})
     g.sync_lights({pad: True})                                       # the Switch's output closed
     assert g.flush() and leds(rig.pro) == OFF_PRO and leds(rig.ds4)['blue'] == 64
     wheel_led = os.path.join(rig.sys, 'devices', 'usb1', '1-1.1', WHEEL_HID, 'leds', WHEEL_HID + '::RPM1', 'brightness')

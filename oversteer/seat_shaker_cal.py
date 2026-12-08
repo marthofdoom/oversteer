@@ -27,21 +27,37 @@ as a RATIO on the same sensors (`ratio`: a sensor's gain cancels, and with a sen
 they sit); a figure that had to use a folded view, or one sensor only, is marked and is only ever used to LOWER a
 floor below its shipped default.
 
+The seat's level (`seat`), the one figure every start is set by. A vibration "at the seat" is the geometric mean
+of what the sensors saw (one on each controller: each is the near one for one output and the far one for the other,
+so no output is favoured by sitting on a sensor), each sensor's reading first put on a common scale by its own
+reading of gravity at rest (`scale_of`: 1 g is the one acceleration of known size both sensors measure; the
+DualShock 4 here reads 0.838 g, the Switch 1.023 g, so the same vibration would read 18 % apart). The basis and its
+limits: this takes a sensor's error for a gain error, the same on its three axes (an offset would not scale a
+vibration; with one resting position the two cannot be told apart, and a 16 % offset is far outside what these
+sensors do, where a driver's calibration data being off is a gain error). The bursts both sensors see are not used
+for the scale: their ratio is the seat's transmission between two places and changes with the motor's speed
+(0.88, 1.05 and 1.30 on 2026-12-08).
+FEEL_MG (seat_shaker: 100 mg, the user's figure; the pad's strong motor at 0.45, which they felt as its start,
+measures 101 mg so) is the least that is felt, and every actuator's start is the command that delivers it.
+
 What is found (seat_shaker_calrun for how it is played):
-- Motor start, per ERM motor: the smallest magnitude from which the motor, started from rest, shows on the sensor
-  above DETECT times the noise at rest, with every larger step doing so too. And the response at each step up to
-  1.0 (noise power taken off): the curve the shaker then plays through, so that the delivered vibration follows the
-  synth's amplitude in equal steps (seat_shaker.curve_magnitude).
+- Motor start, per ERM motor: the magnitude at which the motor, started from rest, delivers FEEL_MG at the seat,
+  between the two steps either side of it. The noise at rest only says which steps count: those from the smallest
+  ('turns') from which the motor shows on the sensor above DETECT times the noise, with every larger step doing so
+  too. A motor over the threshold at its first turn starts there; one that never reaches it plays its most (both
+  flagged). And the seat's level at each step up to 1.0 (mg, noise power taken off): the curve the shaker then
+  plays through, by the response curve every actuator shares (seat_shaker.feel_curve).
 - Rise and fall, per ERM motor: the time from the command to 10 %, 63 % and 90 % of the settled vibration, and from
   the stop to 37 %. From those, whether the gear change's clunk can be played by that motor at all (`clunk_view`).
 - The Switch actuators' ladder: at each frequency of the low band (dense from 41 to 200 Hz) and a few of the high,
   the response at five amplitudes; their slope (response per unit of amplitude) is the output at that frequency.
   The frequencies themselves are not calibrated (the encoding is right; confirmed by feel).
-- The floor per frequency: the amplitude at which the Switch delivers what the pad's strong motor delivers at its
-  start, so the smallest sound is the same size on both; at least the amplitude that shows above the noise, at most
-  FLOOR_MAX. Without a pad to compare with: the amplitude that shows above the noise.
+- The floor per frequency: the amplitude at which the Switch delivers FEEL_MG at the seat (its response is a line
+  through 0 up to its limit), so the smallest sound is the same size on every actuator; at least the amplitude
+  that shows above the noise, at most FLOOR_MAX.
 - The crossover: the frequency from which the Switch at full amplitude delivers as much as the pad's strong motor
-  at full. And the strengths: the stronger of the two turned down to the other.
+  at full. (The strengths, the stronger of the two against the other, are reported and no longer set: the shared
+  response curve levels the actuators.)
 - The coupling: how much of each output's vibration reaches the other controller's sensor.
 - Drift: each run is kept with its date; a motor whose start or full response has moved since the run before is
   flagged (`drift`), an early sign of wear."""
@@ -53,10 +69,11 @@ import time
 
 from . import seat_shaker as ss
 
-VERSION = 1
+VERSION = 2                      # (2: starts and curves by the seat's level in mg, not by the noise)
 FILE = 'seat-shaker-calibration.json'
 G = 9.80665
 DETECT = 2.0                     # x the largest noise seen at rest: a vibration that is there
+SCALE_RANGE = (0.7, 1.4)         # a gravity reading outside this is not a sensor's scale (it moved, or it is broken): 1 then
 TONE_DETECT = 3.0                # the same for a fitted sine (its noise is far smaller, and its spread larger)
 ENVELOPE_S = 0.06                # s: the running RMS a rise and a fall are timed on
 BAD_ALIAS_HZ = 10.0              # a drive frequency this near a fold onto 0 Hz or onto Nyquist is moved (clear_frequency)
@@ -159,7 +176,7 @@ def erm_starts(item):
     out = []
     for i in (0, 1):
         start = _motor(item, i).get('start')
-        out.append(float(start) if isinstance(start, (int, float)) and 0.0 < start < 1.0 else None)
+        out.append(float(start) if isinstance(start, (int, float)) and 0.0 < start <= 1.0 else None)
     return tuple(out)
 
 
@@ -532,12 +549,40 @@ def ratio(a, b, band=None):
     return math.exp(log), flags
 
 
+def scale_of(noise):
+    """What a sensor's readings are multiplied by to be on the common scale: 1 / the size of gravity as it read it
+    at rest (noise_of's 'gravity', in g). 1 where it has none or the reading is outside SCALE_RANGE."""
+    try:
+        size = math.sqrt(sum(float(v) ** 2 for v in (noise or {}).get('gravity') or ()))
+    except (TypeError, ValueError):
+        return 1.0
+    return 1.0 / size if SCALE_RANGE[0] <= size <= SCALE_RANGE[1] else 1.0
+
+
+def seat(views, scales=None):
+    """The seat's level in mg from {sensor: a response in m/s2}: the geometric mean over the sensors, each on the
+    common scale (`scales`: {sensor: scale_of}). None where a sensor has nothing (None or 0) or there is none."""
+    if not views or not all(v and v > 0.0 for v in views.values()):
+        return None
+    values = [v * (scales or {}).get(s, 1.0) for s, v in views.items()]
+    return math.exp(sum(math.log(v) for v in values) / len(values)) / G * 1000.0
+
+
+def feel_reference(scales):
+    """FEEL_MG as each sensor would read it ({sensor: m/s2}), for `ratio` against what an actuator delivers."""
+    return {s: ss.FEEL_MG / 1000.0 * G / scale for s, scale in scales.items() if scale}
+
+
 def erm_motor(steps, noise, repeat=None):
     """One ERM motor from its steps, each {'m', 'own', 'own_g', 'far', 'hz', 'sure', 'rise', 'fall', 'clunk'} (RMS
     values as measured; None where that sensor is missing), and the sensors' noise ({'own': noise_of, 'far': ...}).
-    Returns the motor's entry: 'start' (None: it never showed), 'curve' ((magnitude, response) from the start up, the
-    noise's power taken off: the own sensor's where it has one, else the other's), 'steps' and 'full'."""
+    Returns the motor's entry: 'turns' (the smallest step from which every larger one shows above the noise; None: it
+    never showed), 'start' (the magnitude that delivers FEEL_MG at the seat, between two steps; 'turns' where it is
+    over that already, the top step where it never gets there: 'flags'), 'reached' (the first step at or over
+    FEEL_MG), 'curve' ((magnitude, mg at the seat) from the start up), 'steps' (each with 'seat'), 'sensors' (those
+    the seat's level is from: the ones the motor shows on at its top step) and 'full'."""
     own, far = noise.get('own'), noise.get('far')
+    scales = {k: scale_of(n) for k, n in (('own', own), ('far', far)) if n}
     rows = []
     for step in sorted(steps, key=lambda s: s['m']):
         seen = False
@@ -548,16 +593,47 @@ def erm_motor(steps, noise, repeat=None):
         rows.append(dict(step, seen=bool(seen),
                          own_net=above(step['own'], own['a']) if own and step.get('own') is not None else None,
                          far_net=above(step['far'], far['a']) if far and step.get('far') is not None else None))
-    start = None
+    turns = None
     for row in reversed(rows):                          # the smallest step from which every larger one shows too
         if not row['seen']:
             break
-        start = row['m']
-    which = 'own_net' if own else 'far_net'
-    curve = ss.clean_curve([(r['m'], r[which]) for r in rows if start is not None and r['m'] >= start and r[which]])
+        turns = row['m']
     top = rows[-1] if rows else {}
-    out = {'start': start, 'curve': [list(p) for p in curve] if curve else None, 'steps': rows, 'sensor': which[:3],
-           'full': {'own': top.get('own_net'), 'far': top.get('far_net'), 'hz': top.get('hz')}}
+    sensors = [k for k in ('own', 'far') if top.get(k + '_net')]
+    for row in rows:
+        row['seat'] = seat({k: row[k + '_net'] for k in sensors}, scales) if sensors else None
+    valid = [r for r in rows if turns is not None and r['m'] >= turns and r['seat']]
+    start = reached = None
+    flags = []
+    for row in reversed(valid):                         # the smallest step from which every larger one is felt
+        if row['seat'] < ss.FEEL_MG:
+            break
+        reached = row['m']
+    if valid and reached is None:
+        start = valid[-1]['m']
+        flags.append('under the feel threshold at its most: plays its most')
+    elif valid:
+        below = [r for r in valid if r['m'] < reached]
+        at = next(r for r in valid if r['m'] == reached)
+        if below and at['seat'] > below[-1]['seat']:
+            start = round(below[-1]['m'] + (reached - below[-1]['m']) * (ss.FEEL_MG - below[-1]['seat'])
+                          / (at['seat'] - below[-1]['seat']), 3)
+        else:
+            start = reached
+            if at['seat'] > ss.FEEL_MG:
+                flags.append('over the feel threshold from its first turn')
+    points = []
+    if start is not None and reached is not None:
+        points = ([(start, ss.FEEL_MG)] if start < reached else []) + [(r['m'], r['seat']) for r in valid if r['m'] >= reached]
+    elif start is not None:
+        points = [(r['m'], r['seat']) for r in valid]
+    curve = ss.clean_curve(points)
+    if len(sensors) == 1 and len(scales) > 1:
+        flags.append("seen by one sensor only: the seat's level is that sensor's")
+    out = {'start': start, 'turns': turns, 'reached': reached, 'curve': [list(p) for p in curve] if curve else None,
+           'steps': rows, 'sensor': 'seat', 'sensors': sensors, 'scales': {k: round(v, 4) for k, v in scales.items()},
+           'flags': flags,
+           'full': {'own': top.get('own_net'), 'far': top.get('far_net'), 'hz': top.get('hz'), 'seat': top.get('seat')}}
     if repeat:
         out['repeat'] = repeat
     return out
@@ -627,12 +703,13 @@ def in_band(hz, rates):
 
 def hd_floors_from(points, reference, rates, erm_hz=None):
     """The Switch's floors: {band: [[Hz, floor, flags]]}. `points`: {band: [(Hz, hd_point)]}; `reference`: {sensor:
-    the pad's strong motor at its start} or None. Per frequency the floor is the amplitude at which the Switch
-    delivers the reference (ratio: same sensors, in-band ones first); never under the amplitude that clears the noise,
-    never over FLOOR_MAX. A figure from a folded view, or from one sensor only, can only lower the shipped floor (flag
-    'aliased'). With no
-    reference: the amplitude that clears the noise (flag 'detect'). A frequency nothing showed at keeps the shipped
-    floor (flag 'unseen')."""
+    what the floor must deliver as that sensor reads it} (feel_reference: FEEL_MG at the seat) or None. Per
+    frequency the floor is the amplitude at which the Switch delivers the reference (ratio: same sensors, in-band
+    ones first; its response is a line through 0); never under the amplitude that clears the noise, never over
+    FLOOR_MAX (flag 'weak': it does not deliver the reference by then). A figure from a folded view, or from one
+    sensor only, can only lower the shipped floor (flag 'aliased'). With no reference: the amplitude that clears the
+    noise (flag 'detect'). A frequency nothing showed at keeps the shipped floor (flag 'unseen'). `erm_hz`: unused
+    with a reference that is not a motor's (kept for a caller that compares with one)."""
     from .seat_shaker_hd import FLOOR_MAX, feel_floor
     out = {}
     for band, rows in points.items():
@@ -823,9 +900,9 @@ def store(results, pair=None, now=None):
         (erm_key, hd_key), result = pair
         data['pairs']['{}|{}'.format(erm_key, hd_key)] = dict(result, date=date)
         pending['crossover'] = result.get('crossover') if result.get('crossover_how') != 'none' else None
-        strengths = result.get('strengths') or {}
-        if 'ratio' in strengths:
-            pending['strengths'] = {erm_key: strengths['erm'], hd_key: strengths['hd']}
+        # (the strengths are not set any more: every calibrated actuator delivers the same vibration for the same
+        # amplitude through the shared response curve, and a strength on top would take one of them under the other.
+        # The pair's 'strengths' stay in the file as what was measured.)
     data['pending'] = pending
     save(data)
     return data

@@ -44,45 +44,78 @@ STARTS = (ss.erm_start(PAD, 0), ss.erm_start(PAD, 1))
 
 
 class Rig:
-    """A pad as the sharing sees it (curves, transfer), the Switch's limits, and where they come from."""
+    """A pad as the sharing sees it (curves in mg at the seat, transfer), the Switch's floors and limits, and where
+    they come from."""
 
-    def __init__(self, starts, curves, transfer, limits, source):
+    def __init__(self, starts, curves, transfer, limits, source, floors=None):
         self.starts, self.curves, self.transfer, self.limits, self.source = starts, curves, transfer, limits, source
+        self.floors = floors or {}
+        self.feel = ss.FEEL_MG if any(curves) else None
+        self.slope = ss.feel_slope(max([ss.curve_top(c, self.feel) for c in curves if c], default=0.0))
 
 
-WEAK_FULL = 0.5             # the stand-in's weak motor at full, as a share of the strong one's vibration
+# The stand-in's motors, from the bursts of 2026-12-08 on the chair (the seat's level, seat_shaker_cal.seat: both
+# sensors, each scaled by its gravity): the strong motor 101 mg at 0.45 and 277 mg at 0.70, the weak 66 mg at 0.70.
+PROBE = ((0.45, 101.0), (0.70, 277.0))
+WEAK_PROBE = (0.70, 66.0)
+WEAK_FULL = None            # the stand-in's weak motor at full as a share of the strong one's (None: from WEAK_PROBE)
 ONSET = (160.0, 0.8)        # the stand-in's Switch: its response stops being linear from this amplitude at its resonance
 
 
+def _square_law(points, origin=None):
+    """mg(magnitude) = (k (m - m0))^2 through two points, or through one with `origin` as m0 (an eccentric mass: force
+    goes with speed squared, the speed rising in a line with the magnitude)."""
+    (ma, ra), (mb, rb) = (points[0], points[-1]) if origin is None else ((origin, 0.0), points[0])
+    k = (rb ** 0.5 - ra ** 0.5) / (mb - ma)
+    m0 = ma - ra ** 0.5 / k
+    return lambda m: (k * max(m - m0, 0.0)) ** 2, lambda r: m0 + r ** 0.5 / k
+
+
 def plausible(weak_full=WEAK_FULL):
-    """A stand-in calibration, for the sharing's behaviour where none is stored. Each motor: its shipped start, and a
-    vibration that grows with the square of its speed, the speed rising in a line from half the start (a motor's
-    eccentric mass: force goes with speed squared). The Switch at full amplitude over the strong motor at full: 1 at
-    the shipped crossover, rising with the square of the frequency to its resonance at 160 Hz (an actuator under its
-    resonance), flat from there. Its response stops being linear from ONSET. None of these is measured."""
-    curves = []
-    for start, full in zip(STARTS, (1.0, weak_full)):
+    """A stand-in calibration, for the sharing's behaviour where none is stored. Each motor's vibration grows with
+    the square of its speed, through the levels the bursts of 2026-12-08 measured (PROBE: two magnitudes of the
+    strong motor, about 600 mg at full by that law; one of the weak, its speed taken to rise from half its shipped
+    start); each starts where it delivers FEEL_MG. The Switch at full amplitude over the strong motor at full: 1 at
+    the shipped crossover, rising with the square of the frequency to its resonance at 160 Hz (an actuator under
+    its resonance), flat from there; its floors are what delivers FEEL_MG by that. Its response stops being linear
+    from ONSET. Only the PROBE levels are measured; the rest is not."""
+    laws = [_square_law(PROBE), _square_law([WEAK_PROBE], 0.5 * STARTS[1])]
+    full = [laws[0][0](1.0), laws[1][0](1.0)]
+    if weak_full is not None:
+        scale = weak_full * full[0] / full[1]
+        laws[1] = (lambda m, f=laws[1][0]: scale * f(m), lambda r, g=laws[1][1]: g(r / scale))
+        full[1] = weak_full * full[0]
+    curves, starts = [], []
+    for (level, inverse), top in zip(laws, full):
+        start = min(inverse(ss.FEEL_MG), 1.0) if top > ss.FEEL_MG else 1.0
         points = [start + k * (1.0 - start) / 8.0 for k in range(9)]
-        curves.append(ss.clean_curve([[m, full * ((m - 0.5 * start) / (1.0 - 0.5 * start)) ** 2] for m in points]))
+        curves.append(ss.clean_curve([[m, level(m)] for m in points]))
+        starts.append(round(start, 3))
     transfer = tuple((hz, min(hz, 160.0) ** 2 / ss.SPLIT_HZ ** 2) for hz in (41.0, 57.0, 80.0, 113.0, 160.0, 320.0))
+    floors = {band: [[hz, round(min(max(ss.FEEL_MG / (ratio * full[0]), sh.FLOOR), sh.FLOOR_MAX), 3)] for hz, ratio in transfer
+                     if (band == 'low') == (hz <= 160.0) or hz == 160.0]
+              for band in ('low', 'high')}
     limits = sh.clean_limits([[80.0, None], [ONSET[0], sh.LIMIT_MARGIN * ONSET[1]], [320.0, None]])
-    return Rig(STARTS, tuple(curves), transfer, limits,
-               'a stand-in, not a measurement: starts %.3f/%.3f, vibration with speed squared, weak motor %.1f of the strong at full, '
-               'Switch equal to the strong motor at %d Hz rising with frequency squared to 160 Hz, not linear from %.1f at %d Hz'
-               % (STARTS[0], STARTS[1], weak_full, ss.SPLIT_HZ, ONSET[1], ONSET[0]))
+    return Rig(tuple(starts), tuple(curves), transfer, limits,
+               'a stand-in, not a measurement: the motors through the bursts of 2026-12-08 with vibration as speed squared '
+               '(starts %.3f/%.3f, %.0f/%.0f mg at full), Switch equal to the strong motor at %d Hz rising with frequency squared '
+               'to 160 Hz, not linear from %.1f at %d Hz' % (starts[0], starts[1], full[0], full[1], ss.SPLIT_HZ, ONSET[1], ONSET[0]),
+               sh.clean_floors(floors))
 
 
 def calibrated(stand_in=False, weak_full=WEAK_FULL):
-    """The stored calibration of the first rumble pad (with its Switch controller's transfer and limits where both
-    were calibrated), else the stand-in."""
+    """The stored calibration of the first rumble pad (with its Switch controller's transfer, floors and limits where
+    both were calibrated), else the stand-in."""
     data = seat_shaker_cal.load()
     devices = data.get('devices') or {}
     for key, item in () if stand_in else devices.items():
         if isinstance(item, dict) and item.get('kind') == 'erm' and any(seat_shaker_cal.erm_curves(item)):
             curves, starts = seat_shaker_cal.erm_curves(item), seat_shaker_cal.erm_starts(item)
-            limits = next((seat_shaker_cal.hd_limits(i) for i in devices.values() if isinstance(i, dict) and i.get('kind') == 'hd'), ())
+            hd = next((i for i in devices.values() if isinstance(i, dict) and i.get('kind') == 'hd'), None)
             return Rig(tuple(c[0][0] if c else (v if v is not None else d) for c, v, d in zip(curves, starts, STARTS)), curves,
-                       seat_shaker_cal.pair_ratios(data, key), limits, 'the stored calibration of %s (%s)' % (item.get('name'), item.get('date')))
+                       seat_shaker_cal.pair_ratios(data, key), seat_shaker_cal.hd_limits(hd) if hd else (),
+                       'the stored calibration of %s (%s)' % (item.get('name'), item.get('date')),
+                       seat_shaker_cal.hd_floors(hd) if hd else None)
     return plausible(weak_full)
 
 
@@ -95,9 +128,10 @@ class Shared:
         self.rig, self.guards, self.on = rig, (ss.DutyGuard(), ss.DutyGuard()), [False, False]
         self.synth, self.xo = ss.Synth(), ss.ErmMapper(split=ss.SPLIT_HZ)
         self.synth.set_levels(engine, traction)
-        self.mapper = sh.HdMapper(compensate=True, limits=rig.limits)
+        self.mapper = sh.HdMapper(compensate=True, floors=rig.floors, limits=rig.limits, slope=rig.slope)
         self.heat, self.square, self.asked = [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]
         self.time = self.playing = self.engaged = self.whole = self.short = 0.0
+        self.line = [0.0, 0.0, 0.0, 0.0]          # s the strong motor and the Switch's low band played, and of that on the straight line
         self.hd_square = self.hd_moved = 0.0
 
     def step(self, frame, t, n):
@@ -111,8 +145,13 @@ class Shared:
                for names in (ss.ENGINE_PARTS, ss.TRACTION_PARTS) for k in (0, 1)]
         amplitudes = ss.route_magnitudes(self.xo.feed_split(*mix), 'low')
         parts = synth.parts
-        wanted = [ss.ErmMapper.magnitude(a, self.on[i], rig.starts[i], rig.curves[i]) for i, a in enumerate(amplitudes)]
+        wanted = [ss.ErmMapper.magnitude(a, self.on[i], rig.starts[i], rig.curves[i], rig.slope, rig.feel)
+                  for i, a in enumerate(amplitudes)]
         self.on[:] = [v > 0.0 for v in wanted]
+        if wanted[0] > 0.0 and rig.curves[0] and rig.slope:        # under its knee: on the line every actuator shares
+            knee = 1.0 + ss.KNEE * (ss.curve_top(rig.curves[0], rig.feel) - 1.0)
+            self.line[0] += dt
+            self.line[1] += dt * (ss.curve_response(rig.curves[0], wanted[0]) <= knee * rig.feel * 1.001)
         m, info = ss.share_load(wanted, self.guards, rig.curves, dt)
         side = self.mapper.bands(parts, t, 'high', ss.SPLIT_HZ)[0]
         self.time += dt
@@ -134,6 +173,10 @@ class Shared:
             self.asked[i] += wanted[i] * wanted[i] * dt
         if side is not None:
             self.hd_square += (side[1] ** 2 + side[3] ** 2) * dt
+            if side[1] > 0.0 and 'low' in rig.floors:
+                floor, top = sh.feel_floor(side[0], rig.floors['low']), sh.amp_limit(rig.limits, side[0])
+                self.line[2] += dt
+                self.line[3] += dt * (side[1] <= floor + ss.KNEE * (top - floor) + 1e-6)
 
     def lines(self):
         t, playing, engaged = max(self.time, 1e-9), max(self.playing, 1e-9), self.engaged
@@ -147,6 +190,10 @@ class Shared:
                                  for i, name in enumerate(('strong', 'weak')))
         yield ('    Switch: mean square amplitude %.3f over the drive, an amplitude limit held %.2f %% of its playing passes'
                % (self.hd_square / t, 100.0 * self.mapper.held / max(self.mapper.passes, 1)))
+        if self.line[0] or self.line[2]:
+            yield ('    response curve (knee at %.2f of the range, reached by the strongest actuator at amplitude %.2f): on the straight line '
+                   'the strong motor %.1f %% of its playing time, the Switch low band %.1f %% of its own'
+                   % (ss.KNEE, ss.KNEE_AT, 100.0 * self.line[1] / max(self.line[0], 1e-9), 100.0 * self.line[3] / max(self.line[2], 1e-9)))
 
 
 def run(path, engine, traction, out, listing=False, fast=False, rig=None):
@@ -367,7 +414,7 @@ def main():
     p.add_argument('--shifts', action='store_true', help='list every shift and lash clunk')
     p.add_argument('--fast', action='store_true', help='the shifts only (no waveform, traction or motor shares)')
     p.add_argument('--plausible', action='store_true', help='the protection with the stand-in calibration even where one is stored')
-    p.add_argument('--weak-full', type=float, default=WEAK_FULL, help="the stand-in's weak motor at full, as a share of the strong one's")
+    p.add_argument('--weak-full', type=float, default=WEAK_FULL, help="the stand-in's weak motor at full, as a share of the strong one's (default: from the 2026-12-08 bursts)")
     args = p.parse_args()
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     with open(LOG, 'w') as log:

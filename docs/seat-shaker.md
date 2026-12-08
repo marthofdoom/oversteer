@@ -120,7 +120,9 @@ says why.
   it. The carrier is the event's own frequency where one is believable (below), else the resonance. `ENGINE_BOOST` (0, off) adds the engine at the high band's resonance. No measured response curve of the actuators
   was found: resonance near 160 and 320 Hz is from the driver's defaults and from the test on the seat, where 100 Hz
   could not be felt.
-- A packet every 12.5 to 15 ms while something plays; silence three times, then nothing.
+- A packet every 20 to 25 ms while something plays; silence three times, then nothing. 20 ms is the kernel driver's
+  own limit between two output reports over USB (it was 12.5 ms until 2026-12-08: "The controller's pacing and its
+  hang" below).
 - Silence whatever happens: on stop, exit, SIGTERM, the window's death and unplugging the output sends silence twice;
   and it holds an endless zero FF_RUMBLE effect on the controller's event node, which the kernel stops when the process
   ends in any way (kill -9 too), making the driver send silence itself. Without that node the raw path is not used.
@@ -262,8 +264,9 @@ How (decisions):
     Switch's flash commands). A DualShock's raw node is refused outright. For the Switch Pro's HD rumble the daemon
     keeps the node and hands over one end of a socket pair: every datagram must be exactly an HD rumble report
     (0x10, 49 bytes, zeros after the two actuators' bytes) and is written to the node by a thread of that relay,
-    the newest only. Measured through the relay with a stand-in writer: median 0.07 ms, maximum 0.12 ms per packet,
-    against a 12.5 ms period. `HdOutput` writes to the socket as it wrote to the node; when the node fails the
+    the newest only and never sooner than 20 ms after the one before. Measured through the relay with a stand-in
+    writer: median 0.07 ms per packet, against a 20 ms period. When the shaker's end closes without its silence (the
+    process killed) the relay writes it. `HdOutput` writes to the socket as it wrote to the node; when the node fails the
     daemon closes its end and the next write fails as on an unplugged controller. A connection has one relay per
     node (asking again replaces it) and the daemon four in all; a relay ends with its connection.
   - Does handing a descriptor to a user process break the hiding? No: it stays inside the shaker process (it
@@ -346,6 +349,40 @@ the desktop takes it back at the next replug.
 Mounting: clamp each controller firmly to the chair's frame tube with a layer of rubber or cloth between, so nothing
 rattles or buzzes loose. A controller that only lies on the seat loses most of its force.
 
+## The Switch Pro's pacing and its hang
+
+Found on 2026-12-08: the controller had stopped sending input reports altogether, twice (its motion sensor silent,
+the kernel log full of `nintendo ...: timeout waiting for input report` and `Setting an LED's brightness failed
+(-110)`). Those lines are the consequence: the driver waits for an input report before every LED write and every
+rumble packet of its own, and none came. Binding the driver again (unbind and bind of that one HID device) brought it
+back: the probe repeats the USB handshake, enables the IMU and sets the report mode.
+
+What stopped it is not proven. What is known: hid-nintendo never sends two output reports closer than 20 ms over USB
+(`JC_SUBCMD_RATE_LIMITER_USB_MS`; its rumble every 50 ms at most, each just after an input report), with the comment
+that too high a rate disconnects controllers; SDL keeps 30 ms on USB; the shaker sent one every 12.5 ms, beside the
+driver's own LED writes. So:
+
+- **Pacing.** `seat_shaker_hd.PERIOD` is 20 ms, and the daemon's relay keeps 20 ms between two writes to the node
+  whatever it is sent (`shaker_broker.HD_GAP`; the newest packet wins). An envelope still has 50 updates a second; a
+  lock-up's fastest pulse (25 Hz) two a cycle.
+- **A killed shaker.** The relay writes silence twice when the shaker's end closes; before, the last packet stood
+  until the kernel's zero effect was erased.
+- **Detection.** While it plays, the relay reads the node's input reports (inside the daemon; none is passed on). A
+  controller in the driver's mode sends one every 15 ms; none for 1 s (`HANG_S`) is the hang. The daemon's log then
+  says how long the relay was open and how many packets it wrote and replaced, so the next hang shows what led to it.
+- **Recovery.** The daemon writes that device's name to `/sys/bus/hid/drivers/nintendo/unbind` and `bind`
+  (`shaker_broker.rebind`). The service unit lets it write under `/sys/bus/hid/drivers` and nowhere else in `/sys`
+  (**install the proxy service again once**; an older unit logs that it cannot and asks for a replug). Only: a
+  controller of a seat-shaker source bound to hid-nintendo; while every node of it is root-only (`nodes_hidden`), so
+  no game or Steam can have it open and none sees it come back, whether a game is running or not (a controller that
+  is not hidden is never rebound); once its input devices exist (a probe under way is silent too); at most once a
+  minute per controller.
+- **After it.** The nodes are new (the hide rules match them as at a replug: by model for the raw node, by address
+  for the input nodes; nodes are root-only from the moment the kernel makes them). Five seconds later the daemon
+  checks every new node is root-only and logs either result. The relay has ended, so the shaker opens the controller
+  again within two seconds and writes its lights for the state it is in (lit only while a game plays): the driver
+  lights player 1 when it binds, and the gate writes a node's lights afresh whenever it is opened anew.
+
 ## Calibration from the controllers' own motion sensors
 
 "Calibrate shaker (chair empty)" on the seat shaker page, or `scripts/seat-shaker-calibrate.py` (log:
@@ -391,7 +428,7 @@ magnitude twice per motor, a second each.
 
 1. 3 s of silence: each sensor's rate and noise.
 2. Each ERM motor alone, every step from rest (1 s on, 1 s off): magnitudes 0.1 to 1.0 in tenths, then the tenth
-   under the first step that showed in steps of 0.025, then 1.0 again (how well the run repeats).
+   under the first step that delivers the feel threshold in steps of 0.025, then 1.0 again (how well the run repeats).
 3. The Switch's actuators: ten frequencies of the low band (seven from 41 to 200 Hz, where the response is unknown),
    three of the high band (0.5 s on, 0.25 s off). At each frequency the amplitude goes up in ten steps, 0.1 to 0.98,
    and the ladder ends at the first step whose response is no longer linear (below): nothing is played over it. A
@@ -405,26 +442,50 @@ magnitude twice per motor, a second each.
 What is found, and what the shaker does with it (stored per controller under `vendor:product:address` in
 `seat-shaker-calibration.json` in the app's data folder; a controller without a calibration plays the shipped values):
 
-- **Start** of each motor: the smallest magnitude from which the motor, from rest, shows above twice the largest noise
-  at rest (acceleration or gyro), with every larger step showing too. Replaces `ERM_STARTS` for that unit.
-- **Response curve** of each motor from its start to 1.0. The shaker plays through it (`seat_shaker.curve_magnitude`):
-  an amplitude a asks for r(start) + a x (r(1) - r(start)), so the delivered vibration follows the synth's amplitude in
-  equal steps. A rotor's force goes with the square of its speed, so equal steps of magnitude do not. The smallest
-  sound is still the start and full is still full: nothing is boosted or added.
+- **The seat's level** (`seat_shaker_cal.seat`), the one figure the starts are set by: the geometric mean of what
+  the two sensors saw of a vibration (each is the near one for one output and the far one for the other, so no output
+  gains by sitting on a sensor), each first put on one scale by its own reading of gravity at rest (`scale_of`). 1 g
+  is the one acceleration of known size both measure: the DualShock 4 here reads 0.838 g and the Switch 1.023 g, so
+  the same vibration would read 18 % apart. This takes a sensor's error for a gain error, equal on its axes; a
+  reading of gravity outside 0.7 to 1.4 g is not used. The bursts both sensors see are not used for the scale: their
+  ratio is how the seat carries vibration between two places, and it changed with the motor's speed (0.88, 1.05,
+  1.30 on 2026-12-08). With one sensor the level is that sensor's (flagged).
+- **Feel threshold**: 100 mg at the seat (`seat_shaker.FEEL_MG`, the user's figure; the DualShock's strong motor at
+  0.45, which was felt as its start, measures 101 mg so). Every actuator starts at the command that delivers it.
+- **Start** of each motor: the magnitude that delivers 100 mg, between the two steps either side. The noise at rest
+  only says which steps count (those from the first that shows above twice the largest noise, every larger one
+  showing too). A motor already over 100 mg when it first turns starts there; one that never reaches it plays its
+  most; both are flagged. Replaces `ERM_STARTS` for that unit.
+- **Response curve** of each motor from its start to 1.0, in mg at the seat, and **the curve every actuator plays
+  through** (`seat_shaker.feel_curve`): the smallest amplitude delivers the threshold; from there a straight line
+  with one slope for every actuator of the rig, so the same amplitude is the same vibration at the seat whichever
+  actuator plays it; an actuator follows the line up to its knee, three quarters (`KNEE`) of the way from the
+  threshold to its most; above it a logarithm takes the remaining amplitudes into the remaining range, leaving the
+  knee at the line's slope and arriving at the actuator's most exactly at amplitude 1. Nothing clips, and the largest
+  events still differ. The logarithm because it reaches the top with a slope left (a tanh or an exponential only
+  approaches it: unused range or a flat top) and because steps of equal ratio are how a vibration's strength is told
+  apart. The slope is the rig's strongest motor's: its knee is at amplitude 0.67 (`KNEE_AT`). Why there: over the 13
+  captures the strong motor's amplitudes are two groups, the engine and clunks under 0.45 and traction events at 0.7
+  to 0.87; with the knee at 0.67 three quarters of its playing time is on the line (74.5 %; 61 % with the knee at
+  half the range and 0.4), the line is 12 % steeper than equal steps were, and the duty changes little (below). A
+  weaker actuator has the same line and reaches its knee earlier (at 0.67 x its range over the strongest's); one
+  whose most is under the threshold plays its most. An uncalibrated controller plays as before.
 - **Rise and fall** of each motor (10, 63, 90 % of the settled vibration from the command; back to 37 % after the
   stop), and from them the gear change's clunk: it keeps a motor on for about 0.12 s (the fixed clunk decaying with
   0.11 s down to the motor's off threshold). If the strong motor, from rest at its start magnitude, has reached less
   than half its settled vibration by then, it cannot play the clunk (what is felt is late, weak and as long as the
   spin-down), and with the Switch controller also playing the clunk and the lash clunk go to the Switch whole, at their
   own level (`part_gains(clunk_high=True)`). Otherwise nothing changes. The run's log says which.
-- **Floor per frequency** of the Switch (`FEEL_FLOOR`'s place): the amplitude at which it delivers what the pad's strong
-  motor delivers at its start, so the smallest sound is the same size on both; never under the amplitude that clears
-  the noise, never over 0.7. Without a pad: the amplitude that clears the noise.
+- **Floor per frequency** of the Switch (`FEEL_FLOOR`'s place): the amplitude at which it delivers 100 mg at the
+  seat (its response is a line through 0 up to its limit), with or without a pad; never under the amplitude that
+  clears the noise, never over 0.7 (flagged 'weak': it does not deliver 100 mg by then). From the floor it plays
+  through the same curve, up to its amplitude limit at that frequency.
 - **Crossover**: the frequency from which the Switch at full amplitude delivers as much as the pad's strong motor at
   full. It is set once in the Crossover setting, which stays adjustable; where the setting was never touched the
   measured value is the default.
-- **Strengths**: the stronger of the two (the Switch taken as the geometric mean from the crossover up) is turned
-  down to the other in the per-output strength settings, once; they stay adjustable.
+- **Strengths** are no longer set by a calibration: the shared response curve already gives the same vibration for
+  the same amplitude on every calibrated actuator, and a strength on top would take one under the other. The run
+  still reports the Switch at full against the pad at full; the per-output strength settings stay the user's.
 - **Amplitude limit per frequency** of the Switch (`seat_shaker_cal.hd_onset`): on its own sensor, the amplitude from
   which the fitted sine falls 10 % (or 3 x the unit's repeat spread, where that is more) under the line through the steps
   before it, or from which what there is beside the
@@ -442,7 +503,7 @@ What is found, and what the shaker does with it (stored per controller under `ve
   the Switch's sensor sees of each pad motor at each magnitude.
 
 The low-frequency parts this corrects: the gear-change clunk and the lash clunk (32 Hz), the road part and everything
-else the pad plays get the measured start, the equal-step response and their share at the measured crossover; the
+else the pad plays get the measured start, the shared response curve and their share at the measured crossover; the
 clunk is routed by what the motor can do. Their sizes and timing stay the synth's, from telemetry.
 
 **The mount.** Nothing takes an axis for up: a vibration is the three axes' together with the mean (gravity, wherever
@@ -502,19 +563,27 @@ strong one. Without a calibration there are no response curves and the guard onl
 `scripts/seat-shaker-check.py` over thirteen of marth's captures (nine RBR, four ACR, about 2.4 hours), the pad beside
 the Switch controller as the shaker routes them (each part split at the 80 Hz crossover: the pad's strong motor plays
 the low share, its weak motor only what sharing gives it). No calibration of the real controllers exists yet, so the
-sharing ran with a stand-in the script states (the shipped starts, vibration with the square of the motor's speed,
-the weak motor half the strong one at full, the Switch equal to the strong motor at 80 Hz and rising with the square
-of the frequency to 160 Hz). It shows how the sharing behaves, not what this seat does.
+sharing ran with a stand-in the script states: the motors' vibration with the square of their speed through the three
+bursts measured on the chair on 2026-12-08 (the strong motor 101 mg at 0.45 and 277 mg at 0.70, about 600 mg at full
+by that law; the weak 66 mg at 0.70, about 150 mg at full), the Switch equal to the strong motor at 80 Hz and rising
+with the square of the frequency to 160 Hz. Only the three burst levels are measured. It shows how the sharing
+behaves, not what this seat does. With the shared response curve (knee at 0.75 of the range and amplitude 0.67):
 
-- In twelve of the thirteen drives no guard engages: the strong motor's 30 s mean square peaks at 0.15 to 0.42.
-- In one ACR drive (20261120-160937) a guard is engaged 3.5 % of the playing time. Of that, the vibration is made up
-  in full (within 3 %) 59 % of the time, the mean shortfall while engaged is 6.5 %, and 0.22 % of that drive's
-  vibration is missing. The Switch takes load in 42 % of the engaged time.
-- What keeping the pitch costs: with the content merged into whatever tone the Switch's low band was playing (the
+- The strong motor is on the straight line 75 % of its playing time (64 to 89 % per drive).
+- In twelve of the thirteen drives no guard engages: the strong motor's 30 s mean square peaks at 0.15 to 0.43.
+- In one ACR drive (20261120-160937) a guard is engaged 6.1 % of the playing time. Of that, the vibration is made up
+  in full (within 3 %) 42 % of the time, the mean shortfall while engaged is 11.9 %, and 0.73 % of that drive's
+  vibration is missing. The Switch takes load in 41 % of the engaged time. (With equal steps and the earlier stand-in,
+  whose weak motor was half the strong one: 3.5 %, 59 %, 6.5 %, 0.22 %. Two things changed: the line is 12 % steeper
+  than equal steps under the knee, and the measured weak motor is a quarter of the strong one, so it can take less
+  (with the weak motor at half again, `--weak-full 0.5`, and the new curve: 6.1 %, 65 %, 4.9 %, 0.30 %).
+  The curve alone, guards without sharing, same stand-in: the strong motor is held 0.39 % of all its playing time
+  against 0.16 %, 6.3 % against 2.6 % in that drive.)
+- What keeping the pitch costs (from the earlier stand-in, with equal steps): with the content merged into whatever tone the Switch's low band was playing (the
   rule before), the same drive was made up in full 77 % of the engaged time, with a mean shortfall of 3.9 % and
   0.13 % missing. The difference is vibration that is now left out, not played an octave or more up.
-- Each motor's mean square over a whole drive is far under the limit: strong 0.06 to 0.26; the weak motor is silent
-  but for the sharing (0.004 in that drive, 0.12 at its highest half-minute).
+- Each motor's mean square over a whole drive is far under the limit: strong 0.06 to 0.26 (as with equal steps); the
+  weak motor is silent but for the sharing (0.007 in that drive, 0.20 at its highest half-minute).
 - The pad alone, playing everything on both motors without a Switch controller and without sharing: the guard held
   the strong motor 6.8 % of that ACR drive and nothing in the other twelve.
 
@@ -524,7 +593,9 @@ wholly on what the sweep finds: where the response is linear to the top, never. 
 0.8 at the 160 Hz resonance (limit 0.56 there, tapering to none at 80 and 320 Hz; an assumption, to see the cost), it
 would hold on 21 to 35 % of the passes in which the Switch plays in those captures: the Switch spends much of a drive
 near its resonance at a high amplitude. So a limit found there is worth a second look before it is trusted (a rattle
-of the mount reads the same), and the 0.7 is the number to revisit.
+of the mount reads the same), and the 0.7 is the number to revisit. That figure is for the shipped floor of 0.5. With
+measured floors the response curve ends at the limit of the frequency played, so the amplitude arrives there at
+amplitude 1 instead of being cut off on the way (held on 0 % of the passes in the replay with the stand-in's floors).
 
 **The Switch's own check while it plays** (`seat_shaker_hd.SagWatch`, fed by `seat_shaker_process.HdWatch`). A coil
 that heats has more resistance (copper: +0.39 % per K) and delivers less for the same command. The shaker reads the

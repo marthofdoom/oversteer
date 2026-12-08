@@ -41,8 +41,11 @@ RestartSec=3s
 StandardOutput=journal
 StandardError=journal
 # The daemon needs /dev/input and /dev/uinput, and /dev/hidraw* for the hidden
-# seat-shaker controllers (it relays the Switch Pro's rumble packets). It
-# writes nothing under /sys: the controllers' lights are the shaker process's,
+# seat-shaker controllers (it relays the Switch Pro's rumble packets). Under
+# /sys it writes the HID drivers' bind and unbind files only, to bring back a
+# Switch Pro that stopped answering (shaker_broker.rebind: hid-nintendo's
+# alone, by code; the folder is the drivers' so that a module loaded after the
+# service is covered). The controllers' lights are the shaker process's,
 # through a udev rule of the hide rules.
 # Capabilities: every file it opens is root's; it gives its socket to the
 # installing user (CAP_CHOWN) and may meet a device node a distribution's rule
@@ -53,6 +56,7 @@ ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
 ProtectKernelTunables=yes
+ReadWritePaths=-/sys/bus/hid/drivers
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE
 ProtectKernelModules=yes
 ProtectControlGroups=yes

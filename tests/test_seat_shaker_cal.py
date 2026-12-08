@@ -117,26 +117,77 @@ def test_crossing():
     assert cal.crossing([]) == (None, 'none') and cal.crossing([(80.0, None)]) == (None, 'none')
 
 
+@pytest.fixture(scope='module', autouse=True)
+def small_chair():
+    """The simulated chair shakes a tenth as much as the real one: its feel threshold is 10 mg here (the real figure
+    has its own tests below)."""
+    real, ss.FEEL_MG = ss.FEEL_MG, 10.0
+    yield
+    ss.FEEL_MG = real
+
+
+FEEL = 10.0 / 1000.0 * cal.G                                          # the small chair's threshold, m/s2
+
+
 def test_erm_motor_finds_the_start_and_a_rising_curve():
     noise = {'own': {'a': 0.02, 'a_max': 0.025, 'g': 0.1, 'g_max': 0.12}, 'far': None}
     quiet, loud = 0.021, lambda m: 0.02 + 3.0 * (m - 0.2) ** 2
     steps = [{'m': m, 'own': quiet if m < 0.35 else loud(m), 'own_g': 0.1, 'far': None, 'hz': None} for m in
              (0.1, 0.2, 0.3, 0.325, 0.35, 0.375, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)]
-    steps[1]['own'] = 0.2                                             # a knock at 0.2: not the start (0.3 is quiet again)
+    steps[1]['own'] = 0.2                                             # a knock at 0.2: not where it turns (0.3 is quiet again)
     motor = cal.erm_motor(steps, noise)
-    assert motor['start'] == 0.35
+    net = lambda m: cal.above(loud(m), 0.02)                          # (the noise's power is taken off)
+    assert motor['turns'] == 0.35 and motor['reached'] == 0.375       # it shows from 0.35 and is felt from 0.375
+    assert net(0.35) < FEEL < net(0.375)
+    assert motor['start'] == pytest.approx(0.35 + 0.025 * (FEEL - net(0.35)) / (net(0.375) - net(0.35)), abs=1e-3)
     curve = motor['curve']
-    assert curve[0][0] == 0.35 and curve[-1][0] == 1.0 and all(a[1] <= b[1] for a, b in zip(curve, curve[1:]))
-    assert curve[-1][1] == pytest.approx(cal.above(loud(1.0), 0.02))  # the noise's power is taken off
-    # the gyro alone shows it too (a rotor rocks the pad): 0.3 becomes the start
+    assert curve[0] == [motor['start'], 10.0] and curve[-1][0] == 1.0 and all(a[1] <= b[1] for a, b in zip(curve, curve[1:]))
+    assert curve[-1][1] == pytest.approx(net(1.0) / cal.G * 1000.0) and motor['full']['seat'] == curve[-1][1]     # mg at the seat
+    assert motor['sensors'] == ['own'] and motor['flags'] == []
+    # the noise only says which steps count: a step that is over the threshold but does not show is not the start
     steps[1]['own'] = quiet
-    steps[2]['own_g'] = steps[3]['own_g'] = 0.5
-    assert cal.erm_motor(steps, noise)['start'] == 0.3
+    steps[2]['own_g'] = steps[3]['own_g'] = 0.5                       # the gyro alone shows it too (a rotor rocks the pad)
+    assert cal.erm_motor(steps, noise)['turns'] == 0.3 and cal.erm_motor(steps, noise)['reached'] == 0.375
     never = cal.erm_motor([dict(s, own=quiet, own_g=0.1) for s in steps], noise)
-    assert never['start'] is None and never['curve'] is None
+    assert never['start'] is None and never['turns'] is None and never['curve'] is None
     # no sensor of its own: the other controller's
     far = cal.erm_motor([dict(s, far=s['own'], own=None, own_g=None) for s in steps[3:]], {'own': None, 'far': noise['own']})
-    assert far['start'] == 0.35 and far['sensor'] == 'far' and far['curve'][0][0] == 0.35
+    assert far['start'] == motor['start'] and far['sensors'] == ['far'] and far['curve'][0][0] == far['start']
+
+
+def test_the_start_is_where_the_seat_gets_100_mg_on_one_scale_for_both_sensors(monkeypatch):
+    monkeypatch.setattr(ss, 'FEEL_MG', 100.0)
+    # the two sensors as on the chair on 2026-12-08: the DualShock reads gravity 0.838 g, the Switch 1.023 g
+    own = {'a': 0.02, 'a_max': 0.03, 'g': 0.1, 'g_max': 0.12, 'gravity': [-0.02, -0.81, -0.21]}
+    far = {'a': 0.005, 'a_max': 0.008, 'g': 0.1, 'g_max': 0.12, 'gravity': [0.0, 0.0, 1.023]}
+    assert cal.scale_of(own) == pytest.approx(1.0 / 0.837, rel=2e-3) and cal.scale_of(far) == pytest.approx(1.0 / 1.023)
+    assert cal.scale_of(None) == 1.0 and cal.scale_of({'gravity': [0.0, 0.0, 0.3]}) == 1.0      # no sensor's scale: left alone
+    mg = lambda v: v / 1000.0 * cal.G
+    # the bursts of that day, as each sensor read them (mg): the strong motor at 0.45 and 0.70
+    assert cal.seat({'own': mg(99.9), 'far': mg(88.1)}, {'own': 1.0 / 0.838, 'far': 1.0 / 1.023}) == pytest.approx(101.3, abs=0.5)
+    assert cal.seat({'own': mg(251.1), 'far': mg(262.4)}, {'own': 1.0 / 0.838, 'far': 1.0 / 1.023}) == pytest.approx(277.0, abs=1.0)
+    assert cal.seat({'own': mg(50.0), 'far': None}) is None and cal.seat({}) is None and cal.seat({'own': mg(50.0)}) == pytest.approx(50.0)
+    reference = cal.feel_reference({'erm': 1.0 / 0.838, 'hd': 1.0 / 1.023})                  # 100 mg as each reads it
+    assert reference['erm'] == pytest.approx(mg(83.8)) and reference['hd'] == pytest.approx(mg(102.3))
+    # a sweep through those: read by the pad's sensor alone 100 mg would be passed at 0.45; at the seat it is earlier
+    level = lambda m: (26.4 * (m - 0.069)) ** 2                       # mg at the seat (speed squared through the two bursts)
+    steps = [{'m': m, 'own': mg(level(m) * 0.838 * 1.064), 'own_g': 0.1, 'far': mg(level(m) * 1.023 / 1.064), 'hz': None}
+             for m in (0.3, 0.35, 0.4, 0.425, 0.45, 0.475, 0.5, 0.7, 1.0)]
+    motor = cal.erm_motor(steps, {'own': own, 'far': far})
+    assert motor['sensors'] == ['own', 'far'] and motor['turns'] == 0.3
+    assert motor['start'] == pytest.approx(0.069 + 10.0 / 26.4, abs=0.005) and motor['reached'] == 0.45
+    assert motor['curve'][0][1] == 100.0 and motor['curve'][-1][1] == pytest.approx(level(1.0), rel=0.01)
+    assert cal.erm_starts({'motors': {'strong': motor}})[0] == motor['start']
+    # a motor that is over the threshold when it first turns starts there; one that never gets there plays its most
+    strong = cal.erm_motor([dict(s, own=4.0 * s['own'], far=4.0 * s['far']) for s in steps], {'own': own, 'far': far})
+    assert strong['start'] == 0.3 and strong['curve'][0][1] > 100.0 and 'over the feel threshold from its first turn' in strong['flags']
+    weak = cal.erm_motor([dict(s, own=0.1 * s['own'], far=0.1 * s['far']) for s in steps], {'own': own, 'far': far})
+    assert weak['start'] == 1.0 and weak['reached'] is None and weak['flags'] == ['under the feel threshold at its most: plays its most']
+    curve = ss.clean_curve(weak['curve'])
+    assert ss.curve_magnitude(curve, 0.1, feel=100.0) == 1.0 and ss.curve_magnitude(curve, 1.0, feel=100.0) == 1.0
+    assert cal.erm_starts({'motors': {'strong': weak}})[0] == 1.0
+    lone = cal.erm_motor([dict(s, far=0.004) for s in steps], {'own': own, 'far': far})    # nothing reaches the other sensor
+    assert lone['sensors'] == ['own'] and "seen by one sensor only: the seat's level is that sensor's" in lone['flags']
 
 
 def test_hd_point_fits_the_ladder_and_says_from_where_it_shows():
@@ -335,22 +386,27 @@ def test_run_finds_the_starts_the_curves_and_the_motors_speeds(chair):
     rig, (results, _pair, notes) = chair
     assert notes == []
     motors = results['erm']['motors']
-    assert motors['strong']['start'] == 0.35 and motors['weak']['start'] == 0.225      # the stalls (0.33, 0.22) on the sweep's grid
+    assert motors['strong']['turns'] == 0.4 and motors['weak']['turns'] == 0.3         # the stalls (0.33, 0.22) on the coarse steps
     for name, i in (('strong', 0), ('weak', 1)):
         motor = motors[name]
         curve = ss.clean_curve(motor['curve'])
-        assert curve[0][0] == motor['start'] and curve[-1][0] == 1.0
-        assert curve[-1][1] == pytest.approx(rig.full[i], rel=0.1)
+        assert curve[0] == (motor['start'], 10.0) and curve[-1][0] == 1.0
+        # the seat's level: the geometric mean of the two sensors (its own and the one that sees it through the seat)
+        seat = lambda m: rig.full[i] * math.sqrt(rig.through) * ((m - 0.5 * rig.stall[i]) / (1.0 - 0.5 * rig.stall[i])) ** 2
+        assert curve[-1][1] == pytest.approx(seat(1.0) / cal.G * 1000.0, rel=0.1)
+        assert seat(motor['start']) == pytest.approx(FEEL, rel=0.12) and motor['start'] > motor['turns']     # where it delivers the threshold
+        assert motor['reached'] - 0.1 < motor['start'] <= motor['reached'] and motor['flags'] == []
         assert motor['full']['hz'] == pytest.approx(rig.top_hz[i], abs=3.0)             # 170 Hz: over both sensors' Nyquist, told from the two
         assert motor['rise_63'] == pytest.approx(1.58 * rig.tau[i], abs=0.05)       # (63 % of the vibration: 79 % of the speed)
         assert len(motor['repeat']) == 2 and cal._spread(motor['repeat']) < 0.05
-        # through the curve the delivered vibration follows the amplitude in equal steps
-        size = lambda m: rig.full[i] * ((m - 0.5 * rig.stall[i]) / (1.0 - 0.5 * rig.stall[i])) ** 2
-        got = [size(ss.curve_magnitude(curve, x)) for x in (0.0, 0.25, 0.5, 0.75, 1.0)]
+        # through the curve the delivered vibration follows the amplitude on the shared line up to the knee, then
+        # bends to arrive at the motor's most
+        top = ss.curve_top(curve, 10.0)
+        slope = ss.feel_slope(top)
+        got = [seat(ss.curve_magnitude(curve, x, slope, 10.0)) / FEEL for x in (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)]
         steps = np.diff(got)
-        assert steps.min() > 0 and steps.max() / steps.min() < 1.5
-        plain = np.diff([size(motor['start'] + (1.0 - motor['start']) * x) for x in (0.0, 0.25, 0.5, 0.75, 1.0)])
-        assert plain.max() / plain.min() > 2.0                        # (as equal steps of magnitude it does not)
+        assert steps[:3] == pytest.approx(0.2 * slope, rel=0.2) and steps[3] > steps[4] > 0.2 * steps[0]
+        assert got[0] == pytest.approx(1.0, rel=0.12) and got[-1] == pytest.approx(top, rel=0.1)
     assert results['erm']['coupling']['strong'] == pytest.approx(rig.through, rel=0.15)
     assert 0.2 < results['erm']['clunk']['share'] < 0.5 and results['erm']['clunk']['on_erm'] is False     # 80 ms of spin-up: too slow
 
@@ -371,9 +427,9 @@ def test_run_measures_the_switch_ladder_the_floors_and_the_pair(chair):
     low = dict(floors['low'])
     in_band = [hz for hz in low if 60.0 < hz < 90.0]
     assert len(in_band) == 2
-    reference = rig.full[0] * ((0.35 - 0.165) / (1.0 - 0.165)) ** 2   # the strong motor at its start
-    for hz in in_band:                                                # the amplitude that delivers what the pad does at its start
-        assert low[hz] == pytest.approx(min(reference / (rig.lra(hz) / math.sqrt(2.0)), hd.FLOOR_MAX), rel=0.25), hz
+    for hz in in_band:                                                # the amplitude that delivers the threshold at the seat
+        assert low[hz] == pytest.approx(min(FEEL / (rig.lra(hz) / math.sqrt(2.0) * math.sqrt(rig.through)), hd.FLOOR_MAX), rel=0.25), hz
+    assert 0.02 < dict(floors['low'])[max(f for f in low if f <= 160.0)] < 0.2        # little of it at the resonance
     for hz, c in item['coupling']:
         if c is not None and hz > 60.0:
             assert c == pytest.approx(rig.through, rel=0.25)
@@ -395,18 +451,25 @@ def test_a_sensors_own_filter_never_raises_a_floor_over_the_shipped_one():
 
 def test_run_with_noise_a_missing_sensor_or_one_output():
     noisy = run.run(FakeRig(noise=0.06), out=lambda line: None)[0]
-    assert 0.35 <= noisy['erm']['motors']['strong']['start'] <= 0.45  # the smallest steps drown: the start is found later, never earlier
+    quiet = run.run(FakeRig(), out=lambda line: None)[0]['erm']['motors']['strong']
+    strong = noisy['erm']['motors']['strong']
+    assert 0.4 <= strong['turns'] <= 0.5                              # the smallest steps drown: it shows later, never earlier
+    assert strong['start'] == pytest.approx(quiet['start'], abs=0.03)  # the start is a level, not the noise's: it does not move
     only_far = run.run(FakeRig(sensors=('hd',)), out=lambda line: None)
     strong = only_far[0]['erm']['motors']['strong']
-    assert strong['sensor'] == 'far' and 0.35 <= strong['start'] <= 0.5 and strong['curve']
+    assert strong['sensors'] == ['far'] and strong['start'] > quiet['start'] and strong['curve']     # (the far sensor alone reads less)
     assert only_far[1]['crossover'] is not None
     only_own = run.run(FakeRig(sensors=('erm',)), out=lambda line: None)
-    assert only_own[0]['erm']['motors']['strong']['start'] == 0.35 and only_own[0]['hd']['floors']['low']
+    strong = only_own[0]['erm']['motors']['strong']
+    assert strong['sensors'] == ['own'] and strong['turns'] == 0.4 and strong['start'] < quiet['start'] and only_own[0]['hd']['floors']['low']
     pad_only = run.run(FakeRig(hd_out=False), out=lambda line: None)
     assert set(pad_only[0]) == {'erm'} and pad_only[1] is None
     hd_only = run.run(FakeRig(erm=False), out=lambda line: None)
     assert set(hd_only[0]) == {'hd'} and hd_only[1] is None
-    assert all('detect' in flags for _hz, flags in hd_only[0]['hd']['floor_notes']['low'] if 'unseen' not in flags)
+    # the Switch alone has the same threshold: its floors are the amplitude for it, not where it clears the noise
+    assert not any('detect' in flags for _hz, flags in hd_only[0]['hd']['floor_notes']['low'])
+    for (hz, alone), (_hz, paired) in zip(hd_only[0]['hd']['floors']['low'], run.run(FakeRig(), out=lambda line: None)[0]['hd']['floors']['low']):
+        assert alone == pytest.approx(paired, abs=0.01), hz
     with pytest.raises(RuntimeError, match="no motion sensor"):
         run.run(FakeRig(sensors=()), out=lambda line: None)
 
@@ -419,7 +482,7 @@ def test_a_slow_motor_does_not_get_the_clunk():
     lines = []
     run.report({'erm': slow}, None, ["a note"], lines.append)
     text = '\n'.join(lines)
-    assert "too short for the pad's motor" in text and "Strong motor: starts at 0.350" in text and "Note: a note" in text
+    assert "too short for the pad's motor" in text and "Strong motor: delivers 10 mg at the seat" in text and "Note: a note" in text
 
 
 def test_report_reads(chair):
@@ -427,8 +490,9 @@ def test_report_reads(chair):
     lines = []
     run.report(results, pair, notes, lines.append)
     text = '\n'.join(lines)
-    for part in ("Strong motor: starts at 0.350", "Weak motor: starts at 0.225", "Gear-change clunk", "Switch low band floors",
-                 "Crossover: ", "Strengths: pad "):
+    for part in ("Strong motor: delivers 10 mg at the seat (the feel threshold) at 0.5", "first turns at 0.400", "Weak motor: delivers",
+                 "Gear-change clunk", "Switch low band floors",
+                 "Crossover: ", "At full, pad "):
         assert part in text, part
 
 
@@ -495,7 +559,7 @@ def test_store_keeps_each_controller_by_its_address_and_the_live_path_reads_it()
     floors = cal.hd_floors(cal.entry(data, 0x057e, 0x2009))
     assert floors == {'low': ((41.0, 0.7), (80.0, 0.2))}              # (a band with a floor out of range is left out)
     assert cal.crossover() == 112
-    assert cal.take_pending() == {'date': item['date'], 'crossover': 112, 'strengths': {key: 100, hd_key: 40}}
+    assert cal.take_pending() == {'date': item['date'], 'crossover': 112, 'strengths': {}}   # (levelled by the response curve)
     assert cal.take_pending() is None and cal.crossover() == 112     # taken once; the calibration itself stays
     assert cal.erm_starts(None) == (None, None) and cal.erm_curves({'motors': {'strong': {'curve': 'x'}}}) == (None, None)
 
@@ -534,7 +598,12 @@ def test_curve_magnitude_and_clean_curve():
     assert curve == ((0.35, 0.04), (0.5, 0.2), (0.6, 0.2), (0.8, 0.5), (1.0, 1.0))        # sorted, lifted, in range, once each
     assert ss.curve_magnitude(curve, 0.0) == 0.35 and ss.curve_magnitude(curve, 1.0) == 1.0
     assert ss.curve_magnitude(curve, -1.0) == 0.35 and ss.curve_magnitude(curve, 2.0) == 1.0
-    assert ss.curve_magnitude(curve, (0.5 - 0.04) / 0.96) == pytest.approx(0.8)
+    # the shared response curve: the line to the knee (KNEE of the range, at the amplitude KNEE_AT), then the bend
+    top = ss.curve_top(curve)
+    assert top == pytest.approx(25.0) and ss.feel_slope(top) == pytest.approx(ss.KNEE * 24.0 / ss.KNEE_AT)
+    knee = 0.04 * (1.0 + ss.KNEE * 24.0)
+    assert ss.curve_response(curve, ss.curve_magnitude(curve, ss.KNEE_AT)) == pytest.approx(knee)
+    assert ss.curve_response(curve, ss.curve_magnitude(curve, ss.KNEE_AT / 2.0)) == pytest.approx(0.04 + (knee - 0.04) / 2.0)
     values = [ss.curve_magnitude(curve, x / 20.0) for x in range(21)]
     assert all(a <= b for a, b in zip(values, values[1:]))
     for bad in (None, [], [[0.5, 1.0]], [[0.4, 1.0], [0.8, 1.0]], 'x', [[0.4, 'a'], [0.5, 1.0]], [[0.4, float('nan')], [1.0, 1.0]]):
@@ -584,11 +653,51 @@ def test_hd_mapper_uses_measured_floors_and_shipped_ones_elsewhere():
     shipped = hd.HdMapper(compensate=True).bands(parts)[0]
     assert shipped[1] == pytest.approx(0.5 + 0.5 * 0.4)
     measured = hd.HdMapper(compensate=True, floors={'low': [[41.0, 0.6], [80.0, 0.2], [160.0, 0.1]]}).bands(parts)[0]
-    assert measured[1] == pytest.approx(0.2 + 0.8 * 0.4) and measured[0] == shipped[0]   # the frequency is not calibrated
+    # a measured floor is the threshold: the shared response curve from it to the top (4 thresholds over the floor here)
+    assert measured[1] == pytest.approx(0.2 * ss.feel_curve(0.4, 1.0 / 0.2)) and measured[0] == shipped[0]   # the frequency is not calibrated
+    assert measured[1] == pytest.approx(0.2 * (1.0 + ss.feel_slope(5.0) * 0.4))          # under the knee: the line
+    paired = hd.HdMapper(compensate=True, floors={'low': [[41.0, 0.6], [80.0, 0.2], [160.0, 0.1]]}, slope=20.0)
+    assert 0.2 * (1.0 + ss.KNEE * 4.0) < paired.bands(parts)[0][1] < 1.0                # a stronger pad's line: over its knee, under its top
+    assert paired.bands(dict(parts, engine=1.0))[0][1] == pytest.approx(1.0)
+    limited = hd.HdMapper(compensate=True, floors={'low': [[41.0, 0.6], [80.0, 0.2], [160.0, 0.1]]}, limits=[[80.0, 0.6], [160.0, None]])
+    assert limited.bands(dict(parts, engine=1.0))[0][1] == pytest.approx(0.6) and limited.held == 0      # arrives at the limit, not held by it
     assert hd.HdMapper(compensate=True, floors={'low': [[80.0, 0.9]]}).bands(parts) == (shipped, shipped)   # out of range: ignored
     assert hd.HdMapper(compensate=False, floors={'low': [[80.0, 0.2]]}).bands(parts)[0][1] == pytest.approx(0.4)
     assert hd.clean_floors(None) == {} and hd.clean_floors({'low': 'x'}) == {} and hd.clean_floors({'low': [[80.0, 0.2], [80.0, 0.3]]}) == {}
     assert hd.amp_step(5.0) == hd.MAX_STEP and hd.AMPLITUDES[hd.MAX_STEP] <= 1000 * hd.AMP_CEILING < hd.AMPLITUDES[hd.MAX_STEP + 1]
+
+
+def test_the_response_curve_is_one_line_for_every_actuator_and_bends_into_each_ones_range():
+    top = 6.0                                                         # the rig's strongest: six thresholds at its most
+    slope = ss.feel_slope(top)
+    knee = 1.0 + ss.KNEE * (top - 1.0)
+    assert ss.feel_curve(0.0, top) == 1.0 and ss.feel_curve(1.0, top) == top and ss.feel_curve(ss.KNEE_AT, top) == pytest.approx(knee)
+    assert ss.feel_curve(0.3, top) == pytest.approx(1.0 + slope * 0.3)                      # the line
+    values = [ss.feel_curve(x / 200.0, top) for x in range(201)]
+    steps = np.diff(values)
+    assert steps.min() > 0.0 and values[-1] == top                    # rising all the way: nothing clips, the largest still differ
+    at = int(round(ss.KNEE_AT * 200))
+    assert steps[at + 1] == pytest.approx(steps[at - 2], rel=0.03)    # the slope is continuous through the knee
+    assert 0.25 * steps[0] < steps[-1] < 0.7 * steps[0] and all(a >= b - 1e-12 for a, b in zip(steps, steps[1:]))
+    # a weaker actuator of the rig: the same vibration for the same amplitude up to its own knee, then its own most
+    weak = 2.5
+    own_knee = ss.KNEE * (weak - 1.0) / slope
+    for x in (0.0, 0.05, own_knee):
+        assert ss.feel_curve(x, weak, slope) == pytest.approx(ss.feel_curve(x, top, slope))
+    assert ss.feel_curve(1.0, weak, slope) == weak and ss.feel_curve(0.5, weak, slope) < weak
+    inside = [ss.feel_curve(x / 100.0, weak, slope) for x in range(101)]
+    assert all(a < b for a, b in zip(inside, inside[1:]))
+    # one so strong that the line never reaches its knee plays the line alone; one under the threshold its most
+    assert ss.feel_curve(1.0, 40.0, slope) == pytest.approx(1.0 + slope) and ss.feel_curve(0.5, 40.0, slope) == pytest.approx(1.0 + 0.5 * slope)
+    assert ss.feel_curve(0.3, 0.6, slope) == 0.6 and ss.feel_slope(0.9) is None and ss.feel_slope(None) is None
+    # the motors' side: a calibration's curve is in mg at the seat, the threshold FEEL_MG
+    curve = ss.clean_curve([[0.45, 10.0], [0.6, 20.0], [0.8, 40.0], [1.0, 60.0]])
+    assert ss.curve_top(curve, 10.0) == 6.0 and ss.curve_top(curve) == 6.0
+    for x in (0.0, 0.2, ss.KNEE_AT, 0.9, 1.0):
+        assert ss.curve_response(curve, ss.curve_magnitude(curve, x, slope, 10.0)) == pytest.approx(10.0 * ss.feel_curve(x, 6.0, slope))
+    hot = ss.clean_curve([[0.3, 25.0], [1.0, 60.0]])                  # over the threshold from its first turn: never under its start
+    assert ss.curve_magnitude(hot, 0.0, slope, 10.0) == 0.3 and ss.curve_magnitude(hot, 1.0, slope, 10.0) == 1.0
+    assert ss.curve_response(hot, ss.curve_magnitude(hot, 0.5, slope, 10.0)) == pytest.approx(10.0 * ss.feel_curve(0.5, 6.0, slope))
 
 
 # -- protection --
@@ -671,7 +780,7 @@ def test_the_app_sets_what_a_calibration_found_once_and_leaves_it_adjustable(mon
     cal.store({pad_key: _entry()}, ((pad_key, hd_key), {'crossover': 112, 'crossover_how': 'measured',
                                                          'strengths': {'erm': 60, 'hd': 100, 'ratio': 0.6}}))
     gui.Gui.apply_shaker_calibration(g)
-    assert state['strengths'] == {'pad:DS4': 60, 'hd': 100} and state['crossover'] == 112
+    assert state['strengths'] == {} and state['crossover'] == 112     # the strengths are the user's: the curve levels the actuators
     state.update(crossover=90, strengths={'pad:DS4': 80})             # the user's own change afterwards
     gui.Gui.apply_shaker_calibration(g)
     assert state['crossover'] == 90 and state['strengths'] == {'pad:DS4': 80}                # not set again

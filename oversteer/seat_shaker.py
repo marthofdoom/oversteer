@@ -23,6 +23,7 @@ What is synthesised, and why (reality is the baseline; the pad's motors only dec
   PEAK_RATIO, raw angles (rad) by PEAK_ANGLE. A channel a game lacks is skipped (None-safe).
 - Band split: below SPLIT_HZ goes to the strong (heavy, slow) motor, above it to the weak (light, fast) one. Each
   band's amplitude is the root mean square of the band times sqrt 2 (the amplitude of the sine of that power)."""
+import functools
 import math
 import time
 from collections import deque
@@ -57,14 +58,77 @@ def erm_start(ids, motor, measured=None):
     return ERM_STARTS.get((ids[0], ids[1], motor), ERM_START) if ids else ERM_START
 
 
-def curve_magnitude(curve, amplitude):
-    """The magnitude at which a motor delivers the share `amplitude` (0..1) of its range, from its measured response
-    `curve`: ((magnitude, response), ...) from its start to 1.0, both rising. The response asked for is
-    r(start) + amplitude x (r(1) - r(start)): the smallest sound is the motor's start and full is full, as without a
-    curve, and between them the delivered vibration follows the amplitude in equal steps (a rotor's force grows with
-    the square of its speed, so its magnitude does not)."""
-    a = 0.0 if amplitude <= 0.0 else 1.0 if amplitude >= 1.0 else amplitude
-    want = curve[0][1] + a * (curve[-1][1] - curve[0][1])
+# The response curve: what an amplitude (0..1, the synth's) delivers at the seat, the same on every calibrated
+# actuator. In units of the feel threshold (FEEL_MG at the seat, seat_shaker_cal.seat: 1 is just felt):
+# - the smallest amplitude delivers 1, and from there a straight line of one slope for every actuator of the rig, so
+#   an amplitude is the same vibration whichever actuator plays it;
+# - an actuator follows the line up to its knee, KNEE of the way from the threshold to the most it delivers (`top`);
+# - above the knee the rest of the amplitudes go into the rest of its range by a logarithm that leaves the knee at
+#   the line's slope and arrives at `top` exactly at amplitude 1: knee + c ln(1 + slope (x - x_knee) / c), c solved
+#   for that. Nothing clips, the largest events still differ (the slope at 1 is not 0), and a step of amplitude is
+#   nearer an equal ratio of vibration, which is how a vibration's strength is told apart (Weber's law). A tanh or an
+#   exponential only approaches `top`: either some of the range is never used or the top is flat.
+# The slope is the rig's strongest actuator's (feel_slope of its top): its knee is at the amplitude KNEE_AT. A
+# weaker actuator has the same line and its knee earlier; one too strong to reach its knee by amplitude 1 plays the
+# line alone. An actuator that never reaches the threshold plays its most.
+FEEL_MG = 100.0                  # mg (3-axis RMS at the seat): the least that is felt (the user's figure, 2026-12-08)
+KNEE = 0.75                      # the share of an actuator's range above the threshold that is the straight line's
+KNEE_AT = 0.67                  # the amplitude at which the rig's strongest actuator reaches its knee
+
+
+def feel_slope(top):
+    """The line's slope (thresholds per unit of amplitude) from the strongest actuator's `top` (its most over the
+    threshold's level); None where it has no range."""
+    return KNEE * (top - 1.0) / KNEE_AT if top and top > 1.0 else None
+
+
+@functools.lru_cache(maxsize=512)
+def _knee(top, slope):
+    """(amplitude at the knee, level there, c of the logarithm or None where the line alone fits under `top`)."""
+    level = 1.0 + KNEE * (top - 1.0)
+    at = (level - 1.0) / slope
+    rest, span = top - level, slope * (1.0 - at)
+    if at >= 1.0 or span <= rest * (1.0 + 1e-9):
+        return at, level, None
+    low, high = 1e-9 * rest, rest
+    while high * math.log1p(span / high) < rest:        # c ln(1 + span / c) rises with c, to span
+        low, high = high, high * 2.0
+    for _ in range(60):
+        c = 0.5 * (low + high)
+        low, high = (c, high) if c * math.log1p(span / c) < rest else (low, c)
+    return at, level, 0.5 * (low + high)
+
+
+def feel_curve(amplitude, top, slope=None):
+    """What `amplitude` (0..1) delivers on an actuator whose most is `top`, both in thresholds (the text above):
+    1 at 0, `top` at 1 at the most. `slope`: the rig's (feel_slope of its strongest actuator); None: this actuator's
+    own."""
+    if not top > 1.0:
+        return top
+    slope = slope or feel_slope(top)
+    x = min(max(amplitude, 0.0), 1.0)
+    at, level, c = _knee(round(top, 4), round(slope, 4))
+    if c is not None and x >= 1.0:
+        return top
+    if c is None or x <= at:
+        return min(1.0 + slope * x, top)
+    return min(level + c * math.log1p(slope * (x - at) / c), top)
+
+
+def curve_top(curve, feel=None):
+    """An ERM motor's most in thresholds, from its response curve (clean_curve). `feel`: the threshold in the curve's
+    units (FEEL_MG for a calibration's, which is in mg at the seat); None: what the motor delivers at its start."""
+    return curve[-1][1] / (feel or curve[0][1])
+
+
+def curve_magnitude(curve, amplitude, slope=None, feel=None):
+    """The magnitude at which a motor delivers `amplitude` (0..1) through the response curve above (feel_curve), from
+    its measured response `curve`: ((magnitude, response), ...) from its start to 1.0, both rising. The response
+    asked for is the threshold x feel_curve(amplitude) (`feel`, `slope`: curve_top, feel_curve), never under what
+    the motor delivers at its start (one that is over the threshold from its first turn)."""
+    want = max((feel or curve[0][1]) * feel_curve(amplitude, curve_top(curve, feel), slope), curve[0][1])
+    if want >= curve[-1][1] * (1.0 - 1e-9):
+        return curve[-1][0]
     for (m0, r0), (m1, r1) in zip(curve, curve[1:]):
         if want <= r1:
             return m0 + (m1 - m0) * (want - r0) / (r1 - r0) if r1 > r0 else m0
@@ -1290,14 +1354,15 @@ class ErmMapper:
         return min(math.sqrt(2.0 * p[0]), 1.0), min(math.sqrt(2.0 * p[1]), 1.0)
 
     @classmethod
-    def magnitude(cls, amplitude, on=False, start=ERM_START, curve=None):
+    def magnitude(cls, amplitude, on=False, start=ERM_START, curve=None, slope=None, feel=None):
         """One band's amplitude to the motor's magnitude 0..1: off below ERM_FLOOR (`on`: a motor already running goes
         off only below HYSTERESIS of it), else `start` (the device's, ERM_START by default) up to 1, quantised.
-        `curve`: the motor's measured response (clean_curve), through which the amplitude is delivered in equal
-        steps (curve_magnitude) instead of as equal steps of magnitude; its first point is the start."""
+        `curve`: the motor's measured response (clean_curve), through which the amplitude is delivered by the shared
+        response curve (curve_magnitude; `slope`: the rig's line, `feel`: the threshold in the curve's units) instead of as equal steps of magnitude; its first
+        point is the start."""
         if amplitude < ERM_FLOOR * (cls.HYSTERESIS if on else 1.0):
             return 0.0
-        m = curve_magnitude(curve, amplitude) if curve else start + (1.0 - start) * min(amplitude, 1.0)
+        m = curve_magnitude(curve, amplitude, slope, feel) if curve else start + (1.0 - start) * min(amplitude, 1.0)
         return round(m * cls.STEPS) / cls.STEPS
 
     def magnitudes(self, strong, weak, starts=(ERM_START, ERM_START)):

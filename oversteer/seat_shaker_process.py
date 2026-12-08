@@ -488,6 +488,10 @@ class PadOutput:
         self.curves = _cal.erm_curves(item)
         self.starts = tuple(self.curves[i][0][0] if self.curves[i] else ss.erm_start(self.ids, i, _cal.erm_starts(item))
                             for i in (0, 1))
+        # the response curve every actuator shares (ss.feel_curve): a calibration's curves are in mg at the seat, and
+        # the line's slope is this pad's stronger motor's
+        self.feel = ss.FEEL_MG if any(self.curves) else None
+        self.slope = ss.feel_slope(max([ss.curve_top(c, self.feel) for c in self.curves if c], default=0.0))
         self.clunk = _cal.clunk_on_erm(item)                 # whether its strong motor can play the gear change's clunk
         self.guards = (ss.DutyGuard(), ss.DutyGuard())       # each motor's protection against sustained high output
 
@@ -1213,6 +1217,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 pads.pop(pid).close()
             side, back, far = None, 0.0, 0.0                 # the Switch's bands; what its watch took off (share of a pad's strong motor); the pads' part at its sensor
             if hd is not None:
+                hd_mapper.slope = next((pad.slope for pad in pads.values() if pad.slope), None)       # (the rig's line)
                 side = hd_mapper.bands(synth.parts, now, hd_route, split_now, strengths.get('hd', 1.0))[0]
                 if hd_guard is not None:
                     side = guard_side(hd_guard, side, n / ss.RATE)
@@ -1232,7 +1237,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 try:
                     a = ss.route_magnitudes(amplitudes, hd_route if pid == 'hd' else erm_route)   # ('hd': the Switch as a plain pad)
                     scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
-                    m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i]) for i in (0, 1)]
+                    m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i], pad.slope, pad.feel) for i in (0, 1)]
                     on[:] = [v > 0.0 for v in m]
                     if back > 0.0 and pad.transfer and pad.curves[0]:
                         m, back = hand_back(m, pad, back, side[0]), 0.0

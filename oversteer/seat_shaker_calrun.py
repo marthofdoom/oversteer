@@ -369,7 +369,10 @@ def _erm_motor(rig, index, noise, rates, out):
     """One motor's sweep; its entry (seat_shaker_cal.erm_motor) with 'clunk_share', 'rise_63' and 'fall_37' at its start."""
     own_noise = {'own': noise.get('erm'), 'far': noise.get('hd')}
     steps = [_erm_step(rig, index, m, noise, rates, out) for m in ERM_COARSE]
-    first = cal.erm_motor(steps, own_noise)['start']
+    coarse = cal.erm_motor(steps, own_noise)
+    # fine steps under the first step that is felt (FEEL_MG at the seat; the first that shows where none is): the
+    # start lies between two of them
+    first = coarse['reached'] if coarse['reached'] is not None else coarse['turns']
     if first is not None:
         fine, m = [], round(first - 0.1 + ERM_FINE, 3)
         while m < first - 1e-9:
@@ -381,7 +384,7 @@ def _erm_motor(rig, index, noise, rates, out):
     which = 'own' if own_noise['own'] else 'far'
     repeat = [s[which] for s in steps if s['m'] == 1.0] + ([again[which]] if again else [])
     motor = cal.erm_motor(steps, own_noise, repeat=[r for r in repeat if r])
-    at_start = next((s for s in motor['steps'] if s['m'] == motor['start']), {})
+    at_start = next((s for s in motor['steps'] if motor['start'] is not None and s['m'] >= motor['start'] - 1e-9), {})
     motor.update(clunk_share=at_start.get('clunk'), rise_63=(at_start.get('rise') or {}).get('0.63'),
                  fall_37=at_start.get('fall'))
     return motor
@@ -478,8 +481,9 @@ def run(rig, out=print):
         raise RuntimeError("no motion sensor sent samples: nothing can be measured")
     rates = {which: n['rate'] for which, n in noise.items()}
     for which, n in noise.items():
-        out("  {} sensor: {:.1f} Hz, noise {:.4f} m/s2 (largest part {:.4f}), gyro {:.3f} deg/s".format(
-            which, n['rate'], n['a'], n['a_max'], n['g']))
+        out("  {} sensor: {:.1f} Hz, noise {:.4f} m/s2 (largest part {:.4f}), gyro {:.3f} deg/s; gravity reads {:.3f} g "
+            "(scale {:.3f})".format(which, n['rate'], n['a'], n['a_max'], n['g'],
+                                    sum(v * v for v in n.get('gravity') or (0.0,)) ** 0.5, cal.scale_of(n)))
     results, pair = {}, None
     if rig.has('erm'):
         out("ERM motors: each step {:.1f} s on, {:.1f} s off".format(ERM_ON, ERM_OFF))
@@ -495,14 +499,11 @@ def run(rig, out=print):
         bands = {'low': _hd_band(rig, 'low', HD_LOW, rest, noise, rates, spread, out),
                  'high': _hd_band(rig, 'high', HD_HIGH, rest, noise, rates, spread, out)}
         limits = _hd_limits(bands)
-        reference = erm_hz = None
+        # the floors: the amplitude that delivers FEEL_MG at the seat, as each sensor would read it
+        reference = cal.feel_reference({which: cal.scale_of(n) for which, n in noise.items()})
         strong = (results.get('erm') or {}).get('motors', {}).get('strong')
-        if strong and strong['start'] is not None:
-            at = next(s for s in strong['steps'] if s['m'] == strong['start'])
-            reference = {'erm': at.get('own_net'), 'hd': at.get('far_net')}
-            erm_hz = at.get('hz')
         points = {band: [(hz, point) for hz, point, _l, _o in rows] for band, rows in bands.items()}
-        floors = cal.hd_floors_from(points, reference, rates, erm_hz)
+        floors = cal.hd_floors_from(points, reference, rates)
         results['hd'] = {'kind': 'hd', 'imu': noise.get('hd'),
                          'floors': {band: [[hz, a] for hz, a, _f in table] for band, table in floors.items()},
                          'floor_notes': {band: [[hz, flags] for hz, _a, flags in table if flags] for band, table in floors.items()},
@@ -527,11 +528,13 @@ def report(results, pair, notes, out=print):
             if motor['start'] is None:
                 out("{} motor: never showed on the sensor; the shipped start stays.".format(name.capitalize()))
                 continue
-            out("{} motor: starts at {:.3f}; at full {} m/s2 at {} Hz; rise to 63 % {} s, fall to 37 % {} s (at its start).".format(
-                name.capitalize(), motor['start'], _f(motor['full'].get(motor['sensor'])), _f(motor['full'].get('hz'), 0),
-                _f(motor.get('rise_63')), _f(motor.get('fall_37'))))
+            out("{} motor: delivers {:.0f} mg at the seat (the feel threshold) at {:.3f}; first turns at {}; at full {} mg "
+                "at {} Hz; rise to 63 % {} s, fall to 37 % {} s (at its start).{}".format(
+                    name.capitalize(), cal.ss.FEEL_MG, motor['start'], _f(motor.get('turns')), _f(motor['full'].get('seat'), 0),
+                    _f(motor['full'].get('hz'), 0), _f(motor.get('rise_63')), _f(motor.get('fall_37')),
+                    ''.join(' ' + flag.capitalize() + '.' for flag in motor.get('flags') or ())))
             if motor['curve']:
-                out("  response from the start to 1.0 (magnitude: m/s2): " + '  '.join('{:.3f}: {:.3f}'.format(m, r) for m, r in motor['curve']))
+                out("  response from the start to 1.0 (magnitude: mg at the seat): " + '  '.join('{:.3f}: {:.0f}'.format(m, r) for m, r in motor['curve']))
         view = erm['clunk']
         out("Gear-change clunk ({:.0f} ms on the motor): {}; {}.".format(
             view['window_s'] * 1000.0, view['why'],
@@ -541,7 +544,7 @@ def report(results, pair, notes, out=print):
     if hd:
         for band in ('low', 'high'):
             notes_of = dict(map(tuple, ((hz, ' '.join(flags)) for hz, flags in hd['floor_notes'][band])))
-            out("Switch {} band floors: ".format(band) + '  '.join(
+            out("Switch {} band floors (the amplitude for the feel threshold): ".format(band) + '  '.join(
                 '{:.0f} Hz {:.2f}{}'.format(hz, a, ' ({})'.format(notes_of[hz]) if hz in notes_of else '') for hz, a in hd['floors'][band]))
         out("Switch amplitude limits (x{} of where the response stopped being linear): ".format(_margin()) + ('  '.join(
             '{:.0f} Hz {:.2f}'.format(hz, limit) for hz, limit, _onset in hd['limits'] if limit is not None)
@@ -551,7 +554,8 @@ def report(results, pair, notes, out=print):
     if pair:
         out("Switch at full over the pad's strong motor at full: " + '  '.join(
             '{:.0f} Hz {:.2f}{}'.format(hz, r, '*' if folded else '') for hz, r, folded in pair['ratios']) + "   (* folded view)")
-        out("Crossover: {} Hz ({}). Strengths: pad {} %, Switch {} %. {}".format(
+        out("Crossover: {} Hz ({}). At full, pad {} % against Switch {} % (levelled by the response curve: the strength "
+            "settings are left alone). {}".format(
             pair['crossover'], {'measured': "where the two deliver the same", 'low': "the Switch is the stronger over the whole range",
                                 'high': "the Switch never reaches the pad in the range", 'none': "not found"}[pair['crossover_how']],
             pair['strengths']['erm'], pair['strengths']['hd'], '; '.join(pair['flags'])))

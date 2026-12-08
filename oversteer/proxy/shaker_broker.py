@@ -30,9 +30,10 @@ What "open" gives:
   is the paired host's address and link key; on the Switch, its flash). The daemon keeps the node and hands over
   one end of a socket pair instead: each datagram written to it is checked to be one HD rumble report
   (hd_packet_ok: report 0x10, 49 bytes, nothing after the two actuators' eight bytes) and written to the node by a
-  thread of that relay, the newest one only. About 0.1 ms on top of a 12.5 ms packet period. When the node fails
-  the daemon closes its end, so the shaker's next write fails as a write to an unplugged controller would. A
-  connection has one relay per node (a new one replaces it) and the daemon MAX_RELAYS in all.
+  thread of that relay, the newest one only and never sooner than HD_GAP after the one before (the driver's own
+  pacing, below). When the node fails the daemon closes its end, so the shaker's next write fails as a write to an
+  unplugged controller would. A connection has one relay per node (a new one replaces it) and the daemon
+  MAX_RELAYS in all. When the shaker's end closes (the process ended or was killed) the relay writes silence.
 - Any other raw HID node: refused.
 
 What limits it:
@@ -51,6 +52,24 @@ What limits it:
 - Lights are not the daemon's: its /sys is read-only (ProtectKernelTunables). A udev rule of the same generated
   set (manager.hide_rules) puts each LED of a shaker controller out when it appears and gives its brightness file
   to the installing user; the shaker process writes it (seat_shaker_gate.py).
+
+The Switch Pro's pacing and its hang (2026-12-08). hid-nintendo never sends two output reports closer than 20 ms
+over USB (JC_SUBCMD_RATE_LIMITER_USB_MS; rumble at most every JC_RUMBLE_PERIOD_MS = 50 ms), each after an input
+report: "sending subcommands and/or rumble data at too high a rate can cause bluetooth controller disconnections".
+The relay wrote the shaker's packets as they came, every 12.5 ms, four times that limit, and the controller was
+found silent twice: no input report at all, the driver's LED writes and rumble timing out ("timeout waiting for
+input report", -110), cured by binding the driver again (its probe repeats the USB handshake and the report mode).
+Which of the candidates stopped it is not proven; the relay now keeps the driver's limit, HD_GAP.
+- The relay reads the node's input reports while it plays (it alone: none leaves the daemon). A controller in the
+  driver's report mode sends one every 15 ms; none for HANG_S is the hang. It is logged with what the relay had
+  sent, so the next one says what came before it.
+- Recovery (rebind): the daemon writes that one HID device's name to its driver's unbind and bind files
+  (/sys/bus/hid/drivers/nintendo, the one part of /sys the unit lets it write). Only a device of a 'shaker' source
+  under that driver, only while every node of it is root-only (nodes_hidden: no game can have it open, and the
+  nodes that come back are matched by the same rules), only once the driver has made its input devices (a probe
+  under way is silent too), and at most once per REBIND_EVERY per controller. The relay ends, the shaker opens the
+  new nodes as after a replug and writes the lights again; REBIND_CHECK later the new nodes are checked to be
+  root-only, and said so in the log either way.
 
 What it is not: a wall against a program of the same user that sets out to speak this protocol. Such a program
 could also ptrace the app. The devices are hidden from everything that looks for controllers (/dev/input,
@@ -84,6 +103,13 @@ HD_REPORT, HD_PACKET_LEN = 0x10, 49          # (seat_shaker_hd.REPORT_RUMBLE, PA
 # hid-nintendo's player LEDs ("0003:057E:2009.0005:green:player-1" .. ":blue:player-5"): player 1.
 LIGHTS_ON = ({'red': 0, 'green': 0, 'blue': 64, 'global': 1}, {'green:player-1': 1})
 MAX_RELAYS = 4                  # HD relays alive at once, over all connections
+HD_GAP = 0.020                  # s between two packets to the node at least: the driver's own limit over USB (see above)
+HD_SILENCE = bytes((HD_REPORT, 0, 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40)) + bytes(HD_PACKET_LEN - 10)
+HANG_S = 1.0                    # s without an input report from a controller that is played: it hangs
+REBIND_EVERY = 60.0             # s between two rebinds of one controller at least
+REBIND_PAUSE = 0.2              # s between the unbind and the bind
+REBIND_CHECK = 5.0              # s after a rebind the new nodes are checked to be hidden
+HD_DRIVER = 'nintendo'          # the one HID driver a device is ever rebound to
 _LED_PREFIX = re.compile(r'^(?:input\d+|[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}\.[0-9A-Fa-f]+):(.*)$')
 # A HID device's directory name: bus (USB 0003, Bluetooth 0005), vendor, product, instance
 _HID_DIR = re.compile(r'^(0003|0005):([0-9A-F]{4}):([0-9A-F]{4})\.[0-9A-F]{4,}$')
@@ -269,14 +295,15 @@ def lights_values(dev, on):
     return {path: (min(layout.get(name, 0), maximum) if on else 0) for name, (path, maximum) in dev.leds.items()}
 
 
-def _open_checked(node, base, sysroot='/sys', read=False):
+def _open_checked(node, base, sysroot='/sys', read=False, both=False):
     """A write-only descriptor to the device node, checked after the open to be a character device that sysfs places
     under `base` (the controller's HID directory): the name was looked up a moment ago, and a node's name and number
     can pass to another device in between. `read`: read-only instead, and the descriptor must be an event node of a
-    motion sensor (is_motion of the input device sysfs places it under)."""
-    flags = (os.O_RDONLY if read else os.O_WRONLY) | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NOCTTY
-    if '/input/' in node:
-        flags |= os.O_NONBLOCK          # (evdev: as python-evdev opens it; a hidraw write stays synchronous)
+    motion sensor (is_motion of the input device sysfs places it under). `both`: to read and write, for the relay's
+    own descriptor to the raw node (it is never handed over)."""
+    flags = (os.O_RDWR if both else os.O_RDONLY if read else os.O_WRONLY) | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NOCTTY
+    if '/input/' in node or both:
+        flags |= os.O_NONBLOCK          # (evdev: as python-evdev opens it; a hidraw write stays synchronous either way)
     fd = os.open(node, flags)
     try:
         info = os.fstat(fd)
@@ -293,17 +320,49 @@ def _open_checked(node, base, sysroot='/sys', read=False):
     return fd
 
 
+def nodes_hidden(dev):
+    """Whether every device node of the controller is root's alone (mode 0600, as the hide rules leave them): nothing
+    but the daemon can have one open, and no game sees the controller."""
+    try:
+        return bool(dev.nodes) and all(os.stat(node).st_uid == 0 and not os.stat(node).st_mode & 0o077 for node in dev.nodes)
+    except OSError:
+        return False
+
+
+def rebind(base, sysroot='/sys', sleep=time.sleep):
+    """Unbind and bind the HID driver of the one device `base` (a controller's HID directory), as a replug of it
+    without the cable. Only a device hid-nintendo is bound to, written by the name sysfs has for it. Raises OSError
+    where it cannot (a unit from before this that keeps all of /sys read-only: EROFS)."""
+    name = os.path.basename(base)
+    folder = os.path.realpath(os.path.join(sysroot, 'bus', 'hid', 'drivers', HD_DRIVER))
+    if not _HID_DIR.match(name) or os.path.realpath(os.path.join(base, 'driver')) != folder \
+            or os.path.realpath(os.path.join(folder, name)) != base:
+        raise PermissionError("{} is not a device of the {} driver".format(name, HD_DRIVER))
+    for step in ('unbind', 'bind'):
+        fd = os.open(os.path.join(folder, step), os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            os.write(fd, name.encode('ascii'))
+        finally:
+            os.close(fd)
+        if step == 'unbind':
+            sleep(REBIND_PAUSE)
+
+
 class HdRelay:
     """The Switch Pro's raw node, kept by the daemon: datagrams from the shaker's end of a socket pair, each checked
     (hd_packet_ok) and written to the node by this thread, the newest one only (a hidraw write is synchronous: one
-    that is late is replaced, as the shaker's own writer does). Ends when the shaker closes its end or the node fails;
-    closing this end is how the shaker learns of the latter."""
+    that is late is replaced, as the shaker's own writer does) and never sooner than HD_GAP after the one before.
+    Ends when the shaker closes its end (silence is written then) or the node fails; closing this end is how the
+    shaker learns of the latter. `watch`: the node's input reports are read as well (the descriptor is opened both
+    ways), and none for HANG_S ends the relay with `on_hang(relay)` called: the controller hangs."""
 
-    def __init__(self, fd, node, writer=os.write, conn=None):
+    def __init__(self, fd, node, writer=os.write, conn=None, watch=False, on_hang=None, base=None, clock=time.monotonic,
+                 reader=os.read):
         self.fd, self.node, self._writer, self.conn = fd, node, writer, conn
+        self.watch, self.on_hang, self.base, self._clock, self._reader = watch, on_hang, base, clock, reader
         self.ours, self.theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        self.sent = self.refused = 0
-        self.done = False
+        self.sent = self.refused = self.late = self.reports = 0
+        self.done = self.hung = False
         self._thread = threading.Thread(target=self._run, name='shaker-hd-relay', daemon=True)
 
     def start(self):
@@ -311,42 +370,96 @@ class HdRelay:
         self.theirs.close()
         self._thread.start()
 
+    def _take(self):
+        """The newest datagram waiting (what queued up behind a slow write or the gap: only it matters); b'' once the
+        shaker's end is closed, None where nothing waits."""
+        data = None
+        while True:
+            try:
+                newer = self.ours.recv(256, socket.MSG_DONTWAIT)
+            except (BlockingIOError, InterruptedError):
+                return data
+            if not newer:
+                return b''
+            self.late += data is not None
+            data = newer
+
+    def _reports(self):
+        """Read what the controller sent; whether the node still answers."""
+        while True:
+            try:
+                data = self._reader(self.fd, 256)
+            except (BlockingIOError, InterruptedError):
+                return True
+            if not data:
+                return False
+            self.reports += 1
+
     def _run(self):
+        clock, closed = self._clock, False
+        self.started = heard = clock()
+        wrote, pending = -1e9, None
         try:
             while True:
-                data = self.ours.recv(256)
-                if not data:
+                now = clock()
+                if self.watch and now - heard >= HANG_S:
+                    self.hung = True
                     break
-                while True:                         # (what queued up behind a slow write: only the newest matters)
-                    try:
-                        newer = self.ours.recv(256, socket.MSG_DONTWAIT)
-                    except (BlockingIOError, InterruptedError):
+                if pending is not None and now - wrote >= HD_GAP:
+                    if self._writer(self.fd, pending) != len(pending):
                         break
-                    if not newer:
-                        break
-                    data = newer
-                if not hd_packet_ok(data):
-                    self.refused += 1
+                    self.sent, wrote, pending = self.sent + 1, clock(), None
                     continue
-                if self._writer(self.fd, data) != len(data):
-                    break
-                self.sent += 1
-        except OSError:
+                wait = HANG_S - (now - heard) if self.watch else None
+                if pending is not None:
+                    wait = wrote + HD_GAP - now if wait is None else min(wait, wrote + HD_GAP - now)
+                ready, _, _ = select.select([self.ours] + ([self.fd] if self.watch else []), [], [],
+                                            None if wait is None else max(wait, 0.0))
+                if self.fd in ready:
+                    seen = self.reports
+                    if not self._reports():
+                        break
+                    if self.reports != seen:
+                        heard = clock()
+                if self.ours in ready:
+                    data = self._take()
+                    if data == b'':
+                        closed = True
+                        break
+                    if data is not None and not hd_packet_ok(data):
+                        self.refused += 1
+                    elif data is not None:
+                        self.late += pending is not None
+                        pending = data
+        except (OSError, ValueError):
             pass
         finally:
+            if closed and self.sent:                    # the shaker went without its silence (killed): the daemon's
+                try:
+                    for _ in range(2):
+                        time.sleep(min(max(wrote + HD_GAP - clock(), 0.0), HD_GAP))      # (the gap, for these too)
+                        self._writer(self.fd, HD_SILENCE)
+                        wrote = clock()
+                except OSError:
+                    pass
             self.done = True
             for close in (self.ours.close, lambda: os.close(self.fd)):
                 try:
                     close()
                 except OSError:
                     pass
+            if self.hung and self.on_hang is not None:
+                try:
+                    self.on_hang(self)
+                except Exception:
+                    logging.exception("seat shaker: recovering %s", self.node)
 
     def stop(self):
         try:
             self.ours.shutdown(socket.SHUT_RDWR)        # (wakes the thread; it closes the rest)
         except OSError:
             pass
-        if self._thread.is_alive():
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
             self._thread.join(1.0)
 
 
@@ -361,7 +474,7 @@ class ShakerBroker:
     seams: fake sysfs and /dev trees, the opener and the peer's uid."""
 
     def __init__(self, sources, path=SOCKET, uids=(0,), owner=None, sysroot='/sys', devroot='/dev', on_change=None,
-                 opener=_open_checked, peer_uid=_peer_uid):
+                 opener=_open_checked, peer_uid=_peer_uid, hidden=nodes_hidden, rebinder=rebind, clock=time.monotonic):
         self.sources = sources if callable(sources) else (lambda: sources)
         self.path = path
         self.uids = set(uids)
@@ -369,6 +482,12 @@ class ShakerBroker:
         self.sysroot, self.devroot = sysroot, devroot
         self.on_change = on_change
         self._opener, self._peer_uid = opener, peer_uid
+        self._hidden, self._rebinder, self._clock = hidden, rebinder, clock
+        self._rebound = {}              # HID directory -> when it was last rebound
+        self._hang_said = {}            # HID directory -> when its hang was last logged
+        self._said = set()              # what was logged once
+        self._recovering = threading.Lock()
+        self.rebinds = 0
         self._listener = None
         self._wake_r, self._wake_w = socket.socketpair()
         self._clients = set()
@@ -478,6 +597,67 @@ class ShakerBroker:
                     self._accept()
                 elif conn in self._clients:
                     self._serve(conn)
+
+    def _once(self, key, text, *args):
+        if key not in self._said:
+            self._said.add(key)
+            logging.warning(text, *args)
+
+    def recover(self, relay):
+        """A played Switch controller that sends nothing (HdRelay, its thread): rebind its driver where that is safe
+        (the module's text). Returns whether it was rebound."""
+        now = self._clock()
+        # (said once per REBIND_EVERY and controller: the shaker opens a controller that stays silent again and again)
+        said = now - self._hang_said.get(relay.base, -1e9) < REBIND_EVERY
+        self._hang_said[relay.base] = now if not said else self._hang_said[relay.base]
+        logging.log(logging.DEBUG if said else logging.WARNING,
+                    "seat shaker: %s sent no input report for %.1f s (the relay: %.0f s open, %d packets written, "
+                    "%d replaced by a newer one, %d reports read): the controller hangs",
+                    relay.node, HANG_S, now - getattr(relay, 'started', now), relay.sent, relay.late, relay.reports)
+        with self._recovering:
+            dev = device_of(relay.node, self.sysroot, self.devroot)
+            if dev is None or dev.base != relay.base or (dev.vendor, dev.product) != HD_ID \
+                    or not any(dev.matches(s) for s in self.sources()):
+                return False                            # gone, or another device under that name by now
+            if not any(kind == 'event' for kind in dev.nodes.values()):
+                return False                            # the driver is still setting it up: silent, not hung
+            now = self._clock()
+            if now - self._rebound.get(dev.base, -1e9) < REBIND_EVERY:
+                self._once(('often', dev.base), "seat shaker: %s hangs again within %.0f s of its rebind: left alone",
+                           dev.name, REBIND_EVERY)
+                return False
+            if not self._hidden(dev):
+                self._once(('visible', dev.base), "seat shaker: %s is not hidden (a node of it is open to others): "
+                           "not rebound, a game could be reading it. Unplug it and plug it in again", dev.name)
+                return False
+            self._rebound[dev.base] = now
+            try:
+                self._rebinder(dev.base, self.sysroot)
+            except OSError as e:
+                self._once(('rebind', e.errno), "seat shaker: %s could not be rebound (%s). The proxy service "
+                           "installed is from before this: install it again from the app; until then unplug the "
+                           "controller and plug it in again", dev.name, e.strerror or e)
+                return False
+            self.rebinds += 1
+            logging.warning("seat shaker: %s rebound to its driver", dev.name)
+        self.poke()
+        timer = threading.Timer(REBIND_CHECK, self.check_hidden, (dev.base,))
+        timer.daemon = True
+        timer.start()
+        return True
+
+    def check_hidden(self, base):
+        """After a rebind: the controller's new nodes must be root-only again. Returns whether they are."""
+        dev = next((d for d in self.sweep() if d.base == base), None)
+        if dev is None:
+            logging.warning("seat shaker: the rebound controller did not come back (%s)", os.path.basename(base))
+            return False
+        if not self._hidden(dev):
+            logging.error("seat shaker: %s came back from its rebind with a node open to others (%s): the hide rules "
+                          "did not match it", dev.name, ', '.join(sorted(dev.nodes)))
+            return False
+        logging.info("seat shaker: %s is back and hidden (%s)", dev.name, ', '.join(sorted(dev.nodes)))
+        return True
 
     def _accept(self):
         try:
@@ -594,13 +774,15 @@ class ShakerBroker:
             if len(self._relays) >= MAX_RELAYS:
                 return {'ok': False, 'error': "too many relays"}, None
         try:
-            fd = self._opener(node, dev.base, self.sysroot)
+            fd = self._opener(node, dev.base, self.sysroot, both=True) if raw else self._opener(node, dev.base, self.sysroot)
         except OSError as e:
             return {'ok': False, 'error': "cannot open: {}".format(e.strerror or e)}, None
         if not raw:
             logging.info("seat shaker: %s handed to the shaker process", node)
             return {'ok': True}, fd
-        relay = HdRelay(fd, node, conn=conn)
+        # (the reports are read from a real node; a test's stand-in file has none)
+        relay = HdRelay(fd, node, conn=conn, watch=stat.S_ISCHR(os.fstat(fd).st_mode), on_hang=self.recover,
+                        base=dev.base, clock=self._clock)
         self._relays.append(relay)
         logging.info("seat shaker: HD rumble relayed to %s", node)
         return {'ok': True, 'relay': True}, relay

@@ -14,12 +14,16 @@ The device (kernel 7.0 drivers/hid/hid-nintendo.c, the driver that stays bound; 
   JC_RUMBLE_ZERO_AMP_PKT_CNT = 5 packets after one), and it has enabled vibration at probe (joycon_enable_rumble).
   With no effect playing it sends nothing, so nothing overrides these packets. A subcommand (a player LED written)
   carries the driver's last rumble data, silence: one packet of ours is replaced then, until the next.
-- Rate: one packet every PERIOD = 12.5 ms (the process passes every 5 ms while this output is open: 12.5 to 15 ms),
-  the cadence of the controller's own input reports (the driver's JC_INPUT_REPORT_MIN/MAX_DELTA, 8 to 17 ms) and what
-  the trial on the real controller played cleanly over USB. SDL's driver (SDL_hidapi_switch.c) is more careful, 30 ms
-  ("the motors can miss the command in USB mode"), and refreshes a held rumble every 50 ms to keep it running: a missed
-  packet is replaced by the next one here, a level is sent again every period while it plays (the refresh), and
-  silence is sent three times, then nothing; on closing twice, 30 ms apart.
+- Rate: one packet every PERIOD = 20 ms at most (the process passes every 5 ms while this output is open), the
+  driver's own limit between two output reports over USB (JC_SUBCMD_RATE_LIMITER_USB_MS; its rumble goes every
+  JC_RUMBLE_PERIOD_MS = 50 ms). Until 2026-12-08 it was 12.5 ms, the cadence of the controller's input reports, which
+  the first trial played cleanly; the controller was then found hung twice (no input report at all), and four times
+  the driver's rate is the first suspect, not a proven cause. The daemon's relay keeps the same gap whatever it is
+  sent, reads the input reports and rebinds a controller that stops (proxy/shaker_broker.py). SDL's driver
+  (SDL_hidapi_switch.c) is more careful still, 30 ms ("the motors can miss the command in USB mode"), and refreshes
+  a held rumble every 50 ms to keep it running: a missed packet is replaced by the next one here, a level is sent
+  again every period while it plays (the refresh), and silence is sent three times, then nothing; on closing twice,
+  30 ms apart. A lock-up's or the ABS's pulse (4 to 25 Hz) still has two packets a cycle at its fastest.
 - The packet number (byte 1) counts 0..15 with every packet (the driver's subcmd_num does the same for its own).
 - Silence however the process ends: this output also holds one FF_RUMBLE effect of zero strength playing on the
   controller's event node (endless: replay length 0). When its file closes (exit, crash, kill -9) the kernel stops
@@ -42,14 +46,14 @@ import struct
 import threading
 import time
 
-from .seat_shaker import (BELIEVABLE, CLUNK_HZ, SPLIT_HZ, SURGE_HZ, TREAD, lr_weights, minor_fade,
+from .seat_shaker import (BELIEVABLE, CLUNK_HZ, SPLIT_HZ, SURGE_HZ, TREAD, feel_curve, lr_weights, minor_fade,
                           traction_frequency)
 
 VENDOR, PRODUCT = 0x057E, 0x2009            # the Switch Pro Controller (Joy-Cons are Bluetooth only: not played raw)
 BUS_USB = 0x0003
 FF_RUMBLE = 0x50
 REPORT_RUMBLE = 0x10
-PERIOD = 0.0125                              # s between packets (see above)
+PERIOD = 0.020                               # s between packets (see above)
 CLOSE_GAP = 0.030                            # s between the two silences on closing
 PACKET_LEN = 49
 ZERO_PACKETS = 3                             # silence is sent this many times, then nothing
@@ -192,15 +196,27 @@ def amp_limit(limits, hz):
     return limits[-1][1]
 
 
-def feel(hz, amplitude, table=None, band='low'):
+def feel(hz, amplitude, table=None, band='low', top=None, slope=None):
     """A requested amplitude to the one that is felt: 0 stays 0, and so does anything the device would encode as 0
     anyway (amp_step; no step up to the floor out of nothing), a > 0 maps to floor(hz) + (1 - floor(hz)) x a, so the
     smallest sound the synth asks for is just above the feel threshold and full stays full. Frequencies and the
-    amplitudes' order are unchanged."""
+    amplitudes' order are unchanged. `top`: with a measured floor (the amplitude that delivers the feel threshold at
+    the seat) the amplitude goes through the response curve every actuator shares instead (lift: seat_shaker.
+    feel_curve), up to `top`, the most that is played at `hz` (amp_limit); `slope`: the rig's line."""
     if not amp_step(amplitude) > 0:
         return 0.0
     floor = feel_floor(hz, table, band)
-    return floor + (1.0 - floor) * min(amplitude, 1.0)
+    return floor + lift(floor, min(amplitude, 1.0), top, slope)
+
+
+def lift(floor, amplitude, top=None, slope=None):
+    """What an amplitude adds over the floor. Without `top`: (1 - floor) x amplitude. With it: the shared response
+    curve, floor x (feel_curve(amplitude) - 1): the actuators' response is a line through 0 up to their limit, so an
+    amplitude of n floors is n thresholds at the seat. A floor at or over `top` adds nothing over it (it is held at
+    `top` after this)."""
+    if top is None:
+        return (1.0 - floor) * amplitude
+    return floor * (feel_curve(amplitude, top / floor, slope) - 1.0) if floor > 0.0 else 0.0
 
 
 def transfer(ratios, hz):
@@ -449,8 +465,9 @@ class HdMapper:
     plays an octave above on the high band, and the two are weighted (`weights`) so that the one that enters or
     leaves at an edge of the two-octave span does so at zero, while the 226 Hz one that changes band is at full."""
 
-    def __init__(self, boost=None, compensate=False, floors=None, clunk_high=False, limits=None):
+    def __init__(self, boost=None, compensate=False, floors=None, clunk_high=False, limits=None, slope=None):
         self.limits = clean_limits(limits)           # this controller's measured amplitude limit per frequency (amp_limit)
+        self.slope = slope                           # the rig's line (seat_shaker.feel_slope of its strongest actuator; None: this one's own)
         self.held = self.passes = 0                  # passes that played, and those a limit held an amplitude down
         self.compensate = compensate                 # amplitudes through feel(): once per event, before the octave shares
         self.floors = clean_floors(floors)           # this controller's measured floors per band (else FEEL_FLOOR)
@@ -574,18 +591,24 @@ class HdMapper:
             return None, None
         comp = self.compensate
 
+        def top(hz, band):
+            """The most played at `hz` where this band's floors were measured (the shared response curve then), else None."""
+            return min(amp_limit(self.limits, hz), AMP_CEILING) if band in tables else None
+
         def felt(hz, level, band='low', fade=1.0):
-            return (feel(hz, level, tables.get(band), band) if comp else level) * (minor_fade(fade) if fade < 0.5 else 1.0)
+            return ((feel(hz, level, tables.get(band), band, top(hz, band), self.slope) if comp else level)
+                    * (minor_fade(fade) if fade < 0.5 else 1.0))
 
         def engine_level(hz, factor, band):
             """The engine part's amplitude: each component (firing, clunk, surge) split linearly by its own high share
             (Li) and faded by its own fade (fi, minor_fade where this output carries the smaller share). Silence where
-            the levels together encode to 0; else floor x F + (1 - floor) x sum(Li fi), the floor held by the
+            the levels together encode to 0; else floor x F + lift(sum(Li fi)) ((1 - floor) x the sum; the shared
+            response curve where the floors were measured), the floor held by the
             most-present component (F: the largest fi among those that encode above 0), so a faded minor component
             never dims the dominant one. A full mix (every fi 1) is feel() of the sum, as before."""
             if route != 'high':                                 # the full mix: one level, as it always was
                 x = min((parts.get('engine') or 0.0) + (parts.get('thump') or 0.0), 1.0) * scale * factor
-                return (feel(hz, x, tables.get(band), band) if comp else x) if amp_step(x) > 0 or not comp else 0.0
+                return (feel(hz, x, tables.get(band), band, top(hz, band), self.slope) if comp else x) if amp_step(x) > 0 or not comp else 0.0
             levels = [(a * factor * h, minor_fade(h) if h < 0.5 else 1.0) for a, h in parts_in]
             total = min(sum(level for level, _f in levels), 1.0)
             if not amp_step(total) > 0:
@@ -595,7 +618,7 @@ class HdMapper:
                 return min(linear, 1.0)
             present = [f for level, f in levels if amp_step(level) > 0] or [max(levels, key=lambda lf: lf[0])[1]]
             floor = feel_floor(hz, tables.get(band), band)
-            return floor * max(present) + (1.0 - floor) * min(linear, 1.0)
+            return floor * max(present) + lift(floor, min(linear, 1.0), top(hz, band), self.slope)
         low_hz, low = (engine, engine_level(engine, 1.0, 'low')) if engine is not None else (RESONANCE[0], 0.0)
         high_hz = RESONANCE[1]
         high = engine_level(high_hz, self.boost, 'high') if engine is not None else 0.0

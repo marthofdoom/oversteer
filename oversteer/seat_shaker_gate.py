@@ -298,8 +298,8 @@ class Gate:
     def sync_lights(self, wanted):
         """`wanted`: {device node of an open output: whether it plays now}. A node that dropped out of it (the output
         closed, the shaker off) is put out. Only a change becomes a job."""
-        for node in [n for n in self._lit if n not in wanted]:
-            if self._lit.pop(node):
+        for node in [n for n in list(self._lit) if n not in wanted]:       # (the gate's thread forgets a node it opens anew)
+            if self._lit.pop(node, None):
                 self._post(('light', node, False))
         for node, on in wanted.items():
             on = bool(on)
@@ -368,6 +368,9 @@ class Gate:
             if old is not None:
                 os.close(old)
             self._answers[node] = (fd, self.clock())
+            # (a node opened anew may be another device under the old name, or the same one after the daemon rebound
+            # its driver, which lights it: its lights are written again whatever was last asked for)
+            self._lit.pop(node, None)
             if fd is not None:
                 self._how[node] = 'hidden'
             else:
