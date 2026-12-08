@@ -884,7 +884,7 @@ class Synth:
             out[a] = out[b] = 0.5 * (out[a] + out[b])
         if wheels is not None:                                  # the game's own mean wheel speed is delivered too: wheelspin it
             spin = (wheels - v) / max(v, V_FLOOR) / PEAK_RATIO  # shows, no wheel reads under (the window lags, the radius is 1 % out)
-            out = [max(u, spin) for u in out]
+            out = [u if u < 0.0 or spin <= 0.0 else max(u, spin) for u in out]   # (a locking wheel keeps its own)
         return out
 
     def _slip_units(self, s, v, throttle, brake):

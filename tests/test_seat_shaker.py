@@ -1762,3 +1762,22 @@ def test_rbr_capture_per_wheel_spin_fires_wherever_the_game_wheel_speed_does():
                 missed += 1
     assert fired > 1000
     assert missed == 0
+
+
+def test_rbr_spin_floor_never_lifts_a_locking_wheel():
+    """The game's mean wheel speed floors spin only: a wheel locked deeper than the mean keeps its own lock."""
+    synth = ss.Synth()
+    synth._tyre_radius = 0.315
+    rates = [60.0 * 2 * math.pi / 8] * 4                   # 60 segments a second: 18.9 rad/s, 5.9 m/s at the tread
+    synth._segments.feed = lambda contact, step: list(rates)
+    synth._segments.error = [0.0] * 4
+    synth._segments.slack = [0.0] * 4
+    s = types.SimpleNamespace(tyre_contact=(0,) * 4, steps=0, wheels_speed=10.0)
+    rates[0] = rates[1] = 0.0                              # the front axle locked, the mean (game) still 10 m/s against 12
+    units = synth._segment_units(s, 12.0)
+    assert units[0] < 0.0 and units[1] < 0.0
+    s.wheels_speed = 14.0                                  # the game's mean above the ground: spin floors the others only
+    units = synth._segment_units(s, 12.0)
+    floor = (14.0 - 12.0) / 12.0 / ss.PEAK_RATIO
+    assert units[0] < 0.0 and units[1] < 0.0
+    assert units[2] >= floor - 1e-9 and units[3] >= floor - 1e-9
