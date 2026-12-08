@@ -1,6 +1,6 @@
 import pytest
 
-from oversteer import ffb_engine, ffb_carprops, rbr_fingerprint, rbr_install, stage_tables
+from oversteer import ffb_engine, ffb_carprops, rbr_fingerprint, rbr_install, seat_shaker_cal, stage_tables
 
 
 @pytest.fixture(autouse=True)
@@ -64,6 +64,15 @@ def _own_ffb_car_props(tmp_path):
     yield
     ffb_carprops.STORE.use(None)
     ffb_carprops.ASYNC = True
+
+
+@pytest.fixture(autouse=True)
+def _own_shaker_calibration(tmp_path):
+    """The seat shaker's calibration is read from (and written to) a file of the test's own, never the user's: the
+    shaker's starts, curves, floors and crossover are the shipped ones unless a test stores some."""
+    seat_shaker_cal.use(str(tmp_path / 'seat-shaker-calibration.json'))
+    yield
+    seat_shaker_cal.use(None)
 
 
 @pytest.fixture(autouse=True)

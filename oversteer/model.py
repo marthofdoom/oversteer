@@ -1281,7 +1281,13 @@ class Model:
     def get_seat_shaker_crossover(self):
         default, low, high = self.SHAKER_CROSSOVER
         value = self._shaker_value('seat_shaker_crossover')
-        return default if value is None else min(max(int(value), low), high)
+        if value is None:                               # never set: what the calibration measured, else the shipped default
+            try:
+                from . import seat_shaker_cal
+                value = seat_shaker_cal.crossover() or default
+            except Exception:
+                value = default
+        return min(max(int(value), low), high)
 
     def get_seat_shaker_channels(self):
         """(left zone, left strength, right zone, right strength): both channels the mono mix at 100 % until set."""

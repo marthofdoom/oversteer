@@ -68,6 +68,15 @@ ENGINE_BOOST = 0.0                           # 0..1: the engine also at the high
 # a conservative default until scripts/hd-feel-ladder.py has been run on the chair with the user's Switch Pro (it plays
 # both bands and prints the steps; the first step felt per band and frequency / 10 is the value). The same kind of table
 # as the G29's force LUT. Applied by HdMapper(compensate=True) (the shaker process), never to the audio output.
+# The actuators' protection (seat_shaker.DutyGuard on the two bands' amplitudes together). The one published limit is the
+# amplitude: the table's steps past 1.003 "are not safe for the integrity of the linear resonant actuators" (dekuNukem's
+# rumble_data_table.md); AMPLITUDES ends at 1.003 and amp_step never goes past it, as the kernel's joycon_max_rumble_amp.
+# No limit on how long is published, and the kernel driver itself holds both bands at one amplitude for as long as a
+# game's effect lasts. So DUTY_LIMIT is a choice without a source, the same as the pad motors' (seat_shaker.DutyGuard):
+# over what driving reaches (a mean square of 0.51 at most over marth's ACR and RBR captures,
+# scripts/seat-shaker-check.py) and under a held full scale (1.0).
+DUTY_LIMIT = 0.75
+FLOOR_MAX = 0.7                              # the most a measured floor may be: three tenths of the range is always left
 FEEL_FLOOR = {'low': ((40.0, 0.5), (80.0, 0.5), (160.0, 0.5), (320.0, 0.5)),
               'high': ((160.0, 0.5), (320.0, 0.5), (640.0, 0.5))}
 
@@ -127,6 +136,21 @@ def feel_floor(hz, table=None, band='low'):
     return table[-1][1]
 
 
+def clean_floors(floors):
+    """{band: ((Hz, floor), ...)} fit for feel_floor from a calibration's floors: per band at least one point, the
+    frequencies rising, each floor in 0..FLOOR_MAX; a band that is not is left out (FEEL_FLOOR then)."""
+    out = {}
+    for band in ('low', 'high'):
+        try:
+            table = tuple(sorted((float(f), float(a)) for f, a in (floors or {}).get(band) or ()))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if table and all(f > 0.0 and 0.0 <= a <= FLOOR_MAX for f, a in table) \
+                and all(a[0] < b[0] for a, b in zip(table, table[1:])):
+            out[band] = table
+    return out
+
+
 def feel(hz, amplitude, table=None, band='low'):
     """A requested amplitude to the one that is felt: 0 stays 0, and so does anything the device would encode as 0
     anyway (amp_step; no step up to the floor out of nothing), a > 0 maps to floor(hz) + (1 - floor(hz)) x a, so the
@@ -182,8 +206,10 @@ class HdMapper:
     plays an octave above on the high band, and the two are weighted (`weights`) so that the one that enters or
     leaves at an edge of the two-octave span does so at zero, while the 226 Hz one that changes band is at full."""
 
-    def __init__(self, boost=None, compensate=False):
+    def __init__(self, boost=None, compensate=False, floors=None, clunk_high=False):
         self.compensate = compensate                 # amplitudes through feel(): once per event, before the octave shares
+        self.floors = clean_floors(floors)           # this controller's measured floors per band (else FEEL_FLOOR)
+        self.clunk_high = bool(clunk_high)           # the clunk is this output's whole (seat_shaker.part_gains)
         self.boost = ENGINE_BOOST if boost is None else min(max(float(boost), 0.0), 1.0)
         self._noise = 0x1F123BB5
         self._chatter, self._last = 0.0, None        # the pulse's phase (cycles) and when it was last moved on
@@ -286,6 +312,7 @@ class HdMapper:
         crossover enters without a step and the dominant output is never faded. `scale`: this output's strength, on the
         requested level before all that."""
         terms, traction = self._terms(parts), self.traction(parts, now, route, split)
+        tables = self.floors
         engine, parts_in = None, []
         if terms is not None and terms[2] + terms[3] + terms[4] > 0.0:
             total = terms[2] + terms[3] + terms[4]
@@ -293,6 +320,8 @@ class HdMapper:
             frequencies = (terms[1], CLUNK_HZ, terms[5] or SURGE_HZ)
             parts_in = [(a * keep * scale, lr_weights(f, split)[1] if route == 'high' else 1.0)
                         for a, f in zip(terms[2:5], frequencies)]
+            if route == 'high' and self.clunk_high:
+                parts_in[1] = (parts_in[1][0], 1.0)
             # the full mix keeps its old gate (_terms: FLOOR); a shared one plays while the summed levels encode above 0
             if route != 'high' or amp_step(sum(a * h for a, h in parts_in)) > 0:
                 engine = terms[0]
@@ -301,7 +330,7 @@ class HdMapper:
         comp = self.compensate
 
         def felt(hz, level, band='low', fade=1.0):
-            return (feel(hz, level, band=band) if comp else level) * (minor_fade(fade) if fade < 0.5 else 1.0)
+            return (feel(hz, level, tables.get(band), band) if comp else level) * (minor_fade(fade) if fade < 0.5 else 1.0)
 
         def engine_level(hz, factor, band):
             """The engine part's amplitude: each component (firing, clunk, surge) split linearly by its own high share
@@ -311,7 +340,7 @@ class HdMapper:
             never dims the dominant one. A full mix (every fi 1) is feel() of the sum, as before."""
             if route != 'high':                                 # the full mix: one level, as it always was
                 x = min((parts.get('engine') or 0.0) + (parts.get('thump') or 0.0), 1.0) * scale * factor
-                return (feel(hz, x, band=band) if comp else x) if amp_step(x) > 0 or not comp else 0.0
+                return (feel(hz, x, tables.get(band), band) if comp else x) if amp_step(x) > 0 or not comp else 0.0
             levels = [(a * factor * h, minor_fade(h) if h < 0.5 else 1.0) for a, h in parts_in]
             total = min(sum(level for level, _f in levels), 1.0)
             if not amp_step(total) > 0:
@@ -320,7 +349,7 @@ class HdMapper:
             if not comp:
                 return min(linear, 1.0)
             present = [f for level, f in levels if amp_step(level) > 0] or [max(levels, key=lambda lf: lf[0])[1]]
-            floor = feel_floor(hz, band=band)
+            floor = feel_floor(hz, tables.get(band), band)
             return floor * max(present) + (1.0 - floor) * min(linear, 1.0)
         low_hz, low = (engine, engine_level(engine, 1.0, 'low')) if engine is not None else (RESONANCE[0], 0.0)
         high_hz = RESONANCE[1]

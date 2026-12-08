@@ -1,0 +1,666 @@
+"""Seat shaker calibration: what the controllers under the chair actually deliver, measured with their own motion
+sensors, kept per controller and read back by the shaker (no I/O with a device here: seat_shaker_calrun plays the
+signals and reads the sensors; this is the file, the lookups the live path uses, and the analysis).
+
+The sensors (kernel 7.0 drivers/hid/hid-playstation.c and hid-nintendo.c; read 2026-12-08):
+- DualShock 4, "... Motion Sensors": ABS_X/Y/Z the accelerometer at 8192 per g (DS4_ACC_RES_PER_G), ABS_RX/RY/RZ the
+  gyro at 1024 per deg/s, both calibrated by the driver, one sample per input report: every 4 ms on USB ("Default to
+  4ms poll interval, which is same as USB (not adjustable)"), so 250 Hz and a Nyquist frequency of 125 Hz.
+  MSC_TIMESTAMP is the controller's own clock in microseconds (from its 5.33 us counter).
+- Switch Pro, "... (IMU)": the accelerometer at 4096 per g (JC_IMU_ACCEL_RES_PER_G), the gyro at 14247 per deg/s
+  (the driver's x1000 precision scale), three samples per input report 0x30, "usually 5ms apart": about 200 Hz,
+  Nyquist 100 Hz. Its MSC_TIMESTAMP is made by the driver (the mean report interval / 3 per sample), not measured.
+  The driver puts the controller in report mode 0x30 and enables the IMU at probe; the shaker's own raw rumble
+  reports (0x10, output) do not change that.
+- Both declare a fuzz (16 and 10 counts: 2 mg and 2.4 mg), which makes the input core hold back small changes; the
+  calibration sets it to 0 on its own descriptor's device while it measures (seat_shaker_calrun.ImuReader).
+The rates are measured again from the timestamps of every run; nothing here assumes them.
+
+Above a sensor's Nyquist frequency a vibration folds down (aliases). That is used knowingly:
+- a vibration's power survives the folding, so the detrended RMS still measures a motor whose speed is unknown;
+- an actuator driven at a known frequency is fitted as a sine of that frequency on the sample times (`tone`), which
+  is the folded line exactly and nothing else; drive frequencies are moved off the few places where the fold lands on
+  0 Hz or on the Nyquist frequency itself for either sensor (`clear_frequency`);
+- the two sensors run at different rates, so a motor's speed that both see folded is still told (`resolve_hz`).
+What stays unknown is each sensor's own low-pass above its Nyquist frequency. So two outputs are only ever compared
+as a RATIO on the same sensors (`ratio`: a sensor's gain cancels, and with a sensor on each controller so does where
+they sit); a figure that had to use a folded view, or one sensor only, is marked and is only ever used to LOWER a
+floor below its shipped default.
+
+What is found (seat_shaker_calrun for how it is played):
+- Motor start, per ERM motor: the smallest magnitude from which the motor, started from rest, shows on the sensor
+  above DETECT times the noise at rest, with every larger step doing so too. And the response at each step up to
+  1.0 (noise power taken off): the curve the shaker then plays through, so that the delivered vibration follows the
+  synth's amplitude in equal steps (seat_shaker.curve_magnitude).
+- Rise and fall, per ERM motor: the time from the command to 10 %, 63 % and 90 % of the settled vibration, and from
+  the stop to 37 %. From those, whether the gear change's clunk can be played by that motor at all (`clunk_view`).
+- The Switch actuators' ladder: at each frequency of the low band (dense from 41 to 200 Hz) and a few of the high,
+  the response at five amplitudes; their slope (response per unit of amplitude) is the output at that frequency.
+  The frequencies themselves are not calibrated (the encoding is right; confirmed by feel).
+- The floor per frequency: the amplitude at which the Switch delivers what the pad's strong motor delivers at its
+  start, so the smallest sound is the same size on both; at least the amplitude that shows above the noise, at most
+  FLOOR_MAX. Without a pad to compare with: the amplitude that shows above the noise.
+- The crossover: the frequency from which the Switch at full amplitude delivers as much as the pad's strong motor
+  at full. And the strengths: the stronger of the two turned down to the other.
+- The coupling: how much of each output's vibration reaches the other controller's sensor.
+- Drift: each run is kept with its date; a motor whose start or full response has moved since the run before is
+  flagged (`drift`), an early sign of wear."""
+import json
+import logging
+import math
+import os
+import time
+
+from . import seat_shaker as ss
+
+VERSION = 1
+FILE = 'seat-shaker-calibration.json'
+G = 9.80665
+DETECT = 2.0                     # x the largest noise seen at rest: a vibration that is there
+TONE_DETECT = 3.0                # the same for a fitted sine (its noise is far smaller, and its spread larger)
+ENVELOPE_S = 0.06                # s: the running RMS a rise and a fall are timed on
+BAD_ALIAS_HZ = 10.0              # a drive frequency this near a fold onto 0 Hz or onto Nyquist is moved (clear_frequency)
+START_DRIFT = 0.05               # a start that moved by this much since the run before (two fine steps of the sweep)
+RESPONSE_DRIFT = 3.0             # x the runs' own repeat spread, and at least RESPONSE_DRIFT_MIN, for a response to have moved
+RESPONSE_DRIFT_MIN = 0.15
+STRENGTH_MIN = 10                # %: a calibrated strength is never under this (flagged where it would be)
+HISTORY = 50                     # runs kept per controller
+CLUNK_SHARE = 0.5                # the share of its settled vibration a motor must reach within the clunk for it to play it
+
+_path = None
+_cache = (None, None, None)      # (path, mtime, data)
+
+
+# -- the file --
+
+def use(path):
+    """Keep the calibration in `path` (the tests'); None: the app's data folder."""
+    global _path, _cache
+    _path, _cache = path, (None, None, None)
+
+
+def path():
+    if _path is not None:
+        return _path
+    from .diagnostics import data_home
+    return os.path.join(data_home(), 'oversteer', FILE)
+
+
+def load(fresh=False):
+    """The stored calibration ({'version', 'devices', 'pairs', 'pending'}); empty where there is none or it cannot be
+    read. Read again only when the file changed."""
+    global _cache
+    where = path()
+    try:
+        mtime = os.stat(where).st_mtime_ns
+    except OSError:
+        return {'version': VERSION, 'devices': {}, 'pairs': {}}
+    if not fresh and _cache[0] == where and _cache[1] == mtime:
+        return _cache[2]
+    try:
+        with open(where) as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.get('version') != VERSION or not isinstance(data.get('devices'), dict):
+            raise ValueError("not a calibration of this version")
+        data.setdefault('pairs', {})
+    except (OSError, ValueError) as e:
+        logging.warning("Seat shaker calibration: %s is not read (%s)", where, e)
+        data = {'version': VERSION, 'devices': {}, 'pairs': {}}
+    _cache = (where, mtime, data)
+    return data
+
+
+def save(data):
+    where = path()
+    os.makedirs(os.path.dirname(where), exist_ok=True)
+    tmp = '{}.{}.tmp'.format(where, os.getpid())
+    with open(tmp, 'w') as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    os.replace(tmp, where)
+
+
+def key_of(vendor, product, uniq=None):
+    """A controller's key: vendor:product:uniq (hex ids, the unit's own address in lower case; empty where it has none)."""
+    return '{:04x}:{:04x}:{}'.format(vendor & 0xffff, product & 0xffff, (uniq or '').strip().lower())
+
+
+def entry(data, vendor, product, uniq=None):
+    """The stored calibration of that controller; where its address is not known (or it has none), that of the only
+    stored controller of the model. None where there is none."""
+    devices = (data or {}).get('devices') or {}
+    found = devices.get(key_of(vendor, product, uniq))
+    if found is None and not uniq:
+        prefix = key_of(vendor, product)
+        same = [v for k, v in devices.items() if k.startswith(prefix)]
+        found = same[0] if len(same) == 1 else None
+    return found if isinstance(found, dict) else None
+
+
+# -- what the live path reads (each tolerant of anything in the file: a bad value is the shipped default) --
+
+MOTORS = ('strong', 'weak')
+
+
+def _motor(item, index):
+    motor = ((item or {}).get('motors') or {}).get(MOTORS[index])
+    return motor if isinstance(motor, dict) else {}
+
+
+def erm_curves(item):
+    """(strong, weak): each motor's response curve for seat_shaker.curve_magnitude, or None."""
+    return tuple(ss.clean_curve(_motor(item, i).get('curve')) for i in (0, 1))
+
+
+def erm_starts(item):
+    """(strong, weak): each motor's measured start (None where it was not measured), for seat_shaker.erm_start."""
+    out = []
+    for i in (0, 1):
+        start = _motor(item, i).get('start')
+        out.append(float(start) if isinstance(start, (int, float)) and 0.0 < start < 1.0 else None)
+    return tuple(out)
+
+
+def hd_floors(item):
+    """{band: ((Hz, floor), ...)} of a Switch controller, for seat_shaker_hd.HdMapper(floors=); {} where not measured."""
+    from .seat_shaker_hd import clean_floors
+    return clean_floors((item or {}).get('floors'))
+
+
+def clunk_on_erm(item):
+    """Whether the pad's strong motor plays the gear change's clunk: True unless its calibration measured that it
+    cannot (clunk_view)."""
+    return ((item or {}).get('clunk') or {}).get('on_erm') is not False
+
+
+def crossover(data=None):
+    """The crossover (Hz) the newest calibration of a pad with a Switch controller found, or None."""
+    pairs = [p for p in ((load() if data is None else data).get('pairs') or {}).values()
+             if isinstance(p, dict) and isinstance(p.get('crossover'), (int, float))]
+    return max(pairs, key=lambda p: str(p.get('date')))['crossover'] if pairs else None
+
+
+def take_pending():
+    """What a finished calibration wants set once in the app's settings ({'crossover': Hz or None, 'strengths':
+    {controller key: %}, 'date'}), marked as taken in the file; None where there is nothing new."""
+    data = load()
+    pending = data.get('pending')
+    if not isinstance(pending, dict):
+        return None
+    data = dict(load(fresh=True))
+    pending = data.pop('pending', None)
+    if not isinstance(pending, dict):
+        return None
+    save(data)
+    return pending
+
+
+# -- the analysis (numpy; never imported by the shaker's process) --
+
+class Stream:
+    """A sensor's samples: t (s, the run's clock), a (n x 3, m/s2), g (n x 3, deg/s)."""
+
+    def __init__(self, t, a, g):
+        import numpy as np
+        self.t = np.asarray(t, float)
+        self.a = np.asarray(a, float).reshape(-1, 3)
+        self.g = np.asarray(g, float).reshape(-1, 3)
+
+    def __len__(self):
+        return len(self.t)
+
+    def cut(self, t0, t1):
+        keep = (self.t >= t0) & (self.t < t1)
+        return Stream(self.t[keep], self.a[keep], self.g[keep])
+
+
+def sample_rate(stream):
+    """Hz, from the median step of the sample times; None with fewer than 10 samples."""
+    import numpy as np
+    if stream is None or len(stream) < 10:
+        return None
+    steps = np.diff(stream.t)
+    steps = steps[steps > 1e-5]
+    return float(1.0 / np.median(steps)) if len(steps) else None
+
+
+def _detrended(stream, what):
+    import numpy as np
+    x = getattr(stream, what)
+    if len(x) < 8:
+        return None
+    t = stream.t - stream.t.mean()
+    basis = np.stack([np.ones_like(t), t], axis=1)
+    return x - basis @ np.linalg.lstsq(basis, x, rcond=None)[0]
+
+
+def rms(stream, what='a'):
+    """The vibration in a window: the root of the three axes' summed variance about a straight line (gravity and a
+    slow lean taken out). A folded vibration keeps its power, so this holds above Nyquist too. None: too few samples."""
+    import numpy as np
+    x = None if stream is None else _detrended(stream, what)
+    return None if x is None else float(np.sqrt((x * x).sum(axis=1).mean()))
+
+
+TONE_SEARCH = 0.015              # the fitted sine's frequency is looked for this far either side of the one played
+TONE_TRIES = 31
+
+
+def tone(stream, hz, what='a'):
+    """The RMS (three axes) of the sine of `hz` in a window, fitted on the sample times with a mean and a slope: where
+    `hz` is over Nyquist this is its folded line, exactly. The controller's clock, the sensor's and the time stamps
+    (hid-nintendo makes its own up from the reports' mean interval) do not agree to better than a part in a hundred
+    or so, so the best fit within TONE_SEARCH of `hz` is taken (the rest is fitted the same way, so the noise it is
+    compared with is as large). None where the window is too short or the fit cannot tell the sine from the mean (a
+    fold onto 0 Hz or Nyquist: clear_frequency avoids those)."""
+    import numpy as np
+    if stream is None or len(stream) < 16:
+        return None
+    t = stream.t - stream.t.mean()
+    x = getattr(stream, what)
+    span = max(float(np.ptp(t)), 1e-9)
+    best = None
+    for k in range(TONE_TRIES):
+        w = 2.0 * math.pi * hz * (1.0 + TONE_SEARCH * (2.0 * k / (TONE_TRIES - 1) - 1.0))
+        basis = np.stack([np.sin(w * t), np.cos(w * t), np.ones_like(t), t / span], axis=1)
+        if k == TONE_TRIES // 2 and np.linalg.cond(basis) > 20.0:
+            return None
+        coef = np.linalg.lstsq(basis, x, rcond=None)[0]
+        value = float(np.sqrt(0.5 * (coef[0] ** 2 + coef[1] ** 2).sum()))
+        best = value if best is None or value > best else best
+    return best
+
+
+def fold(hz, rate):
+    """Where a vibration of `hz` shows on a sensor sampling at `rate`: 0 .. rate / 2."""
+    x = hz % rate
+    return min(x, rate - x)
+
+
+def clear_frequency(hz, rates, step=1.0 / 32.0, reach=6):
+    """`hz` moved by as few of the Switch's frequency steps (2^(1/32)) as needed so that on no sensor (`rates`, Hz) it
+    folds within BAD_ALIAS_HZ of 0 Hz or of Nyquist; unchanged where it already is clear or nothing within `reach`
+    steps is."""
+    def bad(f):
+        return any(r and (fold(f, r) < BAD_ALIAS_HZ or r / 2.0 - fold(f, r) < BAD_ALIAS_HZ) for r in rates)
+    for n in range(reach + 1):
+        for sign in ((1,) if n == 0 else (1, -1)):
+            f = hz * 2.0 ** (sign * n * step)
+            if not bad(f):
+                return f
+    return hz
+
+
+def peak_hz(stream, rate):
+    """The strongest line in a window's acceleration (Hz, 3 Hz up to Nyquist: folded where the vibration is faster);
+    None where there are too few samples."""
+    import numpy as np
+    x = None if stream is None else _detrended(stream, 'a')
+    if x is None or not rate or len(x) < 32:
+        return None
+    n = len(x)
+    window = np.hanning(n)[:, None]
+    power = (np.abs(np.fft.rfft(x * window, axis=0)) ** 2).sum(axis=1)
+    freqs = np.fft.rfftfreq(n, 1.0 / rate)
+    power[freqs < 3.0] = 0.0
+    k = int(np.argmax(power))
+    if 0 < k < len(power) - 1 and power[k] > 0.0:               # (the peak between two bins: a parabola through three)
+        a, b, c = power[k - 1], power[k], power[k + 1]
+        shift = 0.5 * (a - c) / (a - 2.0 * b + c) if a - 2.0 * b + c else 0.0
+        return float((k + shift) * rate / n)
+    return float(freqs[k])
+
+
+def resolve_hz(views, low=5.0, high=400.0, tolerance=4.0):
+    """A motor's real speed (Hz) from the lines the sensors saw: `views` is [(line Hz, the sensor's rate)]. Each line
+    stands for the frequencies k x rate +/- line; with two sensors of different rates the lowest frequency both agree
+    on (within `tolerance`) is the one. (Hz, sure): with one view the line itself and sure only as far as the motor
+    is known to turn under that sensor's Nyquist frequency (not known: False). (None, False) with no view."""
+    views = [(f, r) for f, r in views if f is not None and r]
+    if not views:
+        return None, False
+    if len(views) == 1 or abs(views[0][1] - views[1][1]) < 1.0:
+        return views[0][0], False
+
+    def candidates(line, rate):
+        out, k = [], 0
+        while k * rate - line <= high:
+            out += [c for c in (k * rate - line, k * rate + line) if low <= c <= high]
+            k += 1
+        return sorted(set(out))
+    best = None
+    for a in candidates(*views[0]):
+        for b in candidates(*views[1]):
+            if abs(a - b) <= tolerance and (best is None or 0.5 * (a + b) < best):
+                best = 0.5 * (a + b)
+    return (best, True) if best is not None else (views[0][0], False)
+
+
+def noise_of(stream, pieces=6):
+    """A sensor at rest: {'a', 'a_max', 'g', 'g_max', 'rate', 'n'}: the acceleration's and the gyro's RMS over the
+    whole rest and the largest over `pieces` parts of it (what a real vibration must clear). None: too few samples."""
+    if stream is None or len(stream) < 16 * pieces:
+        return None
+    t0, t1 = float(stream.t[0]), float(stream.t[-1]) + 1e-6
+    span = (t1 - t0) / pieces
+    parts = [stream.cut(t0 + i * span, t0 + (i + 1) * span) for i in range(pieces)]
+    return {'a': rms(stream, 'a'), 'a_max': max(rms(p, 'a') or 0.0 for p in parts),
+            'g': rms(stream, 'g'), 'g_max': max(rms(p, 'g') or 0.0 for p in parts),
+            'rate': sample_rate(stream), 'n': len(stream)}
+
+
+def above(value, floor):
+    """A measured RMS with the noise's power taken off (0 where it is under it)."""
+    return math.sqrt(max(value * value - floor * floor, 0.0))
+
+
+def _envelope(stream, t0, t1, floor=0.0):
+    """(times, the running RMS over ENVELOPE_S with the noise `floor`'s power taken off) of a stretch, the trend taken
+    out over the whole stretch (not per window: a slow motor turns less than once in one); (None, None): too short."""
+    import numpy as np
+    part = None if stream is None else stream.cut(t0, t1)
+    x = None if part is None else _detrended(part, 'a')
+    if x is None:
+        return None, None
+    n = max(int(round(ENVELOPE_S * (sample_rate(part) or 200.0))), 4)
+    power = np.convolve((x * x).sum(axis=1), np.ones(n) / n, mode='same')
+    return part.t, np.sqrt(np.maximum(power - floor * floor, 0.0))
+
+
+def envelope_times(stream, t_on, t_off, steady, floor=0.0, marks=(0.1, 0.63, 0.9), fall=0.37):
+    """({mark: s from t_on until the running RMS first reaches that share of `steady`}, s from t_off until it is back
+    under `fall` of it); `steady` and the RMS both with the noise `floor` taken off. None for a mark never reached.
+    The times include the command's way to the motor and half the RMS window. The vibration goes with the square of a
+    rotor's speed: 63 % of it is later than 63 % of the speed."""
+    import numpy as np
+    t, env = _envelope(stream, t_on - 0.2, t_off + 1.0, floor)
+    if t is None or not steady or steady <= 0.0:
+        return {m: None for m in marks}, None
+    rise = {}
+    for mark in marks:
+        hit = np.nonzero((t >= t_on) & (t < t_off) & (env >= mark * steady))[0]
+        rise[mark] = float(t[hit[0]] - t_on) if len(hit) else None
+    after = np.nonzero((t >= t_off) & (env <= fall * steady))[0]
+    return rise, (float(t[after[0]] - t_off) if len(after) else None)
+
+
+def envelope_at(stream, t_on, after, steady, floor=0.0):
+    """The share of `steady` the vibration has reached `after` s from t_on: the running RMS of the ENVELOPE_S that end
+    there (0..1; None: no samples there)."""
+    import numpy as np
+    t, env = _envelope(stream, t_on - 0.2, t_on + after + 0.5, floor)
+    if t is None or not steady or steady <= 0.0:
+        return None
+    return float(min(env[int(np.argmin(np.abs(t - (t_on + after - ENVELOPE_S / 2.0))))] / steady, 1.0))
+
+
+def clunk_window():
+    """(s the gear change's clunk keeps a motor on, the amplitude it starts at): the fixed clunk
+    (_Shifts.CLUNK_FIXED x ENGINE_PEAK) decaying with its 0.11 s until the mapper switches the motor off
+    (ERM_FLOOR x HYSTERESIS)."""
+    start = ss._Shifts.CLUNK_FIXED * ss.ENGINE_PEAK
+    off = ss.ERM_FLOOR * ss.ErmMapper.HYSTERESIS
+    return (0.11 * math.log(start / off) if start > off else 0.0), start
+
+
+def clunk_view(share, rise, fall):
+    """Whether an ERM motor plays the gear change's clunk, from its measured spin-up: {'window_s', 'share', 'rise_63',
+    'fall_37', 'on_erm', 'why'}. `share`: the part of its settled vibration the motor (from rest, at its start
+    magnitude, where the clunk plays) has reached when the clunk is over. Under CLUNK_SHARE the motor is still
+    spinning up when it is told to stop: what is felt is late, weaker than asked and as long as the spin-down, not a
+    0.1 s knock; the clunk then belongs on the Switch controller where one plays. None (not measured): left as it is."""
+    window, _amp = clunk_window()
+    on = None if share is None else share >= CLUNK_SHARE
+    why = ("not measured" if on is None else
+           "the motor reaches {:.0%} of its vibration within the clunk's {:.0f} ms".format(share, window * 1000.0))
+    return {'window_s': round(window, 3), 'share': share, 'rise_63': rise, 'fall_37': fall, 'on_erm': on, 'why': why}
+
+
+def ratio(a, b, band=None):
+    """How many times `a` is `b`, each {sensor: response or None} as the same sensors saw them: the geometric mean of
+    the per-sensor ratios over the sensors that saw both. A sensor's own gain cancels in its ratio, and with a sensor
+    on each controller so does where they sit (each is the near one for one output and the far one for the other).
+    (ratio, flags): 'folded' where a sensor used does not have both in its band (`band`: the sensors that do; None:
+    all), 'one-sided' where only one sensor saw both (it favours the output it sits on). (None, []) where none did."""
+    common = [s for s in sorted(a) if a.get(s) and b.get(s)]
+    if not common:
+        return None, []
+    log = sum(math.log(a[s] / b[s]) for s in common) / len(common)
+    flags = (['folded'] if band is not None and any(s not in band for s in common) else []) \
+        + (['one-sided'] if len(common) == 1 else [])
+    return math.exp(log), flags
+
+
+def erm_motor(steps, noise, repeat=None):
+    """One ERM motor from its steps, each {'m', 'own', 'own_g', 'far', 'hz', 'sure', 'rise', 'fall', 'clunk'} (RMS
+    values as measured; None where that sensor is missing), and the sensors' noise ({'own': noise_of, 'far': ...}).
+    Returns the motor's entry: 'start' (None: it never showed), 'curve' ((magnitude, response) from the start up, the
+    noise's power taken off: the own sensor's where it has one, else the other's), 'steps' and 'full'."""
+    own, far = noise.get('own'), noise.get('far')
+    rows = []
+    for step in sorted(steps, key=lambda s: s['m']):
+        seen = False
+        if own and step.get('own') is not None:
+            seen = step['own'] > DETECT * own['a_max'] or (step.get('own_g') or 0.0) > DETECT * own['g_max']
+        elif far and step.get('far') is not None:
+            seen = step['far'] > DETECT * far['a_max']
+        rows.append(dict(step, seen=bool(seen),
+                         own_net=above(step['own'], own['a']) if own and step.get('own') is not None else None,
+                         far_net=above(step['far'], far['a']) if far and step.get('far') is not None else None))
+    start = None
+    for row in reversed(rows):                          # the smallest step from which every larger one shows too
+        if not row['seen']:
+            break
+        start = row['m']
+    which = 'own_net' if own else 'far_net'
+    curve = ss.clean_curve([(r['m'], r[which]) for r in rows if start is not None and r['m'] >= start and r[which]])
+    top = rows[-1] if rows else {}
+    out = {'start': start, 'curve': [list(p) for p in curve] if curve else None, 'steps': rows, 'sensor': which[:3],
+           'full': {'own': top.get('own_net'), 'far': top.get('far_net'), 'hz': top.get('hz')}}
+    if repeat:
+        out['repeat'] = repeat
+    return out
+
+
+def hd_point(ladder, noise_tone):
+    """One frequency of the Switch's ladder: `ladder` is [(amplitude, {sensor: fitted RMS or None})], `noise_tone`
+    {sensor: the same fit on the rest}. Returns {'gain': {sensor: response per unit of amplitude, a line through 0
+    over the steps that show; None where none does}, 'seen_from': the smallest amplitude from which every step shows on
+    some sensor, 'detect': {sensor: the amplitude at which the line clears the noise}}."""
+    sensors = sorted({s for _a, views in ladder for s in views})
+    gain, detect = {}, {}
+    for s in sensors:
+        floor = (noise_tone or {}).get(s) or 0.0
+        seen = [(a, v[s]) for a, v in ladder if v.get(s) is not None and v[s] > TONE_DETECT * floor and v[s] > 0.0]
+        if len(seen) >= 2:
+            gain[s] = sum(a * r for a, r in seen) / sum(a * a for a, _r in seen)
+            detect[s] = TONE_DETECT * floor / gain[s] if gain[s] > 0.0 else None
+        else:
+            gain[s], detect[s] = None, None
+    seen_from = None
+    for a, views in sorted(ladder, reverse=True):
+        if not any(v is not None and v > TONE_DETECT * ((noise_tone or {}).get(s) or 0.0) for s, v in views.items()):
+            break
+        seen_from = a
+    return {'gain': gain, 'seen_from': seen_from, 'detect': detect}
+
+
+def in_band(hz, rates):
+    """The sensors ({name: rate}) that have `hz` under their Nyquist frequency (None hz: unknown, none)."""
+    return {s for s, r in rates.items() if hz is not None and r and hz < r / 2.0 - BAD_ALIAS_HZ}
+
+
+def hd_floors_from(points, reference, rates, erm_hz=None):
+    """The Switch's floors: {band: [[Hz, floor, flags]]}. `points`: {band: [(Hz, hd_point)]}; `reference`: {sensor:
+    the pad's strong motor at its start} or None. Per frequency the floor is the amplitude at which the Switch
+    delivers the reference (ratio: same sensors, in-band ones first); never under the amplitude that clears the noise,
+    never over FLOOR_MAX. A figure from a folded view, or from one sensor only, can only lower the shipped floor (flag
+    'aliased'). With no
+    reference: the amplitude that clears the noise (flag 'detect'). A frequency nothing showed at keeps the shipped
+    floor (flag 'unseen')."""
+    from .seat_shaker_hd import FLOOR_MAX, feel_floor
+    out = {}
+    for band, rows in points.items():
+        table = []
+        for hz, point in sorted(rows):
+            shipped = feel_floor(hz, band=band)
+            detects = [d for d in point['detect'].values() if d]
+            clear = min(detects) if detects else None
+            gains = {s: g for s, g in point['gain'].items() if g}
+            flags = []
+            if not gains:
+                table.append([hz, shipped, ['unseen']])
+                continue
+            value = None
+            if reference:
+                value, how = ratio(reference, gains, in_band(hz, rates) & (in_band(erm_hz, rates) if erm_hz else set(rates)))
+                if value is not None and how:                    # (not a clean comparison: it may only lower the floor)
+                    flags += ['aliased'] + [f for f in how if f != 'folded']
+            if value is None:
+                value, flags = clear, flags + ['detect']
+                if not in_band(hz, rates):
+                    flags.append('aliased')
+            if value is None:
+                table.append([hz, shipped, ['unseen']])
+                continue
+            value = max(value, clear or 0.0)
+            if value > FLOOR_MAX:
+                value, flags = FLOOR_MAX, flags + ['weak']
+            if 'aliased' in flags:
+                value = min(value, shipped)
+            table.append([hz, round(value, 3), flags])
+        out[band] = table
+    return out
+
+
+def crossing(rows, low=40.0, high=200.0):
+    """Where a rising ratio passes 1, from [(Hz, ratio)] by straight lines in log-log: the first crossing from below;
+    `low` where it is over 1 from the start, `high` where it never gets there. (Hz, 'measured' / 'low' / 'high');
+    (None, 'none') with no rows."""
+    rows = sorted((f, r) for f, r in rows if r and r > 0.0)
+    if not rows:
+        return None, 'none'
+    if rows[0][1] >= 1.0:
+        return low, 'low'
+    for (f0, r0), (f1, r1) in zip(rows, rows[1:]):
+        if r0 < 1.0 <= r1:
+            hz = math.exp(math.log(f0) + (math.log(f1) - math.log(f0)) * (0.0 - math.log(r0)) / (math.log(r1) - math.log(r0)))
+            return min(max(hz, low), high), 'measured'
+    return high, 'high'
+
+
+def pair_result(erm_full, erm_hz, hd_low, rates):
+    """A pad with a Switch controller: `erm_full` {sensor: the strong motor at 1.0}, `erm_hz` its speed there,
+    `hd_low` [(Hz, hd_point)] of the low band. Returns {'crossover', 'crossover_how', 'ratios': [[Hz, Switch at full
+    over the pad at full, whether from a folded view]], 'strengths': {'erm': %, 'hd': %}, 'flags'}: the crossover is where the Switch at
+    full amplitude first delivers what the pad's strong motor does at full; the strengths turn the stronger down to
+    the other, the Switch taken as the geometric mean of what it delivers from the crossover up."""
+    from .seat_shaker_process import CROSSOVER_RANGE
+    rows, flags = [], []
+    for hz, point in sorted(hd_low):
+        gains = {s: g for s, g in point['gain'].items() if g}
+        value, how = ratio(gains, erm_full, in_band(hz, rates) & (in_band(erm_hz, rates) if erm_hz else set(rates)))
+        if value is not None:
+            rows.append([hz, value, 'folded' in how])
+            if 'one-sided' in how and 'one sensor only: it favours the controller it sits on' not in flags:
+                flags.append('one sensor only: it favours the controller it sits on')
+    usable = [(f, r) for f, r, _folded in rows]
+    hz, how = crossing(usable, *CROSSOVER_RANGE)
+    clean = [f for f, _r, folded in rows if not folded]
+    if how == 'measured' and (not clean or hz > max(clean)):
+        # (a sensor's own low-pass over its Nyquist frequency makes the Switch look weaker there: the real crossing
+        # is at or under this one)
+        flags.append('crossover from folded views: an upper bound')
+    strengths = {'erm': 100, 'hd': 100}
+    above_it = [r for f, r in usable if hz is not None and f >= hz] or [r for _f, r in usable]
+    if above_it:
+        mean = math.exp(sum(math.log(r) for r in above_it) / len(above_it))        # the Switch over the pad
+        weaker = 'hd' if mean > 1.0 else 'erm'
+        value = 100.0 / mean if mean > 1.0 else 100.0 * mean
+        if value < STRENGTH_MIN:
+            value, flags = STRENGTH_MIN, flags + ['strength held at {} %'.format(STRENGTH_MIN)]
+        strengths[weaker] = int(round(value))
+        strengths['ratio'] = round(mean, 3)
+    return {'crossover': None if hz is None else int(round(hz)), 'crossover_how': how, 'ratios': rows,
+            'strengths': strengths, 'flags': flags}
+
+
+def coupling(own, far):
+    """The share of an output's vibration that reaches the other controller's sensor (far / own; None where either is
+    missing or nothing showed)."""
+    return round(far / own, 4) if own and far else None
+
+
+def summary(item):
+    """One run's figures for a controller's history: its date, each motor's start and full response, the Switch's
+    gains."""
+    out = {'date': item.get('date')}
+    for name in MOTORS:
+        motor = (item.get('motors') or {}).get(name) or {}
+        if motor:
+            out[name] = {'start': motor.get('start'), 'full': (motor.get('full') or {}).get('own'),
+                         'spread': _spread(motor.get('repeat'))}
+    if item.get('response'):
+        out['response'] = item['response']
+    return out
+
+
+def _spread(repeat):
+    """The relative spread of a motor's repeated full-magnitude bursts (None with fewer than two)."""
+    values = [v for v in repeat or () if v]
+    return (max(values) - min(values)) / (sum(values) / len(values)) if len(values) >= 2 else None
+
+
+def drift(before, now):
+    """Early warnings from two runs' summaries of one controller (the one before, this one): a list of sentences, empty
+    where nothing moved. A motor's start that moved by START_DRIFT or more; its full response changed by more than
+    RESPONSE_DRIFT times the two runs' own repeat spread (and at least RESPONSE_DRIFT_MIN); the Switch's response at a
+    frequency changed by more than RESPONSE_DRIFT_MIN x 2."""
+    out = []
+    for name in MOTORS:
+        a, b = (before or {}).get(name) or {}, (now or {}).get(name) or {}
+        if a.get('start') is not None and b.get('start') is not None and abs(b['start'] - a['start']) >= START_DRIFT - 1e-9:
+            out.append("the {} motor now starts at {:.3f} (was {:.3f} on {}): {}".format(
+                name, b['start'], a['start'], before.get('date'),
+                "it needs more to turn, a sign of wear or of a tighter mount" if b['start'] > a['start'] else "it turns more easily"))
+        if a.get('start') is not None and b.get('start') is None:
+            out.append("the {} motor no longer shows on the sensor at any magnitude (it started at {:.3f} on {})".format(
+                name, a['start'], before.get('date')))
+        if a.get('full') and b.get('full'):
+            change = b['full'] / a['full'] - 1.0
+            limit = max(RESPONSE_DRIFT * max(a.get('spread') or 0.0, b.get('spread') or 0.0), RESPONSE_DRIFT_MIN)
+            if abs(change) > limit:
+                out.append("the {} motor's vibration at full is {:+.0%} against {} (the runs repeat within {:.0%})".format(
+                    name, change, before.get('date'), limit / RESPONSE_DRIFT))
+    old, new = dict(map(tuple, (before or {}).get('response') or ())), dict(map(tuple, (now or {}).get('response') or ()))
+    for hz in sorted(set(old) & set(new)):
+        if old[hz] and new[hz] and abs(new[hz] / old[hz] - 1.0) > 2.0 * RESPONSE_DRIFT_MIN:
+            out.append("the actuators' vibration at {:.0f} Hz is {:+.0%} against {}".format(hz, new[hz] / old[hz] - 1.0, before.get('date')))
+    return out
+
+
+def store(results, pair=None, now=None):
+    """Write a run: `results` {controller key: entry} (each gets its date, its history with this run added and its
+    drift warnings against the run before), `pair` ((key of the pad, key of the Switch), pair_result) or None.
+    Returns the stored data. The app's settings to set once are left under 'pending' (take_pending)."""
+    data = dict(load(fresh=True))
+    data['devices'] = dict(data.get('devices') or {})
+    data['pairs'] = dict(data.get('pairs') or {})
+    date = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now))
+    pending = {'date': date, 'crossover': None, 'strengths': {}}
+    for key, item in results.items():
+        item = dict(item, date=date)
+        history = list((data['devices'].get(key) or {}).get('history') or ())
+        this = summary(item)
+        item['wear'] = drift(history[-1], this) if history else []
+        item['history'] = (history + [this])[-HISTORY:]
+        data['devices'][key] = item
+    if pair is not None:
+        (erm_key, hd_key), result = pair
+        data['pairs']['{}|{}'.format(erm_key, hd_key)] = dict(result, date=date)
+        pending['crossover'] = result.get('crossover') if result.get('crossover_how') != 'none' else None
+        strengths = result.get('strengths') or {}
+        if 'ratio' in strengths:
+            pending['strengths'] = {erm_key: strengths['erm'], hd_key: strengths['hd']}
+    data['pending'] = pending
+    save(data)
+    return data

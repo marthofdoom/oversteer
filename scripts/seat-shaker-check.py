@@ -7,6 +7,9 @@ Per capture: the engine's firing frequency range (5th to 95th percentile and the
 time each motor is above its start threshold, and the share of time each traction source fires (spin, lock, abs, slide), in
 all of the drive, on launches (speed under 12 m/s, throttle over 0.8), under braking (brake over 0.3) and in steady cruising
 (speed over 15 m/s, speed within 0.3 m/s over the second before and after, throttle under 0.6, no brake, which must stay quiet).
+Then the protection (seat_shaker.DutyGuard, as the shaker process applies it: each pad motor and the Switch's actuators
+playing the full mix): the share of the playing time each is held down, and the highest mean square drive reached against
+the limit. It must be 0 in real driving.
 Then the shifts (gear from -> to, time in neutral, rpm against the new gear's input rpm, class, clunk and surge amplitude
 in units of ENGINE_PEAK; --shifts lists each one), the lash clunks of throttle reversals, and the ratios learnt per gear.
 Log: ~/.cache/seat-shaker-check/latest.log. Reads only.
@@ -22,6 +25,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 import ffb_benchmark  # noqa: E402
 import ffb_tools as tools  # noqa: E402
 from oversteer import seat_shaker as ss  # noqa: E402
+from oversteer import seat_shaker_cal  # noqa: E402
+from oversteer import seat_shaker_hd as sh  # noqa: E402
+from oversteer.seat_shaker_process import guard_side  # noqa: E402
 
 LOG = os.path.expanduser('~/.cache/seat-shaker-check/latest.log')
 FIRE = 0.05                 # a traction source's target amplitude at which it counts as firing
@@ -33,6 +39,15 @@ PAD = (0x054c, 0x09cc)        # the motor starts the magnitudes are reported wit
 STARTS = (ss.erm_start(PAD, 0), ss.erm_start(PAD, 1))
 
 
+def calibrated_pad():
+    """(starts, curves) of the first calibrated rumble pad in the stored calibration, or None."""
+    for item in (seat_shaker_cal.load().get('devices') or {}).values():
+        if isinstance(item, dict) and item.get('kind') == 'erm':
+            curves, starts = seat_shaker_cal.erm_curves(item), seat_shaker_cal.erm_starts(item)
+            return tuple(c[0][0] if c else (s if s is not None else d) for c, s, d in zip(curves, starts, STARTS)), curves
+    return None
+
+
 def run(path, engine, traction, out, listing=False, fast=False):
     meta, samples = ffb_benchmark._walk(path)
     synth, mapper = ss.Synth(), ss.ErmMapper()
@@ -41,6 +56,9 @@ def run(path, engine, traction, out, listing=False, fast=False):
     synth.line.sink = lambda kind, ok: flags[kind].append(bool(ok))
     rows = []
     last_t = None
+    guards, hd_mapper, hd_guard = (ss.DutyGuard(), ss.DutyGuard()), sh.HdMapper(compensate=True), ss.DutyGuard(limit=sh.DUTY_LIMIT)
+    heat = [0.0, 0.0, 0.0]
+    own, own_guards, own_on, own_heat = calibrated_pad(), (ss.DutyGuard(), ss.DutyGuard()), [False, False], [0.0, 0.0]
     seen, events, kept, game = 0, [], {}, None
     for t, s in samples:
         game = game or getattr(s, 'game', None)
@@ -62,8 +80,20 @@ def run(path, engine, traction, out, listing=False, fast=False):
             continue
         strong, weak = mapper.feed(synth.render(n)) if n else (mapper.p[0] ** 0.5, mapper.p[1] ** 0.5)
         tg = synth.target
+        magnitudes = mapper.magnitudes(strong, weak, STARTS)
+        if n:
+            for i in (0, 1):
+                guards[i].feed(magnitudes[i], n / ss.RATE)
+            guard_side(hd_guard, hd_mapper.bands(synth.parts, t)[0], n / ss.RATE)
+            heat = [max(h, g.heat) for h, g in zip(heat, guards + (hd_guard,))]
+            if own is not None:                          # the same drive through the calibrated start and response
+                for i, a in enumerate((strong, weak)):
+                    m = ss.ErmMapper.magnitude(a, own_on[i], own[0][i], own[1][i])
+                    own_on[i] = m > 0.0
+                    own_guards[i].feed(m, n / ss.RATE)
+                own_heat = [max(h, g.heat) for h, g in zip(own_heat, own_guards)]
         rows.append((t, s.speed or 0.0, s.throttle or 0.0, s.brake or 0.0, synth.engine_hz,
-                     *mapper.magnitudes(strong, weak, STARTS),
+                     *magnitudes,
                      tg['spin'] > FIRE, tg['lock'] > FIRE, tg['abs'] > FIRE, tg['slide'] > FIRE))
     if fast:
         out('%s: %s' % (os.path.basename(path), game))
@@ -83,6 +113,14 @@ def run(path, engine, traction, out, listing=False, fast=False):
         out('  engine firing frequency Hz: min %.0f  p5 %.0f  median %.0f  p95 %.0f  max %.0f' % tuple(q))
     out('  strong motor on %.1f %% of the time, weak motor on %.1f %%, either %.1f %%'
         % (100 * (strong > 0).mean(), 100 * (weak > 0).mean(), 100 * ((strong > 0) | (weak > 0)).mean()))
+    out('  protection (limit %.2f of full mean square drive over %.0f s; Switch %.2f): %s' % (
+        ss.DutyGuard.LIMIT, ss.DutyGuard.TAU, sh.DUTY_LIMIT, '  '.join(
+            '%s held %.2f %% of its playing time, highest mean square %.2f' % (name, 100.0 * g.held / max(g.passes, 1), h)
+            for name, g, h in zip(('strong', 'weak', 'Switch'), guards + (hd_guard,), heat))))
+    if own is not None:
+        out('  with the stored calibration (starts %.3f, %.3f): %s' % (own[0][0], own[0][1], '  '.join(
+            '%s held %.2f %%, highest mean square %.2f' % (name, 100.0 * g.held / max(g.passes, 1), h)
+            for name, g, h in zip(('strong', 'weak'), own_guards, own_heat))))
     # steady cruising: the speed a second either side within 0.3 m/s
     step = max(int(round(1.0 / max(np.median(np.diff(t)), 1e-3))), 1)
     ahead, behind = np.roll(speed, -step), np.roll(speed, step)

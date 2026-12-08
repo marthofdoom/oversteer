@@ -48,9 +48,42 @@ ERM_STARTS = {
 }
 
 
-def erm_start(ids, motor):
-    """The magnitude where `motor` of the device `ids` (vendor, product; None unknown) starts to be felt."""
+def erm_start(ids, motor, measured=None):
+    """The magnitude where `motor` of the device `ids` (vendor, product; None unknown) starts to be felt. `measured`:
+    that unit's own starts as its calibration found them ((strong, weak), None where a motor was not measured:
+    seat_shaker_cal.erm_starts), which come first."""
+    if measured is not None and measured[motor] is not None:
+        return measured[motor]
     return ERM_STARTS.get((ids[0], ids[1], motor), ERM_START) if ids else ERM_START
+
+
+def curve_magnitude(curve, amplitude):
+    """The magnitude at which a motor delivers the share `amplitude` (0..1) of its range, from its measured response
+    `curve`: ((magnitude, response), ...) from its start to 1.0, both rising. The response asked for is
+    r(start) + amplitude x (r(1) - r(start)): the smallest sound is the motor's start and full is full, as without a
+    curve, and between them the delivered vibration follows the amplitude in equal steps (a rotor's force grows with
+    the square of its speed, so its magnitude does not)."""
+    a = 0.0 if amplitude <= 0.0 else 1.0 if amplitude >= 1.0 else amplitude
+    want = curve[0][1] + a * (curve[-1][1] - curve[0][1])
+    for (m0, r0), (m1, r1) in zip(curve, curve[1:]):
+        if want <= r1:
+            return m0 + (m1 - m0) * (want - r0) / (r1 - r0) if r1 > r0 else m0
+    return curve[-1][0]
+
+
+def clean_curve(points):
+    """A response curve fit for curve_magnitude from ((magnitude, response), ...): sorted, the magnitudes in 0..1 and
+    rising, the response made non-decreasing (a point under the one before is lifted to it); None where fewer than two
+    points remain or the response does not rise at all."""
+    out = []
+    try:
+        for m, r in sorted((float(m), float(r)) for m, r in points or ()):
+            if not (0.0 < m <= 1.0 and math.isfinite(r) and r > 0.0) or (out and m <= out[-1][0]):
+                continue
+            out.append((m, max(r, out[-1][1]) if out else r))
+    except (TypeError, ValueError):
+        return None
+    return tuple(out) if len(out) >= 2 and out[-1][1] > out[0][1] else None
 
 
 ERM_FLOOR = 0.08                 # below this amplitude: off
@@ -1160,13 +1193,18 @@ def part_frequencies(parts):
     return out
 
 
-def part_gains(parts, split=SPLIT_HZ):
+def part_gains(parts, split=SPLIT_HZ, clunk_high=False):
     """{part: (low device gain, high device gain)} for two outputs that share the content by frequency. Each part's level
     is split linearly (low(f), high(f), f its own frequency), and the device that carries the smaller share of THAT part
     is faded by minor_fade (the other is not): the gains are applied to the part's waveform (engine, clunk, surge: the
-    pad's filters then do the frequency weighting) or are the weights themselves (traction parts, which bypass them)."""
+    pad's filters then do the frequency weighting) or are the weights themselves (traction parts, which bypass them).
+    `clunk_high`: the clunk goes to the high device whole (the pad's motor was measured too slow to play an event that
+    short: seat_shaker_cal.clunk_on_erm), at its own level."""
     out = {}
     for part, hz in part_frequencies(parts).items():
+        if clunk_high and part == 'clunk':
+            out[part] = (0.0, 1.0)
+            continue
         low, high = lr_weights(hz, split)
         fade_low = minor_fade(low) if low < 0.5 else 1.0
         fade_high = minor_fade(high) if high < 0.5 else 1.0
@@ -1238,12 +1276,14 @@ class ErmMapper:
         return min(math.sqrt(2.0 * p[0]), 1.0), min(math.sqrt(2.0 * p[1]), 1.0)
 
     @classmethod
-    def magnitude(cls, amplitude, on=False, start=ERM_START):
+    def magnitude(cls, amplitude, on=False, start=ERM_START, curve=None):
         """One band's amplitude to the motor's magnitude 0..1: off below ERM_FLOOR (`on`: a motor already running goes
-        off only below HYSTERESIS of it), else `start` (the device's, ERM_START by default) up to 1, quantised."""
+        off only below HYSTERESIS of it), else `start` (the device's, ERM_START by default) up to 1, quantised.
+        `curve`: the motor's measured response (clean_curve), through which the amplitude is delivered in equal
+        steps (curve_magnitude) instead of as equal steps of magnitude; its first point is the start."""
         if amplitude < ERM_FLOOR * (cls.HYSTERESIS if on else 1.0):
             return 0.0
-        m = start + (1.0 - start) * min(amplitude, 1.0)
+        m = curve_magnitude(curve, amplitude) if curve else start + (1.0 - start) * min(amplitude, 1.0)
         return round(m * cls.STEPS) / cls.STEPS
 
     def magnitudes(self, strong, weak, starts=(ERM_START, ERM_START)):
@@ -1252,3 +1292,49 @@ class ErmMapper:
         out = [self.magnitude(a, self._on[i], start=starts[i]) for i, a in enumerate((strong, weak))]
         self._on = [m > 0.0 for m in out]
         return out[0], out[1]
+
+
+class DutyGuard:
+    """Protection of one motor or actuator against hours of sustained high output; not shaping. `heat` is the mean of
+    the DELIVERED level squared over about TAU seconds (a first-order average: the winding's heating goes with the
+    square of the drive). While it is under LIMIT x (1 - BAND) nothing is changed. Above that a ceiling comes down
+    from 1, reaching sqrt(LIMIT) at LIMIT, and a level over the ceiling is held to it: a level at or under
+    sqrt(LIMIT) (0.87) always passes, so a motor is never taken under its start and a quiet passage after a hot one
+    plays as asked. Held at full from cold the ceiling starts down after about 1.1 TAU (34 s), and settles where the
+    delivered mean square is just under LIMIT; a clunk, a lock-up, seconds of wheelspin or limiter never move it.
+
+    LIMIT and TAU are choices, not ratings: none is published for a pad's motors. What is published is life at 50 %
+    duty at rated voltage (Precision Microdrives' life tests run 2 s on, 2 s off, about 1780 h mean time to failure
+    for their 307-103; the usual industry test is 1 s on, 1 s off): a mean square of 0.5. That cannot be the limit
+    here, because driving already reaches it: with the shipped starts the strong motor's 30 s mean square peaks at
+    0.49 in marth's ACR captures and 0.42 in the RBR ones (scripts/seat-shaker-check.py), and a guard at 0.5 held it
+    down for 6.8 % of one ACR drive. So LIMIT sits between what driving reaches and a held full scale (1.0), and the
+    guard stops only the latter. TAU: long enough that every event of a few seconds passes whole.
+    docs/seat-shaker.md, "Protection"."""
+
+    LIMIT = 0.75
+    BAND = 0.1
+    TAU = 30.0
+
+    def __init__(self, limit=LIMIT, tau=TAU):
+        self.limit, self.tau = limit, tau
+        self.heat = 0.0
+        self.engaged = False            # a level was held down on the last pass
+        self.passes = self.held = 0     # passes with a level asked for, and those where it was held down
+
+    def ceiling(self):
+        low = self.limit * (1.0 - self.BAND)
+        if self.heat <= low:
+            return 1.0
+        floor = math.sqrt(self.limit)
+        return 1.0 - (1.0 - floor) * min((self.heat - low) / (self.limit - low), 1.0)
+
+    def feed(self, level, dt):
+        """The level (0..1) to deliver for the one asked for, `dt` s since the last call."""
+        out = min(level, self.ceiling())
+        self.heat += (out * out - self.heat) * (1.0 - math.exp(-max(dt, 0.0) / self.tau))
+        self.engaged = out < level
+        if level > 0.0:
+            self.passes += 1
+            self.held += self.engaged
+        return out

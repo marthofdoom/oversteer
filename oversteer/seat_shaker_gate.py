@@ -19,6 +19,7 @@ came back:
     open_event / open_raw -> take that answer: the daemon's descriptor, else the direct open (a plain open(2))
     note(node)            -> from what the thread last learnt; a stale list is asked for again in the background
     sync_lights(wanted)   -> each change becomes a job
+    open_motion(node)     -> a read-only descriptor to a motion-sensor node (the calibration's; it waits: never the loop)
 
 The controllers' lights are this process's own: the hide rules give the LED brightness files of a seat-shaker
 controller to the user (and put them out when the controller appears), and the thread writes them, only for a
@@ -43,6 +44,8 @@ RETRY = 2.0                     # s between tries to reach a daemon that did not
 LIST_TTL = 2.0                  # s the daemon's list of nodes is kept
 ANSWER_TTL = 5.0                # s an answer waits to be taken (a descriptor nobody took is closed)
 SYSROOT, DEVROOT = '/sys', '/dev'      # (the tests point these at a tree of their own)
+MOTION_OLD = ("the proxy service running is older than this version and does not hand out motion sensors: install it "
+              "again from the Devices tab (with no game running), then replug the controller")
 NOTE_DOWN = "visible to games: proxy daemon not running"
 NOTE_SLOW = "visible to games: proxy daemon not answering"
 NOTE_PENDING = "visible to games: not hidden yet (confirm the install; it waits while a game runs)"
@@ -241,6 +244,27 @@ class Gate:
             return self._direct_raw(node)
         return os.open(node, os.O_WRONLY | os.O_CLOEXEC)
 
+    def open_motion(self, node, timeout=None):
+        """A read-only, non-blocking descriptor to a controller's motion-sensor event node, waited for (a script's
+        call, never the shaker's loop): the daemon's where it hides the controller, else the node itself. OSError
+        where neither gives one; PermissionError with MOTION_OLD where the daemon holds the node and predates the
+        request."""
+        box, done = {}, threading.Event()
+        self._post(('read', node, box, done))
+        done.wait(TIMEOUT + 0.5 if timeout is None else timeout)
+        with self._lock:
+            fd, box['taken'] = box.pop('fd', None), True       # (an answer that comes later is closed by the thread)
+        if fd is not None:
+            return fd
+        if box.get('error'):
+            raise PermissionError("{}: {}".format(node, box['error']))
+        try:
+            return os.open(node, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError as e:
+            if box.get('old'):
+                raise PermissionError("{}: {}".format(node, MOTION_OLD)) from e
+            raise
+
     def connected(self):
         return self._up
 
@@ -321,6 +345,11 @@ class Gate:
                     self._do_list()
                 elif job[0] == 'light':
                     self._do_light(job[1], job[2])
+                elif job[0] == 'read':
+                    try:
+                        self._do_read(job[1], job[2])
+                    finally:
+                        job[3].set()
                 elif job[0] == 'mark':
                     job[1].set()
             except Exception:
@@ -343,6 +372,23 @@ class Gate:
                 self._how[node] = 'hidden'
             else:
                 self._how[node] = 'visible'
+
+    def _do_read(self, node, box):
+        """A motion-sensor node, read-only, from the daemon: box['fd'], or box['old'] (a daemon from before the
+        request: it answered with a write-only descriptor, closed here), or box['error'] (it refused a node it holds);
+        nothing where no daemon has the node (the caller opens it itself)."""
+        answer, fd = self._call({'op': 'open', 'node': node, 'mode': 'read'})
+        if fd is not None and answer.get('mode') != 'read':
+            os.close(fd)
+            fd, box['old'] = None, True
+        elif fd is None and answer is not None and not answer.get('ok') \
+                and answer.get('error') != "not a seat-shaker device":
+            box['error'] = str(answer.get('error'))
+        with self._lock:
+            if fd is not None and (box.get('taken') or self._closed):
+                os.close(fd)
+            elif fd is not None:
+                box['fd'] = fd
 
     def _do_list(self):
         answer, _fd = self._call({'op': 'list'})

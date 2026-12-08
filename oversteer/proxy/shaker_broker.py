@@ -8,12 +8,23 @@ The channel, SOCKET (SOCK_SEQPACKET, one JSON object per message; an "id" in a r
 
     {"op": "list"}                               -> {"ok": true, "nodes": ["/dev/hidraw22", "/dev/input/event264", ...]}
     {"op": "open", "node": "/dev/input/event264"} -> {"ok": true} with a descriptor, or {"ok": false, "error": "..."}
+    {"op": "open", "node": "/dev/input/event265", "mode": "read"}
+                                                 -> {"ok": true, "mode": "read"} with a read-only descriptor
+    ("list" also answers "read": the nodes that can be opened so. A daemon from before this request ignores "mode"
+    and answers without it, with a write-only descriptor: the client tells by the answer's "mode".)
 
 What "open" gives:
 - An event node: the node itself, opened write-only, handed over (SCM_RIGHTS). The shaker uploads and plays its
   FF_RUMBLE effects through it with no relay. Write-only stops read(), not ioctls: the holder can also grab the
   node, write events to it and query the state of that controller's own buttons and axes (EVIOCGKEY and the like).
   That is all an evdev node has, and the controller is the shaker's alone.
+- A motion-sensor node, with "mode": "read": the node itself, opened read-only, for the seat shaker's calibration
+  (seat_shaker_calrun.py reads the controller's own accelerometer and gyro while its motors play). Only an event
+  node of a seat-shaker controller whose input device says INPUT_PROP_ACCELEROMETER in sysfs (hid-playstation's
+  "Motion Sensors", hid-nintendo's "(IMU)"), checked again on the opened descriptor: never the pad's buttons and
+  sticks, never its touchpad, never another device. Read-only stops write(), not ioctls: the holder can grab that
+  node and change its axes' fuzz and flat (EVIOCSABS; the calibration sets the fuzz to 0 while it measures). All
+  that node carries is how the chair moves.
 - The Switch Pro's raw HID node: never the node. hidraw's ioctls ignore the open mode, so any descriptor to it can
   read and write feature reports (HIDIOCGFEATURE/HIDIOCSFEATURE) and send any output report (on a DualShock 4 that
   is the paired host's address and link key; on the Switch, its flash). The daemon keeps the node and hands over
@@ -76,6 +87,7 @@ MAX_RELAYS = 4                  # HD relays alive at once, over all connections
 _LED_PREFIX = re.compile(r'^(?:input\d+|[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}\.[0-9A-Fa-f]+):(.*)$')
 # A HID device's directory name: bus (USB 0003, Bluetooth 0005), vendor, product, instance
 _HID_DIR = re.compile(r'^(0003|0005):([0-9A-F]{4}):([0-9A-F]{4})\.[0-9A-F]{4,}$')
+INPUT_PROP_ACCELEROMETER = 0x06     # (linux/input-event-codes.h) a motion sensor's input device
 
 
 def _read(path):
@@ -104,6 +116,14 @@ def _under(path, folder):
     return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
 
 
+def is_motion(folder):
+    """Whether an input device's sysfs directory (.../input/inputN) is a motion sensor: INPUT_PROP_ACCELEROMETER in
+    its 'properties' bitmask (hex words, the highest first; the bit is in the lowest)."""
+    words = _read(os.path.join(folder, 'properties')).split()
+    value = _hex(words[-1]) if words else None
+    return value is not None and bool(value >> INPUT_PROP_ACCELEROMETER & 1)
+
+
 def hd_packet_ok(data):
     """Whether a datagram is one HD rumble report and nothing else: report 0x10, the packet number, eight bytes of
     actuator data, zeros (seat_shaker_hd.packet). No other report id, so no subcommand ever goes through the relay."""
@@ -120,6 +140,7 @@ class Device:
         self.names = []
         self.uniqs = set()          # its input devices' 'uniq' (the controller's own address, where the driver sets one)
         self.nodes = {}             # device node path -> 'event' or 'hidraw'
+        self.motion = set()         # its event nodes that are motion sensors (is_motion): what may be opened to read
         self.leds = {}              # LED name after the prefix -> (brightness file, max_brightness)
 
     @property
@@ -181,6 +202,8 @@ def _device(base, devroot, ids):
         for node in _listdir(folder):
             if re.match(r'^event\d+$', node):
                 dev.nodes[os.path.join(devroot, 'input', node)] = 'event'
+                if is_motion(folder):
+                    dev.motion.add(os.path.join(devroot, 'input', node))
     for line in _read(os.path.join(base, 'uevent')).splitlines():
         if line.startswith('HID_NAME=') and line[9:]:
             dev.names.append(line[9:])
@@ -246,11 +269,12 @@ def lights_values(dev, on):
     return {path: (min(layout.get(name, 0), maximum) if on else 0) for name, (path, maximum) in dev.leds.items()}
 
 
-def _open_checked(node, base, sysroot='/sys'):
+def _open_checked(node, base, sysroot='/sys', read=False):
     """A write-only descriptor to the device node, checked after the open to be a character device that sysfs places
     under `base` (the controller's HID directory): the name was looked up a moment ago, and a node's name and number
-    can pass to another device in between."""
-    flags = os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NOCTTY
+    can pass to another device in between. `read`: read-only instead, and the descriptor must be an event node of a
+    motion sensor (is_motion of the input device sysfs places it under)."""
+    flags = (os.O_RDONLY if read else os.O_WRONLY) | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NOCTTY
     if '/input/' in node:
         flags |= os.O_NONBLOCK          # (evdev: as python-evdev opens it; a hidraw write stays synchronous)
     fd = os.open(node, flags)
@@ -261,6 +285,8 @@ def _open_checked(node, base, sysroot='/sys'):
         where = os.path.realpath(os.path.join(sysroot, 'dev', 'char', '{}:{}'.format(os.major(info.st_rdev), os.minor(info.st_rdev))))
         if not _under(where, base) or where == base:
             raise PermissionError("{} is not that controller's node any more".format(node))
+        if read and not (re.match(r'^event\d+$', os.path.basename(where)) and is_motion(os.path.dirname(where))):
+            raise PermissionError("{} is not a motion sensor".format(node))
     except BaseException:
         os.close(fd)
         raise
@@ -538,13 +564,26 @@ class ShakerBroker:
         op = request.get('op')
         if op == 'list':
             with self._lock:
-                return {'ok': True, 'nodes': sorted(n for dev in self._known for n in dev.nodes)}, None
+                return {'ok': True, 'nodes': sorted(n for dev in self._known for n in dev.nodes),
+                        'read': sorted(n for dev in self._known for n in dev.motion)}, None
         if op != 'open':
             return {'ok': False, 'error': "unknown request"}, None
+        mode = request.get('mode', 'write')
+        if mode not in ('write', 'read'):
+            return {'ok': False, 'error': "unknown mode"}, None
         dev = self._find(request.get('node'))
         if dev is None:
             return {'ok': False, 'error': "not a seat-shaker device"}, None
         node = request['node']
+        if mode == 'read':
+            if node not in dev.motion:
+                return {'ok': False, 'error': "only a motion sensor is read"}, None
+            try:
+                fd = self._opener(node, dev.base, self.sysroot, read=True)
+            except OSError as e:
+                return {'ok': False, 'error': "cannot open: {}".format(e.strerror or e)}, None
+            logging.info("seat shaker: %s (motion sensor) handed over to read", node)
+            return {'ok': True, 'mode': 'read'}, fd
         raw = dev.nodes[node] == 'hidraw'
         if raw and (dev.vendor, dev.product) != HD_ID:
             return {'ok': False, 'error': "a raw HID node is not handed over"}, None

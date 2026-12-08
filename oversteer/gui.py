@@ -1013,6 +1013,92 @@ class Gui:
     def _shaker_wanted(self):
         return bool(self.model is not None and self.model.get_seat_shaker())
 
+    # -- the seat shaker's calibration (seat_shaker_calrun, a process of its own: it plays the controllers itself) --
+
+    _shaker_cal = None              # {'stage': 'stopping' or 'running', 'proc', 'since'} while one runs
+    SHAKER_CAL_CODE = ("import sys, pickle, base64; sys.path[:] = pickle.loads(base64.b64decode(sys.argv[1])); "
+                       "from oversteer.seat_shaker_calrun import main; sys.exit(main(sys.argv[2:]))")
+    SHAKER_CAL_LINES = ('Strong motor', 'Weak motor', 'Gear-change', 'Crossover', 'Stopped', 'Wear watch', 'Note', 'No ', 'Neither', 'The seat')
+
+    def calibrate_seat_shaker(self):
+        """Start the calibration: the shaker's process is stopped first (seat_shaker_calibration_poll goes on from
+        there). False where one runs already."""
+        if self._shaker_cal is not None:
+            return False
+        self._shaker_cal = {'stage': 'stopping', 'proc': None, 'since': time.monotonic()}
+        self.apply_seat_shaker()
+        return True
+
+    def seat_shaker_calibration_poll(self):
+        """The window's timer while a calibration runs: None while it does, else (exit code, the run's findings as
+        text) once, after which the shaker plays again with what was found."""
+        import base64
+        import pickle
+        import subprocess
+        state = self._shaker_cal
+        if state is None:
+            return 0, ''
+        if state['stage'] == 'stopping':
+            if self.seat_shaker._proc is not None and time.monotonic() - state['since'] < 5.0:
+                return None
+            outputs = self.model.get_seat_shaker_outputs() if self.model is not None else ()
+            pad = next((o[4:] for o in outputs if o.startswith('pad:') and o[4:]), None)
+            args = (['--pad', pad] if pad else []) + ([] if 'hd' in outputs else ['--no-hd']) \
+                + ([] if any(o.startswith('pad:') for o in outputs) else ['--no-pad'])
+            try:
+                state['proc'] = subprocess.Popen([sys.executable, '-c', self.SHAKER_CAL_CODE,
+                                                  base64.b64encode(pickle.dumps(list(sys.path))).decode()] + args,
+                                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as e:
+                self._shaker_cal = None
+                self.apply_seat_shaker()
+                return 1, str(e)
+            state['stage'] = 'running'
+            return None
+        code = state['proc'].poll()
+        if code is None:
+            return None
+        self._shaker_cal = None
+        text = ''
+        try:
+            from .seat_shaker_calrun import LOG
+            with open(LOG) as f:
+                text = ''.join(line for line in f if line.startswith(self.SHAKER_CAL_LINES))
+        except OSError:
+            pass
+        self.apply_seat_shaker()                        # (takes up what was found, and starts the shaker again)
+        return code, text.strip()
+
+    def apply_shaker_calibration(self):
+        """Set once what a finished calibration found (seat_shaker_cal.take_pending: the window's or the script's):
+        the crossover and each calibrated output's strength. They stay the user's to change."""
+        from . import seat_shaker_cal as cal
+        from .seat_shaker_hd import hd_candidates, pick_hd
+        from .seat_shaker_process import node_ids, pad_ids
+        model = self.model
+        if model is None or not isinstance(cal.load().get('pending'), dict):
+            return
+        pending = cal.take_pending()
+        if not pending:
+            return
+        logging.info("seat shaker: calibration of %s taken up: %s", pending.get('date'), pending)
+        keys = {}
+        try:
+            for name, ids in pad_ids().items():
+                keys[cal.key_of(*ids)] = 'pad:' + name
+            candidate = pick_hd(hd_candidates())
+            ids = node_ids(candidate['event']) if candidate and candidate['event'] else None
+            if ids:
+                keys[cal.key_of(*ids)] = 'hd'
+        except Exception:
+            logging.exception("seat shaker: naming the calibrated outputs")
+        strengths = {keys[k]: v for k, v in (pending.get('strengths') or {}).items()
+                     if k in keys and keys[k] in model.get_seat_shaker_outputs()}
+        if strengths:
+            model.set_seat_shaker_output_strengths(strengths)
+        if pending.get('crossover') is not None:
+            model.set_seat_shaker_crossover(pending['crossover'])
+
     def seat_shaker_test(self, channel):
         """The Test button: a test signal on one audio channel (0 left, 1 right) through the shaker process: (True, "") or
         (False, reason): the shaker is off, the sound output is not chosen or not open (a key of TEST_REASONS)."""
@@ -1042,8 +1128,13 @@ class Gui:
         from .telemetry import NoLeds
         model = self.model
         self._name_first_pad()
+        try:
+            self.apply_shaker_calibration()
+        except Exception:
+            logging.exception("seat shaker: taking up the calibration")
         wanted = self._shaker_wanted()
-        self.seat_shaker.set_config(wanted, model.get_seat_shaker_device(), model.get_seat_shaker_engine(),
+        # (while a calibration runs the process is stopped: the run plays the controllers itself)
+        self.seat_shaker.set_config(wanted and self._shaker_cal is None, model.get_seat_shaker_device(), model.get_seat_shaker_engine(),
                                     model.get_seat_shaker_traction(), model.get_seat_shaker_output(),
                                     model.get_seat_shaker_audio_device(), model.get_seat_shaker_outputs())
         self.seat_shaker.set_channels(*model.get_seat_shaker_channels())

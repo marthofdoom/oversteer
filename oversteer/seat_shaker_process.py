@@ -35,6 +35,7 @@ import threading
 import time
 
 from . import seat_shaker as ss
+from . import seat_shaker_cal as _cal
 
 TICK = 0.010                    # s between passes (and between pad updates at most: the pad's USB ~8 ms)
 TICK_HD = 0.005                 # s between passes while the Switch controller's raw output is open (seat_shaker_hd.PERIOD)
@@ -55,6 +56,35 @@ CHILD_CODE = ("import sys, pickle, base64; sys.path[:] = pickle.loads(base64.b64
 
 
 # -- the pad --
+
+def _calibration(ids, uniq=None):
+    """The stored calibration of the controller `ids` ((vendor, product), None unknown) with the address `uniq`, or
+    None; a file that cannot be read is no calibration."""
+    if not ids:
+        return None
+    try:
+        return _cal.entry(_cal.load(), ids[0], ids[1], uniq if isinstance(uniq, str) and uniq else None)
+    except Exception:
+        logging.exception("Seat shaker: reading the calibration")
+        return None
+
+
+def _hd_duty_limit():
+    from .seat_shaker_hd import DUTY_LIMIT
+    return DUTY_LIMIT
+
+
+def guard_side(guard, side, dt):
+    """A Switch actuator's side ((low Hz, amplitude, high Hz, amplitude) or None) through its DutyGuard: the two bands'
+    amplitudes together (the root of their squares' sum) are the level, and both are scaled where it is held."""
+    if side is None:
+        guard.feed(0.0, dt)
+        return None
+    level = min((side[1] * side[1] + side[3] * side[3]) ** 0.5, 1.0)
+    out = guard.feed(level, dt)
+    if out >= level or level <= 0.0:
+        return side
+    return side[0], side[1] * out / level, side[2], side[3] * out / level
 
 SYSFS_INPUT = '/sys/class/input'
 
@@ -329,7 +359,13 @@ class PadOutput:
         self.last = (0, 0)
         self.sent_at = 0.0
         self.ids = self._ids(path)
-        self.starts = (ss.erm_start(self.ids, 0), ss.erm_start(self.ids, 1))     # (each motor's feel threshold)
+        # each motor's start and response as this unit's calibration measured them (seat_shaker_cal), else the shipped start
+        item = _calibration(self.ids, getattr(self.dev, 'uniq', None))
+        self.curves = _cal.erm_curves(item)
+        self.starts = tuple(self.curves[i][0][0] if self.curves[i] else ss.erm_start(self.ids, i, _cal.erm_starts(item))
+                            for i in (0, 1))
+        self.clunk = _cal.clunk_on_erm(item)                 # whether its strong motor can play the gear change's clunk
+        self.guards = (ss.DutyGuard(), ss.DutyGuard())       # each motor's protection against sustained high output
 
     def _ids(self, path):
         """(vendor, product) of the device: its evdev info (the broker's descriptor reads it too), else sysfs, else None."""
@@ -710,6 +746,18 @@ def route_outputs(erm_open, hd_open):
     return ('low', 'high') if erm_open and hd_open else ('full', 'full')
 
 
+def _guard_log(logged, key, guard):
+    """Say once when a DutyGuard starts to hold an output down, and once when it lets go. Returns `logged`."""
+    if guard.engaged and not logged.get(key):
+        logged[key] = True
+        logging.warning("Seat shaker: protection holds %s at %.2f (its mean drive over the last %.0f s is at the limit)",
+                        key, guard.ceiling(), guard.tau)
+    elif logged.get(key) and guard.ceiling() >= 1.0:
+        logged[key] = False
+        logging.info("Seat shaker: protection released %s", key)
+    return logged
+
+
 def _child_entry(fd, parent):
     sock = socket.socket(fileno=fd)
     _child_main(sock, parent)
@@ -765,6 +813,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     last_frame, running = -1e9, True                # when the newest real sample came, and whether its game is running
     gate_logged, note_logged = False, {}
     reporter = OutputReporter()
+    hd_guard, guard_logged = ss.DutyGuard(limit=_hd_duty_limit()), {}        # the actuators' protection; output -> whether it was said to be held
     pending, report_retry_at = None, 0.0               # the latest report not sent yet (only the newest is kept)
     last_sample = 0.0
     last_pass = clock()
@@ -914,7 +963,10 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 if xo_mapper is None:
                     xo_mapper = ss.ErmMapper(split=split_now)
                 waves = synth.render_parts(n)                  # each part, at its own frequency's share and fade (part_gains)
-                gains = ss.part_gains(synth.parts, split_now)
+                clunk_high = not all(p.clunk for i, p in pads.items() if i != 'hd')     # (measured: too short for that pad's motor)
+                gains = ss.part_gains(synth.parts, split_now, clunk_high)
+                if hd_mapper is not None:
+                    hd_mapper.clunk_high = clunk_high
                 rows = range(n)
                 engine_low = [sum(gains[p][0] * waves[p][i] for p in ss.ENGINE_PARTS) for i in rows]
                 engine_high = [sum(gains[p][1] * waves[p][i] for p in ss.ENGINE_PARTS) for i in rows]
@@ -942,9 +994,9 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         pads.pop(pid).close()          # (its ordinary rumble would play over the raw packets)
                     try:
                         hd = hd_opener(candidate, opener) if hd_opener else _open_hd(candidate, opener, raw_opener)
-                        if hd_mapper is None:
-                            from .seat_shaker_hd import HdMapper
-                            hd_mapper = HdMapper(compensate=True)
+                        from .seat_shaker_hd import HdMapper
+                        ids = node_ids(candidate['event'])       # (this unit's measured floors where it was calibrated)
+                        hd_mapper = HdMapper(compensate=True, floors=_cal.hd_floors(_calibration(ids, ids[2]) if ids else None))
                         hd_event = candidate['event']
                         reasons.pop('hd', None)
                         logging.info("Seat shaker: HD rumble on %s (%s)", candidate['name'], candidate['hidraw'])
@@ -980,7 +1032,10 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 hd = None
             if hd is not None:
                 try:
-                    hd.set(*hd_mapper.bands(synth.parts, now, hd_route, split_now, strengths.get('hd', 1.0)), now)
+                    side = guard_side(hd_guard, hd_mapper.bands(synth.parts, now, hd_route, split_now, strengths.get('hd', 1.0))[0],
+                                      n / ss.RATE)
+                    guard_logged = _guard_log(guard_logged, 'hd', hd_guard)
+                    hd.set(side, side, now)
                 except OSError as e:                  # unplugged: the other outputs play on
                     logging.warning("Seat shaker: the Switch Pro Controller is lost: %s", e)
                     hd.close()
@@ -1013,8 +1068,13 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 try:
                     a = ss.route_magnitudes(amplitudes, hd_route if pid == 'hd' else erm_route)   # ('hd': the Switch as a plain pad)
                     scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
-                    m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i]) for i in (0, 1)]
+                    m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i]) for i in (0, 1)]
                     on[:] = [v > 0.0 for v in m]
+                    for i in (0, 1):                             # (protection: only a sustained high magnitude is held)
+                        held = pad.guards[i].feed(m[i], n / ss.RATE)
+                        if held < m[i]:
+                            m[i] = int(held * ss.ErmMapper.STEPS) / ss.ErmMapper.STEPS
+                        guard_logged = _guard_log(guard_logged, (pid, i), pad.guards[i])
                     pad.set(m[0], m[1], now)
                 except OSError as e:                  # unplugged: the other outputs play on
                     logging.warning("Seat shaker: %s lost: %s", pad.path, e)

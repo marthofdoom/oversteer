@@ -1567,6 +1567,13 @@ class GtkUi:
         self.seat_shaker_crossover_row = self._setting_row(_("Crossover"), None, _(self.SEAT_SHAKER_CROSSOVER_TOOLTIP),
                                                            (self.seat_shaker_crossover, Gtk.Label(label=_("Hz"))))
         shaker.add(self.seat_shaker_crossover_row)
+        self.seat_shaker_cal_button = Gtk.Button(label=_("Calibrate shaker (chair empty)"))
+        self.seat_shaker_cal_button.connect('clicked', lambda w: self._on_seat_shaker_calibrate())
+        self.seat_shaker_cal_status = self._status_label()
+        self.seat_shaker_cal_status.set_text(self._seat_shaker_cal_text())
+        self.seat_shaker_cal_row = self._setting_row(_("Calibration"), None, _(self.SEAT_SHAKER_CAL_TOOLTIP),
+                                                     (self.seat_shaker_cal_button,), status=self.seat_shaker_cal_status)
+        shaker.add(self.seat_shaker_cal_row)
         self.seat_shaker_advice_row = self._setting_row(_("A dedicated seat shaker"), _(self.SEAT_SHAKER_ADVICE))
         shaker.add(self.seat_shaker_advice_row)
         self.seat_shaker_hd_status = self._status_label()
@@ -1740,6 +1747,52 @@ class GtkUi:
 
     SEAT_SHAKER_ZONE_NAMES = (('both', "Seat and pedals (mono mix)"), ('seat', "Seat"), ('pedals', "Pedals"), ('off', "Off"))
     SEAT_SHAKER_CROSSOVER_RANGE = (40, 200)
+    SEAT_SHAKER_CAL_TOOLTIP = ("Measures what the ticked controllers deliver on this seat with their own motion sensors: each motor's start "
+                               "and response, the Switch Pro's floor per frequency, the crossover and the strengths that make the two "
+                               "equal. Get off the chair first: it takes about two minutes, the controllers buzz in short bursts and "
+                               "the shaker pauses meanwhile. The crossover and the strengths it sets stay yours to change.")
+    SEAT_SHAKER_CAL_CONFIRM = ("Calibrate the seat shaker now?\n\nLeave the chair empty and do not touch it for about two minutes. "
+                               "The controllers under it will buzz in short bursts; the seat shaker pauses until it is done.")
+
+    def _seat_shaker_cal_text(self):
+        """The row's line: when each controller was last calibrated, and its wear warnings."""
+        try:
+            from . import seat_shaker_cal as cal
+            devices = cal.load().get('devices') or {}
+        except Exception:
+            devices = {}
+        if not devices:
+            return _("Not calibrated yet: shipped defaults.")
+        lines = []
+        for item in devices.values():
+            lines.append("{}: {}".format(item.get('name') or "?", str(item.get('date') or "?").replace('T', ' ')))
+            lines += ["  " + w for w in item.get('wear') or ()]
+        return "\n".join(lines)
+
+    def _on_seat_shaker_calibrate(self):
+        if not self.confirmation_dialog(_(self.SEAT_SHAKER_CAL_CONFIRM)):
+            return
+        if not self.controller.calibrate_seat_shaker():
+            return
+        self.seat_shaker_cal_button.set_sensitive(False)
+        self.seat_shaker_cal_status.set_text(_("Calibrating: leave the chair empty..."))
+        GLib.timeout_add(500, self._poll_seat_shaker_calibration)
+
+    def _poll_seat_shaker_calibration(self):
+        try:
+            done = self.controller.seat_shaker_calibration_poll()
+        except Exception:
+            logging.exception("seat shaker: the calibration")
+            done = (1, '')
+        if done is None:
+            return True
+        code, text = done
+        self.seat_shaker_cal_button.set_sensitive(True)
+        self.seat_shaker_cal_status.set_text(self._seat_shaker_cal_text())
+        (self.info_dialog if code == 0 else self.error_dialog)(
+            _("Seat shaker calibrated") if code == 0 else _("The seat shaker was not calibrated"),
+            text or _("See ~/.cache/seat-shaker-calibrate/latest.log."))
+        return False
     SEAT_SHAKER_CROSSOVER_TOOLTIP = ("Where the vibration is split between a rumble pad and the Switch Pro Controller when both are ticked: the pad plays "
                                      "what is below this frequency (its heavy motor), the Switch controller what is above (24 dB per octave, the two "
                                      "add up flat). 80 Hz by default. The sound output always plays everything.")
