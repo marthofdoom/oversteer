@@ -1731,6 +1731,14 @@ def test_the_kick_verdict_needs_a_gain_beyond_the_spread_and_no_bump():
     assert cal.kick_verdict([row(0.30, 0.0, 0.0, 3, 20.0, 21.0, 0.100), row(0.30, 0.8, 0.02, 3, 20.0, 60.0, 0.040)], 100.0)[0] is not None
     assert cal.kick_verdict([row(0.30, 0.0, 0.0, 1, 20.0, 21.0, None), row(0.30, 0.8, 0.02, 3, 20.0, 22.0, 0.040)], 100.0)[0] is None
     assert cal.kick_verdict([], 100.0) == (None, "not measured")
+    # the allowance goes by the plain starts' median peak: one noisy start does not loosen it
+    noisy = dict(row(0.45, 0.0, 0.0, 3, 150.0, 260.0, 0.120), peak_mid=152.0)
+    assert cal.kick_verdict([noisy, row(0.45, 1.0, 0.06, 3, 150.0, 250.0, 0.020)], 100.0)[0] is None
+    assert cal.kick_verdict([dict(noisy, peak_mid=258.0), row(0.45, 1.0, 0.06, 3, 150.0, 250.0, 0.020)], 100.0)[0] is not None
+    # why no start is held, for the log
+    assert "motor already turning only +5 ms" in cal.delay_why({'delay': {'gap': 0.03, 'running': 0.005}})
+    assert "was not measured" in cal.delay_why({'delay': {'gap': 0.03}})
+    assert cal.delay_why({'delay': {'gap': 0.03, 'running': 0.03}}) is None and cal.delay_why({'delay': {'gap': 0.01}}) is None and cal.delay_why(None) is None
 
 
 def test_a_step_of_a_turning_motor_and_what_clearly_adds_as_amplitudes():
@@ -1812,9 +1820,17 @@ def test_the_synth_uses_the_measured_laws_delay_and_fill():
     assert sp.onset_hold([SimpleNamespace(rig=None), SimpleNamespace(rig={'delay': 0.03})]) == 0.03 and sp.onset_hold([]) == 0.0
     # the kick: at a start from off only, at least its level for its time; the guards see it (it is in the magnitude)
     kick = sp.Kick(0.8, 0.04)
-    assert [kick.step(m, was, t) for m, was, t in ((0.0, False, 0.0), (0.3, False, 0.01), (0.3, True, 0.03), (0.3, True, 0.05),
-                                                    (0.9, True, 0.06), (0.0, True, 0.07), (0.9, False, 0.08))] == [0.0, 0.8, 0.8, 0.3, 0.9, 0.0, 0.9]
-    assert kick.step(0.3, True, 1.0) == 0.3                           # (a motor that turns is never kicked)
+    assert kick.rest == cal.KICK_REST
+    assert [kick.step(m, t) for m, t in ((0.0, 0.0), (0.3, 0.01), (0.3, 0.03), (0.3, 0.05), (0.9, 0.06))] == [0.0, 0.8, 0.8, 0.3, 0.9]
+    assert kick.step(0.3, 1.0) == 0.3                                 # (a motor that turns is never kicked)
+    # a dropout shorter than the rotor's fall is no start: it still turns. Chatter about the floor is never kicked
+    assert [kick.step(m, t) for m, t in ((0.0, 1.01), (0.3, 1.02), (0.0, 1.03), (0.3, 1.04))] == [0.0, 0.3, 0.0, 0.3]
+    chatter = sp.Kick(1.0, 0.06, rest=0.2)
+    out = [chatter.step(0.3 if i % 2 else 0.0, 0.01 * i) for i in range(1, 400)]
+    assert sum(v == 1.0 for v in out) == 1                            # (the very first start, from rest; none after)
+    assert chatter.step(0.0, 5.0) == 0.0 and chatter.step(0.3, 5.19) == 0.3 and chatter.step(0.0, 5.2) == 0.0
+    assert chatter.step(0.3, 5.41) == 1.0                             # off for its fall time: a start again
+    assert cal.erm_fall({'motors': {'strong': {'fall_37': 0.21}, 'weak': {'fall_37': 'x'}}}) == (0.21, None) and cal.erm_fall(None) == (None, None)
     # the fill: the weak motor takes what the other controller lost, only where measured useful and while it turns
     pad = SimpleNamespace(curves=(curve, curve), speeds=None, rig={'fill': True})
     assert sp.hand_back([0.5, 0.5], pad, 0.5, 100.0)[1] > 0.5 and sp.hand_back([0.5, 0.5], pad, 0.5, 100.0)[0] == 0.5

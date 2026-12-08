@@ -86,7 +86,11 @@ def _interaction(ids, uniq):
     """What the synth takes from this pad's interaction pass (seat_shaker_cal.interaction_use): the defaults where
     there is none."""
     try:
-        return _cal.interaction_use(_cal.interaction_of(_cal.load(), _cal.key_of(ids[0], ids[1], uniq)) if ids else None)
+        entry = _cal.interaction_of(_cal.load(), _cal.key_of(ids[0], ids[1], uniq)) if ids else None
+        why = _cal.delay_why(entry)
+        if why:
+            logging.info("Seat shaker: %s", why)
+        return _cal.interaction_use(entry)
     except Exception:
         logging.exception("Seat shaker: reading the calibration")
         return _cal.interaction_use(None)
@@ -116,20 +120,27 @@ class OnsetHold:
 
 
 class Kick:
-    """A short high magnitude at a motor's start from off (the interaction pass found it starting the motor lower
-    or sooner without a bump of its own: seat_shaker_cal.kick_verdict). step(magnitude, was_on, now): for `seconds`
-    from a start the magnitude is at least `level`; nothing else changes. It is applied before the duty guards, so
-    they count it as any magnitude."""
+    """A short high magnitude at a motor's start from rest (the interaction pass found it starting the motor lower
+    or sooner without a bump of its own: seat_shaker_cal.kick_verdict). step(magnitude, now): for `seconds` from a
+    start the magnitude is at least `level`; nothing else changes. A start counts only after the motor was off for
+    `rest` s (its measured fall, else seat_shaker_cal.KICK_REST): before that the rotor still turns, a kick was
+    never measured there and would be a bump of its own, and a magnitude that flickers about the motor's floor
+    would be kicked again and again. It is applied before the duty guards, so they count it as any magnitude."""
 
-    def __init__(self, level, seconds):
-        self.level, self.seconds, self.until = level, seconds, None
+    def __init__(self, level, seconds, rest=None):
+        self.level, self.seconds, self.rest = level, seconds, _cal.KICK_REST if rest is None else rest
+        self.until, self.off_since = None, float('-inf')
 
-    def step(self, magnitude, was_on, now):
+    def step(self, magnitude, now):
         if magnitude <= 0.0:
             self.until = None
+            if self.off_since is None:
+                self.off_since = now
             return magnitude
-        if not was_on:
-            self.until = now + self.seconds
+        if self.off_since is not None:                       # a start
+            if now - self.off_since >= self.rest - 1e-9:
+                self.until = now + self.seconds
+            self.off_since = None
         if self.until is not None and now < self.until - 1e-9:
             return max(magnitude, self.level)
         self.until = None
@@ -570,7 +581,7 @@ class PadOutput:
         # (the pad's transfer to the Switch controller it was calibrated with: what its guard takes off may go there)
         self.transfer = _transfer(self.ids, uniq) if item is not None else None
         self.rig = _interaction(self.ids, uniq)              # how its motors and the other controller add, start, fill
-        self.kicks = [Kick(*k) if k else None for k in self.rig['kick']]
+        self.kicks = [Kick(k[0], k[1], fall) if k else None for k, fall in zip(self.rig['kick'], _cal.erm_fall(item))]
         # (a voice coil played through FF_RUMBLE has no speed that goes with its magnitude: hand_back)
         self.kind = _cal.device_info(self.ids[0], self.ids[1])['kind'] if self.ids else 'erm'
         self.speeds = _cal.erm_speeds(item)                  # the strong motor's speed per magnitude (hand_back)
@@ -1348,7 +1359,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     a = ss.route_magnitudes(amplitudes, hd_route if pid == 'hd' else erm_route)   # ('hd': the Switch as a plain pad)
                     scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
                     m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i], slope, pad.feel) for i in (0, 1)]
-                    m = [k.step(v, was, now) if k else v for k, v, was in zip(getattr(pad, 'kicks', None) or (None, None), m, on)]
+                    m = [k.step(v, now) if k else v for k, v in zip(getattr(pad, 'kicks', None) or (None, None), m)]
                     cold = cold or (pid != 'hd' and m[0] > 0.0 and not on[0])      # (its strong motor starts from off)
                     on[:] = [v > 0.0 for v in m]
                     if back > 0.0 and pad.transfer and pad.curves[0]:

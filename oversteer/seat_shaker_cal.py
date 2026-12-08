@@ -233,6 +233,22 @@ def erm_far(item):
     return tuple(out)
 
 
+KICK_REST = 0.15                 # s a motor has to have been off before a kick, where its fall was not measured
+
+
+def erm_fall(item):
+    """Each motor's measured time to fall to 37 % after it is switched off (s; 'fall_37' at its start), None where it
+    was not measured: (strong, weak). A rotor that was off for less still turns."""
+    out = []
+    for index in (0, 1):
+        try:
+            value = _motor(item, index).get('fall_37')
+            out.append(float(value) if value is not None and 0.0 < float(value) < 5.0 else None)
+        except (TypeError, ValueError, AttributeError):
+            out.append(None)
+    return tuple(out)
+
+
 def erm_speeds(item):
     """The pad's strong motor's speed per magnitude: ((magnitude, Hz), ...) rising, from the steps whose speed was
     told; None where there are fewer than two. For seat_shaker_process.hand_back."""
@@ -534,6 +550,20 @@ def interaction_use(entry):
     return use
 
 
+def delay_why(entry):
+    """Why no start is held back although the pad starts DELAY_MIN or more behind from rest (a line for the log), or
+    None where that is not the case (a start is held, or there is no such gap)."""
+    timing = (entry or {}).get('delay') if isinstance(entry, dict) else None
+    gap = (timing or {}).get('gap') if isinstance(timing, dict) else None
+    if not isinstance(gap, (int, float)) or gap < DELAY_MIN or interaction_use(entry)['delay']:
+        return None
+    running = timing.get('running')
+    return ("from rest the pad starts {:.0f} ms after the other controller, but {}: no start is held back".format(
+        1000.0 * gap, "with its motor turning that was not measured" if not isinstance(running, (int, float))
+        else "with its motor already turning only {:+.0f} ms (spreads {:.0f} and {:.0f} ms; both gaps have to be {:.0f} ms beyond theirs)".format(
+            1000.0 * running, 1000.0 * (timing.get('gap_sd') or 0.0), 1000.0 * (timing.get('running_sd') or 0.0), 1000.0 * DELAY_MIN)))
+
+
 def interaction_of(data, erm_key):
     """The stored interaction pass of a pad (store_interaction), or None."""
     entry = ((data or {}).get('interactions') or {}).get(erm_key)
@@ -574,7 +604,8 @@ def kick_verdict(rows, feel=None):
       helps: a target that does not start by itself starts and holds with it ('lowers'), or 63 % of a target's level
              comes KICK_GAIN sooner ('sooner': the most over the targets, s);
       not felt: at every target where the motor then runs, the peak stays within KICK_OVER of the level without the
-             kick (the settled level, or the plain start's own peak where that is higher: the running RMS of a
+             kick (the settled level, or the plain starts' own peak where that is higher, the median of them ('peak_mid'; one
+             noisy start does not loosen it): the running RMS of a
              steady motor swings by itself), or under `feel` (the 100 mg threshold) where the level is small.
     Of the kicks that pass, the one with the least level x time. Returns ({'level', 'seconds', 'lowers', 'sooner'}
     or None, why)."""
@@ -592,7 +623,7 @@ def kick_verdict(rows, feel=None):
             base = plain.get(r['target'])
             if base is None or not r['started'] or not r['settled']:
                 continue
-            allowed = KICK_OVER * max(r['settled'], (base['peak'] or 0.0) if base['started'] else 0.0)
+            allowed = KICK_OVER * max(r['settled'], (base.get('peak_mid', base['peak']) or 0.0) if base['started'] else 0.0)
             if r['peak'] is not None and r['peak'] > allowed and not (feel and r['peak'] < feel):
                 ok = False
             if not base.get('ran', 1 if base['started'] else 0):  # (it never ran by itself, and runs every time with the kick)

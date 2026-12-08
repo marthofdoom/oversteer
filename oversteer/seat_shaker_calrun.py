@@ -931,6 +931,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
                 settled = _stat([r[1] for r in runs])
                 rows.append({'target': target, 'level': level, 'seconds': seconds, 'n': len(runs), 'ran': ran, 'started': ran == len(runs),
                              'settled': settled[0] * unit, 'settled_sd': settled[1] * unit, 'peak': max(peaks) * unit if peaks else None,
+                             'peak_mid': float(np.median(peaks)) * unit if peaks else None,
                              't63': t63[0] if ran == len(runs) else None, 't63_sd': t63[1], 't90': t90[0] if ran == len(runs) else None,
                              'cost': max(level - target, 0.0) * seconds})
                 r = rows[-1]
@@ -1142,7 +1143,7 @@ def main(argv=None):
             out("Stopped: no check passed in the last {:.0f} minutes. Run it first (--check, or --check-first to go on "
                 "by itself), or --no-check to calibrate anyway.".format(CHECK_VALID / 60.0))
             return 3
-        rig = None
+        rig, kept = None, None                           # (what a stop leaves stored)
 
         def terminated(_signum, _frame):                 # (SIGTERM, the app's stop: the cleanup below runs as for Ctrl-C)
             raise KeyboardInterrupt
@@ -1177,6 +1178,7 @@ def main(argv=None):
                 if found.get('erm') and acting['sum'] and not args.no_store:
                     cal.store_interaction(found['erm']['key'], (found.get('hd') or {}).get('key'), acting)
                     out("Stored in {}".format(cal.path()))
+                    kept = "the calibration was not stored; the interaction pass already was ({})".format(cal.path())
                 if args.interact:
                     return 0
             results, pair, notes = run(rig, out)
@@ -1184,10 +1186,10 @@ def main(argv=None):
             out("Stopped: {}".format(e))
             return 2
         except KeyboardInterrupt:
-            out("Stopped; nothing stored.")
+            out("Stopped; {}.".format(kept or "nothing stored"))
             return 130
         except (OSError, RuntimeError) as e:
-            out("Stopped: {}; nothing stored.".format(e))
+            out("Stopped: {}; {}.".format(e, kept or "nothing stored"))
             return 1
         finally:
             try:

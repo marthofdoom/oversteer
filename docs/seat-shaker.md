@@ -53,7 +53,8 @@ not clear, it plays as before):
   the motor's speed: it has no rotor.
 - **The kick-start.** Per ERM motor, where the pass found one worth it (`kick_verdict`), a start from off is played
   at the kick's magnitude for its time (`Kick`, 20 to 60 ms), then as asked. It is in the magnitude before the duty
-  guards, so they count it. A motor that turns is never kicked.
+  guards, so they count it. A motor that turns is never kicked, and a start counts only after the motor was off
+  for its measured fall time (`fall_37`, else 150 ms): a dropout shorter than that leaves the rotor turning.
 
 What each kind needs from a device for this to work:
 - **ERM:** FF_RUMBLE on its event node, and a motion-sensor node of the same device (an accelerometer the kernel
@@ -539,8 +540,8 @@ peak of the running RMS over the starts, the time to 63 % and 90 % of the settle
 ((kick - target) x time, magnitude-seconds per start). The criterion (`kick_verdict`): a kick is taken only where it
 helps, that is a target that never ran by itself runs in every start with it, or 63 % comes 20 ms sooner beyond the
 two spreads; and where it is not felt as a bump the telemetry did not ask for: at every target the motor then runs
-at, the highest peak is within 15 % of the level without the kick (the settled level, or the plain start's own peak
-where higher: a steady motor's running RMS swings by itself), or under the 100 mg threshold. Of those the one with
+at, the highest peak is within 15 % of the level without the kick (the settled level, or the plain starts' median
+peak where higher: a steady motor's running RMS swings by itself), or under the 100 mg threshold. Of those the one with
 the least level x time; otherwise "no kick" with the count of each reason. The calibration's start (first turn,
 100 mg) is still measured without a kick: a kick that starts a lower level is reported, the starts are not lowered
 by it yet.
