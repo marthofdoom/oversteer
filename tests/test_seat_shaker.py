@@ -1655,3 +1655,74 @@ def test_pad_output_knows_its_motors_starts():
     assert sp.PadOutput(dev.path, opener=lambda path: dev).starts == (0.45, ss.ERM_START)
     plain = FakeDev('/dev/input/event29', 'pad', (ecodes.FF_RUMBLE,))
     assert sp.PadOutput(plain.path, opener=lambda path: plain).starts == (ss.ERM_START, ss.ERM_START)
+
+
+def _idle_feed(synth, seconds, rpm, throttle=0.0, speed=0.0, car='c', **kw):
+    s = frame(rpm=rpm, throttle=throttle, speed=speed, car=car, **kw)
+    for _ in range(int(seconds * 100)):
+        synth.update(s)
+        synth.render(10)
+    return s
+
+
+def test_the_learnt_idle_is_from_settled_idling_only():
+    synth = ss.Synth()
+    _idle_feed(synth, 3.0, 1210.0)
+    assert synth.idleness == pytest.approx(1.0, abs=0.05)
+    base = synth.target['engine']
+    # a stall's restart (cranking rpm) does not drag the idle down
+    _idle_feed(synth, 0.3, 200.0)
+    _idle_feed(synth, 3.0, 816.0, throttle=0.3)
+    _idle_feed(synth, 3.0, 1210.0)
+    assert synth.target['engine'] == pytest.approx(base, rel=0.02)
+    # a dip while pulling away (throttle on, moving) does not either
+    _idle_feed(synth, 2.0, 700.0, throttle=0.5, speed=5.0)
+    _idle_feed(synth, 3.0, 1210.0)
+    assert synth.target['engine'] == pytest.approx(base, rel=0.02)
+
+
+def test_no_settled_idle_yet_uses_the_default_and_a_car_change_resets():
+    synth = ss.Synth()
+    _idle_feed(synth, 3.0, 1210.0, car='a')
+    assert synth._idle_seen
+    _idle_feed(synth, 0.1, 1210.0, car='b')
+    assert len(synth._idle_seen) < 20
+    synth2 = ss.Synth()
+    _idle_feed(synth2, 0.2, 1210.0)
+    assert not synth2._idle_seen
+
+
+def test_the_games_idle_rpm_wins_over_the_learnt():
+    synth = ss.Synth()
+    _idle_feed(synth, 3.0, 1000.0, idle_rpm=1000.0)
+    assert synth.idleness == pytest.approx(1.0, abs=0.05)
+
+
+def test_the_captured_stall_keeps_the_idle_response():
+    import gzip, os
+    path = os.path.expanduser('~/.var/app/io.github.berarma.Oversteer/data/oversteer/captures/20261207-183449.ovcap.gz')
+    if not os.path.exists(path):
+        pytest.skip('capture not on this machine')
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
+    import ffb_benchmark
+    meta, samples = ffb_benchmark._walk(path)
+    synth = ss.Synth()
+    synth.set_levels(100, 100)
+    last = t0 = None
+    early, late = [], []
+    for t, x in samples:
+        t0 = t0 or t
+        n = 0 if last is None else int(round(min(max(t - last, 0), 0.2) * ss.RATE))
+        last = t
+        synth.update(ss.Frame(ss.frame_of(x)))
+        if n:
+            synth.render_parts(n)
+        r = t - t0
+        if (x.speed or 0) < 0.5 and (x.throttle or 0) < 0.05:
+            if 1.0 <= r <= 4.0:
+                early.append(synth.parts['engine'])
+            elif 188.0 <= r <= 210.0 and (x.rpm or 0) > 1100:
+                late.append(synth.parts['engine'])
+    assert early and late
+    assert min(late) >= 0.9 * min(early)

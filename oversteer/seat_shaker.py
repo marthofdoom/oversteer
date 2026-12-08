@@ -53,6 +53,8 @@ def erm_start(ids, motor):
 ERM_FLOOR = 0.08                 # below this amplitude: off
 RPM_ALIVE = 300.0                # below: the engine is not running
 IDLE_DEFAULT = 900.0
+IDLE_KEEP = 240                  # settled idle samples kept; their median is the idle where the game sends none
+IDLE_STEADY_S, IDLE_STEADY = 1.0, 0.05    # the rpm within this share over this long: settled
 CYLINDERS_DEFAULT = 4
 
 ENGINE_PEAK = 0.55               # waveform amplitude (1 = the full range of a motor) of full load
@@ -608,7 +610,8 @@ class Synth:
         self._radius = [None] * 4
         self._torque_max = 0.0
         self._rpm_max = 0.0
-        self._rpm_min = None
+        self._idle_seen = deque(maxlen=IDLE_KEEP)   # rpm of the recent settled idling samples (the idle the game does not send)
+        self._rpm_recent = deque(maxlen=IDLE_KEEP)  # (clock, rpm) of the last IDLE_STEADY_S
         self._limit = None                 # the limiter's rpm, learnt from cuts where the game sends no max_rpm
         self._peaks = []                   # rpm of the recent cuts: a fall from a peak with the throttle held, no gear change
         self._peak = 0.0
@@ -659,6 +662,23 @@ class Synth:
                     self._limit = sum(self._peaks) / 3.0
             self._peak = 0.0
 
+    def _learn_idle(self, s, rpm):
+        """A game that sends no idle_rpm (RBR): the idle is where the engine settles with the throttle off and the car
+        standing or out of gear: a steady rpm (a stall's restart, a bog and engine braking are not)."""
+        recent = self._rpm_recent
+        recent.append((self._clock, rpm))
+        while recent and self._clock - recent[0][0] > IDLE_STEADY_S:
+            recent.popleft()
+        throttle = _num(getattr(s, 'throttle', None))
+        clutch = _num(getattr(s, 'clutch', None))
+        speed = _num(getattr(s, 'speed', None))
+        out = getattr(s, 'gear', None) == 0 or (clutch is not None and clutch > 0.5) or (speed is not None and speed < 0.5)
+        if throttle is None or throttle >= 0.05 or not out or not 400.0 <= rpm <= 1500.0:
+            return
+        lo, hi = min(r for _, r in recent), max(r for _, r in recent)
+        if recent[-1][0] - recent[0][0] >= 0.5 * IDLE_STEADY_S and hi - lo <= 2.0 * IDLE_STEADY * rpm:
+            self._idle_seen.append(rpm)
+
     def _engine(self, s):
         t = self.target
         rpm = _num(getattr(s, 'rpm', None))
@@ -669,14 +689,14 @@ class Synth:
             self._gear = getattr(s, 'gear', None)
             return
         self._rpm_max = max(self._rpm_max, rpm)
-        self._rpm_min = rpm if self._rpm_min is None else min(self._rpm_min, rpm)
+        self._learn_idle(s, rpm)
         max_rpm = _num(getattr(s, 'max_rpm', None))
         throttle0 = _num(getattr(s, 'throttle', None)) or 0.0
         if not (max_rpm and max_rpm > 1000.0):
             self._learn_limit(rpm, throttle0, getattr(s, 'gear', None))
         limit = max_rpm if max_rpm and max_rpm > 1000.0 else self._limit
         top = limit or (self._rpm_max if self._rpm_max > 3000.0 else None)
-        idle = _num(getattr(s, 'idle_rpm', None)) or (self._rpm_min if self._rpm_min and self._rpm_min < 1500.0 else IDLE_DEFAULT)
+        idle = _num(getattr(s, 'idle_rpm', None)) or (median(self._idle_seen) if self._idle_seen else IDLE_DEFAULT)
         cylinders = _num(getattr(s, 'cylinders', None))
         cylinders = cylinders if cylinders and 1 <= cylinders <= 16 else CYLINDERS_DEFAULT
         throttle = _num(getattr(s, 'throttle', None)) or 0.0
