@@ -1710,7 +1710,7 @@ def test_the_captured_stall_keeps_the_idle_response():
     synth = ss.Synth()
     synth.set_levels(100, 100)
     last = t0 = None
-    early, late = [], []
+    early, late, idl = [], [], []
     for t, x in samples:
         t0 = t0 or t
         n = 0 if last is None else int(round(min(max(t - last, 0), 0.2) * ss.RATE))
@@ -1722,7 +1722,10 @@ def test_the_captured_stall_keeps_the_idle_response():
         if (x.speed or 0) < 0.5 and (x.throttle or 0) < 0.05:
             if 1.0 <= r <= 4.0:
                 early.append(synth.parts['engine'])
-            elif 188.0 <= r <= 210.0 and (x.rpm or 0) > 1100:
+            elif 188.0 <= r <= 210.0 and 1150 < (x.rpm or 0) < 1240:
                 late.append(synth.parts['engine'])
+                idl.append(synth.idleness)
     assert early and late
+    assert min(early) >= 0.1 and min(late) >= 0.1
+    assert min(idl) >= 0.9
     assert min(late) >= 0.9 * min(early)

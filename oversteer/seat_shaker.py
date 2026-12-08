@@ -53,6 +53,8 @@ def erm_start(ids, motor):
 ERM_FLOOR = 0.08                 # below this amplitude: off
 RPM_ALIVE = 300.0                # below: the engine is not running
 IDLE_DEFAULT = 900.0
+IDLE_MIN = 400.0                 # rpm: above cranking
+IDLE_RATE = 20.0                 # Hz of the settled samples kept
 IDLE_KEEP = 240                  # settled idle samples kept; their median is the idle where the game sends none
 IDLE_STEADY_S, IDLE_STEADY = 1.0, 0.05    # the rpm within this share over this long: settled
 CYLINDERS_DEFAULT = 4
@@ -611,7 +613,8 @@ class Synth:
         self._torque_max = 0.0
         self._rpm_max = 0.0
         self._idle_seen = deque(maxlen=IDLE_KEEP)   # rpm of the recent settled idling samples (the idle the game does not send)
-        self._rpm_recent = deque(maxlen=IDLE_KEEP)  # (clock, rpm) of the last IDLE_STEADY_S
+        self._rpm_recent = deque()                  # (clock, rpm) of the last IDLE_STEADY_S (by time, whatever the packet rate)
+        self._idle_at = -1e9
         self._limit = None                 # the limiter's rpm, learnt from cuts where the game sends no max_rpm
         self._peaks = []                   # rpm of the recent cuts: a fall from a peak with the throttle held, no gear change
         self._peak = 0.0
@@ -673,11 +676,13 @@ class Synth:
         clutch = _num(getattr(s, 'clutch', None))
         speed = _num(getattr(s, 'speed', None))
         out = getattr(s, 'gear', None) == 0 or (clutch is not None and clutch > 0.5) or (speed is not None and speed < 0.5)
-        if throttle is None or throttle >= 0.05 or not out or not 400.0 <= rpm <= 1500.0:
+        if throttle is None or throttle >= 0.05 or not out or rpm < IDLE_MIN:
             return
         lo, hi = min(r for _, r in recent), max(r for _, r in recent)
         if recent[-1][0] - recent[0][0] >= 0.5 * IDLE_STEADY_S and hi - lo <= 2.0 * IDLE_STEADY * rpm:
-            self._idle_seen.append(rpm)
+            if self._clock - self._idle_at >= 1.0 / IDLE_RATE:      # decimated: the store spans seconds at any packet rate
+                self._idle_at = self._clock
+                self._idle_seen.append(rpm)
 
     def _engine(self, s):
         t = self.target
