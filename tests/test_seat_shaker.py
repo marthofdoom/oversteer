@@ -375,6 +375,51 @@ def test_wheelspin_and_lockup_from_each_games_channels():
     assert synth.target['slide'] == 0.0
 
 
+def _units(**kw):
+    kw.setdefault('car', 'rbr/unknown')
+    return ss.Synth._derived_angle_units(ss.Frame(ss.frame_of(frame(**kw))))
+
+
+def test_rbr_slide_is_derived_from_the_cars_motion_when_the_game_sends_no_slip_angle():
+    b = 2.6 * 0.58                       # the assumed wheelbase, the default weight split
+    assert _units(vel=(20.0, 0.0, 0.0), yaw_rate=0.0, steer=0.0, speed=20.0) == 0.0
+    drift = _units(vel=(20.0, 2.0, 0.0), yaw_rate=0.0, steer=0.0, speed=20.1)            # sideways, nothing else
+    assert drift == pytest.approx(math.atan2(2.0, 20.0) / ss.PEAK_ANGLE)
+    yaw = _units(vel=(20.0, 0.0, 0.0), yaw_rate=0.3, steer=0.0, speed=20.0)              # the rear swings out: it is the worse axle
+    assert yaw == pytest.approx(math.atan2(b * 0.3, 20.0) / ss.PEAK_ANGLE)
+    lock = ss._road_lock('rbr/unknown')
+    wheel = _units(vel=(20.0, 0.0, 0.0), yaw_rate=0.0, steer=0.2, speed=20.0)            # steered, car not turning: front slip
+    assert wheel == pytest.approx(0.2 * lock / ss.PEAK_ANGLE)
+    # delta = L r / v at low slip (Ackermann) leaves a small front angle: nothing near the peak
+    r, v = 0.2, 15.0
+    grip = _units(vel=(v, 0.0, 0.0), yaw_rate=r, steer=2.6 * r / v / lock, speed=v)
+    assert grip < 0.25
+    assert _units(vel=(1.0, 1.0, 0.0), yaw_rate=0.0, steer=0.0, speed=1.4) is None        # no slide standing still
+    assert _units(vel=None, yaw_rate=0.0, steer=0.0, speed=20.0) is None
+
+
+def test_rbr_slide_reaches_the_shaker_through_the_frame_and_stays_quiet_in_grip():
+    synth = ss.Synth()
+    synth.update(frame(game='rbr', rpm=4000.0, speed=20.0, vel=(19.4, 5.0, 0.0), yaw_rate=0.0, steer=0.0, car='rbr/unknown'))
+    assert synth.target['slide'] > 0.2
+    synth.update(frame(game='rbr', rpm=4000.0, speed=20.0, vel=(20.0, 0.1, 0.0), yaw_rate=0.0, steer=0.0, car='rbr/unknown'))
+    assert synth.target['slide'] == 0.0
+
+
+def test_the_derived_slide_is_used_only_where_the_game_sends_no_slip_channel():
+    sliding = dict(rpm=4000.0, speed=20.0, vel=(19.4, 5.0, 0.0), yaw_rate=0.0, steer=0.0, car='rbr/unknown')
+    for channel in ({'tyre_slip_angle': (0.01,) * 4}, {'slip_angle': (0.01,) * 4, 'slip_kind': 'normalised'},
+                    {'combined_slip': (0.1,) * 4, 'slip_kind': 'normalised'}):
+        synth = ss.Synth()
+        synth.update(frame(game='rbr', **sliding, **channel))      # the game's own channel decides, however the car moves
+        assert synth.target['slide'] == 0.0
+    synth = ss.Synth()
+    synth.update(frame(game='acr', **sliding, tyre_slip_angle=(0.02,) * 4))      # ACR's path is unchanged
+    assert synth.target['slide'] == 0.0
+    synth.update(frame(game='acr', **sliding))                     # a game other than RBR with no channel: no slide
+    assert synth.target['slide'] == 0.0
+
+
 def test_a_channel_a_game_lacks_is_skipped():
     synth = ss.Synth()
     synth.update(Sample(rpm=3000.0))                  # nothing but rpm
