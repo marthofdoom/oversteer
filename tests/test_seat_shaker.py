@@ -1721,7 +1721,8 @@ _CAPTURE = os.path.expanduser('~/.var/app/io.github.berarma.Oversteer/data/overs
 
 @pytest.mark.skipif(not os.path.exists(_CAPTURE), reason='marth\'s RBR capture of 2026-12-07')
 def test_rbr_capture_standstill_makes_no_spin():
-    """The car at rest or rolling under 1 m/s (66.6-67.2 s, 208.2-209.0 s): the tyres' segments rocking is not wheelspin."""
+    """The car at rest (66.6-67.2 s): the tyres' segments rocking is not wheelspin. (From 208.1 s the game itself shows wheelspin,
+    just after an impact: the wheels run on while the car stops.)"""
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
     import ffb_benchmark
@@ -1731,6 +1732,33 @@ def test_rbr_capture_standstill_makes_no_spin():
     for t, s in samples:
         s.car = 'rbr/106'                                    # (the tests have no RBR install to name it)
         synth.update(ss.Frame(ss.frame_of(s)))
-        if 66.6 <= t <= 67.2 or 208.2 <= t <= 209.0:
+        if 66.6 <= t <= 67.2:
             worst = max(worst, synth.target['spin'])
     assert synth._tyre_radius and worst == 0.0
+
+
+@pytest.mark.skipif(not os.path.exists(_CAPTURE), reason='marth\'s RBR capture of 2026-12-07')
+def test_rbr_capture_per_wheel_spin_fires_wherever_the_game_wheel_speed_does():
+    """On the samples where the game's own wheel speed over the ground speed passes the peak (the launches, the slides), the
+    per-wheel path fires too: it reads each wheel and floors at what the mean shows."""
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
+    import ffb_benchmark
+    _, samples = ffb_benchmark._walk(_CAPTURE)
+    synth = ss.Synth()
+    fired = missed = 0
+    for t, s in samples:
+        s.car = 'rbr/106'
+        frame = ss.Frame(ss.frame_of(s))
+        synth.update(frame)
+        v, wheels = frame.speed, frame.wheels_speed
+        if v is None or not wheels:
+            continue
+        if (wheels - v) / max(v, ss.V_FLOOR) / ss.PEAK_RATIO > 1.0 and (frame.throttle or 0) > 0.5:
+            units = synth._slip_units(frame, v, frame.throttle or 0, frame.brake or 0)
+            if units and max(units) > 1.0:
+                fired += 1
+            else:
+                missed += 1
+    assert fired > 1000
+    assert missed == 0

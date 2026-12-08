@@ -121,7 +121,7 @@ class _Segments:
         self.pos = [0] * 4
         self.hist = [deque(maxlen=self.KEEP) for _ in range(4)]     # (step, net position) at each change
         self.error = [0.0] * 4          # each wheel's rate's relative sigma (timing)
-        self.slack = [0.0] * 4          # and the rad/s of one segment more or less in its window (the count is whole segments)
+        self.slack = [0.0] * 4          # and, for a wheel that has stopped changing, the rad/s of one segment more or less (else 0: a window from change to change counts exactly)
 
     def feed(self, contact, step):
         """Rotation (rad/s, forward positive) of FL, FR, RL, RR; None for a wheel before its history is long enough."""
@@ -157,15 +157,17 @@ class _Segments:
             net = abs(h[last][1] - h[first][1])
             span = max(h[last][0] - h[first][0], 1)
             idle = step - h[last][0]
+            hold = 0.0
             if net < 2:
                 rate = 0.0
             elif idle > 2.0 * span / net:                      # no net change within two intervals of its rate: it slows
                 rate = min(net / span, net / (span + idle), 1.0 / idle)
+                hold = 2.0 * math.pi / 8.0 / ((span + idle) * self.STEP_S)   # and it is known to a segment only
             else:
                 rate = net / span
             out.append(math.copysign(rate / self.STEP_S, 1.0 if up else -1.0) * (2.0 * math.pi / 8.0))
             errors.append(TIMING_SIGMA / span)
-            slack.append(2.0 * math.pi / 8.0 / (span * self.STEP_S))
+            slack.append(hold)
         self.error, self.slack = errors, slack
         return out
 
@@ -857,7 +859,7 @@ class Synth:
         """RBR: slip ratio in units of the peak per wheel from each tyre's turning (_Segments) against the car's shipped
         tyre radius (the segment counter's own geometry gives 0.313 m against the table's 0.315, and coasting wheels read
         0.98 of the ground speed, as the game's own wheel speed does: no radius is learnt). A wheel's deviation counts
-        beyond 3 sigma of its timing and one segment of its window only. None where the car has no radius or a wheel has not turned enough."""
+        beyond 3 sigma of its timing (and one segment where it has stopped changing) only. None where the car has no radius or a wheel has not turned enough."""
         rot = self._segments.feed(getattr(s, 'tyre_contact', None), getattr(s, 'steps', None))
         if self._tyre_radius is None:
             from . import car_data
@@ -880,6 +882,9 @@ class Synth:
             out.append(math.copysign(max(abs(u) - noise, 0.0), u))
         for a, b in ((0, 1), (2, 3)):                           # an axle's mean: in a corner the outer wheel runs fast
             out[a] = out[b] = 0.5 * (out[a] + out[b])
+        if wheels is not None:                                  # the game's own mean wheel speed is delivered too: wheelspin it
+            spin = (wheels - v) / max(v, V_FLOOR) / PEAK_RATIO  # shows, no wheel reads under (the window lags, the radius is 1 % out)
+            out = [max(u, spin) for u in out]
         return out
 
     def _slip_units(self, s, v, throttle, brake):
