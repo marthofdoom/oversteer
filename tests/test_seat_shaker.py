@@ -4,6 +4,7 @@ import math
 import os
 import pickle
 import socket
+import struct
 import threading
 import types
 import time
@@ -13,6 +14,7 @@ from evdev import ecodes
 
 from oversteer import seat_shaker as ss
 from oversteer import seat_shaker_games as games
+from oversteer import seat_shaker_hd as hd
 from oversteer import seat_shaker_process as sp
 from oversteer.telemetry_formats import Sample
 
@@ -420,10 +422,37 @@ def test_erm_threshold_lifts_small_values_and_cuts_noise():
     assert m(1.0) == 1.0 and m(0.5) > m(0.2)
 
 
-class FakeDev:
+class WriteOnlyFd:
+    """What the daemon's broker hands over: a descriptor opened O_WRONLY, which python-evdev's `write` refuses. The
+    kernel's struct input_event records written to it are read back from the other end of a pipe."""
+    def _open_fd(self):
+        self._rd, self.fd = os.pipe()
+        os.set_blocking(self._rd, False)
+        self._seen = []
+
+    def write(self, etype, code, value):
+        from evdev.eventio import EvdevError
+        raise EvdevError('no write access to device "%s"' % self.path)
+
+    @property
+    def writes(self):
+        try:
+            data = os.read(self._rd, 1 << 16)
+        except BlockingIOError:
+            data = b''
+        for i in range(0, len(data), FF_EVENT.size):
+            self._seen.append(FF_EVENT.unpack(data[i:i + FF_EVENT.size])[2:])
+        return self._seen
+
+
+FF_EVENT = struct.Struct('llHHi')
+
+
+class FakeDev(WriteOnlyFd):
     def __init__(self, path, name, ff):
         self.path, self.name, self._ff = path, name, ff
-        self.uploads, self.writes, self.erased, self.closed = [], [], [], False
+        self.uploads, self.erased, self.closed = [], [], False
+        self._open_fd()
 
     def capabilities(self):
         return {ecodes.EV_FF: list(self._ff)}
@@ -431,9 +460,6 @@ class FakeDev:
     def upload_effect(self, effect):
         self.uploads.append((effect.id, effect.u.ff_rumble_effect.strong_magnitude, effect.u.ff_rumble_effect.weak_magnitude))
         return 3
-
-    def write(self, etype, code, value):
-        self.writes.append((etype, code, value))
 
     def erase_effect(self, i):
         self.erased.append(i)
@@ -1544,3 +1570,24 @@ def test_reports_nobody_reads_are_coalesced_and_not_retried_every_tick(monkeypat
         t.join(5)
     assert len(sends) <= 6                                 # a retry about every REPORT_RETRY, not every tick
     assert len({bytes(b) for b in sends}) <= 3
+
+
+def test_ff_write_is_the_kernels_input_event_on_the_descriptor():
+    dev = FakeDev('/dev/input/event28', 'pad', (ecodes.FF_RUMBLE,))
+    hd.ff_write(dev, 7, 1)
+    hd.ff_write(dev, 7, 0)
+    data = os.read(dev._rd, 1 << 16)
+    assert len(data) == 2 * FF_EVENT.size == 48                    # (24 bytes each on x86_64)
+    assert [FF_EVENT.unpack(data[i:i + 24]) for i in (0, 24)] == [(0, 0, ecodes.EV_FF, 7, 1), (0, 0, ecodes.EV_FF, 7, 0)]
+
+
+def test_a_write_only_descriptor_plays_and_stops_the_pad_where_evdevs_write_refuses():
+    import fcntl
+    dev = FakeDev('/dev/input/event28', 'pad', (ecodes.FF_RUMBLE,))
+    assert fcntl.fcntl(dev.fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY
+    with pytest.raises(Exception, match='no write access'):
+        dev.write(ecodes.EV_FF, 3, 1)
+    out = sp.PadOutput(dev.path, opener=lambda path: dev)
+    assert out.set(0.5, 0.25, now=1.0) and out.set(0.0, 0.0, now=1.1)
+    out.close()
+    assert dev.writes == [(ecodes.EV_FF, 3, 1), (ecodes.EV_FF, 3, 0), (ecodes.EV_FF, 3, 0)]

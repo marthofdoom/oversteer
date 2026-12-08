@@ -14,7 +14,7 @@ from evdev import ecodes
 from oversteer import seat_shaker as ss
 from oversteer import seat_shaker_hd as hd
 from oversteer import seat_shaker_process as sp
-from tests.test_seat_shaker import FakeDev
+from tests.test_seat_shaker import FakeDev, WriteOnlyFd
 from oversteer.telemetry_formats import Sample
 
 # Rows of dekuNukem's rumble_data_table.md (the kernel's joycon_rumble_frequencies, same layout: the high band's two
@@ -297,10 +297,11 @@ def test_choice_and_the_windows_line():
 
 # -- the output --
 
-class FakeGuard:
+class FakeGuard(WriteOnlyFd):                       # (an O_WRONLY descriptor: its `write` raises EvdevError)
     def __init__(self, path, fail=None, grab_fails=False):
         self.path, self.fail, self.grab_fails = path, fail, grab_fails
-        self.uploads, self.writes, self.erased, self.closed, self.grabs = [], [], [], False, 0
+        self.uploads, self.erased, self.closed, self.grabs = [], [], False, 0
+        self._open_fd()
 
     def upload_effect(self, effect):
         if self.fail:
@@ -308,9 +309,6 @@ class FakeGuard:
         rumble = effect.u.ff_rumble_effect
         self.uploads.append((effect.type, effect.id, effect.ff_replay.length, rumble.strong_magnitude, rumble.weak_magnitude))
         return 5
-
-    def write(self, etype, code, value):
-        self.writes.append((etype, code, value))
 
     def erase_effect(self, i):
         self.erased.append(i)
@@ -500,16 +498,14 @@ class FakeHd:
         self.closed = True
 
 
-class FakePad:
+class FakePad(WriteOnlyFd):
     def __init__(self, path):
-        self.path, self.uploads, self.writes, self.erased, self.closed = path, [], [], [], False
+        self.path, self.uploads, self.erased, self.closed = path, [], [], False
+        self._open_fd()
 
     def upload_effect(self, effect):
         self.uploads.append((effect.u.ff_rumble_effect.strong_magnitude, effect.u.ff_rumble_effect.weak_magnitude))
         return 3
-
-    def write(self, etype, code, value):
-        self.writes.append((etype, code, value))
 
     def erase_effect(self, i):
         self.erased.append(i)
@@ -1365,3 +1361,13 @@ def test_a_shared_engine_part_plays_while_its_summed_levels_encode():
         if last is not None and share >= 0.3:
             assert abs(level - last) < 0.1                               # no step to silence on the way
         last = level
+
+
+def test_the_guard_plays_and_stops_through_a_write_only_descriptor(tmp_path):
+    import fcntl
+    out, guard, packets, _slept = _output(tmp_path)
+    assert fcntl.fcntl(guard.fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY
+    with pytest.raises(Exception, match='no write access'):
+        guard.write(ecodes.EV_FF, 5, 1)                                    # (python-evdev's refusal)
+    out.close(wait=True)
+    assert guard.writes == [(ecodes.EV_FF, 5, 1), (ecodes.EV_FF, 5, 0)] and guard.erased == [5]

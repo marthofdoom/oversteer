@@ -38,6 +38,7 @@ Neutral (silence) is 00 01 40 40: 320 Hz and 160 Hz at amplitude 0."""
 import ctypes
 import math
 import os
+import struct
 import threading
 import time
 
@@ -458,6 +459,14 @@ def status_text(candidate):
     return "{}: cannot play, because {}.".format(candidate['name'], candidate['reason'])
 
 
+def ff_write(dev, code, value):
+    """EV_FF `code` = `value` (play: 1, stop: 0) straight to the node's descriptor. python-evdev's InputDevice.write
+    refuses a descriptor opened O_WRONLY (the daemon's broker hands those out), though the kernel accepts the event;
+    this writes the kernel's struct input_event (timeval, type, code, value) itself. EV_FF needs no SYN."""
+    from evdev import ecodes
+    os.write(dev.fd, struct.pack('llHHi', 0, 0, ecodes.EV_FF, code, value))
+
+
 def grab(dev):
     """EVIOCGRAB on an open evdev device: while it is held, no other reader of the input device (a game or SDL on
     its event node, joydev's /dev/input/js) gets its buttons and sticks; a raw HID node of the same controller is not
@@ -531,7 +540,7 @@ class HdOutput:
         effect = ff.Effect(ecodes.FF_RUMBLE, -1, 0, ff.Trigger(0, 0), ff.Replay(0, 0),
                            ff.EffectType(ff_rumble_effect=ff.Rumble(strong_magnitude=0, weak_magnitude=0)))
         self.guard_id = self.guard.upload_effect(effect)
-        self.guard.write(ecodes.EV_FF, self.guard_id, 1)
+        ff_write(self.guard, self.guard_id, 1)
 
     def _drop_guard(self):
         with self._cond:
@@ -540,8 +549,7 @@ class HdOutput:
             return
         try:
             if self.guard_id >= 0:
-                from evdev import ecodes
-                guard.write(ecodes.EV_FF, self.guard_id, 0)       # (the driver sends its neutral packet)
+                ff_write(guard, self.guard_id, 0)                         # (the driver sends its neutral packet)
                 guard.erase_effect(self.guard_id)
         except OSError:
             pass
