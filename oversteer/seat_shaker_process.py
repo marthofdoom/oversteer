@@ -620,13 +620,19 @@ class PadOutput:
         from .seat_shaker_hd import ff_write
         now = time.monotonic() if now is None else now
         value = (int(round(min(max(strong, 0.0), 1.0) * 0xFFFF)), int(round(min(max(weak, 0.0), 1.0) * 0xFFFF)))
-        if value == self.last and now - self.sent_at < KEEPALIVE:
+        if value == self.last and (value == (0, 0) or now - self.sent_at < KEEPALIVE):      # (off stays off: nothing runs out)
             return False
-        self.effect_id = self.dev.upload_effect(self._effect(*value))
-        if value != (0, 0) and (self.last == (0, 0) or now - self.sent_at >= KEEPALIVE):
-            ff_write(self.dev, self.effect_id, 1)             # (re)start: a playing effect updates in place
-        elif value == (0, 0):
-            ff_write(self.dev, self.effect_id, 0)
+        if value == (0, 0):
+            # Off is the stop alone, with no upload before it. The kernel's rumble layer (ff-memless) takes a playing
+            # effect out of play when it is uploaded again and plays it anew at its next tick; a stop that arrives
+            # before that tick finds nothing playing, sends the motors nothing, and they run on at the magnitude
+            # they had (seen on the DualShock 4: every motor still at its level 0.7 s after its "stop").
+            if self.effect_id >= 0:
+                ff_write(self.dev, self.effect_id, 0)
+        else:
+            self.effect_id = self.dev.upload_effect(self._effect(*value))
+            if self.last == (0, 0) or now - self.sent_at >= KEEPALIVE:
+                ff_write(self.dev, self.effect_id, 1)         # (re)start: a playing effect updates in place
         self.last, self.sent_at = value, now
         return True
 

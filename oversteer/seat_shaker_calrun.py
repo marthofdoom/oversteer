@@ -68,6 +68,9 @@ INTERACT_STEP = 0.7                                                  # s at each
 INTERACT_AWAY = 160.0                                               # Hz: the Switch's tone away from the motor's speed
 BEAT_DEPTH = 0.2                 # a throb this deep (of the mean power), and this much over each part's own, is a beat
 DELAY_STEP = 0.020               # s: a difference in onset under one packet period is not worth a delay
+CHECK_LAG = 0.25                 # s from a command to 10 % of the motion it makes, at most: later, the sensor's clock is not the commands'
+CHECK_EARLY = (0.25, 0.05)       # s before a command: the stretch that has to be still (half the step's level there: the clock runs ahead)
+CHECK_LATE = 0.1                 # s the newest samples may still be on their way when a window is read
 CHECK_RATE = 100.0               # Hz a motion sensor sends at least (the DualShock 250, the Switch about 200)
 
 EV_SYN, EV_ABS, EV_MSC = 0x00, 0x03, 0x04
@@ -75,6 +78,8 @@ SYN_REPORT, SYN_DROPPED, MSC_TIMESTAMP = 0, 3, 5
 EVENT = struct.Struct('llHHi')
 ABSINFO = struct.Struct('6i')                    # value, minimum, maximum, fuzz, flat, resolution
 EVIOCGRAB = 0x40044590
+EVIOCSCLOCKID = 0x400445a0        # the clock the kernel stamps this descriptor's events with
+CLOCK_MONOTONIC = 1
 # units per g and per deg/s where a node reports no resolution: (vendor) -> (accelerometer, gyro); the kernel's own
 
 
@@ -93,7 +98,8 @@ class Busy(Exception):
 class ImuReader:
     """A motion-sensor event node, read on a thread: samples (time on this process's monotonic clock, acceleration in
     m/s2, rotation in deg/s), one per SYN_REPORT. The time is the device's own MSC_TIMESTAMP placed on the clock by
-    the smallest recent delay between it and the arrival (a report's three samples arrive together; their stamps
+    the smallest recent delay between it and the arrival (the kernel's own time of the event where the node gives
+    it on our clock: kernel_clock; else when it was read) (a report's three samples arrive together; their stamps
     tell them apart), followed slowly (SLEW): the spacing of the samples stays the device's own. The node is grabbed (EBUSY: the shaker holds it -> Busy) and its axes' fuzz set to 0 while open,
     put back on close. `fd`: an open read-only, non-blocking descriptor; closed here."""
 
@@ -114,6 +120,16 @@ class ImuReader:
                 os.close(fd)
                 raise Busy("the motion sensor is held by another program (the seat shaker is on: turn it off first)") from e
         self._thread = None
+        # The kernel stamps each event as it is made, on the clock asked for: CLOCK_MONOTONIC, the clock the commands
+        # are timed on (time.monotonic). The samples are then placed by when they happened, not by when this thread
+        # got round to reading them. (Not an evdev node, or another clock than ours in use: the reading time.)
+        self.kernel_clock = False
+        if clock is time.monotonic:
+            try:
+                fcntl.ioctl(fd, EVIOCSCLOCKID, struct.pack('i', CLOCK_MONOTONIC))
+                self.kernel_clock = True
+            except OSError:
+                pass
         try:
             for axis in range(6):
                 try:
@@ -151,7 +167,9 @@ class ImuReader:
                 break
             now = self.clock()
             batch = []                                   # (stamp or None, the six axes) per SYN_REPORT read together
-            for _s, _u, kind, code, value in EVENT.iter_unpack(data[:len(data) - len(data) % EVENT.size]):
+            for sec, usec, kind, code, value in EVENT.iter_unpack(data[:len(data) - len(data) % EVENT.size]):
+                if self.kernel_clock and kind == EV_SYN and code == SYN_REPORT:
+                    now = sec + usec * 1e-6                  # (the newest report's own time)
                 if kind == EV_ABS and code < 6:
                     self._state[code] = value
                 elif kind == EV_MSC and code == MSC_TIMESTAMP:
@@ -601,14 +619,23 @@ def check(rig, out=print, state=None):
     noise = {which: n for which, n in noise.items() if n}
     scales = {which: cal.scale_of(n) for which, n in noise.items()}
     quiet = []                                           # steps after which a sensor still saw the motor
+    lags = {}                                            # sensor -> [(step, s command to motion, s stop to gone, moving before the command)]
 
     def step(label, **drive):
         """Play one step and rest; ({sensor: net m/s2 while it played}, whether any sensor saw it)."""
-        rig.hold(CHECK_ON, **drive)
+        t_on = rig.hold(CHECK_ON, **drive)
         t_off = rig.hold(CHECK_OFF)
         on = _views(rig, t_off - CHECK_MEASURE_S, t_off, cal.rms)
-        t_end = t_off + CHECK_OFF
+        t_end = t_off + CHECK_OFF - CHECK_LATE               # (the newest samples may not have been read yet)
         after = _views(rig, t_end - CHECK_MEASURE_S, t_end, cal.rms)
+        # when each sensor saw the motion start and go, against the commands: the clocks' alignment (below)
+        for which, level in on.items():
+            if level is not None and which in noise and level > cal.DETECT * noise[which]['a_max']:
+                net = cal.above(level, noise[which]['a'])
+                rise, fall = cal.envelope_times(rig.stream(which), t_on, t_off, net, noise[which]['a'])
+                # (and just before the command: a sensor whose clock runs ahead shows the motion there already)
+                before = cal.rms(rig.stream(which).cut(t_on - CHECK_EARLY[0], t_on - CHECK_EARLY[1]))
+                lags.setdefault(which, []).append((label, rise.get(0.1), fall, before is not None and before > 0.5 * level))
         seen = any(v is not None and which in noise and v > cal.DETECT * noise[which]['a_max'] for which, v in on.items())
         loud = [which for which, v in after.items() if v is not None and which in noise and v > cal.DETECT * noise[which]['a_max']]
         if loud:
@@ -650,6 +677,24 @@ def check(rig, out=print, state=None):
                 gap * 1000.0, float(t[-1] - t[0]) if len(t) else 0.0, tail * 1000.0))
     dropped = {which: reader.dropped for which, reader in (getattr(rig, 'imus', None) or {}).items() if reader is not None}
     say("Sensor overruns", not any(dropped.values()), ', '.join('{} {}'.format(w, n) for w, n in sorted(dropped.items())) or "none read")
+    parts, ok = [], bool(lags)
+    for which in sorted(lags):
+        # the sensor's own controller's steps where it has an output, else all: the largest one says it best
+        mine = [row for row in lags[which] if row[0].startswith('LRA') == (which == 'hd')] or lags[which]
+        onsets = sorted(row[1] for row in mine if row[1] is not None)
+        falls = sorted(row[2] for row in mine if row[2] is not None)
+        early = sum(1 for row in mine if row[3])
+        onset = onsets[len(onsets) // 2] if onsets else None
+        good = onset is not None and onset <= CHECK_LAG and 2 * early <= len(mine)
+        ok = ok and good
+        parts.append("{} sensor: motion {} ms after the command (median of {}), gone {} ms after the stop, moving before the command in {} of {}{}".format(
+            which, '-' if onset is None else '{:.0f}'.format(1000.0 * onset), len(onsets),
+            '-' if not falls else '{:.0f}'.format(1000.0 * falls[len(falls) // 2]), early, len(mine),
+            "" if good else ": NOT in step with the commands (motion within {:.0f} ms of the command, none before it)".format(1000.0 * CHECK_LAG)))
+    kernel = {which: getattr(reader, 'kernel_clock', None) for which, reader in (getattr(rig, 'imus', None) or {}).items() if reader is not None}
+    say("Sensor timing", ok, '; '.join(parts) + (
+        "" if not kernel else "; samples timed by {}".format(', '.join('{}: {}'.format(w, "the kernel's event time" if k else "their reading") for w, k in sorted(kernel.items()))))
+        if parts else "no step showed: not measured")
     say("Silent after each step", not quiet, "all" if not quiet else "still moving after: " + '; '.join(quiet))
     if state is not None:
         (hidden_ok, hidden_text), (lights_ok, lights_text) = state()

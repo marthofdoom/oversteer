@@ -506,7 +506,18 @@ its 20 ms pace, not FF_RUMBLE); 0.7 s each with as long a rest. PASS or FAIL per
 the sensors stream (100 Hz or more, gravity within 0.7 to 1.4 g); each motor's largest step and at least one tone
 show; the LRA controller's input reports kept coming (no gap of 0.25 s in its sensor's samples, which arrive in
 those reports, nor between the last sample and the end of the check, and its output did not fail); no sensor overruns (SYN_DROPPED); silence after every step, measured;
-every node of the controllers root-only; every light off as the driver has it. The relay's own count of input
+every node of the controllers root-only; every light off as the driver has it; and each sensor's timing against
+the commands ("Sensor timing": the median time from a command to 10 % of the motion it makes, at most 250 ms, the
+time until it is gone, and that the stretch before a command is still: a sensor whose clock is not the commands'
+shows the motion late or before it was asked for). The samples are timed by the kernel's own event time on
+CLOCK_MONOTONIC (`EVIOCSCLOCKID`), the clock the commands use, not by when the reading thread got to them; the
+"silent" window ends 100 ms before its hold does, for samples still on their way.
+
+A pad's motors are switched off by the stop alone (`PadOutput.set`): the kernel's rumble layer (ff-memless) takes a
+playing effect out of play when it is uploaded again and plays it at its next tick, so a zero effect uploaded just
+before the stop left the stop with nothing to stop, and the motors ran on at their last magnitude. The first run of
+the check on the hardware showed exactly that (every step "still moving", the weak motor running on through the
+Switch's tones): "Silent after each step" failed for a real reason, not for its clock. The relay's own count of input
 reports stays in the daemon: the check sees them through the sensor.
 
 **How the actuators act together** (`--interact`, needs a passed check; also between the check and the calibration

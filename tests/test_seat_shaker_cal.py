@@ -1577,7 +1577,7 @@ def test_the_check_passes_on_a_healthy_chair_and_is_short_and_gentle():
     lines = []
     items = run.check(rig, lines.append, lambda: ((True, "every node root-only"), (True, "all off")))
     assert [name for name, _ok, _text in items] == ["Sensors at rest", "ERM motors", "LRA tones (played path)", "LRA input reports",
-                                                   "Sensor overruns", "Silent after each step", "Hidden from games", "Lights"]
+                                                   "Sensor overruns", "Sensor timing", "Silent after each step", "Hidden from games", "Lights"]
     assert all(ok for _name, ok, _text in items), [i for i in items if not i[1]]
     assert all(line.startswith('PASS  ') for line in lines) and 'gravity 1.000 g' in lines[0] and 'mg at the seat' in lines[1]
     driven = [(s, a, b, side) for s, a, b, side in rig.holds if a or b or side]
@@ -1893,3 +1893,69 @@ def test_the_check_reads_hiding_and_lights_from_sysfs_without_opening_a_node(tmp
     assert run._sysfs_state(found)[1] == (True, "all off")
     monkeypatch.setattr(sb, 'nodes_hidden', lambda d: False)
     assert run._sysfs_state(found)[0] == (False, "open to others: Pro")
+
+
+def test_the_check_measures_each_sensors_lag_and_fails_a_clock_out_of_step():
+    def timing(rig):
+        items = {name: (ok, text) for name, ok, text in run.check(rig, lambda line: None)}
+        return items["Sensor timing"], items["Silent after each step"][0]
+    (ok, text), silent = timing(FakeRig(full=(2.0, 3.0)))
+    assert ok and silent and "erm sensor: motion " in text and "hd sensor: motion " in text and "moving before the command in 0 of" in text
+
+    def lagged(lag):
+        class Lagged(FakeRig):                                        # the sensors' samples placed `lag` s off the commands' clock
+            def stream(self, which):
+                whole = FakeRig.stream(self, which)
+                return whole if whole is None or not len(whole) else cal.Stream(whole.t + lag, whole.a, whole.g)
+        return timing(Lagged(full=(2.0, 3.0)))
+    (ok, text), silent = lagged(0.45)                                 # late: the motion long after the command, and still there after the stop
+    assert not ok and not silent and "NOT in step with the commands" in text
+    assert 400 <= int(text.split("erm sensor: motion ")[1].split(" ms")[0]) <= 520
+    (ok, text), _silent = lagged(-0.3)                                # ahead: the motion before its command
+    assert not ok and "moving before the command in 4 of 4" in text
+    (ok, text), _silent = timing(FakeRig(lowpass={'erm': 1.0, 'hd': 1.0}))
+    assert not ok and text == "no step showed: not measured"
+
+
+def test_imu_reader_times_samples_by_the_kernels_event_clock(monkeypatch):
+    """Where the node stamps its events on our clock (EVIOCSCLOCKID), a report read late keeps the time it happened."""
+    import time
+    real = run.fcntl.ioctl
+    asked = []
+
+    def ioctl(fd, request, *args):
+        if request == run.EVIOCSCLOCKID:
+            asked.append(struct.unpack('i', args[0])[0])
+            return 0
+        return real(fd, request, *args)
+    monkeypatch.setattr(run.fcntl, 'ioctl', ioctl)
+    r, w = os.pipe()
+    os.set_blocking(r, False)
+    reader = run.ImuReader(r, vendor=0x054c)
+    try:
+        assert reader.kernel_clock and asked == [run.CLOCK_MONOTONIC]
+        then = time.monotonic() - 0.4                                 # two reports that happened 0.4 s ago, read only now
+        out = b''
+        for i, stamp in enumerate((5000000, 5004000)):
+            at = then + 0.004 * i
+            sec, usec = int(at), int((at - int(at)) * 1e6)
+            out += run.EVENT.pack(sec, usec, run.EV_MSC, run.MSC_TIMESTAMP, stamp)
+            out += run.EVENT.pack(sec, usec, run.EV_ABS, 0, 100 + i)
+            out += run.EVENT.pack(sec, usec, run.EV_SYN, run.SYN_REPORT, 0)
+        os.write(w, out)
+        for _ in range(200):
+            if len(reader.stream()) == 2:
+                break
+            time.sleep(0.005)
+        t = reader.stream().t
+        assert len(t) == 2 and t[1] == pytest.approx(then + 0.004, abs=0.002) and t[1] - t[0] == pytest.approx(0.004, abs=1e-4)
+    finally:
+        reader.close()
+        os.close(w)
+    # another clock than ours (a test's), or a node that does not take the request: the reading time, as before
+    r, w = os.pipe()
+    os.set_blocking(r, False)
+    other = run.ImuReader(r, vendor=0x054c, clock=lambda: 5.0)
+    assert not other.kernel_clock
+    other.close()
+    os.close(w)

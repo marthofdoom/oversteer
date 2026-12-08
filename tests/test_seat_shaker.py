@@ -1889,3 +1889,19 @@ def test_rbr_handbrake_lock_with_no_brake_stays_a_lock():
     s.handbrake = 0.0                                      # off, and nothing on the brake: the stale reading is floored
     units = synth._segment_units(s, 12.0, 0.0)
     assert min(units) >= (14.0 - 12.0) / 12.0 / ss.PEAK_RATIO - 1e-9
+
+
+def test_pad_output_off_is_the_stop_alone_with_no_upload_before_it():
+    """The kernel's rumble layer takes a playing effect out of play when it is uploaded again; a stop right after it
+    finds nothing playing and the motors run on. Off is therefore the stop, and nothing before it."""
+    dev = FakeDev('/dev/input/event28', 'pad', (ecodes.FF_RUMBLE,))
+    out = sp.PadOutput(dev.path, opener=lambda path: dev)
+    assert out.set(0.0, 0.0, now=99.0) is False and not dev.uploads and not dev.writes      # nothing to stop yet
+    assert out.set(0.5, 0.0, now=100.0) and len(dev.uploads) == 1 and dev.writes == [(ecodes.EV_FF, 3, 1)]
+    assert out.set(0.0, 0.0, now=100.7)
+    assert len(dev.uploads) == 1                                    # no zero effect is uploaded
+    assert dev.writes == [(ecodes.EV_FF, 3, 1), (ecodes.EV_FF, 3, 0)]
+    assert not out.set(0.0, 0.0, now=100.8)
+    assert out.set(0.0, 0.3, now=101.4)                             # on again: the new magnitudes, then the start
+    assert dev.uploads[-1][1:] == (0, round(0.3 * 0xFFFF)) and dev.writes[-1] == (ecodes.EV_FF, 3, 1)
+    out.close()
