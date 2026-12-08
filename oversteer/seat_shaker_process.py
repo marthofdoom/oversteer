@@ -574,6 +574,7 @@ class PadOutput:
         self.effect_id = -1
         self.last = (0, 0)
         self.sent_at = 0.0
+        self._off_again, self._zero_at, self._sleep = False, -1e9, time.sleep
         self.ids = self._ids(path)
         # each motor's start and response as this unit's calibration measured them (seat_shaker_cal), else the shipped start
         uniq = _unit_uniq(getattr(self.dev, 'uniq', None))
@@ -615,32 +616,59 @@ class PadOutput:
                            ff.EffectType(ff_rumble_effect=ff.Rumble(strong_magnitude=strong, weak_magnitude=weak)))
         return effect
 
+    OFF_AGAIN = 0.1              # s after an off the zero is sent once more
+    OFF_SETTLE = 0.03            # s close() gives an uploaded zero to be played before the effect is stopped
+
     def set(self, strong, weak, now=None):
-        """Magnitudes 0..1 to the motors; written when they changed (or the effect is about to run out)."""
+        """Magnitudes 0..1 to the motors; written when they changed (or the effect is about to run out).
+
+        Off is the effect at magnitude 0, still playing, and never a stop. The kernel's rumble layer (ff-memless)
+        takes a playing effect out of play when it is uploaded again and plays it anew at its next timer tick; a stop
+        that arrives before that tick finds nothing playing and sends the motors NOTHING, so they run on at the
+        magnitude they had. That is so whichever comes first: a zero uploaded and stopped at once (how this was
+        written until 2026-12-08: the motors ran on after every off, seen on the DualShock 4), or a stop alone
+        within a tick of the last change of magnitude (a late timer under load). An uploaded zero has no such gap:
+        the tick plays it. The zero is sent once more OFF_AGAIN later, started anew, for the case the effect was not
+        playing after all; the stop comes only with close()."""
         from .seat_shaker_hd import ff_write
         now = time.monotonic() if now is None else now
         value = (int(round(min(max(strong, 0.0), 1.0) * 0xFFFF)), int(round(min(max(weak, 0.0), 1.0) * 0xFFFF)))
-        if value == self.last and (value == (0, 0) or now - self.sent_at < KEEPALIVE):      # (off stays off: nothing runs out)
-            return False
+        if value == self.last:
+            if value == (0, 0):
+                if not self._off_again or now - self.sent_at < self.OFF_AGAIN - 1e-6:
+                    return False                              # (off stays off: nothing runs out)
+                self._off_again = False
+                self.effect_id = self.dev.upload_effect(self._effect(0, 0))
+                ff_write(self.dev, self.effect_id, 1)         # (playing for sure, at nothing)
+                return True
+            if now - self.sent_at < KEEPALIVE:
+                return False
         if value == (0, 0):
-            # Off is the stop alone, with no upload before it. The kernel's rumble layer (ff-memless) takes a playing
-            # effect out of play when it is uploaded again and plays it anew at its next tick; a stop that arrives
-            # before that tick finds nothing playing, sends the motors nothing, and they run on at the magnitude
-            # they had (seen on the DualShock 4: every motor still at its level 0.7 s after its "stop").
-            if self.effect_id >= 0:
-                ff_write(self.dev, self.effect_id, 0)
+            if self.effect_id < 0:                            # (nothing was ever played)
+                self.last, self.sent_at = value, now
+                return False
+            self.effect_id = self.dev.upload_effect(self._effect(0, 0))
+            self._off_again, self._zero_at = True, time.monotonic()
         else:
             self.effect_id = self.dev.upload_effect(self._effect(*value))
             if self.last == (0, 0) or now - self.sent_at >= KEEPALIVE:
                 ff_write(self.dev, self.effect_id, 1)         # (re)start: a playing effect updates in place
+            self._off_again = False
         self.last, self.sent_at = value, now
         return True
 
     def close(self):
-        """Stop the motors and give the effect back."""
+        """Stop the motors and give the effect back: the zero first, the stop only once its tick has played it (a
+        stop right after an upload would leave the motors running: set)."""
         try:
             if self.effect_id >= 0:
                 from .seat_shaker_hd import ff_write
+                if self.last != (0, 0):
+                    self.effect_id = self.dev.upload_effect(self._effect(0, 0))
+                    self._zero_at = time.monotonic()
+                wait = self.OFF_SETTLE - (time.monotonic() - self._zero_at)
+                if wait > 0.0:
+                    self._sleep(wait)
                 ff_write(self.dev, self.effect_id, 0)
                 self.dev.erase_effect(self.effect_id)
         except OSError:

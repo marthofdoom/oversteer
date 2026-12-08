@@ -54,7 +54,7 @@ CHECK_STAMP = os.path.expanduser('~/.cache/seat-shaker-calibrate/check-passed')
 CHECK_VALID = 600.0              # s a passed check lets a calibration start
 CHECK_REST, CHECK_ON, CHECK_OFF, CHECK_MEASURE_S = 2.0, 0.7, 0.7, 0.3
 CHECK_ERM = ((0, 0.30), (0, 0.45), (0, 0.60), (1, 0.45), (1, 0.70))       # (motor, magnitude)
-CHECK_HD, CHECK_HD_AMP = (60.0, 120.0, 250.0), 0.3
+CHECK_HD, CHECK_HD_AMP = (60.0, 120.0, 160.0, 250.0), 0.4            # (160 Hz: the actuators' resonance, where they show best)
 CHECK_GAP = 0.25                 # s without a sample from the LRA controller's sensor: its input reports stopped
 INTERACT_ON, INTERACT_OFF, INTERACT_MEASURE_S = 0.9, 0.9, 0.6       # (long enough for a beat of 2 Hz to show)
 INTERACT_STRONG, INTERACT_WEAK, INTERACT_LOW = 0.6, 0.7, 0.45       # magnitudes: each motor, and the strong one for the split
@@ -145,6 +145,15 @@ class ImuReader:
                     except OSError:
                         pass
             self.fuzz = {axis: info[3] for axis, info in self._fuzz.items()}
+            if self.kernel_clock:
+                # (changing a descriptor's clock empties its queue and leaves a SYN_DROPPED in it, which is no
+                # overrun of ours: what waits now is read away, and the count starts with the thread)
+                try:                                     # (never waited for: the descriptor may block)
+                    while select.select([fd], [], [], 0)[0] and os.read(fd, EVENT.size * 64):
+                        pass
+                except (OSError, ValueError):
+                    pass
+            self.dropped = 0
             thread = threading.Thread(target=self._run, name='seat-shaker-imu', daemon=True)
             thread.start()
             self._thread = thread
@@ -326,6 +335,8 @@ class Rig:
             now = self.clock()
             if now >= end:
                 return start
+            if self.erm is not None:
+                self.erm.set(strong, weak, now)              # (unchanged: nothing is written, but an off is sent again once)
             if self.hd is not None:
                 self.hd.set(side, side, now)
             time.sleep(min(0.004, end - now))
@@ -619,10 +630,13 @@ def check(rig, out=print, state=None):
     noise = {which: n for which, n in noise.items() if n}
     scales = {which: cal.scale_of(n) for which, n in noise.items()}
     quiet = []                                           # steps after which a sensor still saw the motor
+    tones = {}                                           # tone -> {sensor: (the fitted sine, the noise it has to clear)}
     lags = {}                                            # sensor -> [(step, s command to motion, s stop to gone, moving before the command)]
 
-    def step(label, **drive):
-        """Play one step and rest; ({sensor: net m/s2 while it played}, whether any sensor saw it)."""
+    def step(label, hz=None, **drive):
+        """Play one step and rest; ({sensor: net m/s2 while it played}, whether any sensor saw it). `hz`: a tone, which
+        is looked for as a sine of that frequency fitted to the window, as the calibration does (an LRA at a gentle
+        amplitude delivers a few mg: under the sensors' whole noise, far over the noise at its own frequency)."""
         t_on = rig.hold(CHECK_ON, **drive)
         t_off = rig.hold(CHECK_OFF)
         on = _views(rig, t_off - CHECK_MEASURE_S, t_off, cal.rms)
@@ -638,9 +652,20 @@ def check(rig, out=print, state=None):
                 lags.setdefault(which, []).append((label, rise.get(0.1), fall, before is not None and before > 0.5 * level))
         seen = any(v is not None and which in noise and v > cal.DETECT * noise[which]['a_max'] for which, v in on.items())
         loud = [which for which, v in after.items() if v is not None and which in noise and v > cal.DETECT * noise[which]['a_max']]
+        net = {which: cal.above(v, noise[which]['a']) for which, v in on.items() if v is not None and which in noise}
+        if hz is not None:
+            floor = {which: cal.tone_noise(stream, hz, CHECK_MEASURE_S) for which, stream in rest.items()}
+            fit = _views(rig, t_off - CHECK_MEASURE_S, t_off, lambda cut: cal.tone(cut, hz))
+            left = _views(rig, t_end - CHECK_MEASURE_S, t_end, lambda cut: cal.tone(cut, hz))
+            shows = lambda views: [w for w, v in views.items() if v is not None and floor.get(w) is not None and v > cal.TONE_DETECT * floor[w]]
+            seen = seen or bool(shows(fit))
+            loud = sorted(set(loud) | set(shows(left)))
+            after = {w: max(v for v in (after.get(w), left.get(w)) if v is not None) for w in loud}
+            net = {which: fit[which] for which in net if fit.get(which) is not None}      # (the tone itself)
+            tones[label] = {which: (fit.get(which), floor.get(which)) for which in sorted(fit)}
         if loud:
             quiet.append("{} ({} mg after)".format(label, ', '.join('{} {}'.format(w, _mg(after[w])) for w in loud)))
-        return {which: cal.above(v, noise[which]['a']) for which, v in on.items() if v is not None and which in noise}, seen
+        return net, seen
     if rig.has('erm'):
         top, parts = {}, []
         for motor, magnitude in CHECK_ERM:
@@ -656,15 +681,19 @@ def check(rig, out=print, state=None):
         for wanted_hz in CHECK_HD:
             hz = played_hz(cal.clear_frequency(played_hz(wanted_hz, 'low'), rates), 'low') if rates else played_hz(wanted_hz, 'low')
             try:
-                net, seen = step('LRA {:.0f} Hz'.format(hz), side=(hz, CHECK_HD_AMP, RESONANCE[1], 0.0))
+                label = 'LRA {:.0f} Hz'.format(hz)
+                net, seen = step(label, hz=hz, side=(hz, CHECK_HD_AMP, RESONANCE[1], 0.0))
             except OSError as e:
                 failed = e
                 break
             shown += seen
-            parts.append("{:.0f} Hz at {:.1f}: {} mg at the seat ({})".format(
-                hz, CHECK_HD_AMP, _f(cal.seat(net, scales), 0), ', '.join('{} {}'.format(w, _mg(v)) for w, v in sorted(net.items()))))
-        say("LRA tones (played path)", failed is None and shown > 0,
-            "the output failed: {}".format(failed) if failed is not None else '; '.join(parts) + ("" if shown else "; none showed"))
+            parts.append("{:.0f} Hz at {:.1f}: {}{}".format(
+                hz, CHECK_HD_AMP, "shows" if seen else "does not show",
+                ''.join(', {} {} mg (to clear: {})'.format(w, _mg(v), '-' if f is None else '{:.1f}'.format(cal.TONE_DETECT * f / cal.G * 1000.0))
+                        for w, (v, f) in tones.get(label, {}).items())))
+        # (the tone as a fitted sine against the noise at its frequency x TONE_DETECT; most of the tones have to show)
+        say("LRA tones (played path)", failed is None and 2 * shown > len(CHECK_HD),
+            "the output failed: {}".format(failed) if failed is not None else '; '.join(parts) + "; {} of {} show".format(shown, len(parts)))
         stream = rig.stream('hd')
         if stream is None or len(stream) < 2:
             say("LRA input reports", False, "its sensor sent nothing: not measured")

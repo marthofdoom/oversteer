@@ -5,6 +5,7 @@ import os
 import pickle
 import socket
 import struct
+from types import SimpleNamespace
 import threading
 import types
 import time
@@ -1635,7 +1636,7 @@ def test_a_write_only_descriptor_plays_and_stops_the_pad_where_evdevs_write_refu
     out = sp.PadOutput(dev.path, opener=lambda path: dev)
     assert out.set(0.5, 0.25, now=1.0) and out.set(0.0, 0.0, now=1.1)
     out.close()
-    assert dev.writes == [(ecodes.EV_FF, 3, 1), (ecodes.EV_FF, 3, 0), (ecodes.EV_FF, 3, 0)]
+    assert dev.writes == [(ecodes.EV_FF, 3, 1), (ecodes.EV_FF, 3, 0)]         # (off is a zero upload; the one stop is close()'s)
 
 
 def test_erm_start_per_device_motor():
@@ -1891,17 +1892,98 @@ def test_rbr_handbrake_lock_with_no_brake_stays_a_lock():
     assert min(units) >= (14.0 - 12.0) / 12.0 / ss.PEAK_RATIO - 1e-9
 
 
-def test_pad_output_off_is_the_stop_alone_with_no_upload_before_it():
-    """The kernel's rumble layer takes a playing effect out of play when it is uploaded again; a stop right after it
-    finds nothing playing and the motors run on. Off is therefore the stop, and nothing before it."""
-    dev = FakeDev('/dev/input/event28', 'pad', (ecodes.FF_RUMBLE,))
+from oversteer.seat_shaker_hd import ff_write
+
+
+class Memless(WriteOnlyFd):
+    """The kernel's rumble layer as far as an off goes (ff-memless.c): an upload to a started effect takes it out of
+    play until the next timer tick (`tick`); a stop of an effect that plays sends the motors zero at once, a stop of
+    one that does not (just uploaded) only unstarts it and sends them NOTHING. `motor`: what the motors last got."""
+    def __init__(self):
+        self.path, self.motor, self.effect = '/dev/input/event28', (0, 0), (0, 0)
+        self.started = self.playing = False
+        self.uploads = 0
+        self._open_fd()
+
+    def upload_effect(self, effect):
+        rumble = effect.u.ff_rumble_effect
+        self.effect = (rumble.strong_magnitude, rumble.weak_magnitude)
+        self.uploads += 1
+        if self.started:
+            self.playing = False
+        return 3
+
+    def _events(self):
+        for _type, _code, value in self.writes[len(getattr(self, '_done', ())):]:
+            if value:
+                self.started, self.playing = True, False
+            elif self.playing:
+                self.started = self.playing = False
+                self.motor = (0, 0)
+            else:
+                self.started = False                               # (nothing playing: nothing is sent)
+        self._done = list(self.writes)
+
+    def tick(self):
+        self._events()
+        if self.started and not self.playing:
+            self.playing, self.motor = True, self.effect
+        return self.motor
+
+    def erase_effect(self, i):
+        self._events()
+
+    def close(self):
+        pass
+
+
+def test_pad_output_off_reaches_the_motors_whenever_the_kernels_tick_comes():
+    """Off is the playing effect at magnitude 0, never a stop: a stop within a tick of an upload sends the motors
+    nothing (Memless), and they would run on. Every order of commands and ticks ends with the motors at zero."""
+    half = round(0.5 * 0xFFFF)
+    # the model shows the fault both older ways of switching off had
+    dev = Memless()
+    dev.upload_effect(sp.PadOutput._effect(SimpleNamespace(effect_id=-1), half, 0)); ff_write(dev, 3, 1)
+    assert dev.tick() == (half, 0)
+    dev.upload_effect(sp.PadOutput._effect(SimpleNamespace(effect_id=3), 0, 0)); ff_write(dev, 3, 0)      # zero, then the stop at once
+    assert dev.tick() == (half, 0)                                  # ... and the motor runs on
+    dev = Memless()
+    dev.upload_effect(sp.PadOutput._effect(SimpleNamespace(effect_id=-1), half, 0)); ff_write(dev, 3, 1)
+    ff_write(dev, 3, 0)                                             # the stop alone, before the tick of the last upload
+    assert dev.tick() == (0, 0) and not dev.started                 # (here nothing ever played; with a change of magnitude before it:)
+    dev = Memless()
+    dev.upload_effect(sp.PadOutput._effect(SimpleNamespace(effect_id=-1), half, 0)); ff_write(dev, 3, 1); dev.tick()
+    dev.upload_effect(sp.PadOutput._effect(SimpleNamespace(effect_id=3), half + 1, 0)); ff_write(dev, 3, 0)
+    assert dev.tick()[0] == half                                    # the motor runs on at the magnitude before
+
+    # the output: the tick late, early or in between, the motors end at zero
+    for ticks in ((), (0,), (1,), (0, 1), (2,)):
+        dev = Memless()
+        out = sp.PadOutput(dev.path, opener=lambda path: dev)
+        out.set(0.5, 0.0, now=100.0)
+        if 0 in ticks:
+            dev.tick()
+        out.set(0.6, 0.0, now=100.004)                              # a change of magnitude, and off in the same tick
+        if 1 in ticks:
+            dev.tick()
+        assert out.set(0.0, 0.0, now=100.005)
+        assert [w[2] for w in dev.writes] == [1]                    # no stop was written
+        if 2 in ticks:
+            dev.tick()
+        assert not out.set(0.0, 0.0, now=100.05)                    # (unchanged: nothing)
+        assert dev.tick() == (0, 0), ticks
+        # once more after OFF_AGAIN, started anew: an effect that was not playing after all plays the zero too
+        dev.started = dev.playing = False
+        dev.motor = (half, 0)                                       # (whatever left it running)
+        assert out.set(0.0, 0.0, now=100.005 + sp.PadOutput.OFF_AGAIN) and not out.set(0.0, 0.0, now=101.0)
+        assert dev.tick() == (0, 0) and dev.started
+        # on again, and closing while it plays: the zero, its tick, then the stop
+        assert out.set(0.0, 0.3, now=102.0) and dev.tick() == (0, round(0.3 * 0xFFFF))
+        slept = []
+        out._sleep = lambda seconds: (slept.append(seconds), dev.tick())
+        out.close()
+        assert slept and 0.0 < slept[0] <= sp.PadOutput.OFF_SETTLE and dev.tick() == (0, 0) and not dev.started
+    # a pad that never played has nothing to switch off
+    dev = Memless()
     out = sp.PadOutput(dev.path, opener=lambda path: dev)
-    assert out.set(0.0, 0.0, now=99.0) is False and not dev.uploads and not dev.writes      # nothing to stop yet
-    assert out.set(0.5, 0.0, now=100.0) and len(dev.uploads) == 1 and dev.writes == [(ecodes.EV_FF, 3, 1)]
-    assert out.set(0.0, 0.0, now=100.7)
-    assert len(dev.uploads) == 1                                    # no zero effect is uploaded
-    assert dev.writes == [(ecodes.EV_FF, 3, 1), (ecodes.EV_FF, 3, 0)]
-    assert not out.set(0.0, 0.0, now=100.8)
-    assert out.set(0.0, 0.3, now=101.4)                             # on again: the new magnitudes, then the start
-    assert dev.uploads[-1][1:] == (0, round(0.3 * 0xFFFF)) and dev.writes[-1] == (ecodes.EV_FF, 3, 1)
-    out.close()
+    assert out.set(0.0, 0.0, now=99.0) is False and not dev.uploads and not dev.writes

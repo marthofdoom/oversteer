@@ -471,6 +471,10 @@ class HdRelay:
                 except OSError:
                     pass
             self.done = True
+            # (how it went, for the journal: a relay that wrote nothing, or was sent nothing, is seen here)
+            logging.info("seat shaker: the relay to %s ended after %.0f s: %d packets written, %d replaced by a newer one, "
+                         "%d refused, %d input reports read%s", self.node, clock() - self.started, self.sent, self.late,
+                         self.refused, self.reports, ", the controller hung" if self.hung else "")
             for close in (self.ours.close, lambda: os.close(self.fd)):
                 try:
                     close()

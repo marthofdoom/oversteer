@@ -1584,7 +1584,7 @@ def test_the_check_passes_on_a_healthy_chair_and_is_short_and_gentle():
     assert sum(s for s, *_r in rig.holds) < 30.0 and max(s for s, *_r in driven) == run.CHECK_ON
     assert [(a, b) for _s, a, b, side in driven if not side] == [(0.30, 0.0), (0.45, 0.0), (0.60, 0.0), (0.0, 0.45), (0.0, 0.70)]
     tones = [side for _s, _a, _b, side in driven if side]
-    assert len(tones) == 3 and all(side[1] == run.CHECK_HD_AMP <= 0.4 and side[3] == 0.0 for side in tones)
+    assert len(tones) == 4 and all(side[1] == run.CHECK_HD_AMP <= 0.4 and side[3] == 0.0 for side in tones)
     assert all(abs(side[0] - hz) < 15.0 for side, hz in zip(tones, run.CHECK_HD))    # (moved off the sensors' folds)
     for (s, a, b, side), after in zip(rig.holds, rig.holds[1:]):      # a rest as long as each step
         if a or b or side:
@@ -1952,6 +1952,25 @@ def test_imu_reader_times_samples_by_the_kernels_event_clock(monkeypatch):
     finally:
         reader.close()
         os.close(w)
+    # changing the clock leaves a SYN_DROPPED in the descriptor's queue (the kernel empties it): that is no overrun,
+    # and what waited before the reader started is not a sample
+    r, w = os.pipe()
+    os.set_blocking(r, False)
+    os.write(w, run.EVENT.pack(0, 0, run.EV_SYN, run.SYN_DROPPED, 0) + run.EVENT.pack(0, 0, run.EV_ABS, 0, 7)
+             + run.EVENT.pack(0, 0, run.EV_SYN, run.SYN_REPORT, 0))
+    fresh = run.ImuReader(r, vendor=0x054c)
+    try:
+        time.sleep(0.05)
+        assert fresh.kernel_clock and fresh.dropped == 0 and len(fresh.stream()) == 0
+        os.write(w, run.EVENT.pack(0, 0, run.EV_SYN, run.SYN_DROPPED, 0))        # one while it reads is counted
+        for _ in range(200):
+            if fresh.dropped:
+                break
+            time.sleep(0.005)
+        assert fresh.dropped == 1
+    finally:
+        fresh.close()
+        os.close(w)
     # another clock than ours (a test's), or a node that does not take the request: the reading time, as before
     r, w = os.pipe()
     os.set_blocking(r, False)
@@ -1959,3 +1978,18 @@ def test_imu_reader_times_samples_by_the_kernels_event_clock(monkeypatch):
     assert not other.kernel_clock
     other.close()
     os.close(w)
+
+
+def test_the_check_finds_a_gentle_tone_under_the_sensors_whole_noise_by_its_own_frequency():
+    """An LRA at a gentle amplitude delivers a few mg: under the noise of the whole band (what the first hardware run
+    called "none showed"), well over the noise at its own frequency."""
+    def tones(rig):
+        return {name: (ok, text) for name, ok, text in run.check(rig, lambda line: None)}["LRA tones (played path)"]
+    ok, text = tones(FakeRig(full=(2.0, 3.0), noise=0.06))            # noisy sensors (6 mg): the tones' RMS does not clear them
+    assert ok and "160 Hz at 0.4: shows" in text and "3 of 4 show" in text and "to clear" in text
+
+    class Mute(FakeRig):                                              # the path plays nothing at all
+        def hold(self, seconds, strong=0.0, weak=0.0, side=None):
+            return FakeRig.hold(self, seconds, strong, weak, None)
+    ok, text = tones(Mute(full=(2.0, 3.0)))
+    assert not ok and "0 of 4 show" in text

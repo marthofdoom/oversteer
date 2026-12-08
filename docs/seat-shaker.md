@@ -501,7 +501,7 @@ a floor under its shipped default.
 15 s, gentle, nothing stored but the time it passed (`~/.cache/seat-shaker-calibrate/check-passed`); a calibration
 and an interaction pass start only within ten minutes of it (`--no-check` overrides). 2 s of rest (both sensors'
 rate, noise and gravity), the ERM pad's strong motor at 0.30, 0.45, 0.60 and its weak at 0.45, 0.70, the LRA
-controller at about 60, 120 and 250 Hz at 0.3 through the path the shaker plays (the Switch: the daemon's relay at
+controller at about 60, 120, 160 and 250 Hz at 0.4 through the path the shaker plays (the Switch: the daemon's relay at
 its 20 ms pace, not FF_RUMBLE); 0.7 s each with as long a rest. PASS or FAIL per item with the numbers, in the log:
 the sensors stream (100 Hz or more, gravity within 0.7 to 1.4 g); each motor's largest step and at least one tone
 show; the LRA controller's input reports kept coming (no gap of 0.25 s in its sensor's samples, which arrive in
@@ -513,11 +513,21 @@ shows the motion late or before it was asked for). The samples are timed by the 
 CLOCK_MONOTONIC (`EVIOCSCLOCKID`), the clock the commands use, not by when the reading thread got to them; the
 "silent" window ends 100 ms before its hold does, for samples still on their way.
 
-A pad's motors are switched off by the stop alone (`PadOutput.set`): the kernel's rumble layer (ff-memless) takes a
-playing effect out of play when it is uploaded again and plays it at its next tick, so a zero effect uploaded just
-before the stop left the stop with nothing to stop, and the motors ran on at their last magnitude. The first run of
-the check on the hardware showed exactly that (every step "still moving", the weak motor running on through the
-Switch's tones): "Silent after each step" failed for a real reason, not for its clock. The relay's own count of input
+A pad's motors are switched off by the playing effect at magnitude 0, never by a stop (`PadOutput.set`). The
+kernel's rumble layer (ff-memless) takes a playing effect out of play when it is uploaded again and plays it at its
+next timer tick; a stop that arrives before that tick finds nothing playing and sends the motors nothing, so they
+run on at their last magnitude. Until 2026-12-08 off was a zero upload and the stop at once: the motors ran on after
+every off (the first run of the check on the hardware showed it: every step "still moving", the weak motor running
+on through the Switch's tones). A stop alone has the same gap within a tick of the last change of magnitude. An
+uploaded zero has none; it is sent once more 100 ms later, started anew; the stop comes only when the output
+closes, 30 ms after its zero.
+
+The LRA's tones are judged as the calibration judges them: a sine of the tone's frequency fitted to the window,
+against the largest such fit in pieces of the rest x `TONE_DETECT`. At 0.4 these actuators deliver a few mg off
+their resonance, under the sensors' whole noise (the second hardware run read "none showed" with 11.5 mg at 137 Hz
+on the pad's sensor and 5 mg of noise) and far over the noise at one frequency. Four tones (60, 120, 160, 250 Hz);
+most have to show. The daemon logs each relay's totals when it ends (packets written, replaced, refused, input
+reports read): `journalctl -u oversteer-proxy.service | grep relay`. The relay's own count of input
 reports stays in the daemon: the check sees them through the sensor.
 
 **How the actuators act together** (`--interact`, needs a passed check; also between the check and the calibration

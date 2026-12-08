@@ -5,8 +5,8 @@ oversteer/seat_shaker_cal.py the analysis and the stored file).
     scripts/seat-shaker-calibrate.py [--list] [--check [--interact] | --interact | --check-first | --no-check] [--pad NAME] [--no-pad] [--no-hd] [--no-store]
 
 --check: the check a calibration needs first, about 15 s, gentle, nothing stored: both sensors at rest (rate, noise,
-gravity), the pad's strong motor at 0.30, 0.45, 0.60 and its weak at 0.45, 0.70, the Switch at about 60, 120 and
-250 Hz at 0.3 through the daemon's relay (the path the shaker plays), then PASS or FAIL per item: the Switch's input
+gravity), the pad's strong motor at 0.30, 0.45, 0.60 and its weak at 0.45, 0.70, the Switch at about 60, 120, 160
+and 250 Hz at 0.4 through the daemon's relay (the path the shaker plays), then PASS or FAIL per item: the Switch's input
 reports kept coming, no sensor overruns, silence after every step, the controllers hidden, their lights off. A
 calibration starts only within ten minutes of a passed check (--check-first runs both; --no-check overrides).
 --interact (after a passed check; --check --interact runs both): about 3 minutes, chair empty, every burst three times

@@ -1494,3 +1494,57 @@ def test_fd_input_device_ids_give_the_pad_its_start(monkeypatch):
     assert out.ids == (0x54c, 0x9cc) and out.starts == (0.45, 0.20)
     out.dev.close()
     os.close(r)
+
+
+def test_a_tone_reaches_the_node_through_the_output_and_the_relay_with_its_amplitude():
+    """End to end, on the real clock: HdOutput's packets of a tone, through the daemon's relay at its pace and with
+    the controller's input reports arriving on the same descriptor, come out at the node with the tone's frequency
+    and a nonzero amplitude, then silence. (Not only the silence, and not nothing.)"""
+    import threading
+    from oversteer import seat_shaker_calrun as run
+    from oversteer import seat_shaker_hd as hd
+    from tests.test_seat_shaker_hd import FakeGuard
+    node, far = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)     # the node: packets out, reports in
+    node.setblocking(False)
+    relay = sb.HdRelay(os.dup(node.fileno()), '/dev/hidraw9', watch=True)
+    theirs = os.dup(relay.theirs.fileno())
+    stop = threading.Event()
+
+    def reports():
+        while not stop.is_set():
+            try:
+                far.send(bytes(64))
+            except OSError:
+                return
+            time.sleep(0.008)
+    threading.Thread(target=reports, daemon=True).start()
+    relay.start()
+    out = hd.HdOutput('/dev/hidraw9', '/dev/input/event7', opener=lambda path: FakeGuard(path), raw_opener=lambda path: theirs)
+    rig = run.Rig(None, out, {})
+    try:
+        hz = run.played_hz(160.0, 'low')
+        side = (hz, 0.4, hd.RESONANCE[1], 0.0)
+        rig.hold(0.4, side=side)
+        rig.hold(0.2)
+        time.sleep(0.05)
+        far.setblocking(False)
+        packets = []
+        while True:
+            try:
+                packets.append(far.recv(256))
+            except BlockingIOError:
+                break
+        tone = hd.packet(0, side, side)[2:10]
+        silent = hd.NEUTRAL + hd.NEUTRAL
+        assert tone != silent and tone[3] > 0x40                      # (the low band's amplitude byte: over its zero)
+        played = [p for p in packets if p[2:10] == tone]
+        assert len(played) >= 0.4 / sb.HD_GAP * 0.6                   # most of 0.4 s at one packet a gap
+        assert all(sb.hd_packet_ok(p) for p in packets) and packets[-1][2:10] == silent
+        assert packets.index(played[0]) == 0 and all(p[2:10] in (tone, silent) for p in packets)
+        assert relay.sent == len(packets) and relay.refused == 0 and relay.reports > 10 and not relay.hung and not relay.done
+    finally:
+        stop.set()
+        out.close(wait=True)
+        relay.stop()
+        node.close()
+        far.close()
