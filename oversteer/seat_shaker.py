@@ -78,7 +78,7 @@ SURGE_TAU = 0.45                 # s: 2 to 3 visible cycles
 FIELDS = ('rpm', 'max_rpm', 'idle_rpm', 'throttle', 'brake', 'gear', 'speed', 'drivetrain', 'cylinders', 'torque',
           'running', 'handbrake', 'wheel_rot', 'wheels_speed', 'slip_ratio', 'slip_kind', 'slip_angle',
           'tyre_slip_angle', 'tyre_slip_ratio', 'combined_slip', 'surface_rumble', 'abs_active', 'car', 'yaw_rate', 'steer',
-          'clutch', 'accel', 'game', 'vel')
+          'clutch', 'accel', 'game', 'vel', 'tyre_contact', 'steps')
 
 
 _LOCKS = {}
@@ -93,6 +93,42 @@ def _road_lock(car):
         ratio = ffb_carprops.table_ratio(entry)
         _LOCKS[car] = math.radians(entry['steering_wheel_lock_deg']) / ratio if ratio else ffb_engine.RbrRack.ALIGN_LOCK
     return _LOCKS[car]
+
+
+class _Segments:
+    """RBR sends no wheel speed, but each tyre's currentSegment (0..7, the eighth of the turn on the road) counts its
+    turns: the rate of its changes over the last SPAN of them, per game step, is the wheel's rotation (rad/s, marth's
+    captures 2026-12-07: 4.07 changes per m/s of the packet's wheel speed, every wheel, both senses of turning)."""
+    SPAN = 4                           # segment changes averaged (half a turn: 3 % of quantisation at 20 m/s)
+    STEP_S = 1.0 / 720.0               # NGP's physics step, every one sent
+    GAP = 12                           # steps lost between packets beyond which the count starts again
+
+    def __init__(self):
+        self.last = None
+        self.step = None
+        self.times = [deque(maxlen=self.SPAN + 1) for _ in range(4)]
+
+    def feed(self, contact, step):
+        """Rotation (rad/s) of FL, FR, RL, RR, None until a wheel has turned SPAN segments."""
+        if not (isinstance(contact, (tuple, list)) and len(contact) == 4 and _num(step) is not None):
+            return None
+        if self.last is None or step < self.step or step - self.step > self.GAP:
+            self.times = [deque(maxlen=self.SPAN + 1) for _ in range(4)]
+        else:
+            for i in range(4):
+                if contact[i] != self.last[i]:
+                    self.times[i].append(step)
+        self.last, self.step = tuple(contact), step
+        out = []
+        for q in self.times:
+            if len(q) <= self.SPAN:
+                out.append(None)
+                continue
+            span = max(step - q[0], 1) * self.STEP_S
+            if step - q[-1] > q[-1] - q[-2]:           # slower than the last change: it can be no faster than one since
+                span = max(span, (step - q[-1]) * self.SPAN * self.STEP_S)
+            out.append(self.SPAN / span * (2.0 * math.pi / 8.0))
+        return out
 
 
 class Frame:
@@ -571,6 +607,7 @@ class Synth:
         self.engine_level = 1.0
         self.traction_level = 1.0
         self._radius = [None] * 4
+        self._segments = _Segments()
         self._car = None
         self._reset_car()
         self.line = _Shifts()
@@ -606,6 +643,7 @@ class Synth:
     def _reset_car(self):
         """What was learnt about the last car (its radius, torque, rpm range, limiter) does not carry to another."""
         self._radius = [None] * 4
+        self._segments = _Segments()
         self._torque_max = 0.0
         self._rpm_max = 0.0
         self._rpm_min = None
@@ -785,15 +823,25 @@ class Synth:
         if isinstance(ratio, (tuple, list)) and len(ratio) == 4:
             return [None if _num(r) is None else r / PEAK_RATIO for r in ratio]
         rot = getattr(s, 'wheel_rot', None)
+        shared = False
+        if rot is None and getattr(s, 'game', None) == 'rbr':     # RBR: each tyre's turning from its segment counter
+            rot = self._segments.feed(getattr(s, 'tyre_contact', None), getattr(s, 'steps', None))
+            shared = True                                       # (one set of tyres: one radius, from all four)
         if v is not None and isinstance(rot, (tuple, list)) and len(rot) == 4:
             free = throttle < 0.03 and brake < 0.03 and not getattr(s, 'handbrake', None) and v > 6.0
             out = []
+            if shared and free and all(_num(w) is not None for w in rot):
+                w = sum(abs(w) for w in rot) / 4.0
+                r = v / w if w > 1.0 else 0.0
+                if RADIUS_RANGE[0] <= r <= RADIUS_RANGE[1]:
+                    old = self._radius[0]
+                    self._radius = [r if old is None else old + 0.02 * (r - old)] * 4
             for i, w in enumerate(rot):
                 w = _num(w)
                 if w is None:
                     out.append(None)
                     continue
-                if free and abs(w) > 1.0:
+                if free and not shared and abs(w) > 1.0:
                     r = v / abs(w)
                     if RADIUS_RANGE[0] <= r <= RADIUS_RANGE[1]:
                         self._radius[i] = r if self._radius[i] is None else self._radius[i] + 0.02 * (r - self._radius[i])
@@ -805,7 +853,8 @@ class Synth:
             for a, b in ((0, 1), (2, 3)):                       # an axle's mean: in a corner the outer wheel runs fast
                 if out[a] is not None and out[b] is not None:
                     out[a] = out[b] = 0.5 * (out[a] + out[b])
-            return out
+            if any(u is not None for u in out):
+                return out
         wheels = _num(getattr(s, 'wheels_speed', None))
         if v is not None and wheels is not None:
             u = (wheels - v) / max(v, V_FLOOR) / PEAK_RATIO
