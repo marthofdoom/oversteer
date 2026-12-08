@@ -1740,7 +1740,7 @@ def test_rbr_capture_standstill_makes_no_spin():
 @pytest.mark.skipif(not os.path.exists(_CAPTURE), reason='marth\'s RBR capture of 2026-12-07')
 def test_rbr_capture_per_wheel_spin_fires_wherever_the_game_wheel_speed_does():
     """On the samples where the game's own wheel speed over the ground speed passes the peak (the launches, the slides), the
-    per-wheel path fires too (all but an axle's locked wheel): it reads each wheel and floors the spin at what the mean shows."""
+    per-wheel path fires too: it reads each wheel and floors the spin at what the mean shows."""
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
     import ffb_benchmark
@@ -1761,7 +1761,7 @@ def test_rbr_capture_per_wheel_spin_fires_wherever_the_game_wheel_speed_does():
             else:
                 missed += 1
     assert fired > 1000
-    assert missed < 0.02 * fired              # (the rest: an axle with one wheel locked and one spinning, the lock kept)
+    assert missed == 0
 
 
 def test_rbr_spin_floor_never_lifts_a_locking_wheel():
@@ -1776,8 +1776,24 @@ def test_rbr_spin_floor_never_lifts_a_locking_wheel():
     rates[0] = rates[1] = 0.0                              # the front axle locked, the mean (game) still 10 m/s against 12
     units = synth._segment_units(s, 12.0)
     assert units[0] < 0.0 and units[1] < 0.0
-    s.wheels_speed = 14.0                                  # the game's mean above the ground: spin floors the others only
-    units = synth._segment_units(s, 12.0)
+    s.wheels_speed = 14.0                                  # on the brake, the game's mean above the ground: spin floors the others only
+    units = synth._segment_units(s, 12.0, 0.5)
     floor = (14.0 - 12.0) / 12.0 / ss.PEAK_RATIO
     assert units[0] < 0.0 and units[1] < 0.0
     assert units[2] >= floor - 1e-9 and units[3] >= floor - 1e-9
+
+
+def test_rbr_handbrake_lock_with_no_brake_stays_a_lock():
+    """A rear lock on the handbrake (brake 0) while the game's mean wheel speed is above the ground: not floored away."""
+    synth = ss.Synth()
+    synth._tyre_radius = 0.315
+    rates = [60.0 * 2 * math.pi / 8, 60.0 * 2 * math.pi / 8, 0.0, 0.0]
+    synth._segments.feed = lambda contact, step: list(rates)
+    synth._segments.error = [0.0] * 4
+    synth._segments.slack = [0.0] * 4
+    s = types.SimpleNamespace(tyre_contact=(0,) * 4, steps=0, wheels_speed=14.0, handbrake=1.0)
+    units = synth._segment_units(s, 12.0, 1.0)
+    assert units[2] < -1.0 and units[3] < -1.0
+    s.handbrake = 0.0                                      # off, and nothing on the brake: the stale reading is floored
+    units = synth._segment_units(s, 12.0, 0.0)
+    assert min(units) >= (14.0 - 12.0) / 12.0 / ss.PEAK_RATIO - 1e-9

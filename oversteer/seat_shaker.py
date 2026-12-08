@@ -855,7 +855,7 @@ class Synth:
             self._lock_rate = None
         return self._lock_rate
 
-    def _segment_units(self, s, v):
+    def _segment_units(self, s, v, brake=0.0):
         """RBR: slip ratio in units of the peak per wheel from each tyre's turning (_Segments) against the car's shipped
         tyre radius (the segment counter's own geometry gives 0.313 m against the table's 0.315, and coasting wheels read
         0.98 of the ground speed, as the game's own wheel speed does: no radius is learnt). A wheel's deviation counts
@@ -884,7 +884,9 @@ class Synth:
             out[a] = out[b] = 0.5 * (out[a] + out[b])
         if wheels is not None:                                  # the game's own mean wheel speed is delivered too: wheelspin it
             spin = (wheels - v) / max(v, V_FLOOR) / PEAK_RATIO  # shows, no wheel reads under (the window lags, the radius is 1 % out)
-            out = [u if u < 0.0 or spin <= 0.0 else max(u, spin) for u in out]   # (a locking wheel keeps its own)
+            if spin > 0.0:                                      # (on the brake or the handbrake a locking wheel keeps its own)
+                free = brake <= 0.05 and not getattr(s, 'handbrake', None)
+                out = [max(u, spin) if free or u >= 0.0 else u for u in out]
         return out
 
     def _slip_units(self, s, v, throttle, brake):
@@ -899,7 +901,7 @@ class Synth:
             return [None if _num(r) is None else r / PEAK_RATIO for r in ratio]
         rot = getattr(s, 'wheel_rot', None)
         if rot is None and v is not None and getattr(s, 'game', None) == 'rbr':
-            out = self._segment_units(s, v)                     # RBR: each tyre's turning from its segment counter
+            out = self._segment_units(s, v, brake)                     # RBR: each tyre's turning from its segment counter
             if out is not None:
                 return out
         if v is not None and isinstance(rot, (tuple, list)) and len(rot) == 4:
