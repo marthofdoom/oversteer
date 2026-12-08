@@ -1306,8 +1306,8 @@ class DutyGuard:
     LIMIT and TAU are choices, not ratings: none is published for a pad's motors. What is published is life at 50 %
     duty at rated voltage (Precision Microdrives' life tests run 2 s on, 2 s off, about 1780 h mean time to failure
     for their 307-103; the usual industry test is 1 s on, 1 s off): a mean square of 0.5. That cannot be the limit
-    here, because driving already reaches it: with the shipped starts the strong motor's 30 s mean square peaks at
-    0.49 in marth's ACR captures and 0.42 in the RBR ones (scripts/seat-shaker-check.py), and a guard at 0.5 held it
+    here, because driving already passes it: with the shipped starts the strong motor's 30 s mean square peaks at
+    0.56 in marth's ACR captures and 0.42 in the RBR ones (scripts/seat-shaker-check.py), and a guard at 0.5 held it
     down for 6.8 % of one ACR drive. So LIMIT sits between what driving reaches and a held full scale (1.0), and the
     guard stops only the latter. TAU: long enough that every event of a few seconds passes whole.
     docs/seat-shaker.md, "Protection"."""

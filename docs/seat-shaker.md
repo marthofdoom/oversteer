@@ -447,21 +447,22 @@ an output and when it lets go.
 
 No rating is published for a pad's motors. What is published is life at 50 % duty at rated voltage (Precision
 Microdrives test 2 s on, 2 s off, with a mean time to failure of about 1780 h for their 307-103; the usual industry
-test is 1 s on, 1 s off): a mean square of 0.5. That cannot be the limit, because driving already reaches it: with the
-shipped starts the strong motor's 30 s mean square peaks at 0.49 in ACR and 0.42 in RBR, and a guard at 0.5 held it
+test is 1 s on, 1 s off): a mean square of 0.5. That cannot be the limit, because driving already passes it: with the
+shipped starts the strong motor's 30 s mean square peaks at 0.56 in ACR and 0.42 in RBR, and a guard at 0.5 held it
 down for 6.8 % of one ACR drive. So the limit sits between what driving reaches and a held full scale, and the guard
 stops only the latter. The 30 s is a choice too (no thermal time constant is published): every event of a few
 seconds passes whole. The DualShock 4's motors are driven by its own firmware from the USB port it declares 500 mA
 for; nothing the host sends can overdrive them, so only duration matters there.
 
-Worth knowing: ACR driving runs the strong motor at about the duty the makers' life tests use, and playing through a
+Worth knowing: ACR driving at its hardest runs the strong motor above the duty the makers' life tests use, and playing through a
 measured response curve asks for more magnitude in the middle of the range than equal steps of magnitude did.
 `scripts/seat-shaker-check.py` prints the mean square each motor reaches per capture, with the shipped starts and,
 where a calibration is stored, with the calibrated start and curve; the wear watch above is the check on the motors
 themselves.
 
-In driving the guard does not engage: `scripts/seat-shaker-check.py` over marth's captures (ACR and RBR) holds every
-motor and the Switch 0.00 % of the time; the highest mean square is 0.49 (strong), 0.45 (weak) and 0.51 (Switch)
+In driving the guard does not engage: `scripts/seat-shaker-check.py` over thirteen of marth's captures (nine RBR, four
+ACR, about 2.4 hours) holds every motor and the Switch 0.00 % of the time; the highest mean square is 0.56 (strong),
+0.45 (weak) and 0.51 (Switch)
 against a threshold of 0.675. It engages on abuse: the throttle held flat on the limiter with the wheels spinning for
 minutes (`tests/test_seat_shaker_cal.py`).
 
