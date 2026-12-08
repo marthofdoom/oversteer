@@ -48,6 +48,7 @@ def run(path, engine, traction, out, listing=False, fast=False):
         else:
             n = 0
         last_t = t
+        synth.idle_time = lambda t=t: t                 # the idle learner runs on capture time, not wall time
         synth.update(ss.Frame(ss.frame_of(s)))          # what the shaker process sees, not the Sample
         if synth.line.ratios():
             kept = synth.line.ratios()
