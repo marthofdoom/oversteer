@@ -214,18 +214,27 @@ def transfer(ratios, hz):
     return ratios[-1][1]
 
 
+NEAR_OCTAVES = 0.5              # a band's tone this near the moved content's frequency may carry it (a choice)
+
+
 def take_load(side, share, ratios, hz, limits=()):
-    """Vibration a pad's guarded motor could not deliver, played by the actuators' low band instead. `share`: what is
-    missing, as a share of the pad's strong motor at full (delivered vibration); `ratios`: the calibrated transfer
-    (`transfer`); `limits`: the band's measured amplitude limits (amp_limit); `hz`: where to play it while the low band is silent (the crossover; not under the band's lowest
-    frequency). It is added to what the band plays as power (two vibrations that are not in step), at the amplitude
-    the calibration says delivers that much at that frequency, up to full amplitude. Returns (side, the share still
-    missing): what the band cannot reach stays missing."""
-    if share <= 0.0 or not ratios:
+    """Vibration a pad's guarded motor could not deliver, played by the actuators' low band instead, at ITS OWN
+    frequency: the controllers play what the telemetry says, so the content is never merged into another tone.
+    `share`: what is missing, as a share of the pad's strong motor at full (delivered vibration); `ratios`: the
+    calibrated transfer (`transfer`); `hz`: the moved content's frequency (seat_shaker.content_hz; played at the
+    band's lowest frequency where it is under it); `limits`: the band's measured amplitude limits (amp_limit).
+    While the low band is silent it plays the content at that frequency. While it plays a tone within NEAR_OCTAVES
+    of it, the content is added to that tone as power (two vibrations that are not in step). While it plays any
+    other tone nothing is moved: the share stays missing. The amplitude is the one the calibration says delivers
+    that much at that frequency, up to the band's limit. Returns (side, the share still missing)."""
+    if share <= 0.0 or not ratios or not hz:
         return side, max(share, 0.0)
-    low_hz, low, high_hz, high = side if side is not None else (hz, 0.0, RESONANCE[1], 0.0)
+    own = min(max(hz, LOW_HZ[0]), LOW_HZ[1])
+    low_hz, low, high_hz, high = side if side is not None else (own, 0.0, RESONANCE[1], 0.0)
     if low <= 0.0:
-        low_hz = min(max(hz, LOW_HZ[0]), LOW_HZ[1])
+        low_hz = own
+    elif abs(math.log2(low_hz / own)) > NEAR_OCTAVES:            # (the band has another tone: the content is not its)
+        return side, share
     gain = transfer(ratios, low_hz)
     if not gain > 0.0:
         return side, share
@@ -240,43 +249,54 @@ def take_load(side, share, ratios, hz, limits=()):
 class SagWatch:
     """The actuators' own check on heating while they play, from the controller's motion sensor: a coil that warms
     has more resistance (copper: +0.39 % per K) and delivers less for the same command. Per WINDOW_S the sensor's
-    vibration (each axis high-passed at HIGHPASS_HZ: gravity and the driver's movements go, and a sample rate under
-    the frequency played does not matter, a folded sine keeps its power) is set against what the commands of that
-    window should have delivered by the calibration (`own`: ((Hz, m/s2 per unit of amplitude), ...) on this sensor,
-    transfer). With someone in the seat that ratio is not the empty chair's, so it is compared with ITSELF: per third
-    of an octave of the frequency played, the mean of the first BASE windows is the cold figure. A window counts only
-    where the actuators' own part is SHARE of what the sensor should see (`far`: the pad's motors' part, by the
+    vibration (each axis high-passed at HIGHPASS_HZ: gravity and the driver's movements go) is set against what the
+    commands of that window should have delivered by the calibration (`own`: ((Hz, m/s2 per unit of amplitude), ...)
+    on this sensor, transfer). The sensor samples slower than the actuators play, so a tone folds (its power
+    survives), and one that folds near 0 Hz is then taken off by the high-pass: what is expected is weighed by the
+    filter's own gain at the folded frequency (seen_gain, the sample rate measured), and a window where most of what
+    was played is hidden that way does not count.
+
+    With someone in the seat the ratio is not the empty chair's, so it is compared with ITSELF: per third of an
+    octave of the frequency played, the mean of the first BASE windows is the cold figure. A window counts only where
+    the actuators' own part is SHARE of what the sensor should see (`far`: the pad's motors' part, by the
     calibration) and clears the sensor's noise.
 
-    `sag` is the smoothed share the response is under the cold figure (TAU). Past `threshold` (SAG, or 3 x the
-    calibration's repeat spread where that is more) for HOLD_S it is taken as heating: `scale`, which the caller
-    multiplies the amplitudes by, goes down one STEP (to MIN_SCALE at most); back within half the threshold for
-    HOLD_S it goes up one. SAG 0.15 is about 40 K of copper; STEP halves the heating. All of these are choices: no
-    thermal figure is published for these actuators, and none has been measured on one yet."""
+    `sag` is the smoothed share the response is under the cold figure (TAU). Heating needs energy in: a sag counts
+    only while the mean square amplitude of the last TAU_DOSE s is DOSE or more. Past `threshold` (SAG, or 3 x the
+    calibration's repeat spread where that is more) for HOLD_S it is taken as heating and `scale`, which the caller
+    multiplies the amplitudes by, goes to STEP (half the heating); once. Heat would then go: back within half the
+    threshold for HOLD_S, `scale` is 1 again. A sag that has not gone RELEARN_S after the step was not heat but the
+    seat (the driver sits differently, the mount moved): the cold figures are learnt again and `scale` is 1; it
+    never goes further down. SAG 0.15 is about 40 K of copper. All of these are choices: no thermal figure is
+    published for these actuators, and none has been measured on one yet."""
 
-    HIGHPASS_HZ = 20.0
+    HIGHPASS_HZ = 10.0
     WINDOW_S = 1.0
     SHARE = 0.8
+    SEEN = 0.5                   # the share of what was played that must pass the high-pass for a window to count
     BASE = 20
     TAU = 20.0
     SAG = 0.15
     HOLD_S = 20.0
     STEP = 0.7
-    MIN_SCALE = 0.34
+    MIN_SCALE = STEP
+    RELEARN_S = 180.0
+    DOSE = 0.1
+    TAU_DOSE = 60.0
     CLEAR = 3.0                  # x the sensor's noise: what a window's expected vibration must be to count
 
     def __init__(self, own, spread=None, noise=0.0, acts=True):
         self.own, self.noise, self.acts = own, noise or 0.0, acts
         self.threshold = max(self.SAG, 3.0 * (spread or 0.0))
-        self.scale, self.sag = 1.0, 0.0
-        self.windows = self.counted = self.steps = 0
+        self.scale, self.sag, self.dose, self.rate = 1.0, 0.0, 0.0, None
+        self.windows = self.counted = self.steps = self.relearnt = 0
         self._base = {}                              # third of an octave -> [sum of log ratios, how many]
         self._level = 0.0
-        self._over = self._under = 0.0
+        self._over = self._under = self._since = 0.0
         self._last, self._hp = None, [0.0, 0.0, 0.0]
         self._t_last = None
         self._sum = self._n = 0
-        self._time = self._own = self._far = self._bin = 0.0
+        self._time = self._own = self._raw = self._far = self._bin = 0.0
 
     def sample(self, t, a):
         """One sensor sample: its time (s) and acceleration (three axes, m/s2)."""
@@ -289,28 +309,55 @@ class SagWatch:
             self._n += 1
         self._last, self._t_last = a, t
 
+    def seen_gain(self, hz):
+        """The share of a tone's power that sample()'s high-pass lets through at the measured sample rate: the tone
+        folded onto the sampled band, through the filter as it is computed (1 while the rate is not known)."""
+        if not self.rate:
+            return 1.0
+        w = 2.0 * math.pi * abs(hz - self.rate * round(hz / self.rate)) / self.rate
+        k = 1.0 / (1.0 + 2.0 * math.pi * self.HIGHPASS_HZ / self.rate)
+        return k * k * (2.0 - 2.0 * math.cos(w)) / (1.0 + k * k - 2.0 * k * math.cos(w))
+
     def drive(self, side, dt, far=0.0):
         """What was sent for the last `dt` s: `side` ((low Hz, amplitude, high Hz, amplitude) or None) and `far`, the
         vibration the pad's motors should add at this sensor (m/s2, by the calibration). Returns `scale`."""
+        square = 0.0
         if side is not None:
-            low = side[1] * transfer(self.own, side[0])
-            high = side[3] * transfer(self.own, side[2])
-            self._own += (low * low + high * high) * dt
-            self._bin += math.log2(side[0] if low >= high else side[2]) * (low * low + high * high) * dt
+            low = (side[1] * transfer(self.own, side[0])) ** 2
+            high = (side[3] * transfer(self.own, side[2])) ** 2
+            self._raw += (low + high) * dt
+            self._own += (low * self.seen_gain(side[0]) + high * self.seen_gain(side[2])) * dt
+            self._bin += math.log2(side[0] if low >= high else side[2]) * (low + high) * dt
+            square = side[1] * side[1] + side[3] * side[3]
+        self.dose += (square - self.dose) * (1.0 - math.exp(-max(dt, 0.0) / self.TAU_DOSE))
         self._far += far * far * dt
         self._time += dt
         if self._time >= self.WINDOW_S:
             self._window()
         return self.scale if self.acts else 1.0
 
+    def _relearn(self):
+        self._base, self._level, self.sag = {}, 0.0, 0.0
+        self._over = self._under = self._since = 0.0
+        self.scale = 1.0
+        self.relearnt += 1
+
     def _window(self):
-        span, own, far, n, total = self._time, self._own / self._time, self._far / self._time, self._n, self._sum
-        key = round(3.0 * self._bin / self._own) if self._own > 0.0 else None
-        self._time = self._own = self._far = self._bin = 0.0
+        span, own, raw, far, n, total = self._time, self._own / self._time, self._raw / self._time, self._far / self._time, self._n, self._sum
+        key = round(3.0 * self._bin / self._raw) if self._raw > 0.0 else None
+        self._time = self._own = self._raw = self._far = self._bin = 0.0
         self._sum = self._n = 0
         self.windows += 1
+        known = self.rate is not None
+        if n >= 16:                                  # (the sensor's rate, as it is: the folds depend on it)
+            self.rate = n / span if self.rate is None else self.rate + 0.1 * (n / span - self.rate)
+        if self.scale < 1.0:
+            self._since += span
+            if self._since >= self.RELEARN_S:        # (backed off and still down: not heat, the seat changed)
+                self._relearn()
+                return
         floor = self.CLEAR * self.noise
-        if key is None or n < 16 or own < floor * floor or own < self.SHARE * (own + far):
+        if key is None or not known or n < 16 or own < floor * floor or own < self.SHARE * (own + far) or own < self.SEEN * raw:
             return
         seen = total / n - self.noise * self.noise
         if seen <= 0.0:
@@ -324,13 +371,14 @@ class SagWatch:
         self.counted += 1
         self._level += (value - base[0] / base[1] - self._level) * (1.0 - math.exp(-span / self.TAU))
         self.sag = 1.0 - math.exp(self._level)
-        self._over = self._over + span if self.sag > self.threshold else 0.0
+        dosed = self.dose >= self.DOSE
+        self._over = self._over + span if self.sag > self.threshold and dosed else 0.0
         self._under = self._under + span if self.sag < 0.5 * self.threshold else 0.0
-        if self._over >= self.HOLD_S and self.scale > self.MIN_SCALE:
-            self.scale, self._over = max(self.scale * self.STEP, self.MIN_SCALE), 0.0
+        if self._over >= self.HOLD_S and self.scale >= 1.0:
+            self.scale, self._over, self._since = self.STEP, 0.0, 0.0
             self.steps += 1
         elif self._under >= self.HOLD_S and self.scale < 1.0:
-            self.scale, self._under = min(self.scale / self.STEP, 1.0), 0.0
+            self.scale, self._under = 1.0, 0.0
 
 
 def encode_side(low_hz, low_amp, high_hz, high_amp):

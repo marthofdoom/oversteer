@@ -18,7 +18,7 @@ rests at least as long as it ran: the 50 % duty its makers' life tests run at):
 3. The Switch's actuators: the low band at ten frequencies (seven of them from 41 to 200 Hz), the high band at
    three, HD_ON s on and HD_OFF s off, the amplitude rising through HD_AMPS and the ladder ending at the first step
    whose response is no longer linear (seat_shaker_cal.hd_onset: the amplitude limit); then HD_REPEATS bursts of one
-   signal (the repeat spread). A frequency is first moved off the folds that a
+   signal first (the repeat spread; a step that is not linear is played once more before it counts). A frequency is first moved off the folds that a
    sensor cannot read (seat_shaker_cal.clear_frequency) and measured as the frequency the controller really plays
    (its 1/32-octave step).
 About three minutes. Ctrl-C (or any error) silences everything on the way out.
@@ -44,7 +44,7 @@ ERM_COARSE = tuple(round(0.1 * i, 3) for i in range(1, 11))
 ERM_FINE = 0.025
 HD_ON, HD_OFF, HD_MEASURE_S = 0.5, 0.25, 0.3
 HD_AMPS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.98)       # rising gently; a frequency's ladder ends at the first step that is not linear
-HD_REPEATS, HD_REPEAT_AMP = 3, 0.4
+HD_REPEATS, HD_REPEAT_AMP = 3, 0.2                # (before the sweep: an amplitude every ladder passes early)
 HD_LOW = (41.0, 50.0, 63.0, 80.0, 100.0, 126.0, 160.0, 200.0, 250.0, 320.0)
 HD_HIGH = (160.0, 320.0, 640.0)
 
@@ -368,7 +368,7 @@ def _erm_motor(rig, index, noise, rates, out):
     return motor
 
 
-def _hd_band(rig, band, frequencies, rest, noise, rates, out):
+def _hd_band(rig, band, frequencies, rest, noise, rates, spread, out):
     """[(Hz played, seat_shaker_cal.hd_point, the ladder, the amplitude the response stopped being linear from or
     None)] of one band. Each frequency's amplitude goes up step by step and stops at the first step whose response
     is no longer linear (seat_shaker_cal.hd_onset, on the Switch's own sensor where it is read): nothing is played
@@ -384,16 +384,27 @@ def _hd_band(rig, band, frequencies, rest, noise, rates, out):
         floor = {which: cal.tone_noise(stream, hz, HD_MEASURE_S) for which, stream in rest.items()}
         judge = 'hd' if 'hd' in rest else 'erm'
         ladder, whole, onset = [], [], None
-        for amp in HD_AMPS:
+        def step(amp):
             side = (hz, amp, RESONANCE[1], 0.0) if band == 'low' else (RESONANCE[0], 0.0, hz, amp)
             rig.hold(HD_ON, side=side)
             t_off = rig.hold(HD_OFF)
-            ladder.append((amp, _views(rig, t_off - HD_MEASURE_S, t_off, lambda cut: cal.tone(cut, hz))))
-            whole.append(_views(rig, t_off - HD_MEASURE_S, t_off, cal.rms).get(judge))
-            onset = cal.hd_onset([(a, v.get(judge), w) for (a, v), w in zip(ladder, whole)],
-                                 floor.get(judge), (noise.get(judge) or {}).get('a_max'))
-            if onset is not None:
-                break
+            return (_views(rig, t_off - HD_MEASURE_S, t_off, lambda cut: cal.tone(cut, hz)),
+                    _views(rig, t_off - HD_MEASURE_S, t_off, cal.rms).get(judge))
+
+        def judged():
+            return cal.hd_onset([(a, v.get(judge), w) for (a, v), w in zip(ladder, whole)],
+                                floor.get(judge), (noise.get(judge) or {}).get('a_max'), spread)
+        for amp in HD_AMPS:
+            views, rms = step(amp)
+            ladder.append((amp, views))
+            whole.append(rms)
+            onset = judged()
+            if onset is not None:                        # (once more, the same step: one noisy burst is no limit)
+                views, rms = step(amp)
+                ladder[-1], whole[-1] = (amp, views), rms
+                onset = judged()
+                if onset is not None:
+                    break
         point = cal.hd_point(ladder[:-1] if onset is not None else ladder, floor)
         out("  {} band {:.0f} Hz: response per unit {}  shows from {}  {}".format(
             band, hz, ' '.join('{} {}'.format(s, _f(g, 4)) for s, g in sorted(point['gain'].items())),
@@ -403,13 +414,13 @@ def _hd_band(rig, band, frequencies, rest, noise, rates, out):
     return rows
 
 
-def _hd_repeat(rig, rates, limits, out):
-    """HD_REPEATS bursts of one signal: what the Switch's own sensor (else the pad's) sees each time. How far they are
-    apart is what a change of the response must clear to mean anything (the live watch, the wear watch)."""
+def _hd_repeat(rig, rates, out):
+    """HD_REPEATS bursts of one signal, before the sweep: what the Switch's own sensor (else the pad's) sees each
+    time. How far they are apart is what a change of the response must clear to mean anything (the sweep's linearity,
+    the live watch, the wear watch)."""
     from .seat_shaker_hd import RESONANCE
     hz = played_hz(cal.clear_frequency(played_hz(RESONANCE[0], 'low'), list(rates.values())), 'low')
-    from .seat_shaker_hd import amp_limit, clean_limits
-    amp = min(HD_REPEAT_AMP, amp_limit(clean_limits([row[:2] for row in limits]), hz))     # (never over what the sweep just found)
+    amp = HD_REPEAT_AMP
     values = []
     for _ in range(HD_REPEATS):
         rig.hold(HD_ON, side=(hz, amp, RESONANCE[1], 0.0))
@@ -460,10 +471,11 @@ def run(rig, out=print):
                           'coupling': {name: cal.coupling(m['full'].get('own'), m['full'].get('far')) for name, m in motors.items()}}
     if rig.has('hd'):
         out("Switch actuators: each step {:.2f} s on, {:.2f} s off".format(HD_ON, HD_OFF))
-        bands = {'low': _hd_band(rig, 'low', HD_LOW, rest, noise, rates, out),
-                 'high': _hd_band(rig, 'high', HD_HIGH, rest, noise, rates, out)}
+        repeat = _hd_repeat(rig, rates, out)
+        spread = cal._spread(repeat)
+        bands = {'low': _hd_band(rig, 'low', HD_LOW, rest, noise, rates, spread, out),
+                 'high': _hd_band(rig, 'high', HD_HIGH, rest, noise, rates, spread, out)}
         limits = _hd_limits(bands)
-        repeat = _hd_repeat(rig, rates, limits, out)
         reference = erm_hz = None
         strong = (results.get('erm') or {}).get('motors', {}).get('strong')
         if strong and strong['start'] is not None:

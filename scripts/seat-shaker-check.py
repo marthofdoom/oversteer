@@ -8,8 +8,9 @@ time each motor is above its start threshold, and the share of time each tractio
 all of the drive, on launches (speed under 12 m/s, throttle over 0.8), under braking (brake over 0.3) and in steady cruising
 (speed over 15 m/s, speed within 0.3 m/s over the second before and after, throttle under 0.6, no brake, which must stay quiet).
 Then the protection, as the shaker process applies it. First each pad motor's guard alone (seat_shaker.DutyGuard, the
-shipped starts): the share of its playing time it is held down and the highest mean square drive reached against the
-limit. Then with a calibration, where the load is shared (seat_shaker.share_load, seat_shaker_hd.take_load): how often a
+shipped starts, the pad playing everything): the share of its playing time it is held down and the highest mean square drive reached against the
+limit. Then with a calibration and the pad beside the Switch controller
+(each part split at the crossover, as the shaker process does it), where the load is shared (seat_shaker.share_load, seat_shaker_hd.take_load): how often a
 guard engages, how often the other motor and the Switch make the vibration up in full, what is still missing, what each
 motor runs at, and how often the Switch's amplitude limits hold. The calibration is the stored one; without one (or
 with --plausible) a stand-in that is stated in the output: it shows how the sharing behaves, not what this seat does.
@@ -86,21 +87,34 @@ def calibrated(stand_in=False, weak_full=WEAK_FULL):
 
 
 class Shared:
-    """One drive through the pad's guards with the load shared, as the shaker process does it."""
+    """One drive through the pad's guards with the load shared, as the shaker process does it with a pad and the
+    Switch controller both open: its own synth, each part split at the crossover (the pad: the low share on its strong
+    motor, the Switch: the high share), then the guards, the other motor, the Switch's low band."""
 
-    def __init__(self, rig):
+    def __init__(self, rig, engine=1.0, traction=1.0):
         self.rig, self.guards, self.on = rig, (ss.DutyGuard(), ss.DutyGuard()), [False, False]
+        self.synth, self.xo = ss.Synth(), ss.ErmMapper(split=ss.SPLIT_HZ)
+        self.synth.set_levels(engine, traction)
         self.mapper = sh.HdMapper(compensate=True, limits=rig.limits)
         self.heat, self.square, self.asked = [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]
         self.time = self.playing = self.engaged = self.whole = self.short = 0.0
         self.hd_square = self.hd_moved = 0.0
 
-    def step(self, amplitudes, parts, t, dt):
-        rig = self.rig
+    def step(self, frame, t, n):
+        rig, synth, dt = self.rig, self.synth, n / ss.RATE
+        synth.idle_time = lambda: t
+        synth.update(frame)
+        if not n:
+            return
+        waves, gains = synth.render_parts(n), ss.part_gains(synth.parts, ss.SPLIT_HZ)
+        mix = [[sum(gains[p][k] * waves[p][i] for p in names) for i in range(n)]
+               for names in (ss.ENGINE_PARTS, ss.TRACTION_PARTS) for k in (0, 1)]
+        amplitudes = ss.route_magnitudes(self.xo.feed_split(*mix), 'low')
+        parts = synth.parts
         wanted = [ss.ErmMapper.magnitude(a, self.on[i], rig.starts[i], rig.curves[i]) for i, a in enumerate(amplitudes)]
         self.on[:] = [v > 0.0 for v in wanted]
         m, info = ss.share_load(wanted, self.guards, rig.curves, dt)
-        side = self.mapper.bands(parts, t)[0]
+        side = self.mapper.bands(parts, t, 'high', ss.SPLIT_HZ)[0]
         self.time += dt
         if any(wanted):
             self.playing += dt
@@ -108,7 +122,7 @@ class Shared:
             missing = sp._missing(rig, info)
             if missing > 0.0 and rig.transfer:
                 before = side
-                side, missing = sh.take_load(side, missing, rig.transfer, ss.SPLIT_HZ, rig.limits)
+                side, missing = sh.take_load(side, missing, rig.transfer, ss.content_hz(parts), rig.limits)
                 self.hd_moved += dt * (side != before)
             short = sp._shortfall(rig, info, missing)
             self.engaged += dt
@@ -144,7 +158,7 @@ def run(path, engine, traction, out, listing=False, fast=False, rig=None):
     rows = []
     last_t = None
     guards, heat = (ss.DutyGuard(), ss.DutyGuard()), [0.0, 0.0]
-    shared = Shared(rig or calibrated())
+    shared = Shared(rig or calibrated(), engine, traction)
     seen, events, kept, game = 0, [], {}, None
     for t, s in samples:
         game = game or getattr(s, 'game', None)
@@ -155,12 +169,15 @@ def run(path, engine, traction, out, listing=False, fast=False, rig=None):
             n = 0
         last_t = t
         synth.idle_time = lambda t=t: t                 # the idle learner runs on capture time, not wall time
-        synth.update(ss.Frame(ss.frame_of(s)))          # what the shaker process sees, not the Sample
+        frame = ss.Frame(ss.frame_of(s))
+        synth.update(frame)                             # what the shaker process sees, not the Sample
         if synth.line.ratios():
             kept = synth.line.ratios()
         if synth.line.count != seen:
             events.extend(list(synth.line.events)[-(synth.line.count - seen):])
             seen = synth.line.count
+        if not fast:
+            shared.step(frame, t, n)
         if fast:                                         # the shifts only: the clock is all the render gives them
             synth._clock += n / ss.RATE
             continue
@@ -171,7 +188,6 @@ def run(path, engine, traction, out, listing=False, fast=False, rig=None):
             for i in (0, 1):
                 guards[i].feed(magnitudes[i], n / ss.RATE)
             heat = [max(h, g.heat) for h, g in zip(heat, guards)]
-            shared.step((strong, weak), synth.parts, t, n / ss.RATE)
         rows.append((t, s.speed or 0.0, s.throttle or 0.0, s.brake or 0.0, synth.engine_hz,
                      *magnitudes,
                      tg['spin'] > FIRE, tg['lock'] > FIRE, tg['abs'] > FIRE, tg['slide'] > FIRE))

@@ -394,10 +394,13 @@ magnitude twice per motor, a second each.
    under the first step that showed in steps of 0.025, then 1.0 again (how well the run repeats).
 3. The Switch's actuators: ten frequencies of the low band (seven from 41 to 200 Hz, where the response is unknown),
    three of the high band (0.5 s on, 0.25 s off). At each frequency the amplitude goes up in ten steps, 0.1 to 0.98,
-   and the ladder ends at the first step whose response is no longer linear (below): nothing is played over it. The
-   noise a step must clear is fitted on pieces of the rest as long as a step's window. Then three bursts of one
-   signal (160 Hz, 0.4 or the limit just found): how well the controller repeats. The frequency mapping itself is
-   not calibrated (it is right; confirmed by feel).
+   and the ladder ends at the first step whose response is no longer linear (below): nothing is played over it. A
+   step that fails is played once more before it counts, so one noisy burst is no limit. The noise a step must clear
+   is fitted on pieces of the rest as long as a step's window. Before the sweep, three bursts of one signal (160 Hz,
+   0.2): how well the controller repeats. Test frequencies are also moved off a quarter and a third of either
+   sensor's sample rate (50, 66.7, 150 Hz at 200 Hz), where the third or second harmonic would fold onto the tone
+   itself and hide a response that is no longer linear. The frequency mapping itself is not calibrated (it is right;
+   confirmed by feel).
 
 What is found, and what the shaker does with it (stored per controller under `vendor:product:address` in
 `seat-shaker-calibration.json` in the app's data folder; a controller without a calibration plays the shipped values):
@@ -423,7 +426,8 @@ What is found, and what the shaker does with it (stored per controller under `ve
 - **Strengths**: the stronger of the two (the Switch taken as the geometric mean from the crossover up) is turned
   down to the other in the per-output strength settings, once; they stay adjustable.
 - **Amplitude limit per frequency** of the Switch (`seat_shaker_cal.hd_onset`): on its own sensor, the amplitude from
-  which the fitted sine falls 10 % under the line through the steps before it, or from which what there is beside the
+  which the fitted sine falls 10 % (or 3 x the unit's repeat spread, where that is more) under the line through the steps
+  before it, or from which what there is beside the
   sine (harmonics, knocks: they fold, but their power stays in the whole RMS) grows by 0.3 of the sine. Either is the
   sign of the moving mass reaching the end of its travel or of the drive saturating. Both are judged only once three
   steps show and only where the difference clears the noise. The shaker then stays at 0.7 of that amplitude at that
@@ -444,7 +448,7 @@ clunk is routed by what the motor can do. Their sizes and timing stay the synth'
 **Wear watch.** Every run is kept with its date (the last 50 per controller). A later run flags a motor whose start
 moved by 0.05 or more, or whose vibration at full changed by more than three times the runs' own repeat spread (and at
 least 15 %), a Switch response that changed by more than 30 % at a frequency, and a Switch amplitude limit that came
-down at a frequency (its response stops being linear earlier than it did); the window's calibration row and the log
+down at a frequency by more than one step of the ladder (its response stops being linear earlier than it did); the window's calibration row and the log
 show it.
 
 ## Protection against hours of high output
@@ -475,69 +479,83 @@ what a guard takes off a motor is not dropped. With a calibration (`seat_shaker.
    what was asked for. Two vibrations that are not in step add as powers, so the other motor's response squared grows
    by what the held one's lost. It is never raised over its own ceiling, always rounded down, and a motor that is off
    is only started where what is missing is at least what it delivers at its start;
-2. what the two motors cannot make up goes to the Switch's low band (`seat_shaker_hd.take_load`), by the calibrated
-   transfer between the two controllers (the Switch at full amplitude over the pad's strong motor at full, per
-   frequency): added as power to what the band plays, at the frequency it is playing, or at the crossover while it
-   is silent, up to the band's amplitude limit;
+2. what the two motors cannot make up goes to the Switch's low band (`seat_shaker_hd.take_load`), at the frequency
+   the telemetry gives that content (`seat_shaker.content_hz`: the firing frequency, the clunk's 32 Hz, a traction
+   part's own; played at 41 Hz, the band's lowest, where it is under it), by the calibrated transfer between the two
+   controllers (the Switch at full amplitude over the pad's strong motor at full, per frequency). Only while the
+   band is silent, or while its own tone is within half an octave of that frequency (then it is added to that tone
+   as power). While the band plays any other tone nothing is moved: merging the pad's rumble into the engine's tone
+   would make that tone louder than the telemetry says;
 3. what is still missing is missing: the log says how much ("protection reduces ...").
 
-Nothing is added: the vibration delivered is never more than was asked for. What changes is which actuator makes it,
-and so its frequency: a strong motor's low rumble made up by the weak motor or by the Switch is the same size and
-higher in pitch. Without a calibration there are no response curves and the guard only holds.
+Nothing is added: the vibration delivered is never more than was asked for, and no tone is made louder than the
+telemetry has it. The one change of pitch left is the pad's own second motor (step 1), which turns faster than the
+strong one. Without a calibration there are no response curves and the guard only holds.
 
-`scripts/seat-shaker-check.py` over thirteen of marth's captures (nine RBR, four ACR, about 2.4 hours). No calibration
-of the real controllers exists yet, so the sharing ran with a stand-in the script states (the shipped starts,
-vibration with the square of the motor's speed, the weak motor half the strong one at full, the Switch equal to the
-strong motor at 80 Hz and rising with the square of the frequency to 160 Hz). It shows how the sharing behaves, not
-what this seat does; the weak motor's size barely matters (0.3 to 1.0 of the strong one: the same within 3 points):
+`scripts/seat-shaker-check.py` over thirteen of marth's captures (nine RBR, four ACR, about 2.4 hours), the pad beside
+the Switch controller as the shaker routes them (each part split at the 80 Hz crossover: the pad's strong motor plays
+the low share, its weak motor only what sharing gives it). No calibration of the real controllers exists yet, so the
+sharing ran with a stand-in the script states (the shipped starts, vibration with the square of the motor's speed,
+the weak motor half the strong one at full, the Switch equal to the strong motor at 80 Hz and rising with the square
+of the frequency to 160 Hz). It shows how the sharing behaves, not what this seat does.
 
-| | RBR (9 drives) | ACR (4 drives) |
-|---|---|---|
-| a guard engaged, share of the playing time | 0 to 0.7 % | 0, 0, 2.7 and 3.9 % |
-| of that, the vibration made up in full (within 3 %) | 84 to 100 % | 56 and 69 % |
-| mean shortfall while engaged | 0.4 to 1.0 % | 2.0 and 14.1 % |
-| vibration missing over the whole playing time | at most 0.005 % | 0.08 and 0.38 % |
-
-Over all thirteen: a guard engaged about 1.1 % of the time, the vibration was made up in full 66 % of that, and
-0.07 % of the vibration is missing. Where it is not made up, both motors are at their limit at once (9 of every 10
-seconds of shortfall in the worst drive) and the Switch's low band at 80 Hz has no room left. Each motor's mean square
-over a whole drive is far under the limit: strong 0.17 (0.08 to 0.32 per drive), weak 0.28 (0.16 to 0.39); the limit
-is reached over half-minutes, where both peak at 0.49. The guards alone, without sharing, held the strong motor 6.8 %
-of one ACR drive and nothing else.
+- In twelve of the thirteen drives no guard engages: the strong motor's 30 s mean square peaks at 0.15 to 0.42.
+- In one ACR drive (20261120-160937) a guard is engaged 3.5 % of the playing time. Of that, the vibration is made up
+  in full (within 3 %) 59 % of the time, the mean shortfall while engaged is 6.5 %, and 0.22 % of that drive's
+  vibration is missing. The Switch takes load in 42 % of the engaged time.
+- What keeping the pitch costs: with the content merged into whatever tone the Switch's low band was playing (the
+  rule before), the same drive was made up in full 77 % of the engaged time, with a mean shortfall of 3.9 % and
+  0.13 % missing. The difference is vibration that is now left out, not played an octave or more up.
+- Each motor's mean square over a whole drive is far under the limit: strong 0.06 to 0.26; the weak motor is silent
+  but for the sharing (0.004 in that drive, 0.12 at its highest half-minute).
+- The pad alone, playing everything on both motors without a Switch controller and without sharing: the guard held
+  the strong motor 6.8 % of that ACR drive and nothing in the other twelve.
 
 **The Switch's amplitude limits.** `HdMapper(limits=)` holds each band's amplitude under the calibrated limit at the
 frequency it plays; `take_load` respects it too. The log says once when it first holds. How often it holds depends
 wholly on what the sweep finds: where the response is linear to the top, never. If the response left the line from
 0.8 at the 160 Hz resonance (limit 0.56 there, tapering to none at 80 and 320 Hz; an assumption, to see the cost), it
-would hold on 30 to 43 % of the passes in which the Switch plays in those captures: the Switch spends much of a drive
+would hold on 21 to 35 % of the passes in which the Switch plays in those captures: the Switch spends much of a drive
 near its resonance at a high amplitude. So a limit found there is worth a second look before it is trusted (a rattle
 of the mount reads the same), and the 0.7 is the number to revisit.
 
 **The Switch's own check while it plays** (`seat_shaker_hd.SagWatch`, fed by `seat_shaker_process.HdWatch`). A coil
 that heats has more resistance (copper: +0.39 % per K) and delivers less for the same command. The shaker reads the
 Switch's motion sensor while it plays (read-only, through the proxy service as the calibration does; the node's fuzz
-is 0 meanwhile and put back). Per second it sets the vibration the sensor saw (each axis high-passed at 20 Hz, so
-gravity and the driver's movements go; a sample rate under the frequency played does not matter, a folded sine keeps
-its power) against what that second's commands should have delivered by the calibration's response on that sensor.
-With someone in the seat that ratio is not the empty chair's, so it is compared with itself: per third of an octave
+is 0 meanwhile and put back). Per second it sets the vibration the sensor saw (each axis high-passed at 10 Hz, so
+gravity and the driver's movements go) against what that second's commands should have delivered by the
+calibration's response on that sensor. The sensor samples at about 200 Hz, so a tone folds; its power survives, but
+one that folds near 0 Hz (180 to 220 Hz, an engine near 200 Hz, the high band at twice a 100 Hz carrier) is then taken
+off by the high-pass. So what is expected is weighed by the filter's own gain at the folded frequency, with the
+sample rate as measured, and a second in which less than half of what was played passes the filter does not count.
+With someone in the seat the ratio is not the empty chair's, so it is compared with itself: per third of an octave
 of the frequency played, the first 20 s that count are the cold figure. A second counts only where the Switch's own
 part is 80 % of what the sensor should see (the pad's motors' part is known from the calibration's coupling) and
-clears the sensor's noise. A response that stays more than 15 % under the cold figure (about 40 K of copper; or 3 x
-the unit's repeat spread where that is more) for 20 s is taken as heating: the amplitudes are multiplied by 0.7
-(half the heating), again every 20 s it stays there, to 0.34 at most, and back up a step for every 20 s it is
-within half the threshold. What the low band loses goes back to the pad's strong motor by the same transfer
-(`hand_back`), inside that motor's own duty limit, and while the Switch is backed off it is given no load from the
-pad. All of it is logged.
+clears the sensor's noise.
+
+A response that stays more than 15 % under the cold figure (about 40 K of copper; or 3 x the unit's repeat spread
+where that is more) for 20 s is taken as heating, but only while energy went in: the mean square amplitude of the
+last minute must be 0.1 or more. The amplitudes are then multiplied by 0.7 (half the heating), once, never further.
+Heat would then go: back within half the threshold for 20 s, the amplitudes are whole again. A sag that is still
+there three minutes after the step was not heat but the seat (the driver sits differently, the mount moved): the
+cold figures are learnt again and the amplitudes are whole. So a lasting change of the coupling costs one step for
+three minutes, once. While it is backed off, what the low band loses goes back to the pad's strong motor only where
+that motor, at the magnitude it would get, turns within half an octave of the tone (its measured speeds;
+`hand_back`), inside the motor's own duty limit; otherwise it stays missing. A motor cannot choose its pitch, and the
+Switch's lowest tone is 41 Hz, so this is rare. While the Switch is backed off it is given no load from the pad. All
+of it is logged.
 
 It costs about 4 microseconds per pass (about 1 ms per second of playing, measured with a 200 Hz sensor stream; the
 worst single pass 0.4 ms) and cannot hold the loop up: the descriptor is fetched on a thread of its own and read
 without waiting. What it cannot do, and what is not known:
 
 - it has not run on the hardware; none of its figures is a measurement of these actuators. Whether a seat with a
-  driver in it keeps the ratio steady enough for 15 % to mean heat is the open question: a driver who shifts for good
-  changes the coupling, and a change of more than 15 % that lasts would be taken as heating (the tests pass a wobble
-  of 10 % either way). The log's lines are the evidence the first drives give;
-- a session that starts with the actuators already hot takes that as its cold figure;
+  driver in it keeps the ratio steady enough for 15 % to mean heat is the open question (the tests pass a wobble of
+  10 % either way, and a lasting shift costs the one step above). The log's lines are the evidence the first drives
+  give;
+- a session that starts with the actuators already hot takes that as its cold figure, and so does a re-learning;
+- an actuator that really is hot and does not cool at 0.7 is back at full after three minutes: the watch cannot tell
+  that from the seat. Only a measured duty figure (`DUTY_LIMIT`) would hold it;
 - the captures hold no sensor data, so it cannot be replayed on them;
 - where the pad's motors are most of what the sensor sees, it does not judge.
 

@@ -60,9 +60,11 @@ DETECT = 2.0                     # x the largest noise seen at rest: a vibration
 TONE_DETECT = 3.0                # the same for a fitted sine (its noise is far smaller, and its spread larger)
 ENVELOPE_S = 0.06                # s: the running RMS a rise and a fall are timed on
 BAD_ALIAS_HZ = 10.0              # a drive frequency this near a fold onto 0 Hz or onto Nyquist is moved (clear_frequency)
+HARMONIC_HZ = 4.0                # a harmonic that folds this near the tone itself cannot be told from it (a 0.3 s window)
 START_DRIFT = 0.05               # a start that moved by this much since the run before (two fine steps of the sweep)
 RESPONSE_DRIFT = 3.0             # x the runs' own repeat spread, and at least RESPONSE_DRIFT_MIN, for a response to have moved
 RESPONSE_DRIFT_MIN = 0.15
+LIMIT_STEP = 0.1                 # the amplitude ladder's step: a Switch limit must come down by more than one to be flagged
 STRENGTH_MIN = 10                # %: a calibrated strength is never under this (flagged where it would be)
 HISTORY = 50                     # runs kept per controller
 CLUNK_SHARE = 0.5                # the share of its settled vibration a motor must reach within the clunk for it to play it
@@ -213,6 +215,20 @@ def erm_far(item):
     return tuple(out)
 
 
+def erm_speeds(item):
+    """The pad's strong motor's speed per magnitude: ((magnitude, Hz), ...) rising, from the steps whose speed was
+    told; None where there are fewer than two. For seat_shaker_process.hand_back."""
+    rows = []
+    try:
+        for step in _motor(item, 0).get('steps') or ():
+            if step.get('hz'):
+                rows.append((float(step['m']), float(step['hz'])))
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return None
+    rows = sorted(set(rows))
+    return tuple(rows) if len(rows) >= 2 else None
+
+
 def clunk_on_erm(item):
     """Whether the pad's strong motor plays the gear change's clunk: True unless its calibration measured that it
     cannot (clunk_view)."""
@@ -344,10 +360,12 @@ def fold(hz, rate):
 
 def clear_frequency(hz, rates, step=1.0 / 32.0, reach=6):
     """`hz` moved by as few of the Switch's frequency steps (2^(1/32)) as needed so that on no sensor (`rates`, Hz) it
-    folds within BAD_ALIAS_HZ of 0 Hz or of Nyquist; unchanged where it already is clear or nothing within `reach`
-    steps is."""
+    folds within BAD_ALIAS_HZ of 0 Hz or of Nyquist, nor has its second or third harmonic fold within HARMONIC_HZ of
+    itself (at a quarter or a third of a sample rate: 50, 66.7, 150 Hz at 200 Hz; a response that is no longer linear
+    would hide in the sine there); unchanged where it already is clear or nothing within `reach` steps is."""
     def bad(f):
-        return any(r and (fold(f, r) < BAD_ALIAS_HZ or r / 2.0 - fold(f, r) < BAD_ALIAS_HZ) for r in rates)
+        return any(r and (fold(f, r) < BAD_ALIAS_HZ or r / 2.0 - fold(f, r) < BAD_ALIAS_HZ
+                          or any(abs(fold(k * f, r) - fold(f, r)) < HARMONIC_HZ for k in (2, 3))) for r in rates)
     for n in range(reach + 1):
         for sign in ((1,) if n == 0 else (1, -1)):
             f = hz * 2.0 ** (sign * n * step)
@@ -570,16 +588,18 @@ BESIDE = 0.3                     # or this much more beside the sine, as a share
 LINEAR_STEPS = 3                 # steps that show before the line through them is trusted
 
 
-def hd_onset(rows, floor_tone, floor_rms):
+def hd_onset(rows, floor_tone, floor_rms, spread=None):
     """The amplitude from which the actuators' response is no longer linear at one frequency, or None while it is.
     `rows`: [(amplitude, fitted sine RMS, whole RMS)] of one sensor, rising; `floor_tone`, `floor_rms`: the rest's.
-    Linear: the sine grows with the amplitude (within NONLINEAR of the line through the steps before it) and what
+    Linear: the sine grows with the amplitude (within NONLINEAR, or 3 x `spread`, the controller's repeat spread, where
+    that is more, of the line through the steps before it) and what
     there is beside the sine (harmonics and knocks: they fold, but their power stays in the whole RMS) stays the
     share of it that it was at the steps before (within BESIDE of the sine). Either failing is the sign of the
     moving mass reaching the end of its travel, or of the drive saturating. Judged from LINEAR_STEPS steps that show
     on."""
     seen = []
     floor_tone, floor_rms = floor_tone or 0.0, floor_rms or 0.0
+    under = max(NONLINEAR, 3.0 * (spread or 0.0))    # (a controller that repeats badly is not judged by its own scatter)
     for amp, sine, whole in rows:
         sine = sine or 0.0
         rest = above(whole or 0.0, sine)             # what there is beside the sine, the noise with it
@@ -588,7 +608,7 @@ def hd_onset(rows, floor_tone, floor_rms):
             line = amp * sum(a * r for a, r, _d in seen) / sum(a * a for a, _r, _d in seen)
             usual = sorted(d for _a, _r, d in seen)[len(seen) // 2]
             # (each by its share AND clear of the noise: a small response is not judged by the noise on it)
-            if line - sine > max(NONLINEAR * line, TONE_DETECT * floor_tone) \
+            if line - sine > max(under * line, TONE_DETECT * floor_tone) \
                     or (rest > DETECT * floor_rms and beside > usual + BESIDE):
                 return amp
         if sine > TONE_DETECT * floor_tone and sine > 0.0:
@@ -749,9 +769,12 @@ def drift(before, now):
     for hz in sorted(set(old) & set(new)):
         if old[hz] and new[hz] and abs(new[hz] / old[hz] - 1.0) > 2.0 * RESPONSE_DRIFT_MIN:
             out.append("the actuators' vibration at {:.0f} Hz is {:+.0%} against {}".format(hz, new[hz] / old[hz] - 1.0, before.get('date')))
+    # (a limit one step of the sweep lower is the sweep's own grain, not wear; no limit counts as one step over the top)
+    from .seat_shaker_hd import LIMIT_MARGIN
+    top = LIMIT_MARGIN * (1.0 + LIMIT_STEP)
     old, new = dict(map(tuple, (before or {}).get('limits') or ())), dict(map(tuple, (now or {}).get('limits') or ()))
     for hz in sorted(set(old) & set(new)):
-        if (new[hz] or 1.0) < (old[hz] or 1.0) - 1e-9:
+        if (new[hz] or top) < (old[hz] or top) - LIMIT_MARGIN * LIMIT_STEP - 1e-9:
             out.append("the actuators' response at {:.0f} Hz now stops being linear from a lower amplitude (limit {:.2f}, was {:.2f} on {})".format(
                 hz, new[hz] or 1.0, old[hz] or 1.0, before.get('date')))
     return out

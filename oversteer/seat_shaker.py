@@ -1193,6 +1193,20 @@ def part_frequencies(parts):
     return out
 
 
+def content_hz(parts, split=SPLIT_HZ):
+    """The frequency of what the low device (the pad) mostly plays now: that of the part with the largest level times
+    its low share at `split` (part_frequencies); None where nothing plays. What a pad's guard takes off is this
+    content, and another actuator may only play it at this frequency."""
+    levels = {'engine': parts.get('engine'), 'clunk': parts.get('thump'), 'surge': parts.get('surge')}
+    levels.update({part: parts.get(part) for part in TRACTION_PARTS})
+    best, at = 0.0, None
+    for part, hz in part_frequencies(parts).items():
+        size = (levels.get(part) or 0.0) * lr_weights(hz, split)[0]
+        if size > best:
+            best, at = size, hz
+    return at
+
+
 def part_gains(parts, split=SPLIT_HZ, clunk_high=False):
     """{part: (low device gain, high device gain)} for two outputs that share the content by frequency. Each part's level
     is split linearly (low(f), high(f), f its own frequency), and the device that carries the smaller share of THAT part

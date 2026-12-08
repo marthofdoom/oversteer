@@ -64,7 +64,13 @@ def test_fold_and_clear_frequency():
         assert abs(math.log2(moved / hz)) <= 6.0 / 32.0 + 1e-9
         for rate in (250.0, 200.0):
             assert cal.BAD_ALIAS_HZ <= cal.fold(moved, rate) <= rate / 2.0 - cal.BAD_ALIAS_HZ, (hz, moved, rate)
-    assert cal.clear_frequency(63.0, [250.0, 200.0]) == 63.0          # already clear: not moved
+    assert cal.clear_frequency(70.0, [250.0, 200.0]) == 70.0          # already clear: not moved
+    # a quarter or a third of a sample rate: the third or the second harmonic would fold onto the tone itself
+    for hz in (50.0, 62.5, 66.7, 83.3, 150.0):
+        moved = cal.clear_frequency(hz, [250.0, 200.0])
+        assert moved != hz
+        for rate in (250.0, 200.0):
+            assert all(abs(cal.fold(k * moved, rate) - cal.fold(moved, rate)) >= cal.HARMONIC_HZ for k in (2, 3)), (hz, rate)
     assert cal.clear_frequency(100.0, []) == 100.0 and cal.clear_frequency(100.0, [None]) == 100.0
 
 
@@ -792,21 +798,37 @@ def test_the_switch_takes_what_the_motors_cannot_make_up():
     ratios = ((41.0, 0.25), (80.0, 1.0), (160.0, 4.0))
     assert hd.transfer(ratios, 20.0) == 0.25 and hd.transfer(ratios, 80.0) == 1.0 and hd.transfer(ratios, 400.0) == 4.0
     assert hd.transfer(ratios, 113.137) == pytest.approx(2.0, rel=0.01)           # straight in log-log
-    # the low band silent: played at the crossover, at the amplitude that delivers the share
+    # the low band silent: the content at its own frequency, at the amplitude that delivers the share there
     side, left = hd.take_load(None, 0.3, ratios, 80.0)
     assert side[0] == 80.0 and side[1] == pytest.approx(0.3) and side[3] == 0.0 and left == pytest.approx(0.0)
-    # the low band playing: added as power at its own frequency
-    side, left = hd.take_load((160.0, 0.3, 320.0, 0.2), 1.6, ratios, 80.0)
-    assert side[0] == 160.0 and side[1] == pytest.approx(math.hypot(0.3, 0.4)) and side[2:] == (320.0, 0.2) and left == pytest.approx(0.0)
+    side, left = hd.take_load((160.0, 0.0, 320.0, 0.4), 0.1, ratios, 52.0)
+    assert side[0] == 52.0 and side[1] == pytest.approx(0.1 / hd.transfer(ratios, 52.0)) and side[2:] == (320.0, 0.4)
+    assert hd.take_load(None, 0.05, ratios, 32.0)[0][0] == hd.LOW_HZ[0]        # a clunk: at the band's lowest frequency
+    # the low band playing a tone near it: added to that tone as power
+    side, left = hd.take_load((90.0, 0.3, 320.0, 0.2), 0.4 * hd.transfer(ratios, 90.0), ratios, 70.0)
+    assert side[0] == 90.0 and side[1] == pytest.approx(math.hypot(0.3, 0.4)) and side[2:] == (320.0, 0.2) and left == pytest.approx(0.0)
+    # the low band playing another tone (the engine an octave up): nothing is merged into it, the share stays missing
+    busy = (160.0, 0.3, 320.0, 0.2)
+    assert hd.take_load(busy, 1.6, ratios, 52.0) == (busy, 1.6) and hd.take_load(busy, 1.6, ratios, 110.0) == (busy, 1.6)
+    assert hd.take_load(busy, 1.6, ratios, 115.0)[0][1] > 0.3                  # within half an octave: its own tone
     # more than the band has: up to the top step, the rest stays missing
     side, left = hd.take_load(None, 2.0, ratios, 80.0)
     assert side[1] == pytest.approx(0.981) and left == pytest.approx(2.0 - 0.981)
     # a measured amplitude limit holds here too
     side, left = hd.take_load(None, 0.9, ratios, 80.0, limits=((41.0, 0.5), (160.0, 0.5)))
     assert side[1] == pytest.approx(0.5) and left == pytest.approx(0.4)
-    # no transfer measured, nothing missing, or too little for a step: untouched
+    # no transfer measured, nothing missing, nothing playing on the pad, or too little for a step: untouched
     assert hd.take_load(None, 0.3, None, 80.0) == (None, 0.3) and hd.take_load(None, 0.0, ratios, 80.0) == (None, 0.0)
-    assert hd.take_load(None, 0.001, ratios, 80.0) == (None, 0.001)
+    assert hd.take_load(None, 0.001, ratios, 80.0) == (None, 0.001) and hd.take_load(None, 0.3, ratios, None) == (None, 0.3)
+
+
+def test_the_moved_content_keeps_the_frequency_the_telemetry_gives_it():
+    quiet = {'hz': 0.0, 'engine': 0.0, 'thump': 0.0, 'surge': 0.0}
+    assert ss.content_hz(quiet) is None
+    assert ss.content_hz(dict(quiet, hz=52.0, engine=0.4)) == 52.0
+    assert ss.content_hz(dict(quiet, hz=52.0, engine=0.4, thump=0.6)) == ss.CLUNK_HZ
+    assert ss.content_hz(dict(quiet, hz=52.0, engine=0.2, spin=0.8)) == ss.TRACTION_HZ['spin']
+    assert ss.content_hz(dict(quiet, hz=300.0, engine=0.9, lock=0.2)) == ss.TRACTION_HZ['lock']     # the engine is the Switch's
 
 
 def test_pair_ratios_are_the_newest_pair_of_the_pad():
@@ -876,9 +898,10 @@ def test_the_sweep_stops_at_the_first_step_that_is_not_linear_and_stores_the_lim
     assert 0.5 <= onset <= 0.8 and limit == pytest.approx(hd.LIMIT_MARGIN * onset, abs=0.001)     # (2.0 per unit: the travel is reached at 0.5)
     assert all(v == (None, None) for hz, v in limits.items() if hz < 130 or hz > 200)
     played = [side[1] for _s, _a, _b, side in rig.holds if side and side[0] == 160.0 and side[1] > 0.0 and side[3] == 0.0]
-    ladder = played[:played.index(max(played)) + 1]
+    assert played[:run.HD_REPEATS] == [run.HD_REPEAT_AMP] * run.HD_REPEATS                         # the repeat bursts come first
+    ladder = played[run.HD_REPEATS:]
     assert max(played) <= onset + 1e-9 and ladder == sorted(ladder)                                # rising, and nothing over it
-    assert all(a <= limit + 1e-9 for a in played[len(ladder):])                                    # the repeat bursts: under the limit
+    assert ladder[-2:] == [onset, onset] and ladder.count(0.6) == 1                                # the step that failed, once more
     gain = dict(map(tuple, results['hd']['response']))[160.0]
     assert gain == pytest.approx(rig.lra(160.0) / math.sqrt(2.0), rel=0.12)                        # the line is from the linear steps
     assert hd.amp_limit(cal.hd_limits(results['hd']), 160.0) == limit
@@ -887,6 +910,29 @@ def test_the_sweep_stops_at_the_first_step_that_is_not_linear_and_stores_the_lim
     before = cal.summary(dict(results['hd'], date='2026-01-01', limits=[[160.0, None, None]]))
     assert any('160 Hz now stops being linear' in line for line in cal.drift(before, cal.summary(results['hd'])))
     assert cal.drift(cal.summary(results['hd']), cal.summary(results['hd'])) == []
+    # one step of the ladder lower is the sweep's own grain, and so is a first limit at the top step
+    at = lambda limit: {'date': 'x', 'limits': [[160.0, limit]]}     # noqa: E731
+    assert cal.drift(at(0.49), at(0.42)) == [] and cal.drift(at(None), at(0.7)) == []
+    assert len(cal.drift(at(0.49), at(0.35))) == 1 and len(cal.drift(at(None), at(0.63))) == 1
+
+
+def test_one_noisy_step_does_not_cap_the_switch_and_a_poor_repeat_widens_the_line():
+    """A burst that reads low once (a knock on the chair, a dropped report) is played again before it counts."""
+    rig = FakeRig()
+    hold, state = rig.hold, {'n': 0}
+
+    def flaky(seconds, strong=0.0, weak=0.0, side=None):
+        if side and side[0] == 160.0 and side[1] == 0.5 and side[3] == 0.0:
+            state['n'] += 1
+            if state['n'] == 1:                                       # the first 0.5 at 160 Hz comes out a third low
+                side = (side[0], side[1] * 0.67, side[2], side[3])
+        return hold(seconds, strong, weak, side)
+    rig.hold = flaky
+    results, _pair, _notes = run.run(rig, out=lambda line: None)
+    assert state['n'] == 2 and all(onset is None for _hz, _limit, onset in results['hd']['limits'])
+    rows = [(a, 2.0 * a * (0.8 if a >= 0.6 else 1.0), 2.04 * a * (0.8 if a >= 0.6 else 1.0)) for a in run.HD_AMPS]
+    assert cal.hd_onset(rows, 0.01, 0.02) == 0.6 and cal.hd_onset(rows, 0.01, 0.02, spread=0.02) == 0.6
+    assert cal.hd_onset(rows, 0.01, 0.02, spread=0.1) is None         # 20 % under, but the unit repeats within 10 %: 3 x that
 
 
 def test_the_switch_noise_floor_is_that_of_a_steps_window():
@@ -991,17 +1037,86 @@ def test_the_live_watch_reads_the_sensor_without_waiting_and_costs_little(monkey
         os.fstat(read_end)                                            # closed with the watch
 
 
-def test_what_the_watch_takes_off_goes_back_to_the_pad():
+def test_what_the_watch_takes_off_goes_back_to_the_pad_only_at_its_own_pitch():
     from types import SimpleNamespace
-    pad = SimpleNamespace(curves=(_curve(0.45, 1.0), None))
-    m = sp.hand_back([0.6, 0.3], pad, 0.4)
+    speeds = ((0.45, 20.0), (1.0, 60.0))                              # the strong motor's measured speed per magnitude
+    pad = SimpleNamespace(curves=(_curve(0.45, 1.0), None), speeds=speeds)
+    m = sp.hand_back([0.6, 0.3], pad, 0.4, 41.0)                      # the Switch's 41 Hz: where the motor then turns
     have = ss.curve_response(pad.curves[0], 0.6)
     assert m[1] == 0.3 and m[0] > 0.6
     assert ss.curve_response(pad.curves[0], m[0]) <= math.hypot(have, 0.4) + 1e-9          # never more than was taken off
     assert ss.curve_response(pad.curves[0], m[0] + 1 / 32) > math.hypot(have, 0.4)         # and within a step of it
-    assert sp.hand_back([0.0, 0.0], pad, 0.001) == [0.0, 0.0]         # less than the motor delivers at its start: not started
-    assert sp.hand_back([0.6, 0.3], pad, 0.0) == [0.6, 0.3]
-    assert sp.hand_back([0.6, 0.3], SimpleNamespace(curves=(None, None)), 0.4) == [0.6, 0.3]
+    assert abs(math.log2(ss.curve_response(speeds, m[0]) / 41.0)) <= hd.NEAR_OCTAVES
+    assert sp.hand_back([0.6, 0.3], pad, 0.4, 120.0) == [0.6, 0.3]    # a 120 Hz tone is not the motor's to play: left missing
+    assert sp.hand_back([0.0, 0.0], pad, 0.001, 41.0) == [0.0, 0.0]   # less than the motor delivers at its start: not started
+    assert sp.hand_back([0.6, 0.3], pad, 0.0, 41.0) == [0.6, 0.3]
+    assert sp.hand_back([0.6, 0.3], SimpleNamespace(curves=(None, None), speeds=speeds), 0.4, 41.0) == [0.6, 0.3]
+    assert sp.hand_back([0.6, 0.3], SimpleNamespace(curves=pad.curves, speeds=None), 0.4, 41.0) == [0.6, 0.3]
+    item = {'motors': {'strong': {'steps': [{'m': 0.4, 'hz': 11.5}, {'m': 1.0, 'hz': 40.0}, {'m': 0.3, 'hz': None}]}}}
+    assert cal.erm_speeds(item) == ((0.4, 11.5), (1.0, 40.0)) and cal.erm_speeds({}) is None
+
+
+def test_the_watch_is_not_fooled_by_a_tone_that_folds_under_its_high_pass():
+    """At 200 samples a second a tone from 180 to 228 Hz folds to under 28 Hz, where the watch's own high-pass takes
+    it off: an engine climbing through 200 Hz must not read as a sag."""
+    own = ((80.0, 0.9), (160.0, 0.9), (320.0, 0.9))                   # (a flat response: only the fold changes)
+    watch = hd.SagWatch(own, noise=0.01)
+    scales, t = _sag_drive(watch, 60.0, 0.9, hz=170.0)
+    assert watch.rate == pytest.approx(200.0, rel=0.01)
+    assert watch.seen_gain(160.0) > 0.7 and watch.seen_gain(200.0) < 0.01 and watch.seen_gain(206.0) < hd.SagWatch.SEEN
+    counted = watch.counted
+    for i, hz in enumerate((185.0, 195.0, 200.0, 205.0, 212.0, 218.0, 224.0, 230.0, 240.0, 222.0, 216.0)):
+        more, t = _sag_drive(watch, 40.0, 0.9, t, hz=hz, seed=10 + i)
+        scales += more
+        assert abs(watch.sag) < 0.08, hz
+    assert set(scales) == {1.0} and watch.steps == 0 and watch.counted > counted
+    hidden = hd.SagWatch(own, noise=0.01)
+    _sag_drive(hidden, 60.0, 0.9, hz=170.0)
+    counted = hidden.counted
+    _sag_drive(hidden, 60.0, 0.9, 60.0, hz=202.0)                     # nearly all of it under the filter: not judged
+    assert hidden.counted == counted
+
+
+def test_a_driver_who_shifts_for_good_is_not_taken_for_heat_twice():
+    own = ((80.0, 0.1), (160.0, 1.4), (320.0, 0.4))
+    watch = hd.SagWatch(own, noise=0.01)
+    scales, t = _sag_drive(watch, 100.0, 0.9)
+    shifted, t = _sag_drive(watch, 900.0, 0.9 * 0.7, t, seed=4)       # 30 % less coupling from here on, for a quarter of an hour
+    assert watch.steps == 1 and watch.relearnt == 1 and min(shifted) == hd.SagWatch.STEP        # one step, never further
+    down = [i * 0.01 for i, v in enumerate(shifted) if v < 1.0]
+    assert down[-1] - down[0] == pytest.approx(hd.SagWatch.RELEARN_S, abs=3.0)                  # then the figures are learnt again
+    assert shifted[-1] == 1.0 and abs(watch.sag) < 0.03
+
+
+def test_a_sag_counts_only_after_energy_went_in():
+    own = ((80.0, 0.1), (160.0, 1.4), (320.0, 0.4))
+    watch = hd.SagWatch(own, noise=0.001)
+    scales, t = _sag_drive(watch, 100.0, 0.9, amp=0.2)                # a mean square amplitude of 0.04: under the dose
+    scales, t = _sag_drive(watch, 200.0, 0.9 * 0.7, t, amp=0.2, seed=6)
+    assert watch.dose < hd.SagWatch.DOSE and watch.sag > 0.2 and set(scales) == {1.0} and watch.steps == 0
+    scales, t = _sag_drive(watch, 120.0, 0.9 * 0.7, t, amp=0.6, seed=7)       # played hard, and still down
+    assert watch.dose > hd.SagWatch.DOSE and watch.steps == 1
+
+
+def test_a_sensor_descriptor_that_arrives_after_the_watch_closed_is_closed():
+    import threading
+    import time as _time
+    read_end, write_end = os.pipe()
+    go = threading.Event()
+
+    def slow(event):
+        go.wait(5.0)
+        return read_end
+    item = {'kind': 'hd', 'own': [[80.0, 0.1], [160.0, 1.4]], 'imu': {'a': 0.01}}
+    watch = sp.HdWatch('/dev/input/event28', item, opener=slow)
+    watch.close()                                                     # the Switch was unticked while the daemon was answering
+    go.set()
+    for _ in range(200):
+        if _closed(read_end):
+            break
+        _time.sleep(0.01)
+    assert _closed(read_end) and 'fd' not in watch._box
+    os.close(write_end)
 
 
 # -- the ways out --

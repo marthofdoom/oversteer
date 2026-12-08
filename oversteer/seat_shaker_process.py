@@ -99,7 +99,8 @@ class HdWatch:
     def __init__(self, event, item, gate=None, opener=None):
         from .seat_shaker_hd import SagWatch
         self.tap = self.watch = None
-        self._box, self._said = {}, 1.0
+        self._box, self._said, self._relearnt = {}, 1.0, 0
+        self._lock, self._closed = threading.Lock(), False
         own = _cal.hd_own(item)
         if own is None or (gate is None and opener is None):
             return
@@ -107,16 +108,26 @@ class HdWatch:
         threading.Thread(target=self._open, args=(event, gate, opener), name='seat-shaker-imu-open', daemon=True).start()
 
     def _open(self, event, gate, opener):
+        fd = None
         try:
             if opener is not None:
-                self._box['fd'] = opener(event)
-                return
-            from .proxy.shaker_broker import device_of
-            dev = device_of(event)
-            if dev is not None and dev.motion:
-                self._box['fd'] = gate.open_motion(min(dev.motion))
+                fd = opener(event)
+            else:
+                from .proxy.shaker_broker import device_of
+                dev = device_of(event)
+                if dev is not None and dev.motion:
+                    fd = gate.open_motion(min(dev.motion))
         except Exception as e:                            # (no sensor: no watch, the amplitude limits still hold)
             self._box['error'] = e
+        with self._lock:
+            if fd is not None and not self._closed:
+                self._box['fd'] = fd
+                return
+        if fd is not None:                                # (closed while it was being fetched: nobody would take it)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def feed(self, side, dt, far=0.0):
         """One pass: what was sent, and the pad's part at the sensor. Returns the scale for the next pass's amplitudes."""
@@ -142,6 +153,10 @@ class HdWatch:
             self.watch = None
             return 1.0
         scale = self.watch.drive(side, dt, far)
+        if self.watch.relearnt != self._relearnt:
+            self._relearnt, self._said = self.watch.relearnt, scale
+            logging.info("Seat shaker: the Switch's response stayed down while it was backed off: not heat, the seat "
+                         "changed; its figures are learnt again")
         if scale != self._said:
             if scale < self._said:
                 logging.warning("Seat shaker: the Switch's actuators deliver %.0f %% less than at the start for the same "
@@ -152,7 +167,9 @@ class HdWatch:
         return scale
 
     def close(self):
-        fd = self._box.pop('fd', None)                    # (fetched and never used)
+        with self._lock:
+            self._closed = True                           # (one that arrives from now on is closed by its thread)
+            fd = self._box.pop('fd', None)                # (fetched and never used)
         if fd is not None:
             try:
                 os.close(fd)
@@ -163,19 +180,27 @@ class HdWatch:
             self.tap = None
 
 
-def hand_back(m, pad, share):
+def hand_back(m, pad, share, hz):
     """A pad's magnitudes with the vibration the Switch's protection took off its low band added to the strong motor:
-    `share` is what is missing, as a share of that motor at full (the calibration's transfer). Added as power, by the
-    motor's measured response; nothing where it has none or the motor would have to start for less than it delivers
-    at its start. The motor's own guard still holds it (share_load, after this)."""
-    curve = pad.curves[0]
-    if share <= 0.0 or not curve:
+    `share` is what is missing, as a share of that motor at full (the calibration's transfer), `hz` the tone it was
+    played at. Added as power, by the motor's measured response. A motor has no pitch of its own choosing: it turns
+    at the speed its magnitude gives it, so the content is handed back only where the motor, at the magnitude it
+    would get, turns within NEAR_OCTAVES of that tone (its measured speeds); otherwise, and where it has no measured
+    response or speeds or would have to start for less than it delivers at its start, nothing is moved and the
+    vibration stays missing. The motor's own guard still holds it (share_load, after this)."""
+    from .seat_shaker_hd import NEAR_OCTAVES
+    curve, speeds = pad.curves[0], getattr(pad, 'speeds', None)
+    if share <= 0.0 or not curve or not speeds or not hz:
         return m
     want = math.hypot(ss.curve_response(curve, m[0]), share * curve[-1][1])
     level = ss.response_magnitude(curve, want)
     if level is None:
         return m
-    return [max(m[0], int(level * ss.ErmMapper.STEPS) / ss.ErmMapper.STEPS), m[1]]
+    level = int(level * ss.ErmMapper.STEPS) / ss.ErmMapper.STEPS
+    turns = ss.curve_response(speeds, min(max(level, speeds[0][0]), speeds[-1][0]))
+    if level <= m[0] or not turns > 0.0 or abs(math.log2(turns / hz)) > NEAR_OCTAVES:
+        return m
+    return [level, m[1]]
 
 
 PRESERVED = 0.03                # a delivered vibration within this share of the one asked for counts as made up in full
@@ -471,6 +496,7 @@ class PadOutput:
         item = _calibration(self.ids, uniq)
         # (the pad's transfer to the Switch controller it was calibrated with: what its guard takes off may go there)
         self.transfer = _transfer(self.ids, uniq) if item is not None else None
+        self.speeds = _cal.erm_speeds(item)                  # the strong motor's speed per magnitude (hand_back)
         self.far = _cal.erm_far(item)                        # what the Switch's sensor sees of each motor (HdWatch)
         self.shared = [0, 0, 0.0]                            # passes a guard held a motor, those made up in full, the shortfalls' sum
         self.curves = _cal.erm_curves(item)
@@ -1223,7 +1249,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i]) for i in (0, 1)]
                     on[:] = [v > 0.0 for v in m]
                     if back > 0.0 and pad.transfer and pad.curves[0]:
-                        m, back = hand_back(m, pad, back), 0.0
+                        m, back = hand_back(m, pad, back, side[0]), 0.0
                     # protection: what a motor's guard holds back goes to the other motor (share_load)
                     m, info = ss.share_load(m, pad.guards, pad.curves, n / ss.RATE)
                     if info['engaged']:
@@ -1240,7 +1266,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 missing = _missing(pad, info)
                 if missing > 0.0 and hd is not None and pad.transfer and pid != 'hd' and hd_scale >= 1.0:
                     from .seat_shaker_hd import take_load
-                    side, missing = take_load(side, missing, pad.transfer, split_now, hd_mapper.limits)
+                    # (at the frequency of what the pad plays, never merged into another tone)
+                    side, missing = take_load(side, missing, pad.transfer, ss.content_hz(synth.parts, split_now), hd_mapper.limits)
                 short = _shortfall(pad, info, missing)
                 pad.shared[0] += 1
                 pad.shared[1] += short <= PRESERVED
