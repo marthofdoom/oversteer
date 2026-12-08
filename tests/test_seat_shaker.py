@@ -1655,3 +1655,82 @@ def test_pad_output_knows_its_motors_starts():
     assert sp.PadOutput(dev.path, opener=lambda path: dev).starts == (0.45, ss.ERM_START)
     plain = FakeDev('/dev/input/event29', 'pad', (ecodes.FF_RUMBLE,))
     assert sp.PadOutput(plain.path, opener=lambda path: plain).starts == (ss.ERM_START, ss.ERM_START)
+
+
+# -- RBR's per-wheel turning from the tyres' segment counters --
+
+def _turn(seg, steps, rates, start=0, step0=0):
+    """Feed `steps` game steps; `rates` are the segment changes per step of each wheel going forward (the count rises on
+    the left wheels, falls on the right). Returns (last reading, the counts, the last step)."""
+    pos = [float(start)] * 4
+    out = None
+    for k in range(steps):
+        for i in range(4):
+            pos[i] += rates[i] * ss._Segments.SIGN[i]
+        out = seg.feed(tuple(int(math.floor(p)) % 8 for p in pos), step0 + k)
+    return out, pos, step0 + steps - 1
+
+
+def test_segments_steady_rate():
+    seg = ss._Segments()
+    out, _, _ = _turn(seg, 600, [1 / 12.0] * 4)             # 60 segments a second: 18.8 rad/s
+    for w in out:
+        assert w == pytest.approx(60 * 2 * math.pi / 8, rel=0.03)
+
+
+def test_segments_rocking_at_a_standstill_is_not_turning():
+    seg = ss._Segments()
+    out = None
+    for k in range(2000):                                    # across a segment edge and back, 40 times a second
+        edge = 7 if (k // 9) % 2 else 0
+        out = seg.feed((edge,) * 4, k)
+    assert out == [0.0] * 4
+
+
+def test_segments_skipped_packets_count_every_segment():
+    seg = ss._Segments()
+    pos = 0
+    for k in range(600):                                     # two segments on every 24th step: 60 a second
+        if k % 24 == 0:
+            pos += 2
+        out = seg.feed((pos % 8, (-pos) % 8, pos % 8, (-pos) % 8), k)
+    for w in out:
+        assert w == pytest.approx(60 * 2 * math.pi / 8, rel=0.05)
+
+
+def test_segments_locked_wheel_decays():
+    seg = ss._Segments()
+    _, pos, last = _turn(seg, 600, [1 / 12.0] * 4)
+    held = tuple(int(math.floor(p)) % 8 for p in pos)
+    before = seg.feed(held, last + 1)[0]
+    for k in range(2, 400):
+        out = seg.feed(held, last + k)
+    assert out[0] < 0.1 * before
+    assert out[0] >= 0.0
+
+
+def test_segments_reverse_reads_negative():
+    seg = ss._Segments()
+    out, _, _ = _turn(seg, 600, [-1 / 12.0] * 4)
+    for w in out:
+        assert w == pytest.approx(-60 * 2 * math.pi / 8, rel=0.03)
+
+
+_CAPTURE = os.path.expanduser('~/.var/app/io.github.berarma.Oversteer/data/oversteer/captures/20261207-181719.ovcap.gz')
+
+
+@pytest.mark.skipif(not os.path.exists(_CAPTURE), reason='marth\'s RBR capture of 2026-12-07')
+def test_rbr_capture_standstill_makes_no_spin():
+    """The car at rest or rolling under 1 m/s (66.6-67.2 s, 208.2-209.0 s): the tyres' segments rocking is not wheelspin."""
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
+    import ffb_benchmark
+    _, samples = ffb_benchmark._walk(_CAPTURE)
+    synth = ss.Synth()
+    worst = 0.0
+    for t, s in samples:
+        s.car = 'rbr/106'                                    # (the tests have no RBR install to name it)
+        synth.update(ss.Frame(ss.frame_of(s)))
+        if 66.6 <= t <= 67.2 or 208.2 <= t <= 209.0:
+            worst = max(worst, synth.target['spin'])
+    assert synth._tyre_radius and worst == 0.0
