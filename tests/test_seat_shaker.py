@@ -1591,3 +1591,22 @@ def test_a_write_only_descriptor_plays_and_stops_the_pad_where_evdevs_write_refu
     assert out.set(0.5, 0.25, now=1.0) and out.set(0.0, 0.0, now=1.1)
     out.close()
     assert dev.writes == [(ecodes.EV_FF, 3, 1), (ecodes.EV_FF, 3, 0), (ecodes.EV_FF, 3, 0)]
+
+
+def test_erm_start_per_device_motor():
+    ds4, xpad = (0x054c, 0x05c4), (0x045e, 0x028e)
+    assert ss.erm_start(ds4, 0) == 0.45 and ss.erm_start((0x054c, 0x09cc), 0) == 0.45
+    assert ss.erm_start(ds4, 1) == ss.ERM_START == ss.erm_start(xpad, 0) == ss.erm_start(None, 0)
+    assert ss.ErmMapper.magnitude(0.1, start=0.45) >= 0.45          # onset: the DS4's strong motor turns
+    assert ss.ErmMapper.magnitude(0.1) < 0.3                         # xpad: 0.20 start
+    assert ss.ErmMapper.magnitude(0.0, start=0.45) == 0.0 == ss.ErmMapper.magnitude(0.0, True, 0.45)
+    levels = [ss.ErmMapper.magnitude(a / 100, start=0.45) for a in range(8, 101)]
+    assert levels == sorted(levels) and levels[-1] == 1.0
+
+
+def test_pad_output_knows_its_motors_starts():
+    dev = FakeDev('/dev/input/event28', 'pad', (ecodes.FF_RUMBLE,))
+    dev.info = types.SimpleNamespace(vendor=0x054c, product=0x05c4)
+    assert sp.PadOutput(dev.path, opener=lambda path: dev).starts == (0.45, ss.ERM_START)
+    plain = FakeDev('/dev/input/event29', 'pad', (ecodes.FF_RUMBLE,))
+    assert sp.PadOutput(plain.path, opener=lambda path: plain).starts == (ss.ERM_START, ss.ERM_START)

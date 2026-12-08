@@ -1283,3 +1283,18 @@ def test_devices_tab_says_what_the_rules_do_to_the_model():
     source = inspect.getsource(gui.Gui.refresh_equipment)
     assert '"Used as a seat shaker (hidden from games; hides every {})"' in source
     assert 'shaker_hides_model(installed_shaker, eq.vendor, eq.product)' in source
+
+
+def test_fd_input_device_ids_give_the_pad_its_start(monkeypatch):
+    from evdev import _input
+    from oversteer import seat_shaker_process as sp
+    monkeypatch.setattr(_input, 'ioctl_devinfo', lambda fd: (3, 0x54c, 0x9cc, 0x8111, 'Pad', 'usb-x', 'uniq'))
+    monkeypatch.setattr(_input, 'ioctl_EVIOCGVERSION', lambda fd: 0x10001)
+    monkeypatch.setattr(_input, 'ioctl_capabilities', lambda fd: {})
+    monkeypatch.setattr(_input, 'ioctl_EVIOCGEFFECTS', lambda fd: 16)
+    monkeypatch.setattr('oversteer.seat_shaker_hd.grab', lambda dev: False)
+    r, w = os.pipe()
+    out = sp.PadOutput('/dev/input/event265', opener=lambda path: gate_mod.fd_input_device(path, w))
+    assert out.ids == (0x54c, 0x9cc) and out.starts == (0.45, 0.20)
+    out.dev.close()
+    os.close(r)

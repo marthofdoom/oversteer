@@ -36,6 +36,20 @@ V_FLOOR = 3.0                    # m/s: slip ratio's denominator never smaller (
 RADIUS_RANGE = (0.2, 0.45)
 SPLIT_HZ = 80.0
 ERM_START = 0.20                 # magnitude a pad's motor needs to turn at all (xpad: ~13000 of 65535)
+# Per-device feel threshold of a motor (0 strong, 1 weak), keyed (vendor, product, motor); anything not listed: ERM_START.
+ERM_STARTS = {
+    # DualShock 4 (v1, v2) strong motor: steps of 0.15 to 0.80 played on the chair on 2026-12-07; 0.35 is the first that
+    # turns it, 0.45 to 0.80 is the range felt. Its weak motor is barely noticeable and unmeasured: the default.
+    (0x054c, 0x05c4, 0): 0.45,
+    (0x054c, 0x09cc, 0): 0.45,
+}
+
+
+def erm_start(ids, motor):
+    """The magnitude where `motor` of the device `ids` (vendor, product; None unknown) starts to be felt."""
+    return ERM_STARTS.get((ids[0], ids[1], motor), ERM_START) if ids else ERM_START
+
+
 ERM_FLOOR = 0.08                 # below this amplitude: off
 RPM_ALIVE = 300.0                # below: the engine is not running
 IDLE_DEFAULT = 900.0
@@ -1035,12 +1049,12 @@ class ErmMapper:
         return min(math.sqrt(2.0 * p[0]), 1.0), min(math.sqrt(2.0 * p[1]), 1.0)
 
     @classmethod
-    def magnitude(cls, amplitude, on=False):
+    def magnitude(cls, amplitude, on=False, start=ERM_START):
         """One band's amplitude to the motor's magnitude 0..1: off below ERM_FLOOR (`on`: a motor already running goes
-        off only below HYSTERESIS of it), else ERM_START up to 1, quantised."""
+        off only below HYSTERESIS of it), else `start` (the device's, ERM_START by default) up to 1, quantised."""
         if amplitude < ERM_FLOOR * (cls.HYSTERESIS if on else 1.0):
             return 0.0
-        m = ERM_START + (1.0 - ERM_START) * min(amplitude, 1.0)
+        m = start + (1.0 - start) * min(amplitude, 1.0)
         return round(m * cls.STEPS) / cls.STEPS
 
     def magnitudes(self, strong, weak):

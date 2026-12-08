@@ -328,6 +328,20 @@ class PadOutput:
         self.effect_id = -1
         self.last = (0, 0)
         self.sent_at = 0.0
+        self.ids = self._ids(path)
+        self.starts = (ss.erm_start(self.ids, 0), ss.erm_start(self.ids, 1))     # (each motor's feel threshold)
+
+    def _ids(self, path):
+        """(vendor, product) of the device: its evdev info (the broker's descriptor reads it too), else sysfs, else None."""
+        try:
+            return self.dev.info.vendor, self.dev.info.product
+        except AttributeError:
+            pass
+        try:
+            ids = node_ids(path)
+        except Exception:
+            ids = None
+        return ids[:2] if ids else None
 
     def _effect(self, strong, weak):
         from evdev import ecodes, ff
@@ -999,7 +1013,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 try:
                     a = ss.route_magnitudes(amplitudes, hd_route if pid == 'hd' else erm_route)   # ('hd': the Switch as a plain pad)
                     scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
-                    m = [ss.ErmMapper.magnitude(a[i] * scale, on[i]) for i in (0, 1)]
+                    m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i]) for i in (0, 1)]
                     on[:] = [v > 0.0 for v in m]
                     pad.set(m[0], m[1], now)
                 except OSError as e:                  # unplugged: the other outputs play on
