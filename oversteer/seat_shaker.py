@@ -35,6 +35,8 @@ PEAK_RATIO = 0.15                # raw slip ratio at a tyre's peak force
 PEAK_ANGLE = 0.12                # rad (about 7 degrees): raw slip angle at the peak
 V_FLOOR = 3.0                    # m/s: slip ratio's denominator never smaller (a launch is not an infinite ratio)
 RADIUS_RANGE = (0.2, 0.45)
+LOW_WHEELS = 5.0                 # m/s of wheel speed below which RBR's segment counter is read for its spread only
+TIMING_SIGMA = 0.41              # steps: the sigma of a window's length, two edges each timed to one step
 SPLIT_HZ = 80.0
 ERM_START = 0.20                 # magnitude a pad's motor needs to turn at all (xpad: ~13000 of 65535)
 # Per-device feel threshold of a motor (0 strong, 1 weak), keyed (vendor, product, motor); anything not listed: ERM_START.
@@ -83,7 +85,7 @@ SURGE_TAU = 0.45                 # s: 2 to 3 visible cycles
 FIELDS = ('rpm', 'max_rpm', 'idle_rpm', 'throttle', 'brake', 'gear', 'speed', 'drivetrain', 'cylinders', 'torque',
           'running', 'handbrake', 'wheel_rot', 'wheels_speed', 'slip_ratio', 'slip_kind', 'slip_angle',
           'tyre_slip_angle', 'tyre_slip_ratio', 'combined_slip', 'surface_rumble', 'abs_active', 'car', 'yaw_rate', 'steer',
-          'clutch', 'accel', 'game', 'vel')
+          'clutch', 'accel', 'game', 'vel', 'tyre_contact', 'steps')
 
 
 _LOCKS = {}
@@ -98,6 +100,81 @@ def _road_lock(car):
         ratio = ffb_carprops.table_ratio(entry)
         _LOCKS[car] = math.radians(entry['steering_wheel_lock_deg']) / ratio if ratio else ffb_engine.RbrRack.ALIGN_LOCK
     return _LOCKS[car]
+
+
+class _Segments:
+    """RBR sends no wheel speed, but each tyre's currentSegment (0..7, the eighth of the turn on the road) counts its
+    turns: the net change of the count over a window, per game step, is the wheel's rotation (rad/s, forward positive;
+    marth's captures 2026-12-07: 4.07 changes per m/s of the packet's wheel speed, every wheel; the count rises on the
+    left wheels and falls on the right ones going forward). Changes are signed modulo 8, so a wheel rocking across an
+    edge at a standstill nets nothing and a packet that skips segments counts them all.
+    A change is timed to one step (1/720 s), so a window of 4 changes at 20 m/s is good to 1.7 % of its length (0.4 %
+    at 5 m/s), but the segments are not turned evenly (the tread's load and the suspension): the window is the whole turn
+    (8 net segments) while that takes under MAX_S, shorter down to MIN_SPAN net segments as the wheel gets slower. A
+    wheel that has stopped changing is read over the time since its last change once that is longer than the last
+    interval: its rate falls as 1 / time."""
+    MIN_SPAN, MAX_SPAN = 4, 8          # net segment changes averaged
+    MAX_S = 0.1                        # the latency bound of a window longer than MIN_SPAN changes
+    STEP_S = 1.0 / 720.0               # NGP's physics step, every one sent
+    GAP = 12                           # steps lost between packets beyond which the count starts again
+    KEEP = 48                          # changes remembered per wheel
+    SIGN = (1, -1, 1, -1)              # FL, FR, RL, RR: forward is up on the left, down on the right
+
+    def __init__(self):
+        self.last = None
+        self.step = None
+        self.pos = [0] * 4
+        self.hist = [deque(maxlen=self.KEEP) for _ in range(4)]     # (step, net position) at each change
+        self.error = [0.0] * 4          # each wheel's rate's relative sigma (timing)
+        self.slack = [0.0] * 4          # and, for a wheel that has stopped changing, the rad/s of one segment more or less (else 0: a window from change to change counts exactly)
+
+    def feed(self, contact, step):
+        """Rotation (rad/s, forward positive) of FL, FR, RL, RR; None for a wheel before its history is long enough."""
+        if not (isinstance(contact, (tuple, list)) and len(contact) == 4 and _num(step) is not None):
+            return None
+        if self.last is None or step < self.step or step - self.step > self.GAP:
+            self.pos = [0] * 4
+            self.hist = [deque(maxlen=self.KEEP) for _ in range(4)]
+        else:
+            for i in range(4):
+                d = (contact[i] - self.last[i] + 4) % 8 - 4
+                if d:
+                    self.pos[i] += self.SIGN[i] * d
+                    self.hist[i].append((step, self.pos[i]))
+        self.last, self.step = tuple(contact), step
+        out, errors, slack = [], [], []
+        for h in self.hist:
+            h = list(h)
+            if len(h) < 2:
+                out.append(None)
+                errors.append(0.0)
+                slack.append(0.0)
+                continue
+            top = len(h) - 1
+            first = 0
+            for j in range(top - 1, -1, -1):                   # the window: a turn of net change within MAX_S, or 4 net
+                dp = abs(h[top][1] - h[j][1])
+                if dp >= self.MAX_SPAN or (dp >= self.MIN_SPAN and (h[top][0] - h[j][0]) * self.STEP_S > self.MAX_S):
+                    first = j
+                    break
+            up = h[top][1] >= h[first][1]
+            last = max(range(first, top + 1), key=lambda k: (h[k][1] if up else -h[k][1], k))   # (rocking after it is not turning)
+            net = abs(h[last][1] - h[first][1])
+            span = max(h[last][0] - h[first][0], 1)
+            idle = step - h[last][0]
+            hold = 0.0
+            if net < 2:
+                rate = 0.0
+            elif idle > 2.0 * span / net:                      # no net change within two intervals of its rate: it slows
+                rate = min(net / span, net / (span + idle), 1.0 / idle)
+                hold = 2.0 * math.pi / 8.0 / ((span + idle) * self.STEP_S)   # and it is known to a segment only
+            else:
+                rate = net / span
+            out.append(math.copysign(rate / self.STEP_S, 1.0 if up else -1.0) * (2.0 * math.pi / 8.0))
+            errors.append(TIMING_SIGMA / span)
+            slack.append(hold)
+        self.error, self.slack = errors, slack
+        return out
 
 
 class Frame:
@@ -576,6 +653,8 @@ class Synth:
         self.engine_level = 1.0
         self.traction_level = 1.0
         self._radius = [None] * 4
+        self._segments = _Segments()
+        self._tyre_radius = None
         self._car = None
         self._reset_car()
         self.line = _Shifts()
@@ -613,6 +692,8 @@ class Synth:
     def _reset_car(self):
         """What was learnt about the last car (its radius, torque, rpm range, limiter) does not carry to another."""
         self._radius = [None] * 4
+        self._segments = _Segments()
+        self._tyre_radius = None
         self._torque_max = 0.0
         self._rpm_max = 0.0
         self._idle_seen = deque(maxlen=IDLE_KEEP)   # rpm of the recent settled idling samples (the idle the game does not send)
@@ -803,6 +884,40 @@ class Synth:
             self._lock_rate = None
         return self._lock_rate
 
+    def _segment_units(self, s, v, brake=0.0):
+        """RBR: slip ratio in units of the peak per wheel from each tyre's turning (_Segments) against the car's shipped
+        tyre radius (the segment counter's own geometry gives 0.313 m against the table's 0.315, and coasting wheels read
+        0.98 of the ground speed, as the game's own wheel speed does: no radius is learnt). A wheel's deviation counts
+        beyond 3 sigma of its timing (and one segment where it has stopped changing) only. None where the car has no radius or a wheel has not turned enough."""
+        rot = self._segments.feed(getattr(s, 'tyre_contact', None), getattr(s, 'steps', None))
+        if self._tyre_radius is None:
+            from . import car_data
+            entry = car_data.entry(getattr(s, 'car', None))
+            radii = [r for pair in ((entry or {}).get('tyre_radius_m') or {}).values() for r in pair]
+            self._tyre_radius = sum(radii) / len(radii) if radii else 0.0
+        if not self._tyre_radius or not rot or None in rot:
+            return None
+        out = []
+        rot = [abs(w) for w in rot]                             # (reversing turns them the other way)
+        mean = sum(rot) / 4.0 * self._tyre_radius
+        wheels = _num(getattr(s, 'wheels_speed', None))
+        scale = 1.0
+        if wheels is not None and 0.0 < mean and wheels < LOW_WHEELS:   # a few segments a second: the window lags the mean, so the
+            scale = wheels / mean                                       # game's own mean wheel speed sets it, the segments the spread
+        for w, rel, slack in zip(rot, self._segments.error, self._segments.slack):
+            w *= scale
+            u = (w * self._tyre_radius - v) / max(v, V_FLOOR) / PEAK_RATIO
+            noise = (3.0 * rel * w + slack) * self._tyre_radius / max(v, V_FLOOR) / PEAK_RATIO
+            out.append(math.copysign(max(abs(u) - noise, 0.0), u))
+        for a, b in ((0, 1), (2, 3)):                           # an axle's mean: in a corner the outer wheel runs fast
+            out[a] = out[b] = 0.5 * (out[a] + out[b])
+        if wheels is not None:                                  # the game's own mean wheel speed is delivered too: wheelspin it
+            spin = (wheels - v) / max(v, V_FLOOR) / PEAK_RATIO  # shows, no wheel reads under (the window lags, the radius is 1 % out)
+            if spin > 0.0:                                      # (on the brake or the handbrake a locking wheel keeps its own)
+                free = brake <= 0.05 and not getattr(s, 'handbrake', None)
+                out = [max(u, spin) if free or u >= 0.0 else u for u in out]
+        return out
+
     def _slip_units(self, s, v, throttle, brake):
         """Per wheel FL, FR, RL, RR (or one for all): slip ratio in units of the peak, + wheelspin, - lock; None where
         the game gives none."""
@@ -814,6 +929,10 @@ class Synth:
         if isinstance(ratio, (tuple, list)) and len(ratio) == 4:
             return [None if _num(r) is None else r / PEAK_RATIO for r in ratio]
         rot = getattr(s, 'wheel_rot', None)
+        if rot is None and v is not None and getattr(s, 'game', None) == 'rbr':
+            out = self._segment_units(s, v, brake)                     # RBR: each tyre's turning from its segment counter
+            if out is not None:
+                return out
         if v is not None and isinstance(rot, (tuple, list)) and len(rot) == 4:
             free = throttle < 0.03 and brake < 0.03 and not getattr(s, 'handbrake', None) and v > 6.0
             out = []

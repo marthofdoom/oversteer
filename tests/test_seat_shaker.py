@@ -1747,3 +1747,145 @@ def test_idle_is_learnt_with_no_render_and_its_window_stays_bounded():
     assert len(synth._rpm_recent) <= 2048
     assert len(synth._idle_seen) > 100
     assert synth.idleness == pytest.approx(1.0, abs=0.05)
+
+
+# -- RBR's per-wheel turning from the tyres' segment counters --
+
+def _turn(seg, steps, rates, start=0, step0=0):
+    """Feed `steps` game steps; `rates` are the segment changes per step of each wheel going forward (the count rises on
+    the left wheels, falls on the right). Returns (last reading, the counts, the last step)."""
+    pos = [float(start)] * 4
+    out = None
+    for k in range(steps):
+        for i in range(4):
+            pos[i] += rates[i] * ss._Segments.SIGN[i]
+        out = seg.feed(tuple(int(math.floor(p)) % 8 for p in pos), step0 + k)
+    return out, pos, step0 + steps - 1
+
+
+def test_segments_steady_rate():
+    seg = ss._Segments()
+    out, _, _ = _turn(seg, 600, [1 / 12.0] * 4)             # 60 segments a second: 18.8 rad/s
+    for w in out:
+        assert w == pytest.approx(60 * 2 * math.pi / 8, rel=0.03)
+
+
+def test_segments_rocking_at_a_standstill_is_not_turning():
+    seg = ss._Segments()
+    out = None
+    for k in range(2000):                                    # across a segment edge and back, 40 times a second
+        edge = 7 if (k // 9) % 2 else 0
+        out = seg.feed((edge,) * 4, k)
+    assert out == [0.0] * 4
+
+
+def test_segments_skipped_packets_count_every_segment():
+    seg = ss._Segments()
+    pos = 0
+    for k in range(600):                                     # two segments on every 24th step: 60 a second
+        if k % 24 == 0:
+            pos += 2
+        out = seg.feed((pos % 8, (-pos) % 8, pos % 8, (-pos) % 8), k)
+    for w in out:
+        assert w == pytest.approx(60 * 2 * math.pi / 8, rel=0.05)
+
+
+def test_segments_locked_wheel_decays():
+    seg = ss._Segments()
+    _, pos, last = _turn(seg, 600, [1 / 12.0] * 4)
+    held = tuple(int(math.floor(p)) % 8 for p in pos)
+    before = seg.feed(held, last + 1)[0]
+    for k in range(2, 400):
+        out = seg.feed(held, last + k)
+    assert out[0] < 0.1 * before
+    assert out[0] >= 0.0
+
+
+def test_segments_reverse_reads_negative():
+    seg = ss._Segments()
+    out, _, _ = _turn(seg, 600, [-1 / 12.0] * 4)
+    for w in out:
+        assert w == pytest.approx(-60 * 2 * math.pi / 8, rel=0.03)
+
+
+_CAPTURE = os.path.expanduser('~/.var/app/io.github.berarma.Oversteer/data/oversteer/captures/20261207-181719.ovcap.gz')
+
+
+@pytest.mark.skipif(not os.path.exists(_CAPTURE), reason='marth\'s RBR capture of 2026-12-07')
+def test_rbr_capture_standstill_makes_no_spin():
+    """The car at rest (66.6-67.2 s): the tyres' segments rocking is not wheelspin. (From 208.1 s the game itself shows wheelspin,
+    just after an impact: the wheels run on while the car stops.)"""
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
+    import ffb_benchmark
+    _, samples = ffb_benchmark._walk(_CAPTURE)
+    synth = ss.Synth()
+    worst = 0.0
+    for t, s in samples:
+        s.car = 'rbr/106'                                    # (the tests have no RBR install to name it)
+        synth.update(ss.Frame(ss.frame_of(s)))
+        if 66.6 <= t <= 67.2:
+            worst = max(worst, synth.target['spin'])
+    assert synth._tyre_radius and worst == 0.0
+
+
+@pytest.mark.skipif(not os.path.exists(_CAPTURE), reason='marth\'s RBR capture of 2026-12-07')
+def test_rbr_capture_per_wheel_spin_fires_wherever_the_game_wheel_speed_does():
+    """On the samples where the game's own wheel speed over the ground speed passes the peak (the launches, the slides), the
+    per-wheel path fires too: it reads each wheel and floors the spin at what the mean shows."""
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
+    import ffb_benchmark
+    _, samples = ffb_benchmark._walk(_CAPTURE)
+    synth = ss.Synth()
+    fired = missed = 0
+    for t, s in samples:
+        s.car = 'rbr/106'
+        frame = ss.Frame(ss.frame_of(s))
+        synth.update(frame)
+        v, wheels = frame.speed, frame.wheels_speed
+        if v is None or not wheels:
+            continue
+        if (wheels - v) / max(v, ss.V_FLOOR) / ss.PEAK_RATIO > 1.0 and (frame.throttle or 0) > 0.5:
+            units = synth._slip_units(frame, v, frame.throttle or 0, frame.brake or 0)
+            if units and max(units) > 1.0:
+                fired += 1
+            else:
+                missed += 1
+    assert fired > 1000
+    assert missed == 0
+
+
+def test_rbr_spin_floor_never_lifts_a_locking_wheel():
+    """The game's mean wheel speed floors spin only: a wheel locked deeper than the mean keeps its own lock."""
+    synth = ss.Synth()
+    synth._tyre_radius = 0.315
+    rates = [60.0 * 2 * math.pi / 8] * 4                   # 60 segments a second: 18.9 rad/s, 5.9 m/s at the tread
+    synth._segments.feed = lambda contact, step: list(rates)
+    synth._segments.error = [0.0] * 4
+    synth._segments.slack = [0.0] * 4
+    s = types.SimpleNamespace(tyre_contact=(0,) * 4, steps=0, wheels_speed=10.0)
+    rates[0] = rates[1] = 0.0                              # the front axle locked, the mean (game) still 10 m/s against 12
+    units = synth._segment_units(s, 12.0)
+    assert units[0] < 0.0 and units[1] < 0.0
+    s.wheels_speed = 14.0                                  # on the brake, the game's mean above the ground: spin floors the others only
+    units = synth._segment_units(s, 12.0, 0.5)
+    floor = (14.0 - 12.0) / 12.0 / ss.PEAK_RATIO
+    assert units[0] < 0.0 and units[1] < 0.0
+    assert units[2] >= floor - 1e-9 and units[3] >= floor - 1e-9
+
+
+def test_rbr_handbrake_lock_with_no_brake_stays_a_lock():
+    """A rear lock on the handbrake (brake 0) while the game's mean wheel speed is above the ground: not floored away."""
+    synth = ss.Synth()
+    synth._tyre_radius = 0.315
+    rates = [60.0 * 2 * math.pi / 8, 60.0 * 2 * math.pi / 8, 0.0, 0.0]
+    synth._segments.feed = lambda contact, step: list(rates)
+    synth._segments.error = [0.0] * 4
+    synth._segments.slack = [0.0] * 4
+    s = types.SimpleNamespace(tyre_contact=(0,) * 4, steps=0, wheels_speed=14.0, handbrake=1.0)
+    units = synth._segment_units(s, 12.0, 1.0)
+    assert units[2] < -1.0 and units[3] < -1.0
+    s.handbrake = 0.0                                      # off, and nothing on the brake: the stale reading is floored
+    units = synth._segment_units(s, 12.0, 0.0)
+    assert min(units) >= (14.0 - 12.0) / 12.0 / ss.PEAK_RATIO - 1e-9
