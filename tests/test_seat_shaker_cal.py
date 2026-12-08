@@ -228,7 +228,8 @@ class FakeRig:
     `lowpass` {sensor: Hz} is a sensor's own filter. hold() advances the simulated time and makes the samples."""
 
     def __init__(self, erm=True, hd_out=True, sensors=('erm', 'hd'), rates=None, noise=0.01, stall=(0.33, 0.22),
-                 tau=(0.08, 0.04), full=(1.0, 3.0), top_hz=(40.0, 170.0), through=0.3, lowpass=None, seed=3):
+                 tau=(0.08, 0.04), full=(1.0, 3.0), top_hz=(40.0, 170.0), through=0.3, lowpass=None, seed=3, clip=None):
+        self.clip = clip                                              # the actuators' travel: their vibration is cut off at this (m/s2)
         self._erm, self._hd, self.sensors = erm, hd_out, sensors
         self.rates = rates or {'erm': 250.0, 'hd': 200.0}
         self.noise, self.stall, self.tau, self.full, self.top_hz = noise, stall, tau, full, top_hz
@@ -282,8 +283,10 @@ class FakeRig:
                 g[:, 2] += 5.0 * size * np.cos(phase)
             if side is not None and self._hd:
                 for hz, amp in ((side[0], side[1]), (side[2], side[3])):
-                    a[:, 2] += (amp * self.lra(hz) * (1.0 if sensor == 'hd' else self.through) * self._seen(sensor, hz)
-                                * np.sin(2.0 * math.pi * hz * t))
+                    wave = amp * self.lra(hz) * np.sin(2.0 * math.pi * hz * t)
+                    if self.clip:
+                        wave = np.clip(wave, -self.clip, self.clip)
+                    a[:, 2] += wave * (1.0 if sensor == 'hd' else self.through) * self._seen(sensor, hz)
             for store, values in zip(self.samples[sensor], (t, a, g)):
                 store.append(values)
         for i, m in enumerate((strong, weak)):                         # the motors' state at the end of the hold
@@ -308,7 +311,7 @@ def test_run_is_gentle_and_short(chair):
     rig, _result = chair
     driven = [(s, a, b, side) for s, a, b, side in rig.holds if a or b or side]
     assert max(s for s, *_rest in driven) <= run.MAX_ON
-    assert sum(s for s, *_rest in rig.holds) < 150.0                  # two and a half minutes at most
+    assert sum(s for s, *_rest in rig.holds) < 200.0                  # about three minutes
     full = [s for s, a, b, _side in driven if max(a, b) >= 1.0]
     assert len(full) == 4 and sum(full) <= 4.0                        # each motor at full twice, a second each
     for (s, a, b, side), after in zip(rig.holds, rig.holds[1:]):
@@ -579,7 +582,7 @@ def test_hd_mapper_uses_measured_floors_and_shipped_ones_elsewhere():
     assert hd.HdMapper(compensate=True, floors={'low': [[80.0, 0.9]]}).bands(parts) == (shipped, shipped)   # out of range: ignored
     assert hd.HdMapper(compensate=False, floors={'low': [[80.0, 0.2]]}).bands(parts)[0][1] == pytest.approx(0.4)
     assert hd.clean_floors(None) == {} and hd.clean_floors({'low': 'x'}) == {} and hd.clean_floors({'low': [[80.0, 0.2], [80.0, 0.3]]}) == {}
-    assert hd.amp_step(5.0) == 100 and hd.AMPLITUDES[-1] == 1003      # the documented ceiling: no step past 1.003 exists
+    assert hd.amp_step(5.0) == hd.MAX_STEP and hd.AMPLITUDES[hd.MAX_STEP] <= 1000 * hd.AMP_CEILING < hd.AMPLITUDES[hd.MAX_STEP + 1]
 
 
 # -- protection --
@@ -592,31 +595,33 @@ def test_duty_guard_leaves_events_alone_and_holds_only_a_sustained_high_level():
         level = 1.0 if i % 1000 < 100 else 0.6
         assert guard.feed(level, dt) == level
     assert guard.held == 0 and guard.heat < guard.limit * (1.0 - guard.BAND)
-    # held at full (a jammed limiter, a wheel spinning on a jack): nothing for half a minute, then down slowly
+    # held at full (a jammed limiter, a wheel spinning on a jack): nothing for 18 s, then down slowly
     guard, out = ss.DutyGuard(), []
     for i in range(30000):
         out.append(guard.feed(1.0, dt))
     first = next(i for i, v in enumerate(out) if v < 1.0) * dt
-    assert 30.0 < first < 37.0
+    assert 17.0 < first < 19.0                                        # 0.6 TAU
     assert all(a >= b - 1e-12 for a, b in zip(out, out[1:]))          # no step, no chatter
     assert out[-1] == pytest.approx(math.sqrt(guard.limit), abs=0.03) and guard.heat <= guard.limit + 1e-9
-    assert min(out) >= math.sqrt(guard.limit) - 1e-9                  # never under 0.87: a motor is never taken under its start
+    assert min(out) >= math.sqrt(guard.limit) - 1e-9                  # never under 0.71: a motor is never taken under its start
     assert guard.engaged and guard.held > 0
     # a quiet level passes while it is hot, and it lets go again
-    assert guard.feed(0.8, dt) == 0.8 and not guard.engaged
+    assert guard.feed(0.7, dt) == 0.7 and not guard.engaged
     for _ in range(9000):
         guard.feed(0.3, dt)
     assert guard.ceiling() == 1.0 and guard.feed(1.0, dt) == 1.0
 
 
 def test_guard_side_scales_both_bands_of_the_actuators():
-    guard = ss.DutyGuard(limit=hd.DUTY_LIMIT)
+    assert hd.DUTY_LIMIT is None and sp._hd_duty_limit() is None      # nothing sourced: the actuators have no duty guard
+    limit = 0.75                                                      # (one that is set later works as the motors')
+    guard = ss.DutyGuard(limit=limit)
     side = (160.0, 0.8, 320.0, 0.6)
     assert sp.guard_side(guard, side, 0.01) == side and sp.guard_side(guard, None, 0.01) is None
     for _ in range(20000):
         out = sp.guard_side(guard, side, 0.01)                        # both bands at a level of 1.0, held
     assert out[0] == 160.0 and out[2] == 320.0
-    assert math.hypot(out[1], out[3]) == pytest.approx(math.sqrt(hd.DUTY_LIMIT), abs=0.03)
+    assert math.hypot(out[1], out[3]) == pytest.approx(math.sqrt(limit), abs=0.03)
     assert out[1] / out[3] == pytest.approx(0.8 / 0.6)
     assert sp.guard_side(guard, (160.0, 0.5, 320.0, 0.0), 0.01) == (160.0, 0.5, 320.0, 0.0)
 
@@ -708,15 +713,468 @@ def test_the_window_stops_the_shaker_runs_the_calibration_and_starts_it_again(mo
     assert calls == [False, True] and g._shaker_cal is None                      # and the shaker is applied again, on
 
 
-def test_protection_is_said_once_when_it_holds_and_once_when_it_lets_go(caplog):
+def test_protection_is_said_once_per_change(caplog):
     import logging
-    guard, logged = ss.DutyGuard(), {}
+    logged = {}
     with caplog.at_level(logging.INFO):
-        for _ in range(8000):
-            guard.feed(1.0, 0.01)
-            logged = sp._guard_log(logged, ('pad:DS4', 0), guard)
-        assert [r.levelname for r in caplog.records] == ['WARNING'] and 'protection holds' in caplog.text
-        for _ in range(12000):
-            guard.feed(0.2, 0.01)
-            logged = sp._guard_log(logged, ('pad:DS4', 0), guard)
-    assert [r.levelname for r in caplog.records] == ['WARNING', 'INFO'] and 'protection released' in caplog.text
+        for short in (0.0, 0.01, 0.0, 0.2, 0.3, 0.0, None, None):
+            logged = sp._share_log(logged, 'pad:DS4', short)
+    assert [r.levelname for r in caplog.records] == ['INFO', 'WARNING', 'INFO']
+    assert 'shares the load' in caplog.records[0].getMessage() and '20 % of its vibration is not delivered' in caplog.records[1].getMessage()
+    assert 'released' in caplog.records[2].getMessage()
+
+
+# -- sharing the load --
+
+def _curve(start, full, points=9):
+    return ss.clean_curve([[start + k * (1.0 - start) / (points - 1), full * ((k + 1.0) / points) ** 2] for k in range(points)])
+
+
+def _delivered(curves, m):
+    return math.hypot(*(ss.curve_response(c, v) for c, v in zip(curves, m)))
+
+
+def test_a_curve_reads_both_ways():
+    curve = _curve(0.4, 2.0)
+    assert ss.curve_response(curve, 0.39) == 0.0 and ss.curve_response(curve, 1.0) == pytest.approx(2.0)
+    assert ss.curve_response(curve, 2.0) == pytest.approx(2.0)
+    for m in (0.4, 0.55, 0.9, 1.0):
+        assert ss.response_magnitude(curve, ss.curve_response(curve, m)) == pytest.approx(m)
+    assert ss.response_magnitude(curve, 0.5 * curve[0][1]) is None             # less than it delivers at its start
+    assert ss.response_magnitude(curve, 9.0) == 1.0
+
+
+def test_a_held_motors_load_goes_to_the_other_and_the_vibration_stays():
+    curves = (_curve(0.45, 1.0), _curve(0.2, 1.0))
+    guards = (ss.DutyGuard(), ss.DutyGuard())
+    dt, asked = 0.01, (0.8, 0.3)
+    whole = _delivered(curves, asked)
+    out = []
+    for _ in range(6000):                                             # a minute of the strong motor at 0.8 (a mean square of 0.64)
+        m, info = ss.share_load(asked, guards, curves, dt)
+        out.append((m, info))
+        assert _delivered(curves, m) <= whole + 1e-9                  # never more than was asked for
+        assert m[0] <= guards[0].ceiling() + 1 / 32 and m[1] <= 1.0
+    cold, hot = out[0], out[-1]
+    assert cold[0] == asked and not cold[1]['engaged'] and cold[1]['lost'] == 0.0
+    assert hot[1]['engaged'] and hot[0][0] < 0.8 and hot[0][1] > 0.3              # the strong motor down, the weak one up
+    assert guards[0].heat <= guards[0].limit + 1e-6 and guards[0].held > 0
+    engaged = [_delivered(curves, m) for m, info in out if info['engaged']]
+    assert engaged and all(d == pytest.approx(whole, rel=0.05) for d in engaged)          # the same vibration, within the motors' steps
+    assert all(info['lost'] <= info['wanted'] for _m, info in out)
+
+
+def test_sharing_adds_nothing_and_says_what_it_cannot_make_up():
+    curves = (_curve(0.45, 1.0), _curve(0.2, 0.5))
+    hot = ss.DutyGuard()
+    hot.heat = hot.limit
+    # the weak motor is off and what is missing is less than it delivers at its start: it is not started
+    late = (curves[0], ss.clean_curve([[0.2, 0.4], [1.0, 0.5]]))
+    m, info = ss.share_load((0.75, 0.0), (hot, ss.DutyGuard()), late, 0.01)
+    assert m[0] < 0.75 and m[1] == 0.0 and info['engaged'] and 0.0 < info['lost'] < late[1][0][1] ** 2
+    m, info = ss.share_load((1.0, 0.0), (hot, ss.DutyGuard()), late, 0.01)                 # enough missing: it starts, for no more than that
+    assert m[1] >= 0.2 and _delivered(late, m) <= _delivered(late, (1.0, 0.0)) + 1e-9
+    # both motors hot: nothing to give it to
+    both = (ss.DutyGuard(), ss.DutyGuard())
+    both[0].heat = both[1].heat = 0.5
+    m, info = ss.share_load((1.0, 1.0), both, curves, 0.01)
+    assert m == (0.6875, 0.6875) and info['lost'] > 0.0               # each at its own ceiling (0.707, on the motors' steps)
+    # no measured response: the guard alone, and the loss is not known
+    blind = ss.DutyGuard()
+    blind.heat = 0.5
+    m, info = ss.share_load((1.0, 0.3), (blind, ss.DutyGuard()), (None, None), 0.01)
+    assert m == (0.6875, 0.3) and info['blind'] and info['lost'] == 0.0
+    # a level under the ceiling is never touched, hot or not
+    assert ss.share_load((0.6, 0.6), both, curves, 0.01)[0] == (0.6, 0.6)
+
+
+def test_the_switch_takes_what_the_motors_cannot_make_up():
+    ratios = ((41.0, 0.25), (80.0, 1.0), (160.0, 4.0))
+    assert hd.transfer(ratios, 20.0) == 0.25 and hd.transfer(ratios, 80.0) == 1.0 and hd.transfer(ratios, 400.0) == 4.0
+    assert hd.transfer(ratios, 113.137) == pytest.approx(2.0, rel=0.01)           # straight in log-log
+    # the low band silent: played at the crossover, at the amplitude that delivers the share
+    side, left = hd.take_load(None, 0.3, ratios, 80.0)
+    assert side[0] == 80.0 and side[1] == pytest.approx(0.3) and side[3] == 0.0 and left == pytest.approx(0.0)
+    # the low band playing: added as power at its own frequency
+    side, left = hd.take_load((160.0, 0.3, 320.0, 0.2), 1.6, ratios, 80.0)
+    assert side[0] == 160.0 and side[1] == pytest.approx(math.hypot(0.3, 0.4)) and side[2:] == (320.0, 0.2) and left == pytest.approx(0.0)
+    # more than the band has: up to the top step, the rest stays missing
+    side, left = hd.take_load(None, 2.0, ratios, 80.0)
+    assert side[1] == pytest.approx(0.981) and left == pytest.approx(2.0 - 0.981)
+    # a measured amplitude limit holds here too
+    side, left = hd.take_load(None, 0.9, ratios, 80.0, limits=((41.0, 0.5), (160.0, 0.5)))
+    assert side[1] == pytest.approx(0.5) and left == pytest.approx(0.4)
+    # no transfer measured, nothing missing, or too little for a step: untouched
+    assert hd.take_load(None, 0.3, None, 80.0) == (None, 0.3) and hd.take_load(None, 0.0, ratios, 80.0) == (None, 0.0)
+    assert hd.take_load(None, 0.001, ratios, 80.0) == (None, 0.001)
+
+
+def test_pair_ratios_are_the_newest_pair_of_the_pad():
+    data = {'pairs': {'a|x': {'date': '2026-01-01', 'ratios': [[80.0, 0.5, False], [41.0, 0.1, True]]},
+                      'a|y': {'date': '2026-02-01', 'ratios': [[80.0, 0.7, False], [160.0, 2.0, False], [100.0, None, False]]},
+                      'b|x': {'date': '2026-03-01', 'ratios': [[80.0, 9.0, False]]}}}
+    assert cal.pair_ratios(data, 'a') == ((80.0, 0.7), (160.0, 2.0))          # the newest pair, a row without a figure left out
+    assert cal.pair_ratios({'pairs': {'a|x': {'ratios': 'x'}}}, 'a') is None
+    assert cal.pair_ratios(data, 'c') is None and cal.pair_ratios({}, 'a') is None
+
+
+def test_the_live_lookup_and_the_calibration_name_a_unit_the_same_way():
+    """The run keys a unit by node_ids (a filler serial is no address); the shaker must find it with its evdev uniq."""
+    assert sp._unit_uniq('000000000001') is None and sp._unit_uniq('') is None and sp._unit_uniq(None) is None
+    assert sp._unit_uniq('98:b6:e9:3f:df:c8') == '98:b6:e9:3f:df:c8'
+    cal.store({cal.key_of(0x057e, 0x2009, None): {'kind': 'hd', 'floors': {}}, cal.key_of(0x054c, 0x05c4, 'ac:fd:93:e8:4a:5f'): _entry()})
+    assert sp._calibration((0x057e, 0x2009), '000000000001')['kind'] == 'hd'
+    assert sp._calibration((0x054c, 0x05c4), 'ac:fd:93:e8:4a:5f')['kind'] == 'erm'
+
+
+# -- the Switch's protection --
+
+def test_no_amplitude_over_the_ceiling_is_ever_encoded():
+    assert hd.AMP_CEILING == 1.0 and hd.AMPLITUDES[hd.MAX_STEP] == 981
+    for amp in (0.99, 1.0, 1.003, 1.5, 50.0):
+        assert hd.amp_step(amp) == hd.MAX_STEP
+        assert hd.encode_side(160.0, amp, 320.0, amp) == hd.encode_side(160.0, 0.981, 320.0, 0.981)
+
+
+def test_measured_amplitude_limits_hold_in_the_mapper():
+    limits = hd.clean_limits([[320.0, None], [80.0, None], [160.0, 0.56]])
+    assert limits == ((80.0, 1.0), (160.0, 0.56), (320.0, 1.0))
+    assert hd.amp_limit(limits, 40.0) == 1.0 and hd.amp_limit(limits, 160.0) == 0.56 and hd.amp_limit(limits, 900.0) == 1.0
+    assert hd.amp_limit(limits, 113.137) == pytest.approx(0.78, abs=0.01) and hd.amp_limit((), 160.0) == 1.0
+    assert hd.clean_limits([[80.0, None], [160.0, None]]) == () and hd.clean_limits('x') == () and hd.clean_limits([[80.0, 0.01]]) == ()
+    parts = {'hz': 160.0, 'engine': 1.0, 'thump': 0.0}
+    free = hd.HdMapper(compensate=True).bands(parts)[0]
+    mapper = hd.HdMapper(compensate=True, limits=[[80.0, None], [160.0, 0.56], [320.0, None]])
+    held = mapper.bands(parts)[0]
+    assert free[1] > 0.56 and held[1] == pytest.approx(hd.amp_limit(limits, held[0])) and held[0] == free[0]
+    assert mapper.held == 1 and mapper.passes == 1
+    quiet = {'hz': 160.0, 'engine': 0.1, 'thump': 0.0}
+    assert mapper.bands(quiet)[0] == hd.HdMapper(compensate=True).bands(quiet)[0] and mapper.held == 1     # under it: untouched
+
+
+def test_onset_is_found_where_the_response_leaves_the_line_and_not_in_the_noise():
+    line = [(a, 2.0 * a, 2.0 * a * 1.02) for a in run.HD_AMPS]
+    assert cal.hd_onset(line, 0.01, 0.02) is None
+    squashed = [(a, 2.0 * min(a, 0.6) + 0.2 * max(a - 0.6, 0.0)) for a in run.HD_AMPS]
+    squashed = [(a, sine, 1.02 * sine) for a, sine in squashed]
+    assert cal.hd_onset(squashed, 0.01, 0.02) == 0.7                  # the sine 13 % under the line
+    knocking = [(a, 2.0 * a, math.hypot(2.0 * a, 0.0 if a < 0.7 else a)) for a in run.HD_AMPS]
+    assert cal.hd_onset(knocking, 0.01, 0.02) == 0.7                  # the sine on the line, half of it beside it
+    # a response that barely clears the noise is not judged by the noise on it
+    rng = np.random.RandomState(1)
+    for _ in range(200):
+        faint = [(a, max(0.05 * a + rng.normal(0.0, 0.004), 0.0), 0.02 + abs(rng.normal(0.0, 0.004))) for a in run.HD_AMPS]
+        assert cal.hd_onset(faint, 0.01, 0.02) is None
+    assert cal.hd_onset(line[:2], 0.01, 0.02) is None and cal.hd_onset([], 0.01, 0.02) is None
+
+
+def test_the_sweep_stops_at_the_first_step_that_is_not_linear_and_stores_the_limit():
+    rig = FakeRig(clip=1.0)                                            # the moving mass reaches its travel near the resonance
+    results, _pair, _notes = run.run(rig, out=lambda line: None)
+    limits = {round(hz): (limit, onset) for hz, limit, onset in results['hd']['limits']}
+    limit, onset = limits[160]
+    assert 0.5 <= onset <= 0.8 and limit == pytest.approx(hd.LIMIT_MARGIN * onset, abs=0.001)     # (2.0 per unit: the travel is reached at 0.5)
+    assert all(v == (None, None) for hz, v in limits.items() if hz < 130 or hz > 200)
+    played = [side[1] for _s, _a, _b, side in rig.holds if side and side[0] == 160.0 and side[1] > 0.0 and side[3] == 0.0]
+    ladder = played[:played.index(max(played)) + 1]
+    assert max(played) <= onset + 1e-9 and ladder == sorted(ladder)                                # rising, and nothing over it
+    assert all(a <= limit + 1e-9 for a in played[len(ladder):])                                    # the repeat bursts: under the limit
+    gain = dict(map(tuple, results['hd']['response']))[160.0]
+    assert gain == pytest.approx(rig.lra(160.0) / math.sqrt(2.0), rel=0.12)                        # the line is from the linear steps
+    assert hd.amp_limit(cal.hd_limits(results['hd']), 160.0) == limit
+    assert cal.hd_own(results['hd']) is not None and cal.hd_spread(results['hd']) < 0.05
+    # and the wear watch says when a limit comes down
+    before = cal.summary(dict(results['hd'], date='2026-01-01', limits=[[160.0, None, None]]))
+    assert any('160 Hz now stops being linear' in line for line in cal.drift(before, cal.summary(results['hd'])))
+    assert cal.drift(cal.summary(results['hd']), cal.summary(results['hd'])) == []
+
+
+def test_the_switch_noise_floor_is_that_of_a_steps_window():
+    """Fitted over the whole rest the floor is several times too low for a 0.3 s window: noise would count as seen."""
+    rng = np.random.RandomState(5)
+    seen_whole = seen_pieces = total = 0
+    for _ in range(12):
+        t = np.arange(0.0, 6.0, 1.0 / 200.0)
+        stream = cal.Stream(t, rng.normal(0.0, 0.02, (len(t), 3)), np.zeros((len(t), 3)))
+        rest, later = stream.cut(0.0, 3.0), stream.cut(3.0, 6.0)
+        whole, pieces = cal.tone(rest, 63.0), cal.tone_noise(rest, 63.0, run.HD_MEASURE_S)
+        assert pieces > 1.5 * whole
+        for i in range(10):
+            fit = cal.tone(later.cut(3.0 + 0.3 * i, 3.3 + 0.3 * i), 63.0)
+            total += 1
+            seen_whole += fit > cal.TONE_DETECT * whole
+            seen_pieces += fit > cal.TONE_DETECT * pieces
+    assert seen_pieces == 0 and seen_whole > 0.02 * total
+    assert cal.tone_noise(None, 63.0, 0.3) is None
+
+
+def _sag_drive(watch, seconds, gain, t0=0.0, amp=0.5, hz=160.0, far=0.0, rate=200.0, noise=0.01, seed=0, wobble=0.0):
+    """`seconds` of the actuators at (hz, amp) with the sensor seeing `gain` per unit (sampled under the frequency)."""
+    rng = np.random.RandomState(seed)
+    n = int(seconds * rate)
+    t = t0 + np.arange(n) / rate
+    size = amp * gain * math.sqrt(2.0) * (1.0 + wobble * np.sin(2.0 * math.pi * t / 7.0))
+    z = 9.81 + 0.3 * np.sin(2.0 * math.pi * 0.5 * t) + size * np.sin(2.0 * math.pi * hz * t) + rng.normal(0.0, noise, n)
+    scales = []
+    for i in range(n):
+        watch.sample(float(t[i]), (0.0, 0.0, float(z[i])))
+        if i % 2 == 0:
+            scales.append(watch.drive((hz, amp, 320.0, 0.0), 2.0 / rate, far))
+    return scales, t0 + seconds
+
+
+def test_the_watch_takes_a_lasting_sag_as_heating_and_lets_go_when_it_is_back():
+    own = ((80.0, 0.1), (160.0, 1.4), (320.0, 0.4))
+    watch = hd.SagWatch(own, spread=0.01, noise=0.01)
+    assert watch.threshold == hd.SagWatch.SAG
+    scales, t = _sag_drive(watch, 120.0, 0.9)                         # someone in the seat: not the empty chair's 1.4, but steady
+    assert set(scales) == {1.0} and watch.counted > 50 and abs(watch.sag) < 0.03
+    scales, t = _sag_drive(watch, 30.0, 0.9 * 0.95, t, seed=1)        # 5 % down: within what is let pass
+    assert set(scales) == {1.0}
+    scales, t = _sag_drive(watch, 90.0, 0.9 * 0.7, t, seed=2)         # 30 % down and staying there
+    first = next(i for i, v in enumerate(scales) if v < 1.0) * 0.01
+    assert 20.0 < first < 60.0 and scales[-1] <= hd.SagWatch.STEP and min(scales) >= hd.SagWatch.MIN_SCALE
+    assert watch.steps >= 1 and watch.sag == pytest.approx(0.3, abs=0.04)
+    scales, t = _sag_drive(watch, 120.0, 0.9, t, seed=3)              # cooled: step by step back to the whole
+    assert scales[-1] == 1.0 and all(b >= a for a, b in zip(scales, scales[1:]))
+    quiet = hd.SagWatch(own, spread=0.2)
+    assert quiet.threshold == pytest.approx(0.6)                      # a controller that repeats badly is given more room
+    assert hd.SagWatch(own, acts=False).drive(None, 2.0) == 1.0
+
+
+def test_the_watch_is_not_moved_by_a_wobble_the_pads_motors_or_silence():
+    own = ((80.0, 0.1), (160.0, 1.4), (320.0, 0.4))
+    watch = hd.SagWatch(own, noise=0.01)
+    scales, t = _sag_drive(watch, 200.0, 0.9, wobble=0.1)             # the driver shifting: 10 % either way, every 7 s
+    assert set(scales) == {1.0} and watch.steps == 0
+    counted = watch.counted
+    scales, t = _sag_drive(watch, 60.0, 0.3, t, far=2.0)              # the pad's motors are most of what the sensor sees: not judged
+    assert watch.counted == counted and set(scales) == {1.0}
+    scales, t = _sag_drive(watch, 60.0, 0.0, t, amp=0.0)              # silence
+    assert watch.counted == counted and set(scales) == {1.0}
+    faint = hd.SagWatch(own, noise=0.5)
+    _sag_drive(faint, 60.0, 0.9)                                      # a response that does not clear the sensor's noise
+    assert faint.counted == 0 and faint.windows > 50
+
+
+def test_the_live_watch_reads_the_sensor_without_waiting_and_costs_little(monkeypatch):
+    import time as _time
+    read_end, write_end = os.pipe()
+    os.set_blocking(read_end, False)
+    item = {'kind': 'hd', 'own': [[80.0, 0.1], [160.0, 1.4], [320.0, 0.4]], 'repeat': [1.0, 1.01], 'imu': {'a': 0.01}}
+    watch = sp.HdWatch('/dev/input/event28', item, opener=lambda event: read_end)
+    assert sp.HdWatch('/dev/input/event28', {'kind': 'hd'}, opener=lambda event: read_end).watch is None    # not calibrated: none
+    assert sp.HdWatch('/dev/input/event28', item).watch is None                                              # nothing to open it with
+    for _ in range(100):
+        if 'fd' in watch._box:
+            break
+        _time.sleep(0.01)
+    side = (160.0, 0.5, 320.0, 0.0)
+    assert watch.feed(side, 0.005) == 1.0 and watch.tap is not None   # (nothing to read yet: no wait)
+    # one second of a 200 Hz sensor as the kernel sends it: three axes, three gyro axes, a stamp and a report per sample
+    packet = b''
+    for i in range(200):
+        z = int(4096 * (1.0 + 0.1 * math.sin(2.0 * math.pi * 160.0 * i / 200.0)))
+        for kind, code, value in ((3, 0, 0), (3, 1, 0), (3, 2, z), (3, 3, i), (3, 4, i), (3, 5, i), (4, 5, 5000 * i), (0, 0, 0)):
+            packet += run.EVENT.pack(0, 0, kind, code, value)
+    spent = 0.0
+    for chunk in range(200):                                          # a pass per sample
+        os.write(write_end, packet[chunk * 8 * run.EVENT.size:(chunk + 1) * 8 * run.EVENT.size])
+        start = _time.perf_counter()
+        watch.feed(side, 0.005)
+        spent += _time.perf_counter() - start
+    assert watch.watch.windows == 1 or watch.watch._n >= 199          # every sample reached the watch
+    assert spent < 0.05                                               # a second of sensor data: under 5 % of a core, far under in practice
+    os.close(write_end)
+    watch.close()
+    with pytest.raises(OSError):
+        os.fstat(read_end)                                            # closed with the watch
+
+
+def test_what_the_watch_takes_off_goes_back_to_the_pad():
+    from types import SimpleNamespace
+    pad = SimpleNamespace(curves=(_curve(0.45, 1.0), None))
+    m = sp.hand_back([0.6, 0.3], pad, 0.4)
+    have = ss.curve_response(pad.curves[0], 0.6)
+    assert m[1] == 0.3 and m[0] > 0.6
+    assert ss.curve_response(pad.curves[0], m[0]) <= math.hypot(have, 0.4) + 1e-9          # never more than was taken off
+    assert ss.curve_response(pad.curves[0], m[0] + 1 / 32) > math.hypot(have, 0.4)         # and within a step of it
+    assert sp.hand_back([0.0, 0.0], pad, 0.001) == [0.0, 0.0]         # less than the motor delivers at its start: not started
+    assert sp.hand_back([0.6, 0.3], pad, 0.0) == [0.6, 0.3]
+    assert sp.hand_back([0.6, 0.3], SimpleNamespace(curves=(None, None)), 0.4) == [0.6, 0.3]
+
+
+# -- the ways out --
+
+class _Fuzz:
+    """fcntl.ioctl for a sensor node: every axis has a fuzz of 16; what is set is kept."""
+
+    def __init__(self):
+        self.fuzz, self.sets = {}, []
+
+    def __call__(self, fd, request, arg=0):
+        axis = request & 0x3F
+        if request == run._eviocgabs(axis):
+            return run.ABSINFO.pack(0, -32768, 32767, self.fuzz.get(axis, 16), 0, 4096)
+        if request == run._eviocsabs(axis):
+            self.fuzz[axis] = run.ABSINFO.unpack(arg)[3]
+            self.sets.append((axis, self.fuzz[axis]))
+        return 0
+
+
+def _closed(fd):
+    try:
+        os.fstat(fd)
+    except OSError:
+        return True
+    return False
+
+
+def test_a_sensors_fuzz_is_put_back_on_close_and_when_opening_fails(monkeypatch):
+    ioctl = _Fuzz()
+    monkeypatch.setattr(run.fcntl, 'ioctl', ioctl)
+    fd, other = os.pipe()
+    reader = run.ImuReader(fd, 0x054c)
+    assert reader.fuzz == {a: 16 for a in range(6)} and ioctl.fuzz == {a: 0 for a in range(6)}
+    reader.close()
+    assert ioctl.fuzz == {a: 16 for a in range(6)} and _closed(fd)
+    # the thread cannot be started after the fuzz was set: put back, the node let go
+    fd, other2 = os.pipe()
+    monkeypatch.setattr(run.threading.Thread, 'start', lambda self: (_ for _ in ()).throw(RuntimeError("can't start new thread")))
+    ioctl.fuzz.clear()
+    with pytest.raises(RuntimeError):
+        run.ImuReader(fd, 0x054c)
+    assert ioctl.fuzz == {a: 16 for a in range(6)} and _closed(fd)
+    monkeypatch.undo()
+    monkeypatch.setattr(run.fcntl, 'ioctl', ioctl)
+    fd, other3 = os.pipe()
+    os.set_blocking(fd, False)
+    tap = run.ImuTap(fd, 0x057e)
+    assert ioctl.fuzz[0] == 0 and tap.read() == []
+    tap.close()
+    assert ioctl.fuzz == {a: 16 for a in range(6)} and _closed(fd)
+    for end in (other, other2, other3):
+        os.close(end)
+
+
+class _ExitRig:
+    """A rig for main(): its hold does `then` on the first driven step; it keeps what it was told on the way out."""
+
+    def __init__(self, then):
+        self.then, self.calls, self.driven = then, [], 0
+        self.imus = {'erm': None, 'hd': type('R', (), {'fuzz': {0: 16}, 'close': lambda r: self.calls.append('sensor closed')})()}
+        self.gate = type('G', (), {'close': lambda g: self.calls.append('gate closed')})()
+
+    def has(self, which):
+        return True
+
+    def stream(self, which):
+        return None
+
+    def hold(self, seconds, strong=0.0, weak=0.0, side=None):
+        self.then()
+        return 0.0
+
+    def close(self):
+        self.calls.append('silent')
+        self.imus['hd'].close()
+
+
+@pytest.mark.parametrize('how, code', [('ctrl-c', 130), ('sigterm', 130), ('lost', 1), ('busy', 2)])
+def test_every_way_out_of_the_run_silences_the_motors_and_stores_nothing(monkeypatch, tmp_path, how, code):
+    import signal
+
+    def then():
+        if how == 'ctrl-c':
+            raise KeyboardInterrupt
+        if how == 'sigterm':
+            os.kill(os.getpid(), signal.SIGTERM)
+            for _ in range(100):                                      # (the handler runs between two lines of this)
+                pass
+        if how == 'lost':
+            raise OSError(19, 'No such device')
+        raise run.Busy("the motion sensor is held by another program")
+    rig = _ExitRig(then)
+    target = {'name': 'Pad', 'event': '/dev/input/event17', 'imu': '/dev/input/event24', 'ids': (0x054c, 0x05c4, 'aa'), 'key': 'k'}
+    monkeypatch.setattr(run, 'LOG', str(tmp_path / 'latest.log'))
+    monkeypatch.setattr(run, 'find', lambda *a: {'erm': target, 'hd': None})
+    monkeypatch.setattr(run, 'shaker_running', lambda: False)
+    monkeypatch.setattr(run, 'open_rig', lambda found: rig)
+    before = signal.getsignal(signal.SIGTERM)
+    assert run.main([]) == code
+    assert rig.calls == ['silent', 'sensor closed', 'gate closed']
+    assert signal.getsignal(signal.SIGTERM) is before                 # the handler is ours only while it runs
+    assert cal.load(fresh=True).get('devices') in (None, {})
+    assert 'Stopped' in (tmp_path / 'latest.log').read_text()
+
+
+def test_the_real_rig_goes_silent_and_closes_everything_even_when_a_device_is_gone():
+    calls = []
+
+    class Pad:
+        def set(self, strong, weak, now):
+            calls.append(('pad', strong, weak))
+            raise OSError(19, 'No such device')
+
+        def close(self):
+            calls.append('pad closed')
+
+    class Hd:
+        def set(self, left, right, now):
+            calls.append(('hd', left))
+
+        def close(self, wait=False):
+            calls.append('hd closed')
+    reader = type('R', (), {'close': lambda r: calls.append('sensor closed')})()
+    run.Rig(Pad(), Hd(), {'erm': reader, 'hd': None}).close()
+    assert calls == [('pad', 0.0, 0.0), ('hd', None), 'pad closed', 'hd closed', 'sensor closed']
+
+
+def test_the_shaker_shares_a_hot_motors_load_and_watches_the_switch(monkeypatch, capfd):
+    """The whole loop with both controllers calibrated and the pad's motors at their duty limit: the strong motor is
+    held, the Switch's sensor is read, everything is closed at the end."""
+    from tests.test_seat_shaker_hd import FakeHd, FakePad, RAW, _run_child, sample
+    low = ('s', ss.frame_of(sample(rpm=1550.0, throttle=1.0, max_rpm=1600.0, cylinders=4, gear=1, speed=3.0, drivetrain='rwd',
+                                   slip_ratio=(0, 0, 3.0, 3.0), slip_kind='normalised')))        # wheelspin at 52 Hz: the pad's band, hard
+
+    class Hot(ss.DutyGuard):
+        def __init__(self):                           # (a limit the half-second of this test reaches: its ceiling is 0.45)
+            super().__init__(limit=0.2)
+            self.heat = self.limit
+    monkeypatch.setattr(ss, 'DutyGuard', Hot)
+    monkeypatch.setattr(sp.PadOutput, '_ids', lambda self, path: (0x054c, 0x05c4))
+    monkeypatch.setattr(sp, 'node_ids', lambda path, *a: (0x057e, 0x2009, None))
+    pad_key, hd_key = cal.key_of(0x054c, 0x05c4, None), cal.key_of(0x057e, 0x2009, None)
+    motor = lambda start, full: {'start': start, 'curve': [list(p) for p in _curve(start, full)], 'full': {'own': full},   # noqa: E731
+                                 'steps': [{'m': start, 'far_net': 0.01}, {'m': 1.0, 'far_net': 0.3 * full}]}
+    cal.store({pad_key: {'kind': 'erm', 'motors': {'strong': motor(0.3, 1.0), 'weak': motor(0.2, 0.8)}, 'clunk': {'on_erm': True}},
+               hd_key: {'kind': 'hd', 'own': [[80.0, 0.1], [160.0, 1.4], [320.0, 0.4]], 'repeat': [1.0, 1.01], 'imu': {'a': 0.01},
+                        'limits': [[80.0, None, None], [160.0, 0.49, 0.7], [320.0, None, None]]}},
+              ((pad_key, hd_key), {'crossover': 80, 'crossover_how': 'measured', 'strengths': {},
+                                   'ratios': [[41.0, 0.2, False], [80.0, 1.0, False], [160.0, 3.0, False]]}))
+    pads, hds = [], []
+    read_end, write_end = os.pipe()
+    os.set_blocking(read_end, False)
+
+    def pad_opener(path):
+        pads.append(FakePad(path))
+        return pads[-1]
+
+    def hd_opener(candidate, opener):
+        hds.append(FakeHd(candidate))
+        return hds[-1]
+    cfg = ('cfg', True, None, 100, 100, 'controller', None, ('pad:', 'hd'))
+    _run_child(monkeypatch, [(1.0, cfg, low)], opener=pad_opener, hd_opener=hd_opener, hd_finder=lambda device: RAW,
+               motion_opener=lambda event: read_end)
+    err = capfd.readouterr().err
+    assert len(pads) == 1 and len(hds) == 1 and pads[0].closed and hds[0].closed
+    strong = [a for a, _b in pads[0].uploads]
+    assert strong and 0 < max(strong) <= int(0.4375 * 0xFFFF) + 1                 # held at its ceiling, on the motor's steps
+    assert 'protection shares the load' in err or 'protection reduces' in err
+    assert "watching the Switch actuators' response" in err
+    played = [s[0] for s in hds[0].sets if s[0] is not None]
+    assert played and all(low <= hd.amp_limit(hd.clean_limits([[80.0, None], [160.0, 0.49], [320.0, None]]), hz) + 1e-9
+                          and high <= hd.amp_limit(hd.clean_limits([[80.0, None], [160.0, 0.49], [320.0, None]]), high_hz) + 1e-9
+                          for hz, low, high_hz, high in played)                  # the measured limit holds, shared load or not
+    assert _closed(read_end)                                                      # the sensor is let go with the shaker
+    os.close(write_end)

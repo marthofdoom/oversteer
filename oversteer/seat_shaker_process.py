@@ -25,6 +25,7 @@ keeps going when the GUI is busy and nothing it does can hold up the listener or
   FF_CONSTANT or FF_SPRING) are never chosen."""
 import ctypes
 import logging
+import math
 import os
 import pickle
 import select
@@ -63,7 +64,7 @@ def _calibration(ids, uniq=None):
     if not ids:
         return None
     try:
-        return _cal.entry(_cal.load(), ids[0], ids[1], uniq if isinstance(uniq, str) and uniq else None)
+        return _cal.entry(_cal.load(), ids[0], ids[1], _unit_uniq(uniq))
     except Exception:
         logging.exception("Seat shaker: reading the calibration")
         return None
@@ -72,6 +73,112 @@ def _calibration(ids, uniq=None):
 def _hd_duty_limit():
     from .seat_shaker_hd import DUTY_LIMIT
     return DUTY_LIMIT
+
+
+def _unit_uniq(uniq):
+    """A device's evdev uniq as the calibration keys it: the same filter as node_ids, which the calibration's run
+    names the unit with (a filler serial, the Switch Pro's 000000000001 on USB, is no address: None)."""
+    from .proxy.spec import usable_uniq
+    return uniq if usable_uniq(uniq) else None
+
+
+def _transfer(ids, uniq):
+    try:
+        return _cal.pair_ratios(_cal.load(), _cal.key_of(ids[0], ids[1], uniq)) if ids else None
+    except Exception:
+        logging.exception("Seat shaker: reading the calibration")
+        return None
+
+
+class HdWatch:
+    """The Switch controller's own check on its actuators while they play (seat_shaker_hd.SagWatch), fed from its
+    motion sensor. The sensor's descriptor is fetched on a thread of its own (the daemon may take its time; the
+    shaker's loop never waits for it) and read in the loop without waiting (ImuTap). Without a calibration of this
+    controller's response on its own sensor, or without the sensor, there is no watch: scale stays 1."""
+
+    def __init__(self, event, item, gate=None, opener=None):
+        from .seat_shaker_hd import SagWatch
+        self.tap = self.watch = None
+        self._box, self._said = {}, 1.0
+        own = _cal.hd_own(item)
+        if own is None or (gate is None and opener is None):
+            return
+        self.watch = SagWatch(own, _cal.hd_spread(item), ((item or {}).get('imu') or {}).get('a'))
+        threading.Thread(target=self._open, args=(event, gate, opener), name='seat-shaker-imu-open', daemon=True).start()
+
+    def _open(self, event, gate, opener):
+        try:
+            if opener is not None:
+                self._box['fd'] = opener(event)
+                return
+            from .proxy.shaker_broker import device_of
+            dev = device_of(event)
+            if dev is not None and dev.motion:
+                self._box['fd'] = gate.open_motion(min(dev.motion))
+        except Exception as e:                            # (no sensor: no watch, the amplitude limits still hold)
+            self._box['error'] = e
+
+    def feed(self, side, dt, far=0.0):
+        """One pass: what was sent, and the pad's part at the sensor. Returns the scale for the next pass's amplitudes."""
+        if self.watch is None:
+            return 1.0
+        if self.tap is None:
+            fd = self._box.pop('fd', None)
+            if fd is None:
+                if 'error' in self._box:
+                    logging.info("Seat shaker: the Switch's motion sensor is not read (%s): no watch on its response",
+                                 self._box.pop('error'))
+                    self.watch = None
+                return 1.0
+            from .seat_shaker_calrun import ImuTap
+            self.tap = ImuTap(fd, 0x057e)
+            logging.info("Seat shaker: watching the Switch actuators' response on its own motion sensor")
+        try:
+            for t, a in self.tap.read():
+                self.watch.sample(t, a)
+        except OSError as e:
+            logging.info("Seat shaker: the Switch's motion sensor is lost (%s): no watch on its response", e)
+            self.close()
+            self.watch = None
+            return 1.0
+        scale = self.watch.drive(side, dt, far)
+        if scale != self._said:
+            if scale < self._said:
+                logging.warning("Seat shaker: the Switch's actuators deliver %.0f %% less than at the start for the same "
+                                "command (taken as heating): amplitudes x%.2f", 100.0 * self.watch.sag, scale)
+            else:
+                logging.info("Seat shaker: the Switch's actuators' response is back: amplitudes x%.2f", scale)
+            self._said = scale
+        return scale
+
+    def close(self):
+        fd = self._box.pop('fd', None)                    # (fetched and never used)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if self.tap is not None:
+            self.tap.close()                              # (the sensor's fuzz put back)
+            self.tap = None
+
+
+def hand_back(m, pad, share):
+    """A pad's magnitudes with the vibration the Switch's protection took off its low band added to the strong motor:
+    `share` is what is missing, as a share of that motor at full (the calibration's transfer). Added as power, by the
+    motor's measured response; nothing where it has none or the motor would have to start for less than it delivers
+    at its start. The motor's own guard still holds it (share_load, after this)."""
+    curve = pad.curves[0]
+    if share <= 0.0 or not curve:
+        return m
+    want = math.hypot(ss.curve_response(curve, m[0]), share * curve[-1][1])
+    level = ss.response_magnitude(curve, want)
+    if level is None:
+        return m
+    return [max(m[0], int(level * ss.ErmMapper.STEPS) / ss.ErmMapper.STEPS), m[1]]
+
+
+PRESERVED = 0.03                # a delivered vibration within this share of the one asked for counts as made up in full
 
 
 def guard_side(guard, side, dt):
@@ -360,7 +467,12 @@ class PadOutput:
         self.sent_at = 0.0
         self.ids = self._ids(path)
         # each motor's start and response as this unit's calibration measured them (seat_shaker_cal), else the shipped start
-        item = _calibration(self.ids, getattr(self.dev, 'uniq', None))
+        uniq = _unit_uniq(getattr(self.dev, 'uniq', None))
+        item = _calibration(self.ids, uniq)
+        # (the pad's transfer to the Switch controller it was calibrated with: what its guard takes off may go there)
+        self.transfer = _transfer(self.ids, uniq) if item is not None else None
+        self.far = _cal.erm_far(item)                        # what the Switch's sensor sees of each motor (HdWatch)
+        self.shared = [0, 0, 0.0]                            # passes a guard held a motor, those made up in full, the shortfalls' sum
         self.curves = _cal.erm_curves(item)
         self.starts = tuple(self.curves[i][0][0] if self.curves[i] else ss.erm_start(self.ids, i, _cal.erm_starts(item))
                             for i in (0, 1))
@@ -746,15 +858,38 @@ def route_outputs(erm_open, hd_open):
     return ('low', 'high') if erm_open and hd_open else ('full', 'full')
 
 
-def _guard_log(logged, key, guard):
-    """Say once when a DutyGuard starts to hold an output down, and once when it lets go. Returns `logged`."""
-    if guard.engaged and not logged.get(key):
-        logged[key] = True
-        logging.warning("Seat shaker: protection holds %s at %.2f (its mean drive over the last %.0f s is at the limit)",
-                        key, guard.ceiling(), guard.tau)
-    elif logged.get(key) and guard.ceiling() >= 1.0:
-        logged[key] = False
+def _missing(pad, info):
+    """What a pad's motors did not make up between them, as a share of its strong motor at full (0 where nothing is
+    missing or the strong motor has no measured response to say it in)."""
+    full = pad.curves[0][-1][1] if pad.curves[0] else 0.0
+    return info['lost'] ** 0.5 / full if full > 0.0 and info['lost'] > 0.0 else 0.0
+
+
+def _shortfall(pad, info, missing):
+    """The share of the vibration asked for that is not delivered after all sharing (0..1): from what is still
+    `missing` (a share of the strong motor at full); 1 where a held motor has no measured response (nothing is known
+    of what it lost)."""
+    if info['blind'] or not info['wanted'] > 0.0:
+        return 1.0 if info['blind'] else 0.0
+    full = pad.curves[0][-1][1] if pad.curves[0] else 0.0
+    lost = (missing * full) ** 2 if full > 0.0 else info['lost']
+    return 1.0 - max(1.0 - lost / info['wanted'], 0.0) ** 0.5
+
+
+def _share_log(logged, key, short):
+    """Say when a pad's protection starts to share its load, when it has to reduce the output after all (`short`: the
+    share of the vibration not delivered), and when it lets go (`short` None). Each once per change. Returns `logged`."""
+    state = None if short is None else 'reduced' if short > PRESERVED else 'shared'
+    if state == logged.get(key) or (state == 'shared' and logged.get(key) == 'reduced'):
+        return logged
+    if state == 'reduced':
+        logging.warning("Seat shaker: protection reduces %s (%.0f %% of its vibration is not delivered: no other "
+                        "actuator can make it up)", key, 100.0 * short)
+    elif state == 'shared':
+        logging.info("Seat shaker: protection shares the load of %s with the other actuators (same vibration)", key)
+    else:
         logging.info("Seat shaker: protection released %s", key)
+    logged[key] = state
     return logged
 
 
@@ -778,12 +913,13 @@ def _hd_candidate(device):
 
 
 def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=None, hd_opener=None, hd_finder=None,
-                gate=None):
+                gate=None, motion_opener=None):
     """The child's loop until EOF, SIGTERM or the GUI's death; the motors are stopped on the way out.
     Devices are opened through `gate` (seat_shaker_gate.Gate: the proxy daemon's descriptor where it hides the
     controller, the node itself otherwise), which also writes the controllers' lights. The loop never waits for the
     daemon: an output is opened on the pass after the gate has its answer (`want`), tried again GATE_WAIT later until
-    then. `opener` (the tests') opens them instead, and then there is no gate unless one is given."""
+    then. `opener` (the tests') opens them instead, and then there is no gate unless one is given
+    (`motion_opener`: theirs for the Switch's motion sensor)."""
     _prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
     _prctl(PR_SET_NAME, b'countersteer-shaker')
     if parent and os.getppid() != parent:
@@ -809,11 +945,14 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
         gate = Gate()
     raw_opener = gate.open_raw if gate is not None and opener is None else None
     want = gate.want if gate is not None and opener is None else (lambda events=(), raws=(): True)
+    watch_gate = gate if opener is None else None   # (the tests' openers: a watch only with their `motion_opener`)
     opener = opener or gate.open_event
     last_frame, running = -1e9, True                # when the newest real sample came, and whether its game is running
     gate_logged, note_logged = False, {}
     reporter = OutputReporter()
-    hd_guard, guard_logged = ss.DutyGuard(limit=_hd_duty_limit()), {}        # the actuators' protection; output -> whether it was said to be held
+    hd_guard = ss.DutyGuard(limit=_hd_duty_limit()) if _hd_duty_limit() is not None else None      # (none by default: seat_shaker_hd.DUTY_LIMIT)
+    guard_logged = {}                                 # output -> what was last said of its protection
+    hd_watch, hd_scale = None, 1.0                    # the Switch's watch on its own response, and what it scales the amplitudes by
     pending, report_retry_at = None, 0.0               # the latest report not sent yet (only the newest is kept)
     last_sample = 0.0
     last_pass = clock()
@@ -995,8 +1134,12 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     try:
                         hd = hd_opener(candidate, opener) if hd_opener else _open_hd(candidate, opener, raw_opener)
                         from .seat_shaker_hd import HdMapper
-                        ids = node_ids(candidate['event'])       # (this unit's measured floors where it was calibrated)
-                        hd_mapper = HdMapper(compensate=True, floors=_cal.hd_floors(_calibration(ids, ids[2]) if ids else None))
+                        ids = node_ids(candidate['event'])       # (this unit's measured floors and limits where it was calibrated)
+                        item = _calibration(ids, ids[2]) if ids else None
+                        hd_mapper = HdMapper(compensate=True, floors=_cal.hd_floors(item), limits=_cal.hd_limits(item))
+                        if hd_watch is not None:
+                            hd_watch.close()
+                        hd_watch, hd_scale = HdWatch(candidate['event'], item, watch_gate, motion_opener), 1.0
                         hd_event = candidate['event']
                         reasons.pop('hd', None)
                         logging.info("Seat shaker: HD rumble on %s (%s)", candidate['name'], candidate['hidraw'])
@@ -1029,18 +1172,10 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     failed['hd'] = now
             if hd is not None and not use_hd:               # off or no longer chosen
                 hd.close()
+                if hd_watch is not None:
+                    hd_watch.close()
+                    hd_watch = None
                 hd = None
-            if hd is not None:
-                try:
-                    side = guard_side(hd_guard, hd_mapper.bands(synth.parts, now, hd_route, split_now, strengths.get('hd', 1.0))[0],
-                                      n / ss.RATE)
-                    guard_logged = _guard_log(guard_logged, 'hd', hd_guard)
-                    hd.set(side, side, now)
-                except OSError as e:                  # unplugged: the other outputs play on
-                    logging.warning("Seat shaker: the Switch Pro Controller is lost: %s", e)
-                    hd.close()
-                    hd, failed['hd'] = None, now
-                    reasons['hd'] = "Lost: {}.".format(e.strerror or e)
             for pid in pad_ids:
                 if pid in pads or now - failed.get(pid, -1e9) <= 2.0:
                     continue
@@ -1064,29 +1199,72 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     failed[pid] = now
             for pid in [i for i in pads if i not in wanted]:        # no longer chosen, or off: let it go
                 pads.pop(pid).close()
+            side, back, far = None, 0.0, 0.0                 # the Switch's bands; what its watch took off (share of a pad's strong motor); the pads' part at its sensor
+            if hd is not None:
+                side = hd_mapper.bands(synth.parts, now, hd_route, split_now, strengths.get('hd', 1.0))[0]
+                if hd_guard is not None:
+                    side = guard_side(hd_guard, side, n / ss.RATE)
+                if hd_mapper.held and not guard_logged.get('hd-limit'):
+                    logging.info("Seat shaker: the Switch's amplitude is held at its measured limit where the mix asks for more "
+                                 "(said once; the limits are in the calibration's log)")
+                    guard_logged['hd-limit'] = 'held'
+                if hd_scale < 1.0 and side is not None:      # (its response sagged: backed off, the low band's loss to a pad)
+                    for pad in pads.values():
+                        if pad.transfer and pad.curves[0]:
+                            from .seat_shaker_hd import transfer
+                            back = side[1] * math.sqrt(1.0 - hd_scale * hd_scale) * transfer(pad.transfer, side[0])
+                            break
+                    side = (side[0], side[1] * hd_scale, side[2], side[3] * hd_scale)
+            shares = {}                                      # pad -> what its guards did this pass
             for pid, pad in list(pads.items()):
                 try:
                     a = ss.route_magnitudes(amplitudes, hd_route if pid == 'hd' else erm_route)   # ('hd': the Switch as a plain pad)
                     scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
                     m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i]) for i in (0, 1)]
                     on[:] = [v > 0.0 for v in m]
-                    for i in (0, 1):                             # (protection: only a sustained high magnitude is held)
-                        held = pad.guards[i].feed(m[i], n / ss.RATE)
-                        if held < m[i]:
-                            m[i] = int(held * ss.ErmMapper.STEPS) / ss.ErmMapper.STEPS
-                        guard_logged = _guard_log(guard_logged, (pid, i), pad.guards[i])
+                    if back > 0.0 and pad.transfer and pad.curves[0]:
+                        m, back = hand_back(m, pad, back), 0.0
+                    # protection: what a motor's guard holds back goes to the other motor (share_load)
+                    m, info = ss.share_load(m, pad.guards, pad.curves, n / ss.RATE)
+                    if info['engaged']:
+                        shares[pid] = (pad, info)
                     pad.set(m[0], m[1], now)
+                    far = math.hypot(far, *(ss.curve_response(c, v) if c else 0.0 for c, v in zip(pad.far, m)))
                 except OSError as e:                  # unplugged: the other outputs play on
                     logging.warning("Seat shaker: %s lost: %s", pad.path, e)
                     pad.close()
                     del pads[pid]
                     failed[pid] = now
                     reasons[pid] = "Lost: {}.".format(e.strerror or e)
+            for pid, (pad, info) in shares.items():          # and what the pad's motors could not make up, to the Switch
+                missing = _missing(pad, info)
+                if missing > 0.0 and hd is not None and pad.transfer and pid != 'hd' and hd_scale >= 1.0:
+                    from .seat_shaker_hd import take_load
+                    side, missing = take_load(side, missing, pad.transfer, split_now, hd_mapper.limits)
+                short = _shortfall(pad, info, missing)
+                pad.shared[0] += 1
+                pad.shared[1] += short <= PRESERVED
+                pad.shared[2] += short
+                guard_logged = _share_log(guard_logged, pid, short)
+            for pid in [i for i in guard_logged if i not in shares and guard_logged[i] and i != 'hd-limit']:
+                if all(g.ceiling() >= 1.0 for g in pads[pid].guards) if pid in pads else True:
+                    guard_logged = _share_log(guard_logged, pid, None)
+            if hd is not None:
+                try:
+                    hd.set(side, side, now)
+                    hd_scale = hd_watch.feed(side, n / ss.RATE, far) if hd_watch is not None else 1.0
+                except OSError as e:                  # unplugged: the other outputs play on
+                    logging.warning("Seat shaker: the Switch Pro Controller is lost: %s", e)
+                    hd.close()
+                    hd, failed['hd'] = None, now
+                    reasons['hd'] = "Lost: {}.".format(e.strerror or e)
     except (SystemExit, KeyboardInterrupt):
         pass
     finally:
         if hd is not None:
             hd.close(wait=True)                         # (the silence goes out before the process ends)
+        if hd_watch is not None:
+            hd_watch.close()                            # (the sensor's fuzz put back)
         for pad in pads.values():
             pad.close()
         if audio is not None:

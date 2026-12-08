@@ -4,7 +4,7 @@ oversteer/seat_shaker_cal.py the analysis and the stored file).
 
     scripts/seat-shaker-calibrate.py [--list] [--pad NAME] [--no-pad] [--no-hd] [--no-store]
 
-Chair EMPTY, seat shaker switched off in the app, no game running. About two minutes: each motor in short bursts with
+Chair EMPTY, seat shaker switched off in the app, no game running. About three minutes: each motor in short bursts with
 rests, then the Switch Pro's actuators. --list only says which controllers and sensors would be used (sysfs: nothing is
 opened or played). The result is stored per controller in the app's data folder (seat-shaker-calibration.json) and
 taken up by the app the next time the shaker starts.

@@ -1749,9 +1749,9 @@ class GtkUi:
     SEAT_SHAKER_CROSSOVER_RANGE = (40, 200)
     SEAT_SHAKER_CAL_TOOLTIP = ("Measures what the ticked controllers deliver on this seat with their own motion sensors: each motor's start "
                                "and response, the Switch Pro's floor per frequency, the crossover and the strengths that make the two "
-                               "equal. Get off the chair first: it takes about two minutes, the controllers buzz in short bursts and "
+                               "equal. Get off the chair first: it takes about three minutes, the controllers buzz in short bursts and "
                                "the shaker pauses meanwhile. The crossover and the strengths it sets stay yours to change.")
-    SEAT_SHAKER_CAL_CONFIRM = ("Calibrate the seat shaker now?\n\nLeave the chair empty and do not touch it for about two minutes. "
+    SEAT_SHAKER_CAL_CONFIRM = ("Calibrate the seat shaker now?\n\nLeave the chair empty and do not touch it for about three minutes. "
                                "The controllers under it will buzz in short bursts; the seat shaker pauses until it is done.")
 
     def _seat_shaker_cal_text(self):

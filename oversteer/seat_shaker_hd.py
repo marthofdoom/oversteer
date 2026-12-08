@@ -68,14 +68,20 @@ ENGINE_BOOST = 0.0                           # 0..1: the engine also at the high
 # a conservative default until scripts/hd-feel-ladder.py has been run on the chair with the user's Switch Pro (it plays
 # both bands and prints the steps; the first step felt per band and frequency / 10 is the value). The same kind of table
 # as the G29's force LUT. Applied by HdMapper(compensate=True) (the shaker process), never to the audio output.
-# The actuators' protection (seat_shaker.DutyGuard on the two bands' amplitudes together). The one published limit is the
-# amplitude: the table's steps past 1.003 "are not safe for the integrity of the linear resonant actuators" (dekuNukem's
-# rumble_data_table.md); AMPLITUDES ends at 1.003 and amp_step never goes past it, as the kernel's joycon_max_rumble_amp.
-# No limit on how long is published, and the kernel driver itself holds both bands at one amplitude for as long as a
-# game's effect lasts. So DUTY_LIMIT is a choice without a source, the same as the pad motors' (seat_shaker.DutyGuard):
-# over what driving reaches (a mean square of 0.51 at most over marth's ACR and RBR captures,
-# scripts/seat-shaker-check.py) and under a held full scale (1.0).
-DUTY_LIMIT = 0.75
+# The actuators' protection. Nothing is published for the Pro's actuators but the amplitude: the encoding's steps from
+# 1.025 up "are not safe for the integrity of the linear resonant actuators" (dekuNukem's rumble_data_table.md) and the
+# kernel stops at 1.003 (joycon_max_rumble_amp). AMP_CEILING is under both: no step over 1.0 is ever encoded (amp_step).
+# The rest is measured on the controller itself, with its motion sensor:
+# - per frequency, the amplitude from which its response stopped being linear at calibration (seat_shaker_cal.hd_onset:
+#   the sign of the moving mass reaching its travel); the mapper stays LIMIT_MARGIN under it (HdMapper(limits=),
+#   amp_limit). The margin is a choice.
+# - while it plays, whether it delivers less for the same command than at the start of the session (SagWatch: a coil
+#   that heats); it is backed off while it does.
+# No duty or thermal figure exists, so there is no duty guard: DUTY_LIMIT None. A number there (a mean square of full
+# drive, as seat_shaker.DutyGuard.LIMIT) switches one on.
+AMP_CEILING = 1.0
+LIMIT_MARGIN = 0.7
+DUTY_LIMIT = None
 FLOOR_MAX = 0.7                              # the most a measured floor may be: three tenths of the range is always left
 FEEL_FLOOR = {'low': ((40.0, 0.5), (80.0, 0.5), (160.0, 0.5), (320.0, 0.5)),
               'high': ((160.0, 0.5), (320.0, 0.5), (640.0, 0.5))}
@@ -86,6 +92,9 @@ AMPLITUDES = (0, 10, 12, 14, 17, 20, 24, 28, 33, 40, 47, 56, 67, 80, 95, 112, 11
               311, 318, 325, 332, 340, 347, 355, 362, 370, 378, 387, 395, 404, 413, 422, 431, 440, 450, 460, 470, 480,
               491, 501, 512, 524, 535, 547, 559, 571, 584, 596, 609, 623, 636, 650, 665, 679, 694, 709, 725, 741, 757,
               773, 790, 808, 825, 843, 862, 881, 900, 920, 940, 960, 981, 1003)
+
+
+MAX_STEP = max(i for i, a in enumerate(AMPLITUDES) if a <= AMP_CEILING * 1000.0)
 
 
 # -- the encoding (pure) --
@@ -110,11 +119,12 @@ def encode_low(hz):
 
 
 def amp_step(amplitude):
-    """The step 0..100 whose amplitude is nearest (0 below half the smallest, 0.010; 100 from 1.003 up)."""
+    """The step whose amplitude is nearest (0 below half the smallest, 0.010), never one over AMP_CEILING: MAX_STEP
+    (99: 0.981) at most; the table's last step, 1.003, is not used."""
     a = amplitude * 1000.0
     if not a >= 5.0:
         return 0
-    lo, hi = 1, len(AMPLITUDES) - 1
+    lo, hi = 1, MAX_STEP
     while lo < hi:
         mid = (lo + hi) // 2
         if AMPLITUDES[mid] < a:
@@ -122,6 +132,10 @@ def amp_step(amplitude):
         else:
             hi = mid
     return lo - 1 if lo > 1 and a - AMPLITUDES[lo - 1] < AMPLITUDES[lo] - a else lo
+
+
+def amp_step_amplitude(step):
+    return AMPLITUDES[step] / 1000.0
 
 
 def feel_floor(hz, table=None, band='low'):
@@ -151,6 +165,33 @@ def clean_floors(floors):
     return out
 
 
+def clean_limits(limits):
+    """((Hz, amplitude limit), ...) fit for amp_limit from a calibration's limits ([[Hz, limit or None]]: None where
+    the response stayed linear up to the ceiling): the frequencies rising, each limit in 0.05..1; () where there is
+    nothing usable."""
+    out = []
+    try:
+        for hz, value in sorted((float(f), 1.0 if a is None else float(a)) for f, a in limits or ()):
+            if hz > 0.0 and 0.05 <= value <= 1.0 and (not out or hz > out[-1][0]):
+                out.append((hz, value))
+    except (TypeError, ValueError):
+        return ()
+    return tuple(out) if any(a < 1.0 for _f, a in out) else ()
+
+
+def amp_limit(limits, hz):
+    """The most amplitude to play at `hz` (clean_limits; 1 with none): straight lines over log frequency between the
+    measured points, held outside them."""
+    if not limits:
+        return 1.0
+    if hz <= limits[0][0]:
+        return limits[0][1]
+    for (f0, a0), (f1, a1) in zip(limits, limits[1:]):
+        if hz <= f1:
+            return a0 + (a1 - a0) * math.log(hz / f0) / math.log(f1 / f0)
+    return limits[-1][1]
+
+
 def feel(hz, amplitude, table=None, band='low'):
     """A requested amplitude to the one that is felt: 0 stays 0, and so does anything the device would encode as 0
     anyway (amp_step; no step up to the floor out of nothing), a > 0 maps to floor(hz) + (1 - floor(hz)) x a, so the
@@ -160,6 +201,136 @@ def feel(hz, amplitude, table=None, band='low'):
         return 0.0
     floor = feel_floor(hz, table, band)
     return floor + (1.0 - floor) * min(amplitude, 1.0)
+
+
+def transfer(ratios, hz):
+    """How much of the pad's strong motor at full the actuators deliver at full amplitude at `hz`, from a
+    calibration's pair ratios ([(Hz, ratio)], rising Hz): straight lines in log-log, held at the ends."""
+    if hz <= ratios[0][0]:
+        return ratios[0][1]
+    for (f0, r0), (f1, r1) in zip(ratios, ratios[1:]):
+        if hz <= f1:
+            return math.exp(math.log(r0) + (math.log(r1) - math.log(r0)) * math.log(hz / f0) / math.log(f1 / f0))
+    return ratios[-1][1]
+
+
+def take_load(side, share, ratios, hz, limits=()):
+    """Vibration a pad's guarded motor could not deliver, played by the actuators' low band instead. `share`: what is
+    missing, as a share of the pad's strong motor at full (delivered vibration); `ratios`: the calibrated transfer
+    (`transfer`); `limits`: the band's measured amplitude limits (amp_limit); `hz`: where to play it while the low band is silent (the crossover; not under the band's lowest
+    frequency). It is added to what the band plays as power (two vibrations that are not in step), at the amplitude
+    the calibration says delivers that much at that frequency, up to full amplitude. Returns (side, the share still
+    missing): what the band cannot reach stays missing."""
+    if share <= 0.0 or not ratios:
+        return side, max(share, 0.0)
+    low_hz, low, high_hz, high = side if side is not None else (hz, 0.0, RESONANCE[1], 0.0)
+    if low <= 0.0:
+        low_hz = min(max(hz, LOW_HZ[0]), LOW_HZ[1])
+    gain = transfer(ratios, low_hz)
+    if not gain > 0.0:
+        return side, share
+    top = min(amp_limit(limits, low_hz), amp_step_amplitude(MAX_STEP))
+    room = math.sqrt(max(top * top - low * low, 0.0))
+    add = min(share / gain, room)
+    if amp_step(math.hypot(low, add)) <= amp_step(low):          # (too little to make a step: nothing changes)
+        return side, share
+    return (low_hz, math.hypot(low, add), high_hz, high), max(share - add * gain, 0.0)
+
+
+class SagWatch:
+    """The actuators' own check on heating while they play, from the controller's motion sensor: a coil that warms
+    has more resistance (copper: +0.39 % per K) and delivers less for the same command. Per WINDOW_S the sensor's
+    vibration (each axis high-passed at HIGHPASS_HZ: gravity and the driver's movements go, and a sample rate under
+    the frequency played does not matter, a folded sine keeps its power) is set against what the commands of that
+    window should have delivered by the calibration (`own`: ((Hz, m/s2 per unit of amplitude), ...) on this sensor,
+    transfer). With someone in the seat that ratio is not the empty chair's, so it is compared with ITSELF: per third
+    of an octave of the frequency played, the mean of the first BASE windows is the cold figure. A window counts only
+    where the actuators' own part is SHARE of what the sensor should see (`far`: the pad's motors' part, by the
+    calibration) and clears the sensor's noise.
+
+    `sag` is the smoothed share the response is under the cold figure (TAU). Past `threshold` (SAG, or 3 x the
+    calibration's repeat spread where that is more) for HOLD_S it is taken as heating: `scale`, which the caller
+    multiplies the amplitudes by, goes down one STEP (to MIN_SCALE at most); back within half the threshold for
+    HOLD_S it goes up one. SAG 0.15 is about 40 K of copper; STEP halves the heating. All of these are choices: no
+    thermal figure is published for these actuators, and none has been measured on one yet."""
+
+    HIGHPASS_HZ = 20.0
+    WINDOW_S = 1.0
+    SHARE = 0.8
+    BASE = 20
+    TAU = 20.0
+    SAG = 0.15
+    HOLD_S = 20.0
+    STEP = 0.7
+    MIN_SCALE = 0.34
+    CLEAR = 3.0                  # x the sensor's noise: what a window's expected vibration must be to count
+
+    def __init__(self, own, spread=None, noise=0.0, acts=True):
+        self.own, self.noise, self.acts = own, noise or 0.0, acts
+        self.threshold = max(self.SAG, 3.0 * (spread or 0.0))
+        self.scale, self.sag = 1.0, 0.0
+        self.windows = self.counted = self.steps = 0
+        self._base = {}                              # third of an octave -> [sum of log ratios, how many]
+        self._level = 0.0
+        self._over = self._under = 0.0
+        self._last, self._hp = None, [0.0, 0.0, 0.0]
+        self._t_last = None
+        self._sum = self._n = 0
+        self._time = self._own = self._far = self._bin = 0.0
+
+    def sample(self, t, a):
+        """One sensor sample: its time (s) and acceleration (three axes, m/s2)."""
+        if self._last is not None and self._t_last is not None:
+            dt = min(max(t - self._t_last, 1e-4), 0.05)
+            k = 1.0 / (1.0 + 2.0 * math.pi * self.HIGHPASS_HZ * dt)
+            for i in (0, 1, 2):
+                self._hp[i] = k * (self._hp[i] + a[i] - self._last[i])
+                self._sum += self._hp[i] * self._hp[i]
+            self._n += 1
+        self._last, self._t_last = a, t
+
+    def drive(self, side, dt, far=0.0):
+        """What was sent for the last `dt` s: `side` ((low Hz, amplitude, high Hz, amplitude) or None) and `far`, the
+        vibration the pad's motors should add at this sensor (m/s2, by the calibration). Returns `scale`."""
+        if side is not None:
+            low = side[1] * transfer(self.own, side[0])
+            high = side[3] * transfer(self.own, side[2])
+            self._own += (low * low + high * high) * dt
+            self._bin += math.log2(side[0] if low >= high else side[2]) * (low * low + high * high) * dt
+        self._far += far * far * dt
+        self._time += dt
+        if self._time >= self.WINDOW_S:
+            self._window()
+        return self.scale if self.acts else 1.0
+
+    def _window(self):
+        span, own, far, n, total = self._time, self._own / self._time, self._far / self._time, self._n, self._sum
+        key = round(3.0 * self._bin / self._own) if self._own > 0.0 else None
+        self._time = self._own = self._far = self._bin = 0.0
+        self._sum = self._n = 0
+        self.windows += 1
+        floor = self.CLEAR * self.noise
+        if key is None or n < 16 or own < floor * floor or own < self.SHARE * (own + far):
+            return
+        seen = total / n - self.noise * self.noise
+        if seen <= 0.0:
+            seen = 1e-12
+        value = 0.5 * math.log(seen / (own + far))
+        base = self._base.setdefault(key, [0.0, 0])
+        if base[1] < self.BASE:                      # (still the cold figure of this band)
+            base[0] += value
+            base[1] += 1
+            return
+        self.counted += 1
+        self._level += (value - base[0] / base[1] - self._level) * (1.0 - math.exp(-span / self.TAU))
+        self.sag = 1.0 - math.exp(self._level)
+        self._over = self._over + span if self.sag > self.threshold else 0.0
+        self._under = self._under + span if self.sag < 0.5 * self.threshold else 0.0
+        if self._over >= self.HOLD_S and self.scale > self.MIN_SCALE:
+            self.scale, self._over = max(self.scale * self.STEP, self.MIN_SCALE), 0.0
+            self.steps += 1
+        elif self._under >= self.HOLD_S and self.scale < 1.0:
+            self.scale, self._under = min(self.scale / self.STEP, 1.0), 0.0
 
 
 def encode_side(low_hz, low_amp, high_hz, high_amp):
@@ -206,7 +377,9 @@ class HdMapper:
     plays an octave above on the high band, and the two are weighted (`weights`) so that the one that enters or
     leaves at an edge of the two-octave span does so at zero, while the 226 Hz one that changes band is at full."""
 
-    def __init__(self, boost=None, compensate=False, floors=None, clunk_high=False):
+    def __init__(self, boost=None, compensate=False, floors=None, clunk_high=False, limits=None):
+        self.limits = clean_limits(limits)           # this controller's measured amplitude limit per frequency (amp_limit)
+        self.held = self.passes = 0                  # passes that played, and those a limit held an amplitude down
         self.compensate = compensate                 # amplitudes through feel(): once per event, before the octave shares
         self.floors = clean_floors(floors)           # this controller's measured floors per band (else FEEL_FLOOR)
         self.clunk_high = bool(clunk_high)           # the clunk is this output's whole (seat_shaker.part_gains)
@@ -364,6 +537,11 @@ class HdMapper:
                     shares = self.weights(carrier)
                     level = felt(carrier, pulse, fade=tshare)             # (the event's level, felt: once, then shared)
                     low_hz, low, high_hz, high = carrier, level * shares[0], 2.0 * carrier, level * shares[1]
+        if self.limits:                                 # (protection: under where the response stopped being linear)
+            ceilings = amp_limit(self.limits, low_hz), amp_limit(self.limits, high_hz)
+            self.passes += 1
+            self.held += low > ceilings[0] or high > ceilings[1]
+            low, high = min(low, ceilings[0]), min(high, ceilings[1])
         side = (low_hz, low, high_hz, high)
         return side, side
 

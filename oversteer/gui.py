@@ -1018,7 +1018,7 @@ class Gui:
     _shaker_cal = None              # {'stage': 'stopping' or 'running', 'proc', 'since'} while one runs
     SHAKER_CAL_CODE = ("import sys, pickle, base64; sys.path[:] = pickle.loads(base64.b64decode(sys.argv[1])); "
                        "from oversteer.seat_shaker_calrun import main; sys.exit(main(sys.argv[2:]))")
-    SHAKER_CAL_LINES = ('Strong motor', 'Weak motor', 'Gear-change', 'Crossover', 'Stopped', 'Wear watch', 'Note', 'No ', 'Neither', 'The seat')
+    SHAKER_CAL_LINES = ('Strong motor', 'Weak motor', 'Gear-change', 'Crossover', 'Switch amplitude limits', 'Stopped', 'Wear watch', 'Note', 'No ', 'Neither', 'The seat')
 
     def calibrate_seat_shaker(self):
         """Start the calibration: the shaker's process is stopped first (seat_shaker_calibration_poll goes on from

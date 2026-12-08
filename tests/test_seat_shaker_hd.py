@@ -61,12 +61,15 @@ def test_amplitudes_encode_as_the_documented_table_and_match_the_kernels_bytes()
     assert len(hd.AMPLITUDES) == 101 and list(hd.AMPLITUDES) == sorted(hd.AMPLITUDES)
     for amp_high, amp_low, amp in AMP_ROWS:
         step = hd.amp_step(amp / 1000.0)
+        if amp > 1000 * hd.AMP_CEILING:                # (the table's last step, 1.003, is over the ceiling: never encoded)
+            assert step == hd.MAX_STEP == 99
+            continue
         assert step * 2 == amp_high and (0x40 + step // 2) | (0x8000 if step & 1 else 0) == amp_low
         for f_low, f_high in ((160, 320), (41, 82), (626, 1253), (99, 443)):
             assert hd.encode_side(f_low, amp / 1000.0, f_high, amp / 1000.0) == \
                 (kernel_encode(f_low, f_high, amp) if amp else hd.NEUTRAL)
     assert hd.amp_step(0.004) == 0 and hd.amp_step(-1.0) == 0 and hd.amp_step(float('nan')) == 0
-    assert hd.amp_step(5.0) == 100 and hd.amp_step(0.0108) == 1 and hd.amp_step(0.0112) == 2      # the nearest step
+    assert hd.amp_step(5.0) == 99 and hd.amp_step(1.0) == 99 and hd.amp_step(0.0108) == 1 and hd.amp_step(0.0112) == 2      # the nearest step
 
 
 def test_neutral_and_each_bands_own_amplitude():

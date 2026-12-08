@@ -166,6 +166,53 @@ def hd_floors(item):
     return clean_floors((item or {}).get('floors'))
 
 
+def hd_limits(item):
+    """A Switch controller's measured amplitude limits ([[Hz, limit or None]]) for seat_shaker_hd.HdMapper(limits=);
+    () where not measured."""
+    from .seat_shaker_hd import clean_limits
+    try:
+        return clean_limits([row[:2] for row in (item or {}).get('limits') or ()])
+    except TypeError:
+        return ()
+
+
+def hd_own(item):
+    """What a Switch controller's own sensor saw per unit of amplitude: ((Hz, m/s2), ...) rising, both bands, for the
+    live watch on its response (seat_shaker_hd.SagWatch); None where it was not measured. 'spread': hd_spread."""
+    out = []
+    try:
+        for hz, gain in sorted((float(f), float(g)) for f, g in (item or {}).get('own') or () if g):
+            if hz > 0.0 and gain > 0.0 and math.isfinite(gain) and (not out or hz > out[-1][0]):
+                out.append((hz, gain))
+    except (TypeError, ValueError):
+        return None
+    return tuple(out) if len(out) >= 2 else None
+
+
+def hd_spread(item):
+    """How far a Switch controller's repeated bursts were apart (share of their mean; None where not measured)."""
+    try:
+        return _spread((item or {}).get('repeat'))
+    except TypeError:
+        return None
+
+
+def erm_far(item):
+    """What the OTHER controller's sensor saw of a pad's motors: (strong, weak), each ((magnitude, m/s2), ...) rising
+    or None. For the live watch on the Switch's response: the pad's part of what its sensor sees."""
+    out = []
+    for i in (0, 1):
+        rows = []
+        try:
+            for step in _motor(item, i).get('steps') or ():
+                if step.get('far_net'):
+                    rows.append((float(step['m']), float(step['far_net'])))
+        except (TypeError, ValueError, KeyError, AttributeError):
+            rows = []
+        out.append(tuple(sorted(rows)) or None)
+    return tuple(out)
+
+
 def clunk_on_erm(item):
     """Whether the pad's strong motor plays the gear change's clunk: True unless its calibration measured that it
     cannot (clunk_view)."""
@@ -177,6 +224,25 @@ def crossover(data=None):
     pairs = [p for p in ((load() if data is None else data).get('pairs') or {}).values()
              if isinstance(p, dict) and isinstance(p.get('crossover'), (int, float))]
     return max(pairs, key=lambda p: str(p.get('date')))['crossover'] if pairs else None
+
+
+def pair_ratios(data, erm_key):
+    """The transfer between a pad and the Switch controller it was calibrated with: ((Hz, the Switch at full amplitude
+    over the pad's strong motor at full), ...) with the frequencies rising, from the newest pair of that pad; None
+    where there is none. For seat_shaker_hd.take_load."""
+    pairs = [p for k, p in ((data or {}).get('pairs') or {}).items()
+             if isinstance(p, dict) and k.split('|')[0] == erm_key and isinstance(p.get('ratios'), list)]
+    if not pairs:
+        return None
+    out = []
+    try:
+        for row in sorted(r for r in max(pairs, key=lambda p: str(p.get('date')))['ratios'] if r[1] is not None):
+            hz, value = float(row[0]), float(row[1])
+            if hz > 0.0 and value > 0.0 and math.isfinite(value) and (not out or hz > out[-1][0]):
+                out.append((hz, value))
+    except (TypeError, ValueError, IndexError):
+        return None
+    return tuple(out) or None
 
 
 def take_pending():
@@ -348,6 +414,20 @@ def noise_of(stream, pieces=6):
             'rate': sample_rate(stream), 'n': len(stream)}
 
 
+def tone_noise(stream, hz, piece_s):
+    """The noise a fitted sine of `hz` must clear in a window of `piece_s`: the largest fit over the rest cut in
+    pieces that long (a fit over the whole rest averages the noise down, by the root of how many times longer it is).
+    None where no piece can be fitted."""
+    if stream is None or len(stream) < 16:
+        return None
+    t0, t1 = float(stream.t[0]), float(stream.t[-1])
+    pieces = max(int((t1 - t0 + 1e-6) / piece_s), 1)
+    fits = [tone(stream.cut(t0 + i * piece_s, t0 + (i + 1) * piece_s + (1e-6 if i == pieces - 1 else 0.0)), hz)
+            for i in range(pieces)]
+    fits = [f for f in fits if f is not None]
+    return max(fits) if fits else None
+
+
 def above(value, floor):
     """A measured RMS with the noise's power taken off (0 where it is under it)."""
     return math.sqrt(max(value * value - floor * floor, 0.0))
@@ -484,6 +564,38 @@ def hd_point(ladder, noise_tone):
     return {'gain': gain, 'seen_from': seen_from, 'detect': detect}
 
 
+NONLINEAR = 0.1                  # a response this far under the line through the steps before it: no longer linear
+BESIDE = 0.3                     # or this much more beside the sine, as a share of it, than at the steps before (a tenth of
+                                 # the power: a difference of two powers, so a fit 4 % low looks like it)
+LINEAR_STEPS = 3                 # steps that show before the line through them is trusted
+
+
+def hd_onset(rows, floor_tone, floor_rms):
+    """The amplitude from which the actuators' response is no longer linear at one frequency, or None while it is.
+    `rows`: [(amplitude, fitted sine RMS, whole RMS)] of one sensor, rising; `floor_tone`, `floor_rms`: the rest's.
+    Linear: the sine grows with the amplitude (within NONLINEAR of the line through the steps before it) and what
+    there is beside the sine (harmonics and knocks: they fold, but their power stays in the whole RMS) stays the
+    share of it that it was at the steps before (within BESIDE of the sine). Either failing is the sign of the
+    moving mass reaching the end of its travel, or of the drive saturating. Judged from LINEAR_STEPS steps that show
+    on."""
+    seen = []
+    floor_tone, floor_rms = floor_tone or 0.0, floor_rms or 0.0
+    for amp, sine, whole in rows:
+        sine = sine or 0.0
+        rest = above(whole or 0.0, sine)             # what there is beside the sine, the noise with it
+        beside = above(rest, floor_rms) / sine if sine > 0.0 else 0.0
+        if len(seen) >= LINEAR_STEPS:
+            line = amp * sum(a * r for a, r, _d in seen) / sum(a * a for a, _r, _d in seen)
+            usual = sorted(d for _a, _r, d in seen)[len(seen) // 2]
+            # (each by its share AND clear of the noise: a small response is not judged by the noise on it)
+            if line - sine > max(NONLINEAR * line, TONE_DETECT * floor_tone) \
+                    or (rest > DETECT * floor_rms and beside > usual + BESIDE):
+                return amp
+        if sine > TONE_DETECT * floor_tone and sine > 0.0:
+            seen.append((amp, sine, beside))
+    return None
+
+
 def in_band(hz, rates):
     """The sensors ({name: rate}) that have `hz` under their Nyquist frequency (None hz: unknown, none)."""
     return {s for s, r in rates.items() if hz is not None and r and hz < r / 2.0 - BAD_ALIAS_HZ}
@@ -601,6 +713,8 @@ def summary(item):
                          'spread': _spread(motor.get('repeat'))}
     if item.get('response'):
         out['response'] = item['response']
+    if item.get('limits'):
+        out['limits'] = [row[:2] for row in item['limits']]
     return out
 
 
@@ -635,6 +749,11 @@ def drift(before, now):
     for hz in sorted(set(old) & set(new)):
         if old[hz] and new[hz] and abs(new[hz] / old[hz] - 1.0) > 2.0 * RESPONSE_DRIFT_MIN:
             out.append("the actuators' vibration at {:.0f} Hz is {:+.0%} against {}".format(hz, new[hz] / old[hz] - 1.0, before.get('date')))
+    old, new = dict(map(tuple, (before or {}).get('limits') or ())), dict(map(tuple, (now or {}).get('limits') or ()))
+    for hz in sorted(set(old) & set(new)):
+        if (new[hz] or 1.0) < (old[hz] or 1.0) - 1e-9:
+            out.append("the actuators' response at {:.0f} Hz now stops being linear from a lower amplitude (limit {:.2f}, was {:.2f} on {})".format(
+                hz, new[hz] or 1.0, old[hz] or 1.0, before.get('date')))
     return out
 
 

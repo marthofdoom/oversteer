@@ -7,9 +7,12 @@ Per capture: the engine's firing frequency range (5th to 95th percentile and the
 time each motor is above its start threshold, and the share of time each traction source fires (spin, lock, abs, slide), in
 all of the drive, on launches (speed under 12 m/s, throttle over 0.8), under braking (brake over 0.3) and in steady cruising
 (speed over 15 m/s, speed within 0.3 m/s over the second before and after, throttle under 0.6, no brake, which must stay quiet).
-Then the protection (seat_shaker.DutyGuard, as the shaker process applies it: each pad motor and the Switch's actuators
-playing the full mix): the share of the playing time each is held down, and the highest mean square drive reached against
-the limit. It must be 0 in real driving.
+Then the protection, as the shaker process applies it. First each pad motor's guard alone (seat_shaker.DutyGuard, the
+shipped starts): the share of its playing time it is held down and the highest mean square drive reached against the
+limit. Then with a calibration, where the load is shared (seat_shaker.share_load, seat_shaker_hd.take_load): how often a
+guard engages, how often the other motor and the Switch make the vibration up in full, what is still missing, what each
+motor runs at, and how often the Switch's amplitude limits hold. The calibration is the stored one; without one (or
+with --plausible) a stand-in that is stated in the output: it shows how the sharing behaves, not what this seat does.
 Then the shifts (gear from -> to, time in neutral, rpm against the new gear's input rpm, class, clunk and surge amplitude
 in units of ENGINE_PEAK; --shifts lists each one), the lash clunks of throttle reversals, and the ratios learnt per gear.
 Log: ~/.cache/seat-shaker-check/latest.log. Reads only.
@@ -27,7 +30,7 @@ import ffb_tools as tools  # noqa: E402
 from oversteer import seat_shaker as ss  # noqa: E402
 from oversteer import seat_shaker_cal  # noqa: E402
 from oversteer import seat_shaker_hd as sh  # noqa: E402
-from oversteer.seat_shaker_process import guard_side  # noqa: E402
+from oversteer import seat_shaker_process as sp  # noqa: E402
 
 LOG = os.path.expanduser('~/.cache/seat-shaker-check/latest.log')
 FIRE = 0.05                 # a traction source's target amplitude at which it counts as firing
@@ -39,16 +42,100 @@ PAD = (0x054c, 0x09cc)        # the motor starts the magnitudes are reported wit
 STARTS = (ss.erm_start(PAD, 0), ss.erm_start(PAD, 1))
 
 
-def calibrated_pad():
-    """(starts, curves) of the first calibrated rumble pad in the stored calibration, or None."""
-    for item in (seat_shaker_cal.load().get('devices') or {}).values():
-        if isinstance(item, dict) and item.get('kind') == 'erm':
+class Rig:
+    """A pad as the sharing sees it (curves, transfer), the Switch's limits, and where they come from."""
+
+    def __init__(self, starts, curves, transfer, limits, source):
+        self.starts, self.curves, self.transfer, self.limits, self.source = starts, curves, transfer, limits, source
+
+
+WEAK_FULL = 0.5             # the stand-in's weak motor at full, as a share of the strong one's vibration
+ONSET = (160.0, 0.8)        # the stand-in's Switch: its response stops being linear from this amplitude at its resonance
+
+
+def plausible(weak_full=WEAK_FULL):
+    """A stand-in calibration, for the sharing's behaviour where none is stored. Each motor: its shipped start, and a
+    vibration that grows with the square of its speed, the speed rising in a line from half the start (a motor's
+    eccentric mass: force goes with speed squared). The Switch at full amplitude over the strong motor at full: 1 at
+    the shipped crossover, rising with the square of the frequency to its resonance at 160 Hz (an actuator under its
+    resonance), flat from there. Its response stops being linear from ONSET. None of these is measured."""
+    curves = []
+    for start, full in zip(STARTS, (1.0, weak_full)):
+        points = [start + k * (1.0 - start) / 8.0 for k in range(9)]
+        curves.append(ss.clean_curve([[m, full * ((m - 0.5 * start) / (1.0 - 0.5 * start)) ** 2] for m in points]))
+    transfer = tuple((hz, min(hz, 160.0) ** 2 / ss.SPLIT_HZ ** 2) for hz in (41.0, 57.0, 80.0, 113.0, 160.0, 320.0))
+    limits = sh.clean_limits([[80.0, None], [ONSET[0], sh.LIMIT_MARGIN * ONSET[1]], [320.0, None]])
+    return Rig(STARTS, tuple(curves), transfer, limits,
+               'a stand-in, not a measurement: starts %.3f/%.3f, vibration with speed squared, weak motor %.1f of the strong at full, '
+               'Switch equal to the strong motor at %d Hz rising with frequency squared to 160 Hz, not linear from %.1f at %d Hz'
+               % (STARTS[0], STARTS[1], weak_full, ss.SPLIT_HZ, ONSET[1], ONSET[0]))
+
+
+def calibrated(stand_in=False, weak_full=WEAK_FULL):
+    """The stored calibration of the first rumble pad (with its Switch controller's transfer and limits where both
+    were calibrated), else the stand-in."""
+    data = seat_shaker_cal.load()
+    devices = data.get('devices') or {}
+    for key, item in () if stand_in else devices.items():
+        if isinstance(item, dict) and item.get('kind') == 'erm' and any(seat_shaker_cal.erm_curves(item)):
             curves, starts = seat_shaker_cal.erm_curves(item), seat_shaker_cal.erm_starts(item)
-            return tuple(c[0][0] if c else (s if s is not None else d) for c, s, d in zip(curves, starts, STARTS)), curves
-    return None
+            limits = next((seat_shaker_cal.hd_limits(i) for i in devices.values() if isinstance(i, dict) and i.get('kind') == 'hd'), ())
+            return Rig(tuple(c[0][0] if c else (v if v is not None else d) for c, v, d in zip(curves, starts, STARTS)), curves,
+                       seat_shaker_cal.pair_ratios(data, key), limits, 'the stored calibration of %s (%s)' % (item.get('name'), item.get('date')))
+    return plausible(weak_full)
 
 
-def run(path, engine, traction, out, listing=False, fast=False):
+class Shared:
+    """One drive through the pad's guards with the load shared, as the shaker process does it."""
+
+    def __init__(self, rig):
+        self.rig, self.guards, self.on = rig, (ss.DutyGuard(), ss.DutyGuard()), [False, False]
+        self.mapper = sh.HdMapper(compensate=True, limits=rig.limits)
+        self.heat, self.square, self.asked = [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]
+        self.time = self.playing = self.engaged = self.whole = self.short = 0.0
+        self.hd_square = self.hd_moved = 0.0
+
+    def step(self, amplitudes, parts, t, dt):
+        rig = self.rig
+        wanted = [ss.ErmMapper.magnitude(a, self.on[i], rig.starts[i], rig.curves[i]) for i, a in enumerate(amplitudes)]
+        self.on[:] = [v > 0.0 for v in wanted]
+        m, info = ss.share_load(wanted, self.guards, rig.curves, dt)
+        side = self.mapper.bands(parts, t)[0]
+        self.time += dt
+        if any(wanted):
+            self.playing += dt
+        if info['engaged']:
+            missing = sp._missing(rig, info)
+            if missing > 0.0 and rig.transfer:
+                before = side
+                side, missing = sh.take_load(side, missing, rig.transfer, ss.SPLIT_HZ, rig.limits)
+                self.hd_moved += dt * (side != before)
+            short = sp._shortfall(rig, info, missing)
+            self.engaged += dt
+            self.whole += dt * (short <= sp.PRESERVED)
+            self.short += dt * short
+        for i in (0, 1):
+            self.heat[i] = max(self.heat[i], self.guards[i].heat)
+            self.square[i] += m[i] * m[i] * dt
+            self.asked[i] += wanted[i] * wanted[i] * dt
+        if side is not None:
+            self.hd_square += (side[1] ** 2 + side[3] ** 2) * dt
+
+    def lines(self):
+        t, playing, engaged = max(self.time, 1e-9), max(self.playing, 1e-9), self.engaged
+        yield '  with %s:' % self.rig.source
+        yield ('    a guard engaged %.2f %% of the playing time; of that the vibration was made up in full %.1f %%, mean shortfall %.1f %% '
+               '(the Switch took load %.1f %% of it); over the whole playing time %.3f %% of the vibration is missing'
+               % (100.0 * engaged / playing, 100.0 * self.whole / max(engaged, 1e-9), 100.0 * self.short / max(engaged, 1e-9),
+                  100.0 * self.hd_moved / max(engaged, 1e-9), 100.0 * self.short / playing))
+        yield '    ' + '  '.join('%s motor: mean square %.3f over the drive (asked %.3f), highest %.0f s mean square %.2f of the limit %.2f'
+                                 % (name, self.square[i] / t, self.asked[i] / t, ss.DutyGuard.TAU, self.heat[i], ss.DutyGuard.LIMIT)
+                                 for i, name in enumerate(('strong', 'weak')))
+        yield ('    Switch: mean square amplitude %.3f over the drive, an amplitude limit held %.2f %% of its playing passes'
+               % (self.hd_square / t, 100.0 * self.mapper.held / max(self.mapper.passes, 1)))
+
+
+def run(path, engine, traction, out, listing=False, fast=False, rig=None):
     meta, samples = ffb_benchmark._walk(path)
     synth, mapper = ss.Synth(), ss.ErmMapper()
     synth.set_levels(engine, traction)
@@ -56,9 +143,8 @@ def run(path, engine, traction, out, listing=False, fast=False):
     synth.line.sink = lambda kind, ok: flags[kind].append(bool(ok))
     rows = []
     last_t = None
-    guards, hd_mapper, hd_guard = (ss.DutyGuard(), ss.DutyGuard()), sh.HdMapper(compensate=True), ss.DutyGuard(limit=sh.DUTY_LIMIT)
-    heat = [0.0, 0.0, 0.0]
-    own, own_guards, own_on, own_heat = calibrated_pad(), (ss.DutyGuard(), ss.DutyGuard()), [False, False], [0.0, 0.0]
+    guards, heat = (ss.DutyGuard(), ss.DutyGuard()), [0.0, 0.0]
+    shared = Shared(rig or calibrated())
     seen, events, kept, game = 0, [], {}, None
     for t, s in samples:
         game = game or getattr(s, 'game', None)
@@ -84,14 +170,8 @@ def run(path, engine, traction, out, listing=False, fast=False):
         if n:
             for i in (0, 1):
                 guards[i].feed(magnitudes[i], n / ss.RATE)
-            guard_side(hd_guard, hd_mapper.bands(synth.parts, t)[0], n / ss.RATE)
-            heat = [max(h, g.heat) for h, g in zip(heat, guards + (hd_guard,))]
-            if own is not None:                          # the same drive through the calibrated start and response
-                for i, a in enumerate((strong, weak)):
-                    m = ss.ErmMapper.magnitude(a, own_on[i], own[0][i], own[1][i])
-                    own_on[i] = m > 0.0
-                    own_guards[i].feed(m, n / ss.RATE)
-                own_heat = [max(h, g.heat) for h, g in zip(own_heat, own_guards)]
+            heat = [max(h, g.heat) for h, g in zip(heat, guards)]
+            shared.step((strong, weak), synth.parts, t, n / ss.RATE)
         rows.append((t, s.speed or 0.0, s.throttle or 0.0, s.brake or 0.0, synth.engine_hz,
                      *magnitudes,
                      tg['spin'] > FIRE, tg['lock'] > FIRE, tg['abs'] > FIRE, tg['slide'] > FIRE))
@@ -113,14 +193,12 @@ def run(path, engine, traction, out, listing=False, fast=False):
         out('  engine firing frequency Hz: min %.0f  p5 %.0f  median %.0f  p95 %.0f  max %.0f' % tuple(q))
     out('  strong motor on %.1f %% of the time, weak motor on %.1f %%, either %.1f %%'
         % (100 * (strong > 0).mean(), 100 * (weak > 0).mean(), 100 * ((strong > 0) | (weak > 0)).mean()))
-    out('  protection (limit %.2f of full mean square drive over %.0f s; Switch %.2f): %s' % (
-        ss.DutyGuard.LIMIT, ss.DutyGuard.TAU, sh.DUTY_LIMIT, '  '.join(
+    out('  protection, the guards alone (limit %.2f of full mean square drive over %.0f s, shipped starts): %s' % (
+        ss.DutyGuard.LIMIT, ss.DutyGuard.TAU, '  '.join(
             '%s held %.2f %% of its playing time, highest mean square %.2f' % (name, 100.0 * g.held / max(g.passes, 1), h)
-            for name, g, h in zip(('strong', 'weak', 'Switch'), guards + (hd_guard,), heat))))
-    if own is not None:
-        out('  with the stored calibration (starts %.3f, %.3f): %s' % (own[0][0], own[0][1], '  '.join(
-            '%s held %.2f %%, highest mean square %.2f' % (name, 100.0 * g.held / max(g.passes, 1), h)
-            for name, g, h in zip(('strong', 'weak'), own_guards, own_heat))))
+            for name, g, h in zip(('strong', 'weak'), guards, heat))))
+    for line in shared.lines():
+        out(line)
     # steady cruising: the speed a second either side within 0.3 m/s
     step = max(int(round(1.0 / max(np.median(np.diff(t)), 1e-3))), 1)
     ahead, behind = np.roll(speed, -step), np.roll(speed, step)
@@ -272,6 +350,8 @@ def main():
     p.add_argument('--traction', type=float, default=100.0)
     p.add_argument('--shifts', action='store_true', help='list every shift and lash clunk')
     p.add_argument('--fast', action='store_true', help='the shifts only (no waveform, traction or motor shares)')
+    p.add_argument('--plausible', action='store_true', help='the protection with the stand-in calibration even where one is stored')
+    p.add_argument('--weak-full', type=float, default=WEAK_FULL, help="the stand-in's weak motor at full, as a share of the strong one's")
     args = p.parse_args()
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     with open(LOG, 'w') as log:
@@ -280,7 +360,8 @@ def main():
             log.write(line + '\n')
         pooled, evs = {}, {}
         for c in args.captures:
-            game, flags, events = run(tools.capture_path(c), args.engine / 100.0, args.traction / 100.0, out, args.shifts, args.fast)
+            game, flags, events = run(tools.capture_path(c), args.engine / 100.0, args.traction / 100.0, out, args.shifts, args.fast,
+                                      calibrated(args.plausible, args.weak_full))
             evs.setdefault(game, []).append(events)
             for kind, values in flags.items():
                 pooled.setdefault(game, {}).setdefault(kind, []).extend(values)

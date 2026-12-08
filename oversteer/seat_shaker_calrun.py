@@ -16,10 +16,12 @@ rests at least as long as it ran: the 50 % duty its makers' life tests run at):
    once more (how well a run repeats). The last MEASURE_S of each step is the settled vibration; the step's start and
    end give the rise and the fall.
 3. The Switch's actuators: the low band at ten frequencies (seven of them from 41 to 200 Hz), the high band at
-   three, each at five amplitudes, HD_ON s on and HD_OFF s off. A frequency is first moved off the folds that a
+   three, HD_ON s on and HD_OFF s off, the amplitude rising through HD_AMPS and the ladder ending at the first step
+   whose response is no longer linear (seat_shaker_cal.hd_onset: the amplitude limit); then HD_REPEATS bursts of one
+   signal (the repeat spread). A frequency is first moved off the folds that a
    sensor cannot read (seat_shaker_cal.clear_frequency) and measured as the frequency the controller really plays
    (its 1/32-octave step).
-About two minutes. Ctrl-C (or any error) silences everything on the way out.
+About three minutes. Ctrl-C (or any error) silences everything on the way out.
 
 Without a sensor (an old proxy service, a controller without one) the outputs that have none are measured on the
 other controller's sensor only; with no sensor at all nothing is stored."""
@@ -27,6 +29,7 @@ import fcntl
 import logging
 import os
 import select
+import signal
 import struct
 import threading
 import time
@@ -40,7 +43,8 @@ ERM_ON, ERM_OFF, MEASURE_S = 1.0, 1.0, 0.5
 ERM_COARSE = tuple(round(0.1 * i, 3) for i in range(1, 11))
 ERM_FINE = 0.025
 HD_ON, HD_OFF, HD_MEASURE_S = 0.5, 0.25, 0.3
-HD_AMPS = (0.1, 0.2, 0.4, 0.7, 1.0)
+HD_AMPS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.98)       # rising gently; a frequency's ladder ends at the first step that is not linear
+HD_REPEATS, HD_REPEAT_AMP = 3, 0.4
 HD_LOW = (41.0, 50.0, 63.0, 80.0, 100.0, 126.0, 160.0, 200.0, 250.0, 320.0)
 HD_HIGH = (160.0, 320.0, 640.0)
 
@@ -88,22 +92,28 @@ class ImuReader:
             if e.errno == 16:
                 os.close(fd)
                 raise Busy("the motion sensor is held by another program (the seat shaker is on: turn it off first)") from e
-        for axis in range(6):
-            try:
-                info = list(ABSINFO.unpack(fcntl.ioctl(fd, _eviocgabs(axis), bytes(ABSINFO.size))))
-            except OSError:
-                info = [0, 0, 0, 0, 0, 0]
-            self._state[axis] = info[0]
-            self._res[axis] = float(info[5] or fallback[axis // 3])
-            if info[3]:
-                try:                                     # no fuzz: the input core passes every change
-                    fcntl.ioctl(fd, _eviocsabs(axis), ABSINFO.pack(info[0], info[1], info[2], 0, info[4], info[5]))
-                    self._fuzz[axis] = info
+        self._thread = None
+        try:
+            for axis in range(6):
+                try:
+                    info = list(ABSINFO.unpack(fcntl.ioctl(fd, _eviocgabs(axis), bytes(ABSINFO.size))))
                 except OSError:
-                    pass
-        self.fuzz = {axis: info[3] for axis, info in self._fuzz.items()}
-        self._thread = threading.Thread(target=self._run, name='seat-shaker-imu', daemon=True)
-        self._thread.start()
+                    info = [0, 0, 0, 0, 0, 0]
+                self._state[axis] = info[0]
+                self._res[axis] = float(info[5] or fallback[axis // 3])
+                if info[3]:
+                    try:                                     # no fuzz: the input core passes every change
+                        fcntl.ioctl(fd, _eviocsabs(axis), ABSINFO.pack(info[0], info[1], info[2], 0, info[4], info[5]))
+                        self._fuzz[axis] = info
+                    except OSError:
+                        pass
+            self.fuzz = {axis: info[3] for axis, info in self._fuzz.items()}
+            thread = threading.Thread(target=self._run, name='seat-shaker-imu', daemon=True)
+            thread.start()
+            self._thread = thread
+        except BaseException:                            # (not left with the fuzz changed or the node held)
+            self.close()
+            raise
 
     SLEW = 0.005                 # s per s: how fast the device's clock is re-placed on ours (it drifts, and hid-nintendo's is made up)
     RESYNC = 0.05                # s: a jump larger than this is a new start, not drift
@@ -157,7 +167,8 @@ class ImuReader:
 
     def close(self):
         self._stop = True
-        self._thread.join(1.0)
+        if self._thread is not None:
+            self._thread.join(1.0)
         for axis, info in self._fuzz.items():
             try:
                 fcntl.ioctl(self.fd, _eviocsabs(axis), ABSINFO.pack(*info))
@@ -165,6 +176,67 @@ class ImuReader:
                 pass
         try:
             os.close(self.fd)                            # (the grab ends with it)
+        except OSError:
+            pass
+
+
+class ImuTap:
+    """A motion-sensor event node read without a thread, for the shaker's own loop: read() takes what has arrived
+    (never waits; `fd` is non-blocking) and returns the samples completed, [(time on our clock, (ax, ay, az) in
+    m/s2)]. The axes' fuzz is 0 while it is open, as in the calibration (the figures are compared), and put back on
+    close. `fd` is closed here."""
+
+    CHUNK = EVENT.size * 512
+
+    def __init__(self, fd, vendor=None, clock=time.monotonic):
+        self.fd, self.clock = fd, clock
+        self._fuzz = {}
+        self._state, self._res = [0] * 3, [1.0] * 3
+        fallback = RESOLUTION.get(vendor, (8192, 1024))[0]
+        try:
+            for axis in range(3):
+                try:
+                    info = list(ABSINFO.unpack(fcntl.ioctl(fd, _eviocgabs(axis), bytes(ABSINFO.size))))
+                except OSError:
+                    info = [0, 0, 0, 0, 0, 0]
+                self._state[axis] = info[0]
+                self._res[axis] = float(info[5] or fallback)
+                if info[3]:
+                    try:
+                        fcntl.ioctl(fd, _eviocsabs(axis), ABSINFO.pack(info[0], info[1], info[2], 0, info[4], info[5]))
+                        self._fuzz[axis] = info
+                    except OSError:
+                        pass
+        except BaseException:
+            self.close()
+            raise
+
+    def read(self):
+        try:
+            data = os.read(self.fd, self.CHUNK)
+        except BlockingIOError:
+            return []
+        out, now, state, res = [], self.clock(), self._state, self._res
+        for _sec, _usec, kind, code, value in EVENT.iter_unpack(data[:len(data) - len(data) % EVENT.size]):
+            if kind == EV_ABS and code < 3:              # the accelerometer's axes
+                state[code] = value
+            elif kind == EV_SYN and code == SYN_REPORT:  # a sample (the arrival is near enough for a mean)
+                out.append((now, (state[0] / res[0] * cal.G, state[1] / res[1] * cal.G, state[2] / res[2] * cal.G)))
+        if len(out) > 1:                                 # (a report's samples arrive together: spread over the gap)
+            span = min(now - getattr(self, '_then', now), 0.1)
+            out = [(now - span * (len(out) - 1 - i) / len(out), a) for i, (_t, a) in enumerate(out)]
+        self._then = now
+        return out
+
+    def close(self):
+        for axis, info in self._fuzz.items():
+            try:
+                fcntl.ioctl(self.fd, _eviocsabs(axis), ABSINFO.pack(*info))
+            except OSError:
+                pass
+        self._fuzz = {}
+        try:
+            os.close(self.fd)
         except OSError:
             pass
 
@@ -296,8 +368,11 @@ def _erm_motor(rig, index, noise, rates, out):
     return motor
 
 
-def _hd_band(rig, band, frequencies, rest, rates, out):
-    """[(Hz played, seat_shaker_cal.hd_point, the ladder)] of one band."""
+def _hd_band(rig, band, frequencies, rest, noise, rates, out):
+    """[(Hz played, seat_shaker_cal.hd_point, the ladder, the amplitude the response stopped being linear from or
+    None)] of one band. Each frequency's amplitude goes up step by step and stops at the first step whose response
+    is no longer linear (seat_shaker_cal.hd_onset, on the Switch's own sensor where it is read): nothing is played
+    over it."""
     from .seat_shaker_hd import RESONANCE
     rows, done = [], set()
     for wanted in frequencies:
@@ -305,19 +380,57 @@ def _hd_band(rig, band, frequencies, rest, rates, out):
         if hz in done:
             continue
         done.add(hz)
-        floor = {which: cal.tone(stream, hz) for which, stream in rest.items()}
-        ladder = []
+        # (the noise a step's fit must clear: from pieces of the rest as long as a step's window)
+        floor = {which: cal.tone_noise(stream, hz, HD_MEASURE_S) for which, stream in rest.items()}
+        judge = 'hd' if 'hd' in rest else 'erm'
+        ladder, whole, onset = [], [], None
         for amp in HD_AMPS:
             side = (hz, amp, RESONANCE[1], 0.0) if band == 'low' else (RESONANCE[0], 0.0, hz, amp)
             rig.hold(HD_ON, side=side)
             t_off = rig.hold(HD_OFF)
             ladder.append((amp, _views(rig, t_off - HD_MEASURE_S, t_off, lambda cut: cal.tone(cut, hz))))
-        point = cal.hd_point(ladder, floor)
-        out("  {} band {:.0f} Hz: response per unit {}  shows from {}".format(
+            whole.append(_views(rig, t_off - HD_MEASURE_S, t_off, cal.rms).get(judge))
+            onset = cal.hd_onset([(a, v.get(judge), w) for (a, v), w in zip(ladder, whole)],
+                                 floor.get(judge), (noise.get(judge) or {}).get('a_max'))
+            if onset is not None:
+                break
+        point = cal.hd_point(ladder[:-1] if onset is not None else ladder, floor)
+        out("  {} band {:.0f} Hz: response per unit {}  shows from {}  {}".format(
             band, hz, ' '.join('{} {}'.format(s, _f(g, 4)) for s, g in sorted(point['gain'].items())),
-            _f(point['seen_from'], 2)))
-        rows.append((hz, point, [[a, v] for a, v in ladder]))
+            _f(point['seen_from'], 2),
+            "linear to the top" if onset is None else "NOT linear from {:.2f}: stopped there".format(onset)))
+        rows.append((hz, point, [[a, v] for a, v in ladder], onset))
     return rows
+
+
+def _hd_repeat(rig, rates, limits, out):
+    """HD_REPEATS bursts of one signal: what the Switch's own sensor (else the pad's) sees each time. How far they are
+    apart is what a change of the response must clear to mean anything (the live watch, the wear watch)."""
+    from .seat_shaker_hd import RESONANCE
+    hz = played_hz(cal.clear_frequency(played_hz(RESONANCE[0], 'low'), list(rates.values())), 'low')
+    from .seat_shaker_hd import amp_limit, clean_limits
+    amp = min(HD_REPEAT_AMP, amp_limit(clean_limits([row[:2] for row in limits]), hz))     # (never over what the sweep just found)
+    values = []
+    for _ in range(HD_REPEATS):
+        rig.hold(HD_ON, side=(hz, amp, RESONANCE[1], 0.0))
+        t_off = rig.hold(HD_OFF)
+        views = _views(rig, t_off - HD_MEASURE_S, t_off, lambda cut: cal.tone(cut, hz))
+        values.append(views.get('hd') or views.get('erm'))
+        rig.hold(HD_OFF)
+    out("  repeat at {:.0f} Hz, amplitude {:.2f}: {}".format(hz, amp, ' '.join(_f(v, 4) for v in values)))
+    return values
+
+
+def _hd_limits(bands):
+    """[[Hz, amplitude limit or None, the amplitude the response stopped being linear from or None]] rising, from
+    both bands' ladders (the same actuators play both: the lower limit where two share a frequency)."""
+    from .seat_shaker_hd import LIMIT_MARGIN
+    table = {}
+    for rows in bands.values():
+        for hz, _point, _ladder, onset in rows:
+            if hz not in table or (onset is not None and (table[hz] is None or onset < table[hz])):
+                table[hz] = onset
+    return [[hz, None if onset is None else round(LIMIT_MARGIN * onset, 3), onset] for hz, onset in sorted(table.items())]
 
 
 def run(rig, out=print):
@@ -347,19 +460,25 @@ def run(rig, out=print):
                           'coupling': {name: cal.coupling(m['full'].get('own'), m['full'].get('far')) for name, m in motors.items()}}
     if rig.has('hd'):
         out("Switch actuators: each step {:.2f} s on, {:.2f} s off".format(HD_ON, HD_OFF))
-        bands = {'low': _hd_band(rig, 'low', HD_LOW, rest, rates, out), 'high': _hd_band(rig, 'high', HD_HIGH, rest, rates, out)}
+        bands = {'low': _hd_band(rig, 'low', HD_LOW, rest, noise, rates, out),
+                 'high': _hd_band(rig, 'high', HD_HIGH, rest, noise, rates, out)}
+        limits = _hd_limits(bands)
+        repeat = _hd_repeat(rig, rates, limits, out)
         reference = erm_hz = None
         strong = (results.get('erm') or {}).get('motors', {}).get('strong')
         if strong and strong['start'] is not None:
             at = next(s for s in strong['steps'] if s['m'] == strong['start'])
             reference = {'erm': at.get('own_net'), 'hd': at.get('far_net')}
             erm_hz = at.get('hz')
-        points = {band: [(hz, point) for hz, point, _l in rows] for band, rows in bands.items()}
+        points = {band: [(hz, point) for hz, point, _l, _o in rows] for band, rows in bands.items()}
         floors = cal.hd_floors_from(points, reference, rates, erm_hz)
         results['hd'] = {'kind': 'hd', 'imu': noise.get('hd'),
                          'floors': {band: [[hz, a] for hz, a, _f in table] for band, table in floors.items()},
                          'floor_notes': {band: [[hz, flags] for hz, _a, flags in table if flags] for band, table in floors.items()},
-                         'ladder': {band: [[hz, point, ladder] for hz, point, ladder in rows] for band, rows in bands.items()},
+                         'ladder': {band: [[hz, point, ladder] for hz, point, ladder, _o in rows] for band, rows in bands.items()},
+                         'limits': limits, 'repeat': repeat,
+                         'own': sorted({hz: point['gain'].get('hd') for band in ('high', 'low') for hz, point in points[band]
+                                        if point['gain'].get('hd')}.items()),
                          'response': [[hz, point['gain'].get('hd') or point['gain'].get('erm')] for hz, point in points['low']],
                          'coupling': [[hz, cal.coupling(point['gain'].get('hd'), point['gain'].get('erm'))] for hz, point in points['low']]}
         if strong and strong['start'] is not None:
@@ -393,6 +512,10 @@ def report(results, pair, notes, out=print):
             notes_of = dict(map(tuple, ((hz, ' '.join(flags)) for hz, flags in hd['floor_notes'][band])))
             out("Switch {} band floors: ".format(band) + '  '.join(
                 '{:.0f} Hz {:.2f}{}'.format(hz, a, ' ({})'.format(notes_of[hz]) if hz in notes_of else '') for hz, a in hd['floors'][band]))
+        out("Switch amplitude limits (x{} of where the response stopped being linear): ".format(_margin()) + ('  '.join(
+            '{:.0f} Hz {:.2f}'.format(hz, limit) for hz, limit, _onset in hd['limits'] if limit is not None)
+            or "none needed: linear up to the top at every frequency"))
+        out("Switch repeat spread: {}".format(_f(cal.hd_spread(hd))))
         out("Coupling, Switch to the pad's sensor: " + '  '.join('{:.0f} Hz {}'.format(hz, _f(c)) for hz, c in hd['coupling']))
     if pair:
         out("Switch at full over the pad's strong motor at full: " + '  '.join(
@@ -403,6 +526,11 @@ def report(results, pair, notes, out=print):
             pair['strengths']['erm'], pair['strengths']['hd'], '; '.join(pair['flags'])))
     for note in notes:
         out("Note: " + note)
+
+
+def _margin():
+    from .seat_shaker_hd import LIMIT_MARGIN
+    return LIMIT_MARGIN
 
 
 # -- the real controllers --
@@ -518,6 +646,13 @@ def main(argv=None):
             out("The seat shaker is running: switch it off in the app first (the calibration plays the controllers itself).")
             return 2
         rig = None
+
+        def terminated(_signum, _frame):                 # (SIGTERM, the app's stop: the cleanup below runs as for Ctrl-C)
+            raise KeyboardInterrupt
+        try:
+            before = signal.signal(signal.SIGTERM, terminated)
+        except ValueError:                               # (not the main thread: no handler can be set)
+            before = None
         try:
             rig = open_rig(found)
             for which in ('erm', 'hd'):
@@ -531,15 +666,19 @@ def main(argv=None):
             out("Stopped: {}".format(e))
             return 2
         except KeyboardInterrupt:
-            out("Stopped by the user; nothing stored.")
+            out("Stopped; nothing stored.")
             return 130
         except (OSError, RuntimeError) as e:
             out("Stopped: {}; nothing stored.".format(e))
             return 1
         finally:
-            if rig is not None:
-                rig.close()
-                rig.gate.close()
+            try:
+                if rig is not None:
+                    rig.close()                          # (motors silent, the sensors' fuzz put back)
+                    rig.gate.close()
+            finally:
+                if before is not None:
+                    signal.signal(signal.SIGTERM, before)
         report(results, pair, notes, out)
         if args.no_store:
             return 0

@@ -1294,32 +1294,54 @@ class ErmMapper:
         return out[0], out[1]
 
 
-class DutyGuard:
-    """Protection of one motor or actuator against hours of sustained high output; not shaping. `heat` is the mean of
-    the DELIVERED level squared over about TAU seconds (a first-order average: the winding's heating goes with the
-    square of the drive). While it is under LIMIT x (1 - BAND) nothing is changed. Above that a ceiling comes down
-    from 1, reaching sqrt(LIMIT) at LIMIT, and a level over the ceiling is held to it: a level at or under
-    sqrt(LIMIT) (0.87) always passes, so a motor is never taken under its start and a quiet passage after a hot one
-    plays as asked. Held at full from cold the ceiling starts down after about 1.1 TAU (34 s), and settles where the
-    delivered mean square is just under LIMIT; a clunk, a lock-up, seconds of wheelspin or limiter never move it.
+def curve_response(curve, magnitude):
+    """What a motor delivers at `magnitude`, from its measured response `curve` (clean_curve): 0 under its start,
+    straight lines between the points, the last point's from there up."""
+    if magnitude < curve[0][0]:
+        return 0.0
+    for (m0, r0), (m1, r1) in zip(curve, curve[1:]):
+        if magnitude <= m1:
+            return r0 + (r1 - r0) * (magnitude - m0) / (m1 - m0)
+    return curve[-1][1]
 
-    LIMIT and TAU are choices, not ratings: none is published for a pad's motors. What is published is life at 50 %
-    duty at rated voltage (Precision Microdrives' life tests run 2 s on, 2 s off, about 1780 h mean time to failure
-    for their 307-103; the usual industry test is 1 s on, 1 s off): a mean square of 0.5. That cannot be the limit
-    here, because driving already passes it: with the shipped starts the strong motor's 30 s mean square peaks at
-    0.56 in marth's ACR captures and 0.42 in the RBR ones (scripts/seat-shaker-check.py), and a guard at 0.5 held it
-    down for 6.8 % of one ACR drive. So LIMIT sits between what driving reaches and a held full scale (1.0), and the
-    guard stops only the latter. TAU: long enough that every event of a few seconds passes whole.
+
+def response_magnitude(curve, response):
+    """The magnitude at which a motor delivers `response`: None under what it delivers at its start (it cannot play
+    so little), the last point's magnitude for anything over its most."""
+    if response < curve[0][1]:
+        return None
+    for (m0, r0), (m1, r1) in zip(curve, curve[1:]):
+        if response <= r1:
+            return m0 + (m1 - m0) * (response - r0) / (r1 - r0) if r1 > r0 else m0
+    return curve[-1][0]
+
+
+class DutyGuard:
+    """Protection of one ERM motor against hours of sustained high output; not shaping. `heat` is the mean of the
+    DELIVERED level squared over about TAU seconds (a first-order average: the winding's heating goes with the square
+    of the drive). While it is under LIMIT x (1 - BAND) nothing is changed. Above that a ceiling comes down from 1,
+    reaching sqrt(LIMIT) at LIMIT, and a level over the ceiling is held to it: a level at or under sqrt(LIMIT) (0.71)
+    always passes, so a motor is never taken under its start and a quiet passage after a hot one plays as asked. Held
+    at full from cold the ceiling starts down after about 0.6 TAU (18 s); a clunk, a lock-up, seconds of wheelspin or
+    limiter never move it.
+
+    LIMIT is the published figure: the life of rumble-type vibration motors is tested and stated at 50 % duty at rated
+    voltage (Precision Microdrives' life tests run 2 s on, 2 s off, about 1780 h mean time to failure for their
+    307-103; the usual industry test is 1 s on, 1 s off), a mean square of 0.5 of full drive. Driving does reach it
+    (the strong motor's 30 s mean square peaks at 0.56 in marth's ACR captures with the shipped starts), so what the
+    guard takes off a motor is given to the other actuators where the calibration says how (share_load): the seat
+    gets the same vibration, each motor less of the work. TAU is a choice with no source (no thermal time constant is
+    published for these motors): long enough that every event of a few seconds passes whole.
     docs/seat-shaker.md, "Protection"."""
 
-    LIMIT = 0.75
+    LIMIT = 0.5
     BAND = 0.1
     TAU = 30.0
 
     def __init__(self, limit=LIMIT, tau=TAU):
         self.limit, self.tau = limit, tau
         self.heat = 0.0
-        self.engaged = False            # a level was held down on the last pass
+        self.engaged = False            # the level asked for was held down on the last pass
         self.passes = self.held = 0     # passes with a level asked for, and those where it was held down
 
     def ceiling(self):
@@ -1329,12 +1351,53 @@ class DutyGuard:
         floor = math.sqrt(self.limit)
         return 1.0 - (1.0 - floor) * min((self.heat - low) / (self.limit - low), 1.0)
 
-    def feed(self, level, dt):
-        """The level (0..1) to deliver for the one asked for, `dt` s since the last call."""
-        out = min(level, self.ceiling())
-        self.heat += (out * out - self.heat) * (1.0 - math.exp(-max(dt, 0.0) / self.tau))
-        self.engaged = out < level
-        if level > 0.0:
+    def account(self, asked, delivered, dt):
+        """What was delivered for the level asked for (share_load decides it), `dt` s since the last call."""
+        self.heat += (delivered * delivered - self.heat) * (1.0 - math.exp(-max(dt, 0.0) / self.tau))
+        self.engaged = delivered < asked
+        if asked > 0.0:
             self.passes += 1
             self.held += self.engaged
-        return out
+        return delivered
+
+    def feed(self, level, dt):
+        """The level (0..1) to deliver for the one asked for, `dt` s since the last call."""
+        return self.account(level, min(level, self.ceiling()), dt)
+
+
+def share_load(levels, guards, curves, dt, steps=32):
+    """A pad's two motors' magnitudes ((strong, weak), after all mapping) through their DutyGuards, the load shared:
+    what a guard takes off one motor is given to the other where both have a measured response curve (`curves`:
+    clean_curve or None each, in the same units: the pad's own sensor), so that the vibration delivered is the same.
+    Two motors' vibrations add as powers (they do not turn in step), so the other motor is raised until its response
+    squared has grown by what the held one's lost; never over its own ceiling, and a motor that is off is only
+    started where the missing vibration is at least what it delivers at its start (nothing is added). Returns
+    (magnitudes, info): info['engaged'] a guard held a motor, info['wanted'] the vibration asked for and
+    info['lost'] what is still missing after the sharing (both as power, in the curves' units squared: the caller may
+    hand the rest to another output), info['blind'] a held motor has no curve (its loss cannot be made up)."""
+    ceilings = [g.ceiling() for g in guards]
+    out = [int(min(l, c) * steps) / steps if l > c else l for l, c in zip(levels, ceilings)]
+    engaged = [o < l for o, l in zip(out, levels)]
+    lost, blind = 0.0, False
+    wanted = sum(curve_response(c, l) ** 2 for c, l in zip(curves, levels) if c)
+    for i in (0, 1):
+        if engaged[i] and curves[i]:
+            lost += curve_response(curves[i], levels[i]) ** 2 - curve_response(curves[i], out[i]) ** 2
+        elif engaged[i]:
+            blind = True
+    for j in (0, 1):
+        if lost <= 0.0 or engaged[j] or not curves[j]:
+            continue
+        have = curve_response(curves[j], out[j])
+        want = min(math.sqrt(have * have + lost), curve_response(curves[j], min(ceilings[j], 1.0)))
+        m = response_magnitude(curves[j], want)
+        if m is None:
+            continue
+        m = min(int(m * steps + 1e-9) / steps, int(min(ceilings[j], 1.0) * steps) / steps)      # (down: never more than was lost)
+        gained = curve_response(curves[j], m) ** 2 - have * have
+        if m > out[j] and gained > 0.0:
+            out[j] = m
+            lost = max(lost - gained, 0.0)
+    for i in (0, 1):
+        guards[i].account(levels[i], out[i], dt)
+    return (out[0], out[1]), {'engaged': any(engaged), 'wanted': wanted, 'lost': lost if any(engaged) else 0.0, 'blind': blind}
