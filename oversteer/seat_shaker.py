@@ -19,7 +19,7 @@ What is synthesised, and why (reality is the baseline; the pad's motors only dec
   scrub noise, only at speed), and the road (Forza's surface_rumble, noise).
   Sources: ACR wheel_rot x radius against the speed (the radius learnt from free rolling: none until then), tyre_slip_angle; Forza
   slip_ratio / slip_angle / combined_slip, already normalised (slip_kind 'normalised': 1 at the peak); RBR
-  wheels_speed (the speed the wheels read, wheelspin included) against speed. Raw slip ratios are divided by
+  wheels_speed (the speed the wheels read, wheelspin included) against speed, and a slip angle derived from vel, yaw rate and steer. Raw slip ratios are divided by
   PEAK_RATIO, raw angles (rad) by PEAK_ANGLE. A channel a game lacks is skipped (None-safe).
 - Band split: below SPLIT_HZ goes to the strong (heavy, slow) motor, above it to the weak (light, fast) one. Each
   band's amplitude is the root mean square of the band times sqrt 2 (the amplitude of the sine of that power)."""
@@ -78,7 +78,21 @@ SURGE_TAU = 0.45                 # s: 2 to 3 visible cycles
 FIELDS = ('rpm', 'max_rpm', 'idle_rpm', 'throttle', 'brake', 'gear', 'speed', 'drivetrain', 'cylinders', 'torque',
           'running', 'handbrake', 'wheel_rot', 'wheels_speed', 'slip_ratio', 'slip_kind', 'slip_angle',
           'tyre_slip_angle', 'tyre_slip_ratio', 'combined_slip', 'surface_rumble', 'abs_active', 'car', 'yaw_rate', 'steer',
-          'clutch', 'accel', 'game')
+          'clutch', 'accel', 'game', 'vel')
+
+
+_LOCKS = {}
+
+
+def _road_lock(car):
+    """The road wheels' lock (rad, centre to full of steer -1..1) as the FFB engine takes it for RBR: the car table's steering
+    wheel lock over its ratio, else RbrRack.ALIGN_LOCK."""
+    if car not in _LOCKS:
+        from . import car_data, ffb_carprops, ffb_engine
+        entry = car_data.entry(car) if car is not None else None
+        ratio = ffb_carprops.table_ratio(entry)
+        _LOCKS[car] = math.radians(entry['steering_wheel_lock_deg']) / ratio if ratio else ffb_engine.RbrRack.ALIGN_LOCK
+    return _LOCKS[car]
 
 
 class Frame:
@@ -813,7 +827,34 @@ class Synth:
         if combined is not None and normalised:
             return abs(combined)
         raw = _worst(getattr(s, 'tyre_slip_angle', None))
-        return None if raw is None else abs(raw) / PEAK_ANGLE
+        if raw is not None:
+            return abs(raw) / PEAK_ANGLE
+        if getattr(s, 'game', None) == 'rbr' and all(getattr(s, n, None) is None for n in
+                                                     ('slip_angle', 'combined_slip', 'tyre_slip_angle')):
+            return Synth._derived_angle_units(s)                # RBR sends no slip angle: derived from the car's motion
+        return None
+
+    @staticmethod
+    def _derived_angle_units(s):
+        """The worse axle's slip angle in units of the peak, from the car's own motion (RBR: vel in the car frame, y to the
+        left, the yaw rate and steer positive left): front delta - atan2(vy + a r, |vx|), rear -atan2(vy - b r, |vx|), a and
+        b the axles' distances to the centre of mass. delta is steer x the road wheels' lock (the car table's steering lock
+        over its ratio, else RbrRack's ALIGN_LOCK), a + b the assumed wheelbase (ffb_carprops.WHEELBASE: telemetry has none)
+        split by the drivetrain's weight prior (ffb_forza.front_share), as the FFB engine's own front slip. Checked
+        against ACR's sent tyre slip angles (rear r2 0.99+, front 0.96-0.999); None under 2 m/s or without the channels."""
+        vel, yaw, steer = getattr(s, 'vel', None), _num(getattr(s, 'yaw_rate', None)), _num(getattr(s, 'steer', None))
+        if not isinstance(vel, (tuple, list)) or len(vel) < 2 or yaw is None or steer is None:
+            return None
+        vx, vy = _num(vel[0]), _num(vel[1])
+        if vx is None or vy is None or abs(vx) < 2.0:
+            return None
+        from . import ffb_carprops, ffb_forza
+        length = ffb_carprops.WHEELBASE
+        b = length * ffb_forza.front_share(getattr(s, 'drivetrain', None))
+        a = length - b
+        front = steer * _road_lock(getattr(s, 'car', None)) - math.atan2(vy + a * yaw, abs(vx))
+        rear = -math.atan2(vy - b * yaw, abs(vx))
+        return max(abs(front), abs(rear)) / PEAK_ANGLE
 
     # -- targets -> waveform --
 
