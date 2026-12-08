@@ -29,20 +29,31 @@ The three steps, all from the window's Calibrate button (`scripts/seat-shaker-ca
 | Step | Time | What it measures | Stored |
 | --- | --- | --- | --- |
 | Check (`--check`) | 15 s | Both sensors' rate, noise and gravity; that each ERM motor and the LRA's tones show; that the LRA controller keeps reporting, no sensor overruns, silence after every step; hiding and lights | nothing (a time stamp: a calibration needs a pass within ten minutes) |
-| Interaction (`--interact`) | 25 s | How the rig's actuators add (amplitudes, powers, or cancel) and beat; each controller's delay from command to motion; whether the ERM's light motor fills in under an LRA tone | the summing laws, the delay, the fill result |
+| Interaction (`--interact`) | about 3 min | How the rig's actuators add (amplitudes, powers, or cancel) and beat; each controller's delay from command to motion, from rest and with the motor already turning; whether the ERM's light motor fills in under an LRA tone; whether a kick-start helps each ERM motor. Every condition three times in a random order | the summing laws, the delay, the fill result, the kick per motor; the raw samples beside the log |
 | Calibration | minutes | Each ERM motor's first turn, 100 mg start and response curve, its speeds; the LRA's response per frequency and its linear limit; the transfer between the two; a crossover | all of it, per unit |
 
 What the synth takes from the interaction pass (`seat_shaker_cal.interaction_use`; without one, or where a result was
 not clear, it plays as before):
 - **The summing law.** Where a guard holds one ERM motor and the other makes it up (`share_load`), and where what is
   still missing goes to the LRA (`_missing`), the amounts are worked out by the measured law: exponent 2 (powers add,
-  unrelated vibrations) or 1 (amplitudes add). 'Less', 'cancel' and 'unclear' are what one place on the chair saw, not
-  a law: they leave the power sum.
-- **The delay.** The controller that starts first is held back by the measured difference (`Delay`; 20 ms up to
-  60 ms, `DELAY_MIN`/`DELAY_MAX`), so a clunk or a bump played on both is one event.
+  unrelated vibrations) or 1 (amplitudes add). Amplitudes are taken only where every repeat is at least three
+  quarters of the way from the power sum to the plain sum (`clearly_amplitude`): motors at unrelated speeds add as
+  powers, and it takes more than a burst on one sensor to say otherwise. 'Less', 'cancel' and 'unclear' are what one
+  place on the chair saw, not a law: they leave the power sum.
+- **The start held back.** The LRA's start is held back by the measured gap (`OnsetHold`; 20 ms up to 60 ms,
+  `DELAY_MIN`/`DELAY_MAX`) only in the passes after an ERM pad's strong motor went from off to on, so a clunk or a
+  bump played on both from rest is one event. The stream is never delayed as a whole. And only where the pass found
+  the pad slower both from rest and with its motor already turning (a step from 0.45 to 0.60), each by 20 ms beyond
+  its spread: a motor that turns answers at once, it turns most of the time while driving, and a hold would then
+  part the two more often than join them. With the motor turning in time there is no hold at all.
 - **The fill.** Where the ERM's weak motor was measured to add level under an LRA tone without taking the tone over
-  (the seat gets 1.1 x or more, the tone's own size within 15 %, the strongest line still the LRA's), it may make up
-  what the LRA's protection takes off its low band (`hand_back` -> `_fill`), only while it already turns.
+  (the seat gets 1.1 x or more beyond the spread, the tone's own size within 15 %, the strongest line still the
+  LRA's in every repeat), it may make up what the LRA's protection takes off its low band (`hand_back` -> `_fill`),
+  only while it already turns. A voice coil behind FF_RUMBLE (`kind` 'lra') takes such a share without the test of
+  the motor's speed: it has no rotor.
+- **The kick-start.** Per ERM motor, where the pass found one worth it (`kick_verdict`), a start from off is played
+  at the kick's magnitude for its time (`Kick`, 20 to 60 ms), then as asked. It is in the magnitude before the duty
+  guards, so they count it. A motor that turns is never kicked.
 
 What each kind needs from a device for this to work:
 - **ERM:** FF_RUMBLE on its event node, and a motion-sensor node of the same device (an accelerometer the kernel
@@ -52,7 +63,8 @@ What each kind needs from a device for this to work:
   one. The weak motor usually turns faster than a sensor's Nyquist frequency: its level is measured, its speed is not.
 - **LRA:** a way to play a tone of a chosen frequency and amplitude (so far only the Switch protocol: hidraw, relayed
   by the daemon at the driver's 20 ms pace), and its motion sensor. A device whose driver offers only FF_RUMBLE for
-  its voice coils (a DualSense) is played, measured and calibrated as an ERM pad: it works, without its pitch.
+  its voice coils (a DualSense: in the table as an LRA behind FF_RUMBLE) is played, measured and calibrated the way
+  a pad is: it works, without its pitch; only the rotor-speed test of `hand_back` is left out for it.
 
 **Verified on hardware: only a DualShock 4 (054c:05c4) with a Switch Pro Controller (057e:2009), both on USB, on one
 chair.** Not verified: any other ERM pad (Xbox, DualShock 4 v2, DualSense as rumble), Bluetooth for either (the
@@ -492,27 +504,50 @@ controller at about 60, 120 and 250 Hz at 0.3 through the path the shaker plays 
 its 20 ms pace, not FF_RUMBLE); 0.7 s each with as long a rest. PASS or FAIL per item with the numbers, in the log:
 the sensors stream (100 Hz or more, gravity within 0.7 to 1.4 g); each motor's largest step and at least one tone
 show; the LRA controller's input reports kept coming (no gap of 0.25 s in its sensor's samples, which arrive in
-those reports, and its output did not fail); no sensor overruns (SYN_DROPPED); silence after every step, measured;
+those reports, nor between the last sample and the end of the check, and its output did not fail); no sensor overruns (SYN_DROPPED); silence after every step, measured;
 every node of the controllers root-only; every light off as the driver has it. The relay's own count of input
 reports stays in the daemon: the check sees them through the sensor.
 
 **How the actuators act together** (`--interact`, needs a passed check; also between the check and the calibration
-from the window). About 25 s, the same gentle levels (the strong motor at 0.6 and 0.45, the weak at 0.7, the LRA at
-0.3 and 0.2, 0.9 s each with as long a rest). Each combination is played alone and together and the whole compared
-with its parts at both sensors; the law is judged on the sensor that sees the two parts most alike (a mean over two
-places does not keep a law; `seat_shaker_cal.summing`: 'amplitude' from halfway between the power sum and the plain
-sum, 'power' from 0.85 of the power sum, 'cancel' under 0.9 of the stronger alone, 'unclear' where one part is under
-a quarter of the other). It reports, each with a verdict and what the synth does with it:
-1. the ERM pad's two motors together, and a beat (`beat`: the strongest 1 to 30 Hz line in the vibration's power,
-   its depth) at the difference of their speeds;
-2. the strong motor with an LRA tone at its measured speed, and with one at 160 Hz;
-3. a share on each (what a split at the crossover plays) against the power sum the sharing counts on, in percent;
-4. each one's delay from the command to 10 % and 63 % of its vibration on its own sensor, and the difference;
-5. the ERM's light motor under an LRA tone: how much more the seat gets, whether the tone's own fitted size and the
-   strongest line stay the LRA's.
+from the window). About three minutes on a pad with a Switch controller (2 min 45 s planned; it says its own figure
+first, a progress line per section, and when it is done), chair empty. Every condition is played three times
+(`INTERACT_REPEATS`), in an order drawn at random within its section (the seed is in the log), so warming and drift
+do not line up with one condition; the log gives mean +/- spread (the standard deviation over the repeats), and every
+decision needs its margin beyond the spread. Bursts are 0.9 s (kicked starts 0.5 s) with a rest at least as long;
+the motors' mean magnitude over the last 30 s is watched (it stays near 0.2; the guard holds 0.5) and an 8 s
+cool-down is taken from 0.4. The raw samples of both sensors and every burst's times are written beside the log
+(`~/.cache/seat-shaker-calibrate/interact-<date>.npz`: `erm_t`, `erm_a`, `erm_g`, `hd_...`, `meta` as JSON), so the
+pass can be analysed again without another run.
+
+Section 1, adding and timing. Each combination alone and together, the whole compared with its parts at both
+sensors; the law is judged on the sensor that sees the two parts most alike (a mean over two places does not keep a
+law; `seat_shaker_cal.summing`: 'power' from 0.85 of the power sum, 'cancel' under 0.9 of the stronger alone,
+'unclear' where one part is under a quarter of the other; 'amplitude' as above):
+1. the ERM pad's two motors (strong 0.6, weak 0.7), and a beat (`beat`: the strongest 1 to 30 Hz line in the
+   vibration's power; it counts where every repeat shows it 0.2 deeper than the parts);
+2. the strong motor with an LRA tone (0.3) at its measured speed, and with one at 160 Hz;
+3. a share on each (strong 0.45, LRA 0.2: what a split at the crossover plays) against the power sum, in percent;
+4. each one's delay from the command to 10 % and 63 % of its vibration on its own sensor, from rest; and the strong
+   motor's to 10 % of a step from 0.45 to 0.60 (`step_time`);
+5. the weak motor under an LRA tone: how much more the seat gets, whether the tone's fitted size and the strongest
+   line stay the LRA's.
+
+Sections 2 and 3, the kick-start, one per ERM motor. Targets 0.30 (a motor may not start there by itself) and 0.45
+(it starts slowly), each from rest with no kick and with a kick of 0.8 or 1.0 for 20, 40 or 60 ms before it; per
+row: in how many of the starts the motor ran and held the target (the last 0.25 s), the settled level, the highest
+peak of the running RMS over the starts, the time to 63 % and 90 % of the settled level, and the kick's cost
+((kick - target) x time, magnitude-seconds per start). The criterion (`kick_verdict`): a kick is taken only where it
+helps, that is a target that never ran by itself runs in every start with it, or 63 % comes 20 ms sooner beyond the
+two spreads; and where it is not felt as a bump the telemetry did not ask for: at every target the motor then runs
+at, the highest peak is within 15 % of the level without the kick (the settled level, or the plain start's own peak
+where higher: a steady motor's running RMS swings by itself), or under the 100 mg threshold. Of those the one with
+the least level x time; otherwise "no kick" with the count of each reason. The calibration's start (first turn,
+100 mg) is still measured without a kick: a kick that starts a lower level is reported, the starts are not lowered
+by it yet.
+
 Stored under the pad's key (`interactions` in the calibration file, apart from the devices and pairs: a later
-calibration leaves it; `--no-store` keeps it out) and used as the top of this page says. The split (3) and the
-near-speed result (2) are reported only: nothing reads them yet.
+calibration leaves it; `--no-store` keeps it and the raw samples out) and used as the top of this page says. The
+split (3) and the near-speed result (2) are reported only: nothing reads them yet.
 
 What is played, gently: nothing longer than 1.5 s; an ERM motor rests as long as it ran after every burst; full
 magnitude twice per motor, a second each.

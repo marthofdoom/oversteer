@@ -9,8 +9,9 @@ gravity), the pad's strong motor at 0.30, 0.45, 0.60 and its weak at 0.45, 0.70,
 250 Hz at 0.3 through the daemon's relay (the path the shaker plays), then PASS or FAIL per item: the Switch's input
 reports kept coming, no sensor overruns, silence after every step, the controllers hidden, their lights off. A
 calibration starts only within ten minutes of a passed check (--check-first runs both; --no-check overrides).
---interact (after a passed check; --check --interact runs both): about 25 s, how the actuators act together, each
-combination played alone and together: whether the pad's two motors, the pad and the Switch near and away from the
+--interact (after a passed check; --check --interact runs both): about 3 minutes, chair empty, every burst three times
+in a random order (mean and spread in the log, the raw samples in interact-<date>.npz beside it), each combination
+played alone and together, and a kick-start per motor: whether the pad's two motors, the pad and the Switch near and away from the
 motor's speed, and a split between them add in amplitude, in power or cancel, any beat, each one's delay from the
 command to motion, and whether the pad's light motor fills in under a Switch tone. Verdicts in the log; the summing
 law, the delay and the fill are stored for the shaker (not with --no-store).

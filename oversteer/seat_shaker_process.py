@@ -24,7 +24,6 @@ keeps going when the GUI is busy and nothing it does can hold up the listener or
 - A real device only: the pad is opened by its event node; no virtual device is ever created. Wheels (they have
   FF_CONSTANT or FF_SPRING) are never chosen."""
 import ctypes
-import collections
 import logging
 import math
 import os
@@ -93,29 +92,54 @@ def _interaction(ids, uniq):
         return _cal.interaction_use(None)
 
 
-class Delay:
-    """An output's commands held back `seconds`, so that it starts with a slower one (the interaction pass measured
-    how far apart two controllers start): step(value, now) takes the newest command and returns the one due,
-    `idle` until the first is."""
+class OnsetHold:
+    """The faster controller's start held back when the slower one starts from off, so that an event played on both
+    is one event (the interaction pass measured how far apart they start: seat_shaker_cal.interaction_use). Only
+    that: step(value, now, cold) passes every command through as it comes, and for `seconds` after a pass where the
+    slower actuator went from off to on (`cold`) it repeats the command it gave last. A motor that already turns
+    answers at once, and nothing is held then; the stream is never delayed as a whole."""
 
-    def __init__(self, seconds, idle=None):
-        self.seconds, self.due = max(float(seconds), 0.0), idle
-        self._held = collections.deque()
+    def __init__(self, seconds):
+        self.seconds, self.last, self.until = max(float(seconds), 0.0), None, None
 
-    def step(self, value, now):
+    def step(self, value, now, cold=False):
         if self.seconds <= 0.0:
             return value
-        self._held.append((now, value))
-        while self._held and self._held[0][0] <= now - self.seconds + 1e-9:
-            self.due = self._held.popleft()[1]
-        return self.due
+        if cold and self.until is None:
+            self.until = now + self.seconds
+        if self.until is not None:
+            if now < self.until - 1e-9:
+                return self.last
+            self.until = None
+        self.last = value
+        return value
 
 
-def delays(pads):
-    """(s the pads are held back, s the other controller is): from the first pad whose interaction pass found the
-    two starting apart; one of the two is 0."""
-    gap = next((p.rig['delay'] for p in pads if (getattr(p, 'rig', None) or {}).get('delay')), 0.0)
-    return max(-gap, 0.0), max(gap, 0.0)
+class Kick:
+    """A short high magnitude at a motor's start from off (the interaction pass found it starting the motor lower
+    or sooner without a bump of its own: seat_shaker_cal.kick_verdict). step(magnitude, was_on, now): for `seconds`
+    from a start the magnitude is at least `level`; nothing else changes. It is applied before the duty guards, so
+    they count it as any magnitude."""
+
+    def __init__(self, level, seconds):
+        self.level, self.seconds, self.until = level, seconds, None
+
+    def step(self, magnitude, was_on, now):
+        if magnitude <= 0.0:
+            self.until = None
+            return magnitude
+        if not was_on:
+            self.until = now + self.seconds
+        if self.until is not None and now < self.until - 1e-9:
+            return max(magnitude, self.level)
+        self.until = None
+        return magnitude
+
+
+def onset_hold(pads):
+    """s the other controller's start is held back when a pad starts from off: from the first pad whose interaction
+    pass found it worth it, else 0."""
+    return next((p.rig['delay'] for p in pads if (getattr(p, 'rig', None) or {}).get('delay', 0.0) > 0.0), 0.0)
 
 
 def _transfer(ids, uniq):
@@ -214,13 +238,16 @@ def hand_back(m, pad, share, hz):
     curve, speeds = pad.curves[0], getattr(pad, 'speeds', None)
     if share <= 0.0 or not hz:
         return m
-    if not curve or not speeds:
+    spins = getattr(pad, 'kind', 'erm') == 'erm'            # (only a rotor's pitch is bound to its magnitude)
+    if not curve or (spins and not speeds):
         return _fill(m, pad, share)
     want = math.hypot(ss.curve_response(curve, m[0]), share * curve[-1][1])
     level = ss.response_magnitude(curve, want)
     if level is None:
         return _fill(m, pad, share)
     level = int(level * ss.ErmMapper.STEPS) / ss.ErmMapper.STEPS
+    if not spins:
+        return [level, m[1]] if level > m[0] else m
     turns = ss.curve_response(speeds, min(max(level, speeds[0][0]), speeds[-1][0]))
     if level > m[0] and turns > 0.0 and abs(math.log2(turns / hz)) <= NEAR_OCTAVES:
         return [level, m[1]]
@@ -543,6 +570,9 @@ class PadOutput:
         # (the pad's transfer to the Switch controller it was calibrated with: what its guard takes off may go there)
         self.transfer = _transfer(self.ids, uniq) if item is not None else None
         self.rig = _interaction(self.ids, uniq)              # how its motors and the other controller add, start, fill
+        self.kicks = [Kick(*k) if k else None for k in self.rig['kick']]
+        # (a voice coil played through FF_RUMBLE has no speed that goes with its magnitude: hand_back)
+        self.kind = _cal.device_info(self.ids[0], self.ids[1])['kind'] if self.ids else 'erm'
         self.speeds = _cal.erm_speeds(item)                  # the strong motor's speed per magnitude (hand_back)
         self.far = _cal.erm_far(item)                        # what the Switch's sensor sees of each motor (HdWatch)
         self.shared = [0, 0, 0.0]                            # passes a guard held a motor, those made up in full, the shortfalls' sum
@@ -1044,7 +1074,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     reporter = OutputReporter()
     hd_guard = ss.DutyGuard(limit=_hd_duty_limit()) if _hd_duty_limit() is not None else None      # (none by default: seat_shaker_hd.DUTY_LIMIT)
     guard_logged = {}                                 # output -> what was last said of its protection
-    pad_delay, hd_delay = {}, Delay(0.0)              # outputs held back to start together (delays)
+    hd_hold = OnsetHold(0.0)                          # the Switch's start held back with a pad's from off (onset_hold)
     hd_watch, hd_scale = None, 1.0                    # the Switch's watch on its own response, and what it scales the amplitudes by
     pending, report_retry_at = None, 0.0               # the latest report not sent yet (only the newest is kept)
     last_sample = 0.0
@@ -1294,7 +1324,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             for pid in [i for i in pads if i not in wanted]:        # no longer chosen, or off: let it go
                 pads.pop(pid).close()
             slope = rig_slope(pads.values())                 # one line for every actuator: the same amplitude, the same vibration
-            pad_wait, hd_wait = delays(pads.values()) if hd is not None else (0.0, 0.0)
+            hd_wait, cold = onset_hold(pads.values()) if hd is not None else 0.0, False
             side, back, far = None, 0.0, 0.0                 # the Switch's bands; what its watch took off (share of a pad's strong motor); the pads' part at its sensor
             if hd is not None:
                 hd_mapper.slope = slope                      # (the rig's line)
@@ -1318,6 +1348,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     a = ss.route_magnitudes(amplitudes, hd_route if pid == 'hd' else erm_route)   # ('hd': the Switch as a plain pad)
                     scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
                     m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i], slope, pad.feel) for i in (0, 1)]
+                    m = [k.step(v, was, now) if k else v for k, v, was in zip(getattr(pad, 'kicks', None) or (None, None), m, on)]
+                    cold = cold or (pid != 'hd' and m[0] > 0.0 and not on[0])      # (its strong motor starts from off)
                     on[:] = [v > 0.0 for v in m]
                     if back > 0.0 and pad.transfer and pad.curves[0]:
                         m, back = hand_back(m, pad, back, side[0]), 0.0
@@ -1325,8 +1357,6 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     m, info = ss.share_load(m, pad.guards, pad.curves, n / ss.RATE, law=_laws(pad)[0])
                     if info['engaged']:
                         shares[pid] = (pad, info)
-                    if pad_wait > 0.0 and pid != 'hd':       # (held back to start with the slower controller)
-                        m = pad_delay.setdefault(pid, Delay(pad_wait, (0.0, 0.0))).step((m[0], m[1]), now)
                     pad.set(m[0], m[1], now)
                     far = math.hypot(far, *(ss.curve_response(c, v) if c else 0.0 for c, v in zip(pad.far, m)))
                 except OSError as e:                  # unplugged: the other outputs play on
@@ -1351,9 +1381,9 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     guard_logged = _share_log(guard_logged, pid, None)
             if hd is not None:
                 try:
-                    if hd_wait != hd_delay.seconds:
-                        hd_delay = Delay(hd_wait)
-                    side = hd_delay.step(side, now)          # (held back to start with a slower pad: Delay)
+                    if hd_wait != hd_hold.seconds:
+                        hd_hold = OnsetHold(hd_wait)
+                    side = hd_hold.step(side, now, cold)     # (its start waits for a pad's motor starting from off)
                     hd.set(side, side, now)
                     hd_scale = hd_watch.feed(side, n / ss.RATE, far) if hd_watch is not None else 1.0
                 except OSError as e:                  # unplugged: the other outputs play on

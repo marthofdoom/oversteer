@@ -59,6 +59,12 @@ CHECK_GAP = 0.25                 # s without a sample from the LRA controller's 
 INTERACT_ON, INTERACT_OFF, INTERACT_MEASURE_S = 0.9, 0.9, 0.6       # (long enough for a beat of 2 Hz to show)
 INTERACT_STRONG, INTERACT_WEAK, INTERACT_LOW = 0.6, 0.7, 0.45       # magnitudes: each motor, and the strong one for the split
 INTERACT_AMP, INTERACT_HALF = 0.3, 0.2                              # the Switch's amplitude, and for the split
+KICK_TARGETS = (0.30, 0.45)                                         # one a motor may not start at by itself, one it starts slowly at
+KICK_LEVELS, KICK_SECONDS = (0.8, 1.0), (0.02, 0.04, 0.06)
+KICK_ON, KICK_OFF, KICK_SETTLED_S = 0.5, 0.6, 0.25                  # s at the target, of rest, and of the end the settled level is read from
+INTERACT_REPEATS = 3             # times every condition is played
+DUTY_WINDOW, DUTY_NEAR, COOL_S = 30.0, 0.4, 8.0                    # the ERM motors' mean magnitude over this many s; a cool-down from here (the guard: 0.5)
+INTERACT_STEP = 0.7                                                  # s at each level of the step from a turning motor
 INTERACT_AWAY = 160.0                                               # Hz: the Switch's tone away from the motor's speed
 BEAT_DEPTH = 0.2                 # a throb this deep (of the mean power), and this much over each part's own, is a beat
 DELAY_STEP = 0.020               # s: a difference in onset under one packet period is not worth a delay
@@ -636,9 +642,12 @@ def check(rig, out=print, state=None):
         if stream is None or len(stream) < 2:
             say("LRA input reports", False, "its sensor sent nothing: not measured")
         else:
-            t = stream.cut(began, float('inf')).t
+            ended = rig.hold(0.0)                        # (a hang near the end: no sample since)
+            t = rig.stream('hd').cut(began, float('inf')).t
             gap = float(max(t[1:] - t[:-1])) if len(t) > 1 else float('inf')
-            say("LRA input reports", gap < CHECK_GAP, "longest gap {:.0f} ms over {:.0f} s".format(gap * 1000.0, float(t[-1] - t[0]) if len(t) else 0.0))
+            tail = float(ended - t[-1]) if len(t) else float('inf')
+            say("LRA input reports", max(gap, tail) < CHECK_GAP, "longest gap {:.0f} ms over {:.0f} s, the last sample {:.0f} ms before the end".format(
+                gap * 1000.0, float(t[-1] - t[0]) if len(t) else 0.0, tail * 1000.0))
     dropped = {which: reader.dropped for which, reader in (getattr(rig, 'imus', None) or {}).items() if reader is not None}
     say("Sensor overruns", not any(dropped.values()), ', '.join('{} {}'.format(w, n) for w, n in sorted(dropped.items())) or "none read")
     say("Silent after each step", not quiet, "all" if not quiet else "still moving after: " + '; '.join(quiet))
@@ -654,134 +663,302 @@ LAWS = {'amplitude': "they add in amplitude (in step)", 'power': "their powers a
         None: "not measured"}
 
 
-def interact(rig, out=print):
-    """How an ERM pad and an LRA controller act together, about 25 s, gentle: each combination is played alone and
-    together and the measured whole compared with its parts, at each sensor and at the seat (seat_shaker_cal.seat).
-    Nothing here knows the devices: 'erm' is whatever plays FF_RUMBLE, 'hd' whatever plays a tone of a chosen
-    frequency. Returns what is stored (seat_shaker_cal.store_interaction; the synth's part of it:
-    interaction_use): {'sum': {'motors' | 'near' | 'pair' | 'split' | 'fill': [law, both over the power sum]},
-    'beat': {the same keys: {sensor: [Hz, depth]}}, 'delay': {'erm': [s to 10 %, s to 63 %], 'hd': [...], 'gap': s
-    the LRA starts ahead}, 'fill': {'gain', 'tone', 'same_line', 'useful'}}, each finding said with a one-line
-    verdict through `out`."""
+def FEEL_MG():
+    from . import seat_shaker as ss
+    return ss.FEEL_MG
+
+
+def _stat(values):
+    """(mean, spread) of the values that are there (the spread: the sample's standard deviation, 0 with one); (None,
+    None) with none."""
+    values = [float(v) for v in values if v is not None]
+    if not values:
+        return None, None
+    mean = sum(values) / len(values)
+    return mean, (math.sqrt(sum((v - mean) ** 2 for v in values) / (len(values) - 1)) if len(values) > 1 else 0.0)
+
+
+def _pm(stat, digits=0, scale=1.0):
+    return '-' if stat[0] is None else '{:.{d}f} +/- {:.{d}f}'.format(stat[0] * scale, stat[1] * scale, d=digits)
+
+
+def interact(rig, out=print, record=None, seed=None, repeats=None):
+    """How an ERM pad and an LRA controller act together, about three minutes, gentle. Every condition is played
+    `repeats` times (INTERACT_REPEATS) in an order drawn at random within its section (`seed`: said, for a rerun), so
+    that warming and drift do not line up with one condition; what is reported is the mean and the spread over the
+    repeats, and every decision needs a clear margin over the spread. Each burst is followed by a rest at least as
+    long, the ERM motors' mean magnitude over the last DUTY_WINDOW s is watched and a cool-down taken where it nears
+    DUTY_NEAR (the guard holds 0.5). Nothing here knows the devices: 'erm' is whatever plays FF_RUMBLE, 'hd'
+    whatever plays a tone of a chosen frequency.
+    Sections: how the actuators add (each combination alone and together, compared at each sensor), their timing
+    (from rest, and from a motor that already turns), the weak motor under an LRA tone, and a kick-start per ERM
+    motor (seat_shaker_cal.kick_verdict).
+    Returns what is stored (seat_shaker_cal.store_interaction; the synth's part: interaction_use): {'sum': {'motors'
+    | 'near' | 'pair' | 'split' | 'fill': [law, both over the power sum, amplitude confirmed]}, 'beat': {the same
+    keys: {sensor: [Hz, depth]}}, 'delay': {'erm', 'hd': [s to 10 %, s to 63 %], 'gap', 'gap_sd' (s the LRA starts
+    ahead from rest), 'erm_running', 'running', 'running_sd' (the same with the motor already turning)}, 'fill':
+    {'gain', 'gain_sd', 'tone', 'same_line', 'useful'}, 'kick': {motor: {'use', 'why', 'rows'}}, 'repeats', 'seed',
+    'seconds', 'duty'}. `record`: a path the pass's raw samples of every sensor and every burst's times are
+    written to (.npz: <sensor>_t, _a, _g and 'meta', JSON), for looking again without another run."""
+    import json
+    import random
+    import numpy as np
     from .seat_shaker_hd import RESONANCE
+    repeats = max(int(repeats or INTERACT_REPEATS), 1)
+    seed = int(time.time()) % 100000 if seed is None else seed
+    rng = random.Random(seed)
+    found = {'sum': {}, 'beat': {}, 'delay': {}, 'fill': {}, 'kick': {}, 'repeats': repeats, 'seed': seed}
+    began = rig.hold(0.0)
     t0 = rig.hold(CHECK_REST)
     noise = {which: cal.noise_of(rig.stream(which).cut(t0, t0 + CHECK_REST)) for which in ('erm', 'hd') if rig.stream(which) is not None}
     noise = {which: n for which, n in noise.items() if n}
     rates = {which: n['rate'] for which, n in noise.items()}
     scales = {which: cal.scale_of(n) for which, n in noise.items()}
-    found = {'sum': {}, 'beat': {}, 'delay': {}, 'fill': {}}
     if not noise:
         out("Interaction: no motion sensor sent samples: nothing measured.")
         return found
+    erm, hd = rig.has('erm'), rig.has('hd')
+    own = {'erm': 'erm' if 'erm' in noise else next(iter(noise)), 'hd': 'hd' if 'hd' in noise else next(iter(noise))}
+    trials, played, log = {}, [], []                     # key -> [[each part's start..., the end]]; (t, s, strong, weak); the record's list
+    duty = {'most': 0.0, 'cooled': 0}
 
-    def burst(**drive):
-        t_on = rig.hold(INTERACT_ON, **drive)
+    def tone(hz, amp):
+        return {'side': (hz, amp, RESONANCE[1], 0.0)}
+
+    def spent(parts):
+        on = sum(seconds for seconds, _drive in parts)
+        return on, max(on, INTERACT_OFF if on > KICK_ON + max(KICK_SECONDS) else KICK_OFF)
+
+    def play(section, key, parts):
+        """One burst: its parts one after the other, then a rest at least as long (a cool-down first where the
+        motors' mean magnitude over the last DUTY_WINDOW s nears DUTY_NEAR)."""
+        now = rig.hold(0.0)
+        mean = max((sum(seconds * level[i] for t, seconds, *level in played if t >= now - DUTY_WINDOW) / DUTY_WINDOW for i in (0, 1)), default=0.0)
+        duty['most'] = max(duty['most'], mean)
+        if mean >= DUTY_NEAR:
+            duty['cooled'] += 1
+            out("  (cooling down {:.0f} s: the motors' mean magnitude over the last {:.0f} s is {:.2f})".format(COOL_S, DUTY_WINDOW, mean))
+            rig.hold(COOL_S)
+        times = []
+        for seconds, drive in parts:
+            times.append(rig.hold(seconds, **drive))
+            played.append((times[-1], seconds, drive.get('strong', 0.0), drive.get('weak', 0.0)))
+        times.append(rig.hold(spent(parts)[1]))
+        trials.setdefault(key, []).append(times)
+        log.append({'section': section, 'key': str(key), 't': times, 'parts': [[seconds, {k: list(v) if isinstance(v, tuple) else v for k, v in drive.items()}] for seconds, drive in parts]})
+
+    def section(title, conditions):
+        order = [key for key in conditions for _ in range(repeats)]
+        rng.shuffle(order)
+        out("{}: {} bursts, about {:.0f} s".format(title, len(order), repeats * sum(sum(spent(parts)) for parts in conditions.values())))
+        for key in order:
+            play(title, key, conditions[key])
+
+    # the plan (the tone near the strong motor's speed needs that speed: one burst first)
+    speed = None
+    hz_away = played_hz(cal.clear_frequency(played_hz(INTERACT_AWAY, 'low'), list(rates.values())), 'low') if hd else None
+    hz_near = None
+    if erm and hd:
+        t_on = rig.hold(INTERACT_ON, strong=INTERACT_STRONG)
+        played.append((t_on, INTERACT_ON, INTERACT_STRONG, 0.0))
         t_off = rig.hold(INTERACT_OFF)
-        cuts = {which: rig.stream(which).cut(t_off - INTERACT_MEASURE_S, t_off) for which in noise}
-        net = {which: cal.above(cal.rms(cut) or 0.0, noise[which]['a']) for which, cut in cuts.items()}
-        return {'t': (t_on, t_off), 'cut': cuts, 'net': net, 'seat': cal.seat(net, scales),
-                'beat': {which: cal.beat(cut, rates[which]) for which, cut in cuts.items()},
-                'hz': cal.resolve_hz([(cal.peak_hz(cut, rates[which]), rates[which]) for which, cut in cuts.items()])[0]}
+        speed = cal.resolve_hz([(cal.peak_hz(rig.stream(w).cut(t_off - INTERACT_MEASURE_S, t_off), rates[w]), rates[w]) for w in noise])[0]
+        hz_near = played_hz(cal.clear_frequency(played_hz(min(max(speed or 50.0, 41.0), 300.0), 'low'), list(rates.values())), 'low')
+    adding = {}
+    if erm:
+        adding.update(strong=[(INTERACT_ON, {'strong': INTERACT_STRONG})], weak=[(INTERACT_ON, {'weak': INTERACT_WEAK})],
+                      motors=[(INTERACT_ON, {'strong': INTERACT_STRONG, 'weak': INTERACT_WEAK})])
+    if hd:
+        adding['away'] = [(INTERACT_ON, tone(hz_away, INTERACT_AMP))]
+    if erm and hd:
+        adding.update(
+            near_tone=[(INTERACT_ON, tone(hz_near, INTERACT_AMP))],
+            near=[(INTERACT_ON, dict(tone(hz_near, INTERACT_AMP), strong=INTERACT_STRONG))],
+            pair=[(INTERACT_ON, dict(tone(hz_away, INTERACT_AMP), strong=INTERACT_STRONG))],
+            low=[(INTERACT_ON, {'strong': INTERACT_LOW})], half=[(INTERACT_ON, tone(hz_near, INTERACT_HALF))],
+            split=[(INTERACT_ON, dict(tone(hz_near, INTERACT_HALF), strong=INTERACT_LOW))],
+            fill=[(INTERACT_ON, dict(tone(hz_away, INTERACT_AMP), weak=INTERACT_WEAK))],
+            step=[(INTERACT_STEP, {'strong': INTERACT_LOW}), (INTERACT_STEP, {'strong': INTERACT_STRONG})])
+    kicks = {motor: {(motor, target, level, seconds): ([(seconds, {motor: level})] if level else []) + [(KICK_ON, {motor: target})]
+                     for target in KICK_TARGETS for level, seconds in [(0.0, 0.0)] + [(l, d) for l in KICK_LEVELS for d in KICK_SECONDS]}
+             for motor in (cal.MOTORS if erm else ())}
+    plan = [("How the actuators add, and their timing", adding)] + [("Kick-start, {} motor".format(m), k) for m, k in kicks.items()]
+    plan = [(title, conditions) for title, conditions in plan if conditions]
+    expected = CHECK_REST + sum(repeats * sum(sum(spent(parts)) for parts in conditions.values()) for _title, conditions in plan)
+    out("This pass takes about {:.0f} min {:02.0f} s ({} sections, every burst {} times in a random order, seed {}). Keep the chair empty until it says it is done.".format(
+        expected // 60, expected % 60, len(plan), repeats, seed))
+    for number, (title, conditions) in enumerate(plan, 1):
+        section("[{}/{}] {}".format(number, len(plan), title), conditions)
+    ended = rig.hold(0.0)
+    found['seconds'], found['duty'] = ended - began, duty['most']
+    streams = {which: rig.stream(which) for which in noise}
+    out("Done playing after {:.0f} min {:02.0f} s; the motors' mean magnitude over any {:.0f} s was {:.2f} at most ({} cool-down{}).".format(
+        (ended - began) // 60, (ended - began) % 60, DUTY_WINDOW, duty['most'], duty['cooled'], '' if duty['cooled'] == 1 else 's'))
+
+    # -- what each burst measured --
+    def cuts(key, which):
+        return [streams[which].cut(t[-1] - INTERACT_MEASURE_S, t[-1]) for t in trials.get(key, ())]
+
+    def nets(key, which):
+        return [cal.above(cal.rms(cut) or 0.0, noise[which]['a']) for cut in cuts(key, which)]
+
+    def seat(key):
+        return cal.seat({which: _stat(nets(key, which))[0] for which in noise}, scales)
 
     def together(key, name, a, b, both, what):
-        """Say how `a` and `b` add in `both`. The law is judged on one sensor, the one that sees the two parts most
-        alike (a law holds at a place: the seat's level, a mean over two places, does not keep it)."""
+        """Say how the bursts `a` and `b` add in `both`. The law is judged on one sensor, the one that sees the two
+        parts most alike (a law holds at a place: the seat's level, a mean over two places, does not keep it), on
+        the means; 'amplitude' only where EVERY repeat of `both` is clearly there (clearly_amplitude): unrelated
+        vibrations add as powers, and it takes more than one burst to say otherwise."""
+        level = {k: {which: _stat(nets(k, which)) for which in noise} for k in (a, b, both)}
+
         def balance(which):
-            x, y = a['net'].get(which) or 0.0, b['net'].get(which) or 0.0
+            x, y = level[a][which][0] or 0.0, level[b][which][0] or 0.0
             return min(x, y) / max(x, y) if max(x, y) > 0.0 else 0.0
         judge = max(sorted(noise), key=balance)
-        law, ratio = cal.summing(a['net'].get(judge), b['net'].get(judge), both['net'].get(judge))
-        found['sum'][key] = [law, ratio]
-        deep = {which: (hz, depth) for which, (hz, depth) in both['beat'].items()
-                if depth >= BEAT_DEPTH and depth >= max(a['beat'][which][1], b['beat'][which][1]) + BEAT_DEPTH}
-        found['beat'][key] = {which: list(v) for which, v in deep.items()}
+        x, y = level[a][judge][0], level[b][judge][0]
+        law, ratio = cal.summing(x, y, level[both][judge][0])
+        said = ''
+        if law == 'amplitude':
+            each = nets(both, judge)
+            if len(each) >= 2 and all(cal.clearly_amplitude(x, y, v) for v in each):
+                said = " (clearly, in each of {})".format(len(each))
+            else:
+                law, said = 'power', " (the mean looked like amplitudes, but not clearly in every repeat: powers kept)"
+        found['sum'][key] = [law, ratio, law == 'amplitude']
+        depth = {k: {which: [cal.beat(cut, rates[which]) for cut in cuts(k, which)] for which in noise} for k in (a, b, both)}
+        deep = {}
+        for which in noise:
+            part = max([_stat([d for _hz, d in depth[k][which]])[0] or 0.0 for k in (a, b)])
+            mine = [d for _hz, d in depth[both][which]]
+            if mine and min(mine) >= BEAT_DEPTH and min(mine) >= part + BEAT_DEPTH:      # (in every repeat)
+                deep[which] = [float(np.median([hz for hz, _d in depth[both][which] if hz is not None])), _stat(mine)[0]]
+        found['beat'][key] = deep
         out("{}: {} alone {} mg, {} mg; together {} mg at the seat ({}): {}{}. {}".format(
-            name, what, _f(a['seat'], 0), _f(b['seat'], 0), _f(both['seat'], 0),
-            ', '.join('{} {} + {} -> {} mg'.format(w, _mg(a['net'].get(w)), _mg(b['net'].get(w)), _mg(both['net'].get(w))) for w in sorted(noise)),
-            LAWS[law], '' if ratio is None else ", {:.2f} of the power sum on the {} sensor".format(ratio, judge),
+            name, what, _f(seat(a), 0), _f(seat(b), 0), _f(seat(both), 0),
+            ', '.join('{} {} + {} -> {} mg'.format(w, _pm(level[a][w], 1, 1000.0 / cal.G), _pm(level[b][w], 1, 1000.0 / cal.G),
+                                                    _pm(level[both][w], 1, 1000.0 / cal.G)) for w in sorted(noise)),
+            LAWS[law] + said, '' if ratio is None else ", {:.2f} +/- {:.2f} of the power sum on the {} sensor".format(
+                ratio, (level[both][judge][1] or 0.0) / math.hypot(x, y), judge),
             "No beat." if not deep else "Beat: " + ', '.join('{:.1f} Hz, depth {:.2f} ({} sensor)'.format(hz, d, w) for w, (hz, d) in sorted(deep.items())) + "."))
         return law, ratio
-    strong = weak = low = away = near = None
-    if rig.has('erm'):
-        strong, weak = burst(strong=INTERACT_STRONG), burst(weak=INTERACT_WEAK)
-        both = burst(strong=INTERACT_STRONG, weak=INTERACT_WEAK)
-        law, _r = together('motors', "ERM strong + weak", strong, weak, both, "strong {:.2f}, weak {:.2f}".format(INTERACT_STRONG, INTERACT_WEAK))
-        out("  -> " + {'amplitude': "the two motors add more than the load sharing counts on (it adds powers): sharing between them is safe, and a little generous",
+    if erm:
+        law, _r = together('motors', "ERM strong + weak", 'strong', 'weak', 'motors', "strong {:.2f}, weak {:.2f}".format(INTERACT_STRONG, INTERACT_WEAK))
+        out("  -> " + {'amplitude': "the two motors add as amplitudes: the load sharing between them counts with that (exponent 1)",
                        'power': "the load sharing between the two motors (powers added) holds",
                        'less': "the load sharing between the two motors makes up less than it counts on",
                        'cancel': "the motors work against each other at these speeds: sharing between them loses vibration",
                        'unclear': "the weak motor adds too little beside the strong one to matter in the sharing"}.get(law, "not measured"))
-    if rig.has('hd'):
-        def tone(hz, amp):
-            return burst(side=(hz, amp, RESONANCE[1], 0.0))
-        hz_away = played_hz(cal.clear_frequency(played_hz(INTERACT_AWAY, 'low'), list(rates.values())), 'low')
-        speed = strong['hz'] if strong else None
-        hz_near = played_hz(cal.clear_frequency(played_hz(min(max(speed or 50.0, 41.0), 300.0), 'low'), list(rates.values())), 'low')
-        away = tone(hz_away, INTERACT_AMP)
-        if strong:
-            near = tone(hz_near, INTERACT_AMP)
-            out("ERM strong motor's speed at {:.2f}: {} Hz; the LRA near it at {:.0f} Hz, away at {:.0f} Hz".format(
-                INTERACT_STRONG, _f(speed, 0), hz_near, hz_away))
-            law_near, _r = together('near', "ERM strong + LRA near its speed", strong, near, burst(strong=INTERACT_STRONG, side=(hz_near, INTERACT_AMP, RESONANCE[1], 0.0)),
-                                    "strong {:.2f}, LRA {:.0f} Hz at {:.1f}".format(INTERACT_STRONG, hz_near, INTERACT_AMP))
-            law_away, _r = together('pair', "ERM strong + LRA away from it", strong, away, burst(strong=INTERACT_STRONG, side=(hz_away, INTERACT_AMP, RESONANCE[1], 0.0)),
-                                    "strong {:.2f}, LRA {:.0f} Hz at {:.1f}".format(INTERACT_STRONG, hz_away, INTERACT_AMP))
-            out("  -> " + ("near the motor's speed the two beat or cancel: keep the LRA's tone off the motor's speed where both play (the crossover does)"
-                           if found['beat'].get('near') or law_near == 'cancel'
-                           else "the ERM pad and the LRA add as unrelated vibrations at both frequencies" if law_near == law_away == 'power'
-                           else "near: {}; away: {}".format(LAWS[law_near], LAWS[law_away])))
-            # the handoff: a part of each (what a split at the crossover plays) against what the sharing counts on
-            low, half = burst(strong=INTERACT_LOW), tone(hz_near, INTERACT_HALF)
-            law, ratio = together('split', "Crossover split (a share on each)", low, half, burst(strong=INTERACT_LOW, side=(hz_near, INTERACT_HALF, RESONANCE[1], 0.0)),
-                                  "strong {:.2f}, LRA {:.0f} Hz at {:.1f}".format(INTERACT_LOW, hz_near, INTERACT_HALF))
-            out("  -> " + ("not measured" if ratio is None else
-                           "a split between the two controllers delivers {:.0f} % of what the sharing counts on (powers added){}".format(
-                               100.0 * ratio, ": it holds" if 0.85 <= ratio <= 1.2 else ": more than counted" if ratio > 1.2
-                               else ": the crossover region is weaker than either controller alone would be")))
-            # timing: each one's onset on its own sensor, from the bursts above
-            delays = {}
-            for name, played, which in (('erm', strong, 'erm'), ('hd', away, 'hd')):
-                which = which if which in noise else next(iter(noise))
-                rise, _fall = cal.envelope_times(rig.stream(which), played['t'][0], played['t'][1], played['net'][which], noise[which]['a'])
-                delays[name] = [rise.get(0.1), rise.get(0.63)]
-            found['delay'] = delays
-            first = {name: d[0] for name, d in delays.items()}
-            out("Timing, command to motion: ERM strong motor {} s to 10 %, {} s to 63 %; LRA {} s to 10 %, {} s to 63 %".format(
-                _f(delays['erm'][0]), _f(delays['erm'][1]), _f(delays['hd'][0]), _f(delays['hd'][1])))
-            if None in first.values():
-                out("  -> an onset was not found: no advice on a delay")
-            else:
-                gap = first['erm'] - first['hd']
-                found['delay']['gap'] = gap
-                out("  -> " + ("the two start within a packet period of each other ({:+.0f} ms): no delay needed".format(1000.0 * gap)
-                               if abs(gap) < DELAY_STEP else
-                               "the {} is {:.0f} ms ahead: an event played on both (a clunk, a bump) would be one event with the {} delayed by that".format(
-                                   'LRA' if gap > 0 else 'ERM pad', 1000.0 * abs(gap), 'LRA' if gap > 0 else 'ERM pad')
-                               + (": the synth holds it back {:.0f} ms".format(1000.0 * min(abs(gap), cal.DELAY_MAX)))))
-        if weak:
-            # the ERM pad's light motor beside the LRA's tone: more vibration, and is the tone still the tone?
-            both = burst(weak=INTERACT_WEAK, side=(hz_away, INTERACT_AMP, RESONANCE[1], 0.0))
-            law, ratio = together('fill', "ERM weak motor filling the LRA", weak, away, both,
-                                  "weak {:.2f}, LRA {:.0f} Hz at {:.1f}".format(INTERACT_WEAK, hz_away, INTERACT_AMP))
-            which = 'hd' if 'hd' in noise else next(iter(noise))
-            alone, with_it = cal.tone(away['cut'][which], hz_away), cal.tone(both['cut'][which], hz_away)
-            gain = both['seat'] / away['seat'] if both['seat'] and away['seat'] else None
-            kept = with_it / alone if alone and with_it else None
-            lines = cal.peak_hz(away['cut'][which], rates[which]), cal.peak_hz(both['cut'][which], rates[which])
-            same = None not in lines and abs(lines[0] - lines[1]) <= 3.0
-            useful = gain is not None and kept is not None and gain >= 1.1 and same and 0.85 <= kept <= 1.15
-            found['fill'] = {'gain': gain, 'tone': kept, 'same_line': bool(same), 'useful': bool(useful)}
-            out("  the seat gets {} x the LRA alone; the tone itself ({} sensor) is {} x what it was; the strongest line {}".format(
-                _f(gain, 2), which, _f(kept, 2), "is still the LRA's" if same else "is no longer the LRA's"))
-            out("  -> " + ("not measured" if gain is None or kept is None else
-                           "useful: the light motor adds vibration under the LRA's tone without displacing it; the synth lets it make up what the LRA's protection takes off" if useful
-                           else "it adds, but it takes the tone over: only where the pitch does not matter" if gain >= 1.1
-                           else "it adds nothing worth its noise beside the LRA"))
+    if erm and hd:
+        out("ERM strong motor's speed at {:.2f}: {} Hz; the LRA near it at {:.0f} Hz, away at {:.0f} Hz".format(
+            INTERACT_STRONG, _f(speed, 0), hz_near, hz_away))
+        law_near, _r = together('near', "ERM strong + LRA near its speed", 'strong', 'near_tone', 'near',
+                                "strong {:.2f}, LRA {:.0f} Hz at {:.1f}".format(INTERACT_STRONG, hz_near, INTERACT_AMP))
+        law_away, _r = together('pair', "ERM strong + LRA away from it", 'strong', 'away', 'pair',
+                                "strong {:.2f}, LRA {:.0f} Hz at {:.1f}".format(INTERACT_STRONG, hz_away, INTERACT_AMP))
+        out("  -> " + ("near the motor's speed the two beat or cancel: keep the LRA's tone off the motor's speed where both play (the crossover does)"
+                       if found['beat'].get('near') or law_near == 'cancel'
+                       else "the ERM pad and the LRA add as unrelated vibrations at both frequencies" if law_near == law_away == 'power'
+                       else "near: {}; away: {}".format(LAWS[law_near], LAWS[law_away])))
+        law, ratio = together('split', "Crossover split (a share on each)", 'low', 'half', 'split',
+                              "strong {:.2f}, LRA {:.0f} Hz at {:.1f}".format(INTERACT_LOW, hz_near, INTERACT_HALF))
+        out("  -> " + ("not measured" if ratio is None else
+                       "a split between the two controllers delivers {:.0f} % of what the sharing counts on (powers added){}".format(
+                           100.0 * ratio, ": it holds" if 0.85 <= ratio <= 1.2 else ": more than counted" if ratio > 1.2
+                           else ": the crossover region is weaker than either controller alone would be")))
+        # timing: each one's onset on its own sensor, from rest; and the motor's answer when it already turns, as it
+        # mostly does while driving (a step up from a low level)
+        def onsets(key, which, mark):
+            return [cal.envelope_times(streams[which], t[0], t[-1], net, noise[which]['a'])[0].get(mark)
+                    for t, net in zip(trials[key], nets(key, which))]
+        first = {'erm': _stat(onsets('strong', own['erm'], 0.1)), 'hd': _stat(onsets('away', own['hd'], 0.1))}
+        late = {'erm': _stat(onsets('strong', own['erm'], 0.63)), 'hd': _stat(onsets('away', own['hd'], 0.63))}
+        stepped = _stat([cal.step_time(streams[own['erm']], t[1], t[2], noise[own['erm']]['a']) for t in trials['step']])
+        found['delay'] = {'erm': [first['erm'][0], late['erm'][0]], 'hd': [first['hd'][0], late['hd'][0]], 'erm_running': stepped[0]}
+        out("Timing, command to motion ({} each): ERM strong motor {} ms to 10 %, {} ms to 63 %; LRA {} ms to 10 %, {} ms to 63 %; the motor already turning ({:.2f} -> {:.2f}) {} ms to 10 % of the step".format(
+            repeats, _pm(first['erm'], 0, 1000.0), _pm(late['erm'], 0, 1000.0), _pm(first['hd'], 0, 1000.0), _pm(late['hd'], 0, 1000.0),
+            INTERACT_LOW, INTERACT_STRONG, _pm(stepped, 0, 1000.0)))
+        if first['erm'][0] is None or first['hd'][0] is None:
+            out("  -> an onset was not found: nothing is held back")
+        else:
+            gap, gap_sd = first['erm'][0] - first['hd'][0], math.hypot(first['erm'][1], first['hd'][1])
+            found['delay'].update(gap=gap, gap_sd=gap_sd)
+            if stepped[0] is not None:
+                found['delay'].update(running=stepped[0] - first['hd'][0], running_sd=math.hypot(stepped[1], first['hd'][1]))
+            held = cal.interaction_use(found)['delay']
+            out("  -> from rest the LRA is {:+.0f} +/- {:.0f} ms ahead, with the motor turning {}: {}".format(
+                1000.0 * gap, 1000.0 * gap_sd,
+                "not measured" if stepped[0] is None else "{:+.0f} +/- {:.0f} ms".format(1000.0 * found['delay']['running'], 1000.0 * found['delay']['running_sd']),
+                "the synth holds the LRA's start back {:.0f} ms, only when the motor starts from off".format(1000.0 * held) if held
+                else "nothing is held back (it takes both gaps to be {:.0f} ms or more beyond their spread: a motor that already turns answers in time, and a hold would part the two more often than join them)".format(1000.0 * cal.DELAY_MIN)))
+        # the ERM pad's light motor beside the LRA's tone: more vibration, and is the tone still the tone?
+        law, ratio = together('fill', "ERM weak motor filling the LRA", 'weak', 'away', 'fill',
+                              "weak {:.2f}, LRA {:.0f} Hz at {:.1f}".format(INTERACT_WEAK, hz_away, INTERACT_AMP))
+        which = own['hd']
+        base, alone = seat('away'), _stat([cal.tone(cut, hz_away) for cut in cuts('away', which)])[0]
+        gain = _stat([cal.seat({w: v for w, v in zip(sorted(noise), row)}, scales) / base
+                      for row in zip(*(nets('fill', w) for w in sorted(noise)))] if base else [])
+        kept = _stat([cal.tone(cut, hz_away) / alone for cut in cuts('fill', which)] if alone else [])
+        line = _stat([cal.peak_hz(cut, rates[which]) for cut in cuts('away', which)])[0]
+        same = line is not None and all(v is not None and abs(v - line) <= 3.0 for v in (cal.peak_hz(cut, rates[which]) for cut in cuts('fill', which)))
+        useful = gain[0] is not None and kept[0] is not None and gain[0] - gain[1] >= 1.1 and same and 0.85 <= kept[0] <= 1.15
+        found['fill'] = {'gain': gain[0], 'gain_sd': gain[1], 'tone': kept[0], 'same_line': bool(same), 'useful': bool(useful)}
+        out("  the seat gets {} x the LRA alone; the tone itself ({} sensor) is {} x what it was; the strongest line {}".format(
+            _pm(gain, 2), which, _pm(kept, 2), "is still the LRA's in every repeat" if same else "is not the LRA's in every repeat"))
+        out("  -> " + ("not measured" if gain[0] is None or kept[0] is None else
+                       "useful: the light motor adds vibration under the LRA's tone without displacing it; the synth lets it make up what the LRA's protection takes off" if useful
+                       else "it adds, but it takes the tone over: only where the pitch does not matter" if gain[0] - gain[1] >= 1.1
+                       else "it adds nothing worth its noise beside the LRA"))
+    if kicks:
+        # a kick: a short high magnitude before a low one, from rest. Does it start the motor lower or sooner, and
+        # is it felt as a bump of its own? (seat_shaker_cal.kick_verdict; levels in mg on the judging sensor)
+        which = own['erm']
+        unit, floor = scales.get(which, 1.0) / cal.G * 1000.0, noise[which]['a']
+        out("Kick-start (a short high magnitude, then the target; mg on the {} sensor, {} starts each; a kick's highest peak may be {:.0f} % over the level without it, or stay under {:.0f} mg):".format(
+            which, repeats, 100.0 * (cal.KICK_OVER - 1.0), FEEL_MG()))
+        for motor, conditions in kicks.items():
+            rows = []
+            for (_motor, target, level, seconds) in conditions:
+                runs = []
+                for t in trials[(motor, target, level, seconds)]:
+                    settled = cal.above(cal.rms(streams[which].cut(t[-1] - KICK_SETTLED_S, t[-1])) or 0.0, floor)
+                    started = settled > cal.DETECT * noise[which]['a_max']
+                    rise = cal.envelope_times(streams[which], t[0], t[-1], settled, floor, marks=(0.63, 0.9))[0] if started else {}
+                    runs.append((started, settled, cal.peak_level(streams[which], t[0], t[-1], floor), rise.get(0.63), rise.get(0.9)))
+                ran = sum(1 for r in runs if r[0])
+                t63, t90 = _stat([r[3] for r in runs]), _stat([r[4] for r in runs])
+                peaks = [r[2] for r in runs if r[2] is not None]
+                settled = _stat([r[1] for r in runs])
+                rows.append({'target': target, 'level': level, 'seconds': seconds, 'n': len(runs), 'ran': ran, 'started': ran == len(runs),
+                             'settled': settled[0] * unit, 'settled_sd': settled[1] * unit, 'peak': max(peaks) * unit if peaks else None,
+                             't63': t63[0] if ran == len(runs) else None, 't63_sd': t63[1], 't90': t90[0] if ran == len(runs) else None,
+                             'cost': max(level - target, 0.0) * seconds})
+                r = rows[-1]
+                out("  {} {:.2f}, {}: runs in {} of {}, settled {} mg, highest peak {} mg, 63 % after {} ms, 90 % after {} ms{}".format(
+                    motor, target, "no kick" if not level else "kick {:.2f} for {:.0f} ms".format(level, 1000.0 * seconds), ran, len(runs),
+                    _pm(settled, 0, unit), _f(r['peak'], 0), _pm(t63, 0, 1000.0), _pm(t90, 0, 1000.0),
+                    "" if not level else "; costs {:.3f} magnitude-seconds a start".format(r['cost'])))
+            use, why = cal.kick_verdict(rows, FEEL_MG())
+            found['kick'][motor] = {'use': use, 'why': why, 'rows': rows}
+            out("  -> {} motor: {}".format(motor, "kick {:.2f} for {:.0f} ms at a start from off ({}); it goes through the duty guard like any magnitude (the guard holds a mean of 0.5)".format(
+                use['level'], 1000.0 * use['seconds'], why) if use else why))
     use = cal.interaction_use(found)
-    out("For the synth: the ERM motors add by exponent {:.0f}, the two controllers by {:.0f} (2: powers, 1: amplitudes); {}; the weak motor {} under the LRA.".format(
+    out("For the synth: the ERM motors add by exponent {:.0f}, the two controllers by {:.0f} (2: powers, 1: amplitudes); {}; the weak motor {} under the LRA; kick: {}.".format(
         use['motors'], use['pair'],
-        "no output is held back" if not use['delay'] else "the {} is held back {:.0f} ms".format('LRA' if use['delay'] > 0 else 'ERM pad', 1000.0 * abs(use['delay'])),
-        "fills in" if use['fill'] else "does not fill in"))
+        "no start is held back" if not use['delay'] else "the LRA's start is held back {:.0f} ms when the motor starts from off".format(1000.0 * use['delay']),
+        "fills in" if use['fill'] else "does not fill in",
+        ', '.join("{} {}".format(m, "none" if k is None else "{:.2f} for {:.0f} ms".format(k[0], 1000.0 * k[1])) for m, k in zip(cal.MOTORS, use['kick']))))
+    if record:
+        try:
+            arrays = {}
+            for which, stream in streams.items():
+                arrays.update({which + '_t': stream.t, which + '_a': stream.a, which + '_g': stream.g})
+            meta = {'seed': seed, 'repeats': repeats, 'noise': noise, 'scales': scales, 'rates': rates, 'bursts': log, 'found': found,
+                    'hz': {'speed': speed, 'near': hz_near, 'away': hz_away}}
+            np.savez_compressed(record, meta=json.dumps(meta, default=lambda v: list(v) if isinstance(v, (tuple, set)) else float(v)), **arrays)
+            out("Raw samples of the whole pass: {}".format(record))
+        except (OSError, TypeError, ValueError) as e:
+            out("The raw samples were not written ({})".format(e))
     return found
 
 
@@ -931,7 +1108,7 @@ def main(argv=None):
     parser.add_argument('--no-store', action='store_true', help="measure and report only")
     parser.add_argument('--check', action='store_true', help="the 15 s check only: sensors, a few gentle steps, the Switch's path, hiding, lights")
     parser.add_argument('--check-first', action='store_true', help="run the check, then the calibration if it passed")
-    parser.add_argument('--interact', action='store_true', help="how the actuators act together (about 25 s, after a passed check): summing, beats, timing; stored for the synth")
+    parser.add_argument('--interact', action='store_true', help="how the actuators act together (about 3 min, after a passed check): summing, beats, timing; stored for the synth")
     parser.add_argument('--no-check', action='store_true', help="calibrate without a check passed in the last ten minutes")
     args = parser.parse_args(argv)
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
@@ -994,8 +1171,9 @@ def main(argv=None):
                 if args.check and not args.interact:
                     return 0
             if args.interact or args.check_first:
-                out("How the actuators act together (gentle, about 25 s):")
-                acting = interact(rig, out)
+                out("How the actuators act together (gentle; about three minutes):")
+                acting = interact(rig, out, record=None if args.no_store else os.path.join(
+                    os.path.dirname(LOG), time.strftime('interact-%Y%m%d-%H%M%S.npz')))
                 if found.get('erm') and acting['sum'] and not args.no_store:
                     cal.store_interaction(found['erm']['key'], (found.get('hd') or {}).get('key'), acting)
                     out("Stored in {}".format(cal.path()))

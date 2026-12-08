@@ -467,6 +467,9 @@ def summing(a, b, both):
 DEVICES = {
     (0x054c, 0x05c4): {'name': 'DualShock 4', 'kind': 'erm', 'protocol': 'ff_rumble', 'imu': (8192, 1024), 'verified': 'USB'},
     (0x054c, 0x09cc): {'name': 'DualShock 4 (v2)', 'kind': 'erm', 'protocol': 'ff_rumble', 'imu': (8192, 1024), 'verified': None},
+    # (voice coils the kernel plays as FF_RUMBLE: measured and played as a pad, but there is no rotor)
+    (0x054c, 0x0ce6): {'name': 'DualSense', 'kind': 'lra', 'protocol': 'ff_rumble', 'imu': (8192, 1024), 'verified': None},
+    (0x054c, 0x0df2): {'name': 'DualSense Edge', 'kind': 'lra', 'protocol': 'ff_rumble', 'imu': (8192, 1024), 'verified': None},
     (0x057e, 0x2009): {'name': 'Switch Pro Controller', 'kind': 'lra', 'protocol': 'switch_hd', 'imu': (4096, 14247), 'verified': 'USB'},
 }
 UNKNOWN_IMU = (8192, 1024)       # (only where the node gives no resolution; the gravity scale then corrects the size)
@@ -497,23 +500,37 @@ DELAY_MIN = 0.02                 # s: under one packet period a difference is no
 def interaction_use(entry):
     """What the synth takes from a stored interaction pass (seat_shaker_calrun.interact; None: nothing measured):
     {'motors': the exponent the pad's two motors add by (2: powers, 1: amplitudes), 'pair': the same between the
-    pad and the other controller, 'delay': s the other controller starts ahead of the pad (negative: behind; 0
-    where under DELAY_MIN or not found; at most DELAY_MAX), 'fill': whether the pad's weak motor adds under the
-    other controller's tone without taking it over}. A law that was not clearly measured ('less', 'cancel',
+    pad and the other controller, 'delay': s the other controller's start is held back when the pad's motor starts
+    from off (seat_shaker_process.OnsetHold): the measured gap from rest, at most DELAY_MAX; 0 where that is under
+    DELAY_MIN, where the pad is not the slower one, or where a motor that already turns answers within DELAY_MIN
+    ('running': then the two are together most of the time and a hold would part them more often than join), 'fill': whether the pad's weak motor adds under the
+    other controller's tone without taking it over, 'kick': per motor (magnitude, s) played at a start from off, or
+    None (kick_verdict)}. A law that was not clearly measured ('less', 'cancel',
     'unclear': what one place of the chair saw) stays the power sum of unrelated vibrations."""
-    use = {'motors': 2.0, 'pair': 2.0, 'delay': 0.0, 'fill': False}
+    use = {'motors': 2.0, 'pair': 2.0, 'delay': 0.0, 'fill': False, 'kick': [None, None]}
     if not isinstance(entry, dict):
         return use
     try:
         laws = entry.get('sum') or {}
         for key in ('motors', 'pair'):
-            use[key] = EXPONENT.get((laws.get(key) or [None])[0], 2.0)
-        gap = (entry.get('delay') or {}).get('gap')
-        if isinstance(gap, (int, float)) and math.isfinite(gap) and abs(gap) >= DELAY_MIN:
-            use['delay'] = max(min(float(gap), DELAY_MAX), -DELAY_MAX)
+            law = list(laws.get(key) or ()) + [None] * 3
+            # (amplitudes only where the pass saw it twice and clearly: 'confirmed'. Motors at unrelated speeds add
+            # as powers, and one burst on one sensor is no evidence against that.)
+            use[key] = EXPONENT.get(law[0], 2.0) if law[0] != 'amplitude' or law[2] is True else 2.0
+        timing = entry.get('delay') or {}
+        gap, running = timing.get('gap'), timing.get('running')
+        number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+        spread = lambda key: timing[key] if number(timing.get(key)) and timing[key] > 0.0 else 0.0
+        if number(gap) and number(running) and gap - spread('gap_sd') >= DELAY_MIN and running - spread('running_sd') >= DELAY_MIN:
+            use['delay'] = min(float(gap), DELAY_MAX)
         use['fill'] = (entry.get('fill') or {}).get('useful') is True
+        for i, name in enumerate(MOTORS):
+            kick = ((entry.get('kick') or {}).get(name) or {}).get('use')
+            if isinstance(kick, dict) and number(kick.get('level')) and number(kick.get('seconds')) \
+                    and 0.0 < kick['level'] <= 1.0 and 0.0 < kick['seconds'] <= KICK_MAX_S:
+                use['kick'][i] = (float(kick['level']), float(kick['seconds']))
     except (TypeError, AttributeError, IndexError):
-        return {'motors': 2.0, 'pair': 2.0, 'delay': 0.0, 'fill': False}
+        return {'motors': 2.0, 'pair': 2.0, 'delay': 0.0, 'fill': False, 'kick': [None, None]}
     return use
 
 
@@ -531,6 +548,102 @@ def store_interaction(erm_key, hd_key, found, now=None):
     data['interactions'][erm_key] = dict(found, hd=hd_key, date=time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now)))
     save(data)
     return data
+
+
+KICK_OVER = 1.15                 # a kick's peak may be this much over the level without it (settled, or the plain start's own peak)
+KICK_GAIN = 0.02                 # s: a kick has to bring 63 % of the level this much sooner to be worth it
+KICK_MAX_S = 0.1
+
+
+def peak_level(stream, t0, t1, floor=0.0):
+    """The highest running RMS of a stretch (the noise `floor` taken off), or None."""
+    t, env = _envelope(stream, t0 - 0.1, t1 + 0.1, floor)
+    if t is None:
+        return None
+    inside = env[(t >= t0) & (t <= t1)]
+    return float(inside.max()) if len(inside) else None
+
+
+def kick_verdict(rows, feel=None):
+    """Whether one ERM motor gets a kick (a short high magnitude at a start from off), from the experiment's rows:
+    each {'target', 'level' (0: no kick), 'seconds', 'started' (it turned and held at the target), 'settled', 'peak'
+    (levels in the unit of `feel`; over several starts: the settled mean, the highest peak), 't63' (s from the
+    command to 63 % of the settled level, None: not reached), and from several starts 'ran' (how many ran; 'started':
+    all of them) and 't63_sd'}.
+    A kick is taken only where it measurably helps and is not felt as something the telemetry did not ask for:
+      helps: a target that does not start by itself starts and holds with it ('lowers'), or 63 % of a target's level
+             comes KICK_GAIN sooner ('sooner': the most over the targets, s);
+      not felt: at every target where the motor then runs, the peak stays within KICK_OVER of the level without the
+             kick (the settled level, or the plain start's own peak where that is higher: the running RMS of a
+             steady motor swings by itself), or under `feel` (the 100 mg threshold) where the level is small.
+    Of the kicks that pass, the one with the least level x time. Returns ({'level', 'seconds', 'lowers', 'sooner'}
+    or None, why)."""
+    plain = {r['target']: r for r in rows if not r['level']}
+    kicks = {}
+    for r in rows:
+        if r['level']:
+            kicks.setdefault((r['level'], r['seconds']), []).append(r)
+    if not kicks or not plain:
+        return None, "not measured"
+    passed, felt, useless = [], 0, 0
+    for (level, seconds), group in sorted(kicks.items(), key=lambda kv: kv[0][0] * kv[0][1]):
+        lowers, sooner, ok = False, 0.0, True
+        for r in group:
+            base = plain.get(r['target'])
+            if base is None or not r['started'] or not r['settled']:
+                continue
+            allowed = KICK_OVER * max(r['settled'], (base['peak'] or 0.0) if base['started'] else 0.0)
+            if r['peak'] is not None and r['peak'] > allowed and not (feel and r['peak'] < feel):
+                ok = False
+            if not base.get('ran', 1 if base['started'] else 0):  # (it never ran by itself, and runs every time with the kick)
+                lowers = True
+            elif base['started'] and r['t63'] is not None and base['t63'] is not None:
+                # (sooner by more than the two means' spreads)
+                sooner = max(sooner, base['t63'] - r['t63'] - (base.get('t63_sd') or 0.0) - (r.get('t63_sd') or 0.0))
+        if not ok:
+            felt += 1
+        elif lowers or sooner >= KICK_GAIN:
+            passed.append({'level': level, 'seconds': seconds, 'lowers': lowers, 'sooner': sooner})
+        else:
+            useless += 1
+    if passed:
+        best = passed[0]
+        return best, "{}{}".format("starts a level that does not start by itself" if best['lowers'] else "",
+                                   ("; " if best['lowers'] and best['sooner'] >= KICK_GAIN else "")
+                                   + ("63 % comes {:.0f} ms sooner".format(1000.0 * best['sooner']) if best['sooner'] >= KICK_GAIN else ""))
+    return None, "no kick: {} of {} overshoot (a bump nobody asked for), {} neither lower the start nor bring 63 % {:.0f} ms sooner".format(
+        felt, len(kicks), useless, 1000.0 * KICK_GAIN)
+
+
+CLEAR = 0.75                     # 'amplitude' counts from this far of the way from the power sum to the plain sum
+
+
+def clearly_amplitude(a, b, both):
+    """Whether two parts' levels plainly add as amplitudes in `both`: at least CLEAR of the way from their power sum
+    to their plain sum (summing's own 'amplitude' starts halfway)."""
+    if not (a and b and both):
+        return False
+    power = math.hypot(a, b)
+    return both >= power + CLEAR * (a + b - power)
+
+
+def step_time(stream, t_step, t_end, floor=0.0, mark=0.1, settle=0.3):
+    """s from a step of an actuator that already plays (at `t_step`, to a higher level, held until `t_end`) until its
+    running RMS has gone `mark` of the way from the level before to the level after (each the mean over `settle` s:
+    before the step, and at the end). None where it does not rise or the stretch is too short. As envelope_times,
+    with the command's way and half the RMS window in it."""
+    import numpy as np
+    t, env = _envelope(stream, t_step - settle - 0.1, t_end, floor)
+    if t is None:
+        return None
+    before, after = env[(t >= t_step - settle) & (t < t_step - 0.02)], env[(t >= t_end - settle) & (t < t_end)]
+    if not len(before) or not len(after):
+        return None
+    low, high = float(before.mean()), float(after.mean())
+    if not high > low * 1.1:
+        return None
+    hit = np.nonzero((t >= t_step) & (env >= low + mark * (high - low)))[0]
+    return float(t[hit[0]] - t_step) if len(hit) else None
 
 
 def resolve_hz(views, low=5.0, high=400.0, tolerance=4.0):
