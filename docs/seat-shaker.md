@@ -445,10 +445,17 @@ The low-frequency parts this corrects: the gear-change clunk and the lash clunk 
 else the pad plays get the measured start, the equal-step response and their share at the measured crossover; the
 clunk is routed by what the motor can do. Their sizes and timing stay the synth's, from telemetry.
 
+**The mount.** Nothing takes an axis for up: a vibration is the three axes' together with the mean (gravity, wherever
+it points) taken off each, so controllers hung under the seat, upside down and tilted, measure the same. Each run
+stores each controller's gravity vector at rest. A later run in which it points more than 5 degrees elsewhere (a
+choice) says the mount moved: that run is the calibration from then on and its differences from the earlier one are
+not reported as wear. The shaker says the same once, in its log, when the Switch controller's sensor shows it
+sitting more than 5 degrees from its calibration while it plays: calibrate again.
+
 **Wear watch.** Every run is kept with its date (the last 50 per controller). A later run flags a motor whose start
 moved by 0.05 or more, or whose vibration at full changed by more than three times the runs' own repeat spread (and at
 least 15 %), a Switch response that changed by more than 30 % at a frequency, and a Switch amplitude limit that came
-down at a frequency by more than one step of the ladder (its response stops being linear earlier than it did); the window's calibration row and the log
+down at a frequency by more than one step of the ladder (a first limit at the top step is within that) (its response stops being linear earlier than it did); the window's calibration row and the log
 show it.
 
 ## Protection against hours of high output
@@ -521,13 +528,16 @@ of the mount reads the same), and the 0.7 is the number to revisit.
 
 **The Switch's own check while it plays** (`seat_shaker_hd.SagWatch`, fed by `seat_shaker_process.HdWatch`). A coil
 that heats has more resistance (copper: +0.39 % per K) and delivers less for the same command. The shaker reads the
-Switch's motion sensor while it plays (read-only, through the proxy service as the calibration does; the node's fuzz
-is 0 meanwhile and put back). Per second it sets the vibration the sensor saw (each axis high-passed at 10 Hz, so
-gravity and the driver's movements go) against what that second's commands should have delivered by the
+Switch's motion sensor while it plays, on the descriptor its Switch output already holds the node with: the output
+grabs that node so no other program sees it, and a grabbed node gives its samples to the grabbing descriptor only (a
+plain reader beside the running shaker gets nothing, as a probe on the hardware showed). The node's fuzz is 0
+meanwhile and put back. Per second it sets the vibration the sensor saw (each axis high-passed at 10 Hz, second
+order, so gravity and the driver's movements go) against what that second's commands should have delivered by the
 calibration's response on that sensor. The sensor samples at about 200 Hz, so a tone folds; its power survives, but
 one that folds near 0 Hz (180 to 220 Hz, an engine near 200 Hz, the high band at twice a 100 Hz carrier) is then taken
 off by the high-pass. So what is expected is weighed by the filter's own gain at the folded frequency, with the
-sample rate as measured, and a second in which less than half of what was played passes the filter does not count.
+sample rate as measured, and a second in which less than a quarter of what was played passes the filter does not
+count.
 With someone in the seat the ratio is not the empty chair's, so it is compared with itself: per third of an octave
 of the frequency played, the first 20 s that count are the cold figure. A second counts only where the Switch's own
 part is 80 % of what the sensor should see (the pad's motors' part is known from the calibration's coupling) and
@@ -535,27 +545,36 @@ clears the sensor's noise.
 
 A response that stays more than 15 % under the cold figure (about 40 K of copper; or 3 x the unit's repeat spread
 where that is more) for 20 s is taken as heating, but only while energy went in: the mean square amplitude of the
-last minute must be 0.1 or more. The amplitudes are then multiplied by 0.7 (half the heating), once, never further.
-Heat would then go: back within half the threshold for 20 s, the amplitudes are whole again. A sag that is still
-there three minutes after the step was not heat but the seat (the driver sits differently, the mount moved): the
-cold figures are learnt again and the amplitudes are whole. So a lasting change of the coupling costs one step for
-three minutes, once. While it is backed off, what the low band loses goes back to the pad's strong motor only where
-that motor, at the magnitude it would get, turns within half an octave of the tone (its measured speeds;
-`hand_back`), inside the motor's own duty limit; otherwise it stays missing. A motor cannot choose its pitch, and the
-Switch's lowest tone is 41 Hz, so this is rare. While the Switch is backed off it is given no load from the pad. All
-of it is logged.
+last minute must be 0.1 or more. The amplitudes are then multiplied by 0.7 (half the heating), once, never further,
+and are whole again when the response is back within half the threshold for 20 s.
+
+A driver who sits differently lowers the ratio too, for good. The two are told apart by what the step does: half
+the heating lets a hot coil cool, so its sag falls; the seat's does not. Three minutes after the step, a sag that has
+not lost a quarter of what it was is taken as the seat's: the cold figures are learnt again and the amplitudes are
+whole. That judgement can be wrong (a coil that settles, at 0.7, where it was when stepped), so the session's first
+cold figures are never replaced and the sag against those is the bound: past twice the threshold (30 %) nothing is
+learnt again, the amplitudes go to 0.7 whatever the newer figures say, and they stay there until it is back under one
+threshold. `tests/test_seat_shaker_cal.py` runs both against a coil model (a first-order temperature that follows
+the power in and lowers the response): a seat that passes a quarter less costs one step for three minutes, once; a
+coil that would settle 22 % down is cycled between 0.7 and whole inside the bound; one at 35 % is held at 0.7 for as
+long as it is played hard; one at 60 % is taken for the seat once and then held for good by the first figures. The
+price: a change of the seat of more than 30 % keeps the amplitudes at 0.7 for the session.
+
+While it is backed off, what the low band loses goes back to the pad's strong motor only where that motor, at the
+magnitude it would get, turns within half an octave of the tone (its measured speeds; `hand_back`), inside the
+motor's own duty limit; otherwise it stays missing. A motor cannot choose its pitch, and the Switch's lowest tone is
+41 Hz, so this is rare. While the Switch is backed off it is given no load from the pad. All of it is logged.
 
 It costs about 4 microseconds per pass (about 1 ms per second of playing, measured with a 200 Hz sensor stream; the
-worst single pass 0.4 ms) and cannot hold the loop up: the descriptor is fetched on a thread of its own and read
-without waiting. What it cannot do, and what is not known:
+worst single pass 0.4 ms) and cannot hold the loop up: the descriptor is read without waiting. What it cannot do, and what is not known:
 
 - it has not run on the hardware; none of its figures is a measurement of these actuators. Whether a seat with a
   driver in it keeps the ratio steady enough for 15 % to mean heat is the open question (the tests pass a wobble of
   10 % either way, and a lasting shift costs the one step above). The log's lines are the evidence the first drives
   give;
-- a session that starts with the actuators already hot takes that as its cold figure, and so does a re-learning;
-- an actuator that really is hot and does not cool at 0.7 is back at full after three minutes: the watch cannot tell
-  that from the seat. Only a measured duty figure (`DUTY_LIMIT`) would hold it;
+- a session that starts with the actuators already hot takes that as its cold figure;
+- 0.7 is the only step: an actuator that keeps heating at 0.7 is not taken further down. Only a measured duty figure
+  (`DUTY_LIMIT`) would do that;
 - the captures hold no sensor data, so it cannot be replayed on them;
 - where the pad's motors are most of what the sensor sees, it does not judge.
 

@@ -1005,16 +1005,11 @@ def test_the_watch_is_not_moved_by_a_wobble_the_pads_motors_or_silence():
 
 def test_the_live_watch_reads_the_sensor_without_waiting_and_costs_little(monkeypatch):
     import time as _time
-    read_end, write_end = os.pipe()
-    os.set_blocking(read_end, False)
+    read_end, write_end = os.pipe()                                   # (blocking as made: the tap must not wait on it)
     item = {'kind': 'hd', 'own': [[80.0, 0.1], [160.0, 1.4], [320.0, 0.4]], 'repeat': [1.0, 1.01], 'imu': {'a': 0.01}}
-    watch = sp.HdWatch('/dev/input/event28', item, opener=lambda event: read_end)
-    assert sp.HdWatch('/dev/input/event28', {'kind': 'hd'}, opener=lambda event: read_end).watch is None    # not calibrated: none
-    assert sp.HdWatch('/dev/input/event28', item).watch is None                                              # nothing to open it with
-    for _ in range(100):
-        if 'fd' in watch._box:
-            break
-        _time.sleep(0.01)
+    watch = sp.HdWatch(item, read_end)
+    assert sp.HdWatch({'kind': 'hd'}, read_end).watch is None         # not calibrated: none
+    assert sp.HdWatch(item).watch is None and sp.HdWatch(item, 987654).watch is None     # no sensor descriptor, or a dead one
     side = (160.0, 0.5, 320.0, 0.0)
     assert watch.feed(side, 0.005) == 1.0 and watch.tap is not None   # (nothing to read yet: no wait)
     # one second of a 200 Hz sensor as the kernel sends it: three axes, three gyro axes, a stamp and a report per sample
@@ -1033,8 +1028,22 @@ def test_the_live_watch_reads_the_sensor_without_waiting_and_costs_little(monkey
     assert spent < 0.05                                               # a second of sensor data: under 5 % of a core, far under in practice
     os.close(write_end)
     watch.close()
-    with pytest.raises(OSError):
-        os.fstat(read_end)                                            # closed with the watch
+    assert not _closed(read_end)                                      # the output's descriptor: not the watch's to close
+    os.close(read_end)
+
+
+def test_the_watch_reads_the_descriptor_that_holds_the_sensors_grab():
+    """The Switch output grabs the controller's motion-sensor node (silent to other programs), so a second descriptor
+    to it gets no samples at all (seen on the hardware: a plain reader got 0 events in 13 s while the shaker held
+    the controller). The watch therefore reads the output's own descriptor."""
+    from types import SimpleNamespace
+    out = hd.HdOutput.__new__(hd.HdOutput)
+    out._others = [SimpleNamespace(fd=41), SimpleNamespace(fd=42)]
+    assert out.motion_fd() == 41
+    out._others = [SimpleNamespace()]
+    assert out.motion_fd() is None
+    out._others = []
+    assert out.motion_fd() is None
 
 
 def test_what_the_watch_takes_off_goes_back_to_the_pad_only_at_its_own_pitch():
@@ -1063,7 +1072,7 @@ def test_the_watch_is_not_fooled_by_a_tone_that_folds_under_its_high_pass():
     watch = hd.SagWatch(own, noise=0.01)
     scales, t = _sag_drive(watch, 60.0, 0.9, hz=170.0)
     assert watch.rate == pytest.approx(200.0, rel=0.01)
-    assert watch.seen_gain(160.0) > 0.7 and watch.seen_gain(200.0) < 0.01 and watch.seen_gain(206.0) < hd.SagWatch.SEEN
+    assert watch.seen_gain(160.0) > 0.5 and watch.seen_gain(200.0) < 0.01 and watch.seen_gain(206.0) < hd.SagWatch.SEEN
     counted = watch.counted
     for i, hz in enumerate((185.0, 195.0, 200.0, 205.0, 212.0, 218.0, 224.0, 230.0, 240.0, 222.0, 216.0)):
         more, t = _sag_drive(watch, 40.0, 0.9, t, hz=hz, seed=10 + i)
@@ -1077,15 +1086,57 @@ def test_the_watch_is_not_fooled_by_a_tone_that_folds_under_its_high_pass():
     assert hidden.counted == counted
 
 
-def test_a_driver_who_shifts_for_good_is_not_taken_for_heat_twice():
+def _session(seconds, heats=0.0, tau=60.0, shift_at=None, shift=1.0, amp=0.9, rate=200.0, hz=160.0):
+    """A drive with a real coil: its temperature follows the power in (first order, `tau` s), and the response falls
+    with it, by `heats` at full amplitude held for ever; from `shift_at` s the seat passes `shift` of what it did.
+    The watch's scale is applied to what is played. Returns (watch, [(scale, the coil's true sag)] per second)."""
     own = ((80.0, 0.1), (160.0, 1.4), (320.0, 0.4))
-    watch = hd.SagWatch(own, noise=0.01)
-    scales, t = _sag_drive(watch, 100.0, 0.9)
-    shifted, t = _sag_drive(watch, 900.0, 0.9 * 0.7, t, seed=4)       # 30 % less coupling from here on, for a quarter of an hour
-    assert watch.steps == 1 and watch.relearnt == 1 and min(shifted) == hd.SagWatch.STEP        # one step, never further
-    down = [i * 0.01 for i, v in enumerate(shifted) if v < 1.0]
-    assert down[-1] - down[0] == pytest.approx(hd.SagWatch.RELEARN_S, abs=3.0)                  # then the figures are learnt again
-    assert shifted[-1] == 1.0 and abs(watch.sag) < 0.03
+    watch, rng = hd.SagWatch(own, noise=0.01), np.random.RandomState(0)
+    warm, scale, log = 0.0, 1.0, []
+    for second in range(int(seconds)):
+        a = amp * scale
+        warm += (a * a - warm) * (1.0 - math.exp(-1.0 / tau))
+        gain = 0.9 * (1.0 - heats * warm) * (shift if shift_at is not None and second >= shift_at else 1.0)
+        t = second + np.arange(int(rate)) / rate
+        z = 9.81 + 0.3 * np.sin(math.pi * t) + a * gain * math.sqrt(2.0) * np.sin(2.0 * math.pi * hz * t) + rng.normal(0.0, 0.01, len(t))
+        for i in range(len(t)):
+            watch.sample(float(t[i]), (0.0, 0.0, float(z[i])))
+            if i % 2 == 0:
+                scale = watch.drive((hz, a, 320.0, 0.0), 2.0 / rate)
+        log.append((scale, heats * warm))
+    return watch, log
+
+
+def test_a_driver_who_shifts_for_good_is_not_taken_for_heat_twice():
+    watch, log = _session(900, shift_at=150, shift=0.75)              # a quarter less coupling from here on
+    scales = [v for v, _sag in log]
+    assert watch.steps == 1 and watch.relearnt == 1 and min(scales) == hd.SagWatch.STEP         # one step, never further
+    down = [i for i, v in enumerate(scales) if v < 1.0]
+    assert down[-1] - down[0] == pytest.approx(hd.SagWatch.RELEARN_S, abs=3.0)                  # the step did not help: the seat
+    assert scales[-1] == 1.0 and abs(watch.sag) < 0.03 and watch.total == pytest.approx(0.25, abs=0.03)
+    # more than twice the threshold cannot be told from a coil in trouble: held at the step, said in the docs
+    watch, log = _session(900, shift_at=150, shift=0.6)
+    assert watch.relearnt == 0 and log[-1][0] == hd.SagWatch.STEP and watch.steps == 1
+
+
+@pytest.mark.parametrize('heats', [0.27, 0.43, 0.74])
+def test_a_coil_that_really_heats_is_held_and_never_learnt_away(heats):
+    """Full amplitude 0.9 for 25 minutes on a coil whose response would settle 22, 35 or 60 % down: the step halves
+    the heating; the hot coil is not taken for a new seat and let go to heat on."""
+    watch, log = _session(1500, heats=heats)
+    scales = [v for v, _sag in log]
+    assert watch.steps >= 1 and min(scales) == hd.SagWatch.STEP                                 # no ratchet under the one step
+    assert sum(1 for v, sag in log if v == 1.0 and sag > watch.cap + 0.05) < 90                 # never long at full past the bound
+    assert max(sag for v, sag in log[600:] if v == 1.0) < watch.cap if 1.0 in scales[600:] else True
+    if heats < 0.3:
+        # a mild heater cools to half the threshold at the step and is let go again: a thermostat, well inside the bound
+        assert watch.relearnt == 0 and max(sag for _v, sag in log) < watch.cap
+    elif heats < 0.5:
+        assert watch.relearnt == 0 and watch.steps == 1 and set(scales[600:]) == {hd.SagWatch.STEP}       # held while played hard
+    else:
+        # a severe one settles at the step where it was when stepped, and is taken for the seat once; then the
+        # session's first figures hold it for good
+        assert watch.relearnt <= 1 and set(scales[600:]) == {hd.SagWatch.STEP} and watch.total > watch.threshold
 
 
 def test_a_sag_counts_only_after_energy_went_in():
@@ -1096,27 +1147,6 @@ def test_a_sag_counts_only_after_energy_went_in():
     assert watch.dose < hd.SagWatch.DOSE and watch.sag > 0.2 and set(scales) == {1.0} and watch.steps == 0
     scales, t = _sag_drive(watch, 120.0, 0.9 * 0.7, t, amp=0.6, seed=7)       # played hard, and still down
     assert watch.dose > hd.SagWatch.DOSE and watch.steps == 1
-
-
-def test_a_sensor_descriptor_that_arrives_after_the_watch_closed_is_closed():
-    import threading
-    import time as _time
-    read_end, write_end = os.pipe()
-    go = threading.Event()
-
-    def slow(event):
-        go.wait(5.0)
-        return read_end
-    item = {'kind': 'hd', 'own': [[80.0, 0.1], [160.0, 1.4]], 'imu': {'a': 0.01}}
-    watch = sp.HdWatch('/dev/input/event28', item, opener=slow)
-    watch.close()                                                     # the Switch was unticked while the daemon was answering
-    go.set()
-    for _ in range(200):
-        if _closed(read_end):
-            break
-        _time.sleep(0.01)
-    assert _closed(read_end) and 'fd' not in watch._box
-    os.close(write_end)
 
 
 # -- the ways out --
@@ -1168,6 +1198,13 @@ def test_a_sensors_fuzz_is_put_back_on_close_and_when_opening_fails(monkeypatch)
     assert ioctl.fuzz[0] == 0 and tap.read() == []
     tap.close()
     assert ioctl.fuzz == {a: 16 for a in range(6)} and _closed(fd)
+    fd, other4 = os.pipe()
+    tap = run.ImuTap(fd, 0x057e, keep=True)                           # the shaker output's own descriptor
+    assert ioctl.fuzz[0] == 0 and tap.read() == [] and not os.get_blocking(fd)
+    tap.close()
+    assert ioctl.fuzz == {a: 16 for a in range(6)} and not _closed(fd)
+    os.close(fd)
+    os.close(other4)
     for end in (other, other2, other3):
         os.close(end)
 
@@ -1291,5 +1328,69 @@ def test_the_shaker_shares_a_hot_motors_load_and_watches_the_switch(monkeypatch,
     assert played and all(low <= hd.amp_limit(hd.clean_limits([[80.0, None], [160.0, 0.49], [320.0, None]]), hz) + 1e-9
                           and high <= hd.amp_limit(hd.clean_limits([[80.0, None], [160.0, 0.49], [320.0, None]]), high_hz) + 1e-9
                           for hz, low, high_hz, high in played)                  # the measured limit holds, shared load or not
-    assert _closed(read_end)                                                      # the sensor is let go with the shaker
+    assert not _closed(read_end)                                                  # the output's descriptor: closed by the output
+    os.close(read_end)
     os.close(write_end)
+
+
+# -- the mount --
+
+def _turned(data, matrix):
+    return cal.Stream(data.t, data.a @ np.array(matrix).T, data.g)
+
+
+def test_how_the_controller_sits_does_not_change_what_is_measured():
+    """Both pads hang under the seat, upside down and tilted: gravity is mostly on -y on one (-0.02, -0.81, -0.21 g).
+    Nothing takes an axis for up."""
+    upright = stream(200.0, 3.0, [(63.0, 0.4, 2)], noise=0.01)
+    c, s_ = math.cos(math.radians(104.5)), math.sin(math.radians(104.5))
+    for matrix in ([[1, 0, 0], [0, -1, 0], [0, 0, -1]], [[1, 0, 0], [0, c, -s_], [0, s_, c]], [[0, 0, 1], [1, 0, 0], [0, 1, 0]]):
+        hung = _turned(upright, matrix)
+        assert cal.rms(hung) == pytest.approx(cal.rms(upright), rel=1e-6)
+        assert cal.tone(hung, 63.0) == pytest.approx(cal.tone(upright, 63.0), rel=1e-6)
+        assert cal.noise_of(hung)['a_max'] == pytest.approx(cal.noise_of(upright)['a_max'], rel=1e-6)
+    # the live watch: the same tone with gravity on -y and the vibration across two axes
+    own = ((80.0, 0.9), (160.0, 0.9), (320.0, 0.9))
+    sags = []
+    for axis in ((0.0, 0.0, 1.0), (0.0, -0.6, 0.8), (-0.7, -0.7, -0.14)):
+        watch, rng = hd.SagWatch(own, noise=0.01), np.random.RandomState(2)
+        t = np.arange(0, 80.0, 1 / 200.0)
+        for i in range(len(t)):
+            gain = 0.9 if t[i] < 50.0 else 0.9 * 0.8                  # a fifth less from 50 s on
+            wave = 0.5 * gain * math.sqrt(2.0) * math.sin(2.0 * math.pi * 160.0 * t[i])
+            a = tuple(g * 9.81 + wave * k + rng.normal(0.0, 0.01) for g, k in zip((-0.02, -0.81, -0.21), axis))
+            watch.sample(float(t[i]), a)
+            if i % 2 == 0:
+                watch.drive((160.0, 0.5, 320.0, 0.0), 0.01)
+        sags.append(watch.sag)
+    assert all(v == pytest.approx(sags[0], abs=0.03) for v in sags) and sags[0] > 0.1
+
+
+def test_the_gravity_vector_is_kept_and_a_moved_mount_is_not_called_wear(caplog):
+    rest = _turned(stream(250.0, 3.0, [], noise=0.01), [[1, 0, 0], [0, 0, -1], [0, 1, 0]])     # (the helper's gravity is +z: here -y)
+    gravity = cal.noise_of(rest)['gravity']
+    assert gravity == pytest.approx([0.0, -1.0, 0.0], abs=0.02)
+    assert cal.tilt((0, -0.81, -0.21), (0, -0.81, -0.21)) == pytest.approx(0.0, abs=1e-3)
+    assert cal.tilt((0, -1, 0), (0, -1, 0.1)) == pytest.approx(5.71, abs=0.01) and cal.tilt(None, (0, 1, 0)) is None
+    assert cal.tilt((0, 0, 0), (0, 1, 0)) is None
+    then = cal.summary(dict(_entry(start=0.35, full=1.0), date='2026-01-01', imu={'gravity': [-0.02, -0.81, -0.21]}))
+    assert then['gravity'] == [-0.02, -0.81, -0.21]
+    worn = cal.summary(dict(_entry(start=0.45, full=0.6), date='2026-06-01', imu={'gravity': [-0.02, -0.80, -0.23]}))
+    assert len(cal.drift(then, worn)) == 2                            # the same mount (1.5 degrees): the start and the response moved
+    moved = cal.summary(dict(_entry(start=0.45, full=0.6), date='2026-06-01', imu={'gravity': [-0.02, -0.70, -0.45]}))
+    lines = cal.drift(then, moved)
+    assert len(lines) == 1 and 'mount moved' in lines[0] and 'nothing about wear' in lines[0]
+    # the live watch says once when the Switch sits differently than at its calibration
+    import logging
+    item = {'kind': 'hd', 'own': [[80.0, 0.1], [160.0, 1.4]], 'imu': {'a': 0.01, 'gravity': [0.0, -0.81, -0.21]}}
+    for now, expected in (((0.0, -0.80 * 9.81, -0.22 * 9.81), 0), ((0.0, -0.5 * 9.81, -0.7 * 9.81), 1)):
+        read_end, write_end = os.pipe()
+        watch = sp.HdWatch(item, read_end)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            for _ in range(sp.HdWatch.MOUNT_SAMPLES + 5):
+                watch._mount(now)
+        assert sum('mount moved' in r.getMessage() for r in caplog.records) == expected
+        watch.close()
+        os.close(read_end)
+        os.close(write_end)

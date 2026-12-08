@@ -184,12 +184,14 @@ class ImuTap:
     """A motion-sensor event node read without a thread, for the shaker's own loop: read() takes what has arrived
     (never waits; `fd` is non-blocking) and returns the samples completed, [(time on our clock, (ax, ay, az) in
     m/s2)]. The axes' fuzz is 0 while it is open, as in the calibration (the figures are compared), and put back on
-    close. `fd` is closed here."""
+    close. `fd` is made non-blocking; it is closed here unless `keep` (the shaker's output owns it: it holds the
+    node's grab, and only the descriptor that holds the grab gets the samples)."""
 
     CHUNK = EVENT.size * 512
 
-    def __init__(self, fd, vendor=None, clock=time.monotonic):
-        self.fd, self.clock = fd, clock
+    def __init__(self, fd, vendor=None, clock=time.monotonic, keep=False):
+        self.fd, self.clock, self.keep = fd, clock, keep
+        os.set_blocking(fd, False)
         self._fuzz = {}
         self._state, self._res = [0] * 3, [1.0] * 3
         fallback = RESOLUTION.get(vendor, (8192, 1024))[0]
@@ -235,10 +237,11 @@ class ImuTap:
             except OSError:
                 pass
         self._fuzz = {}
-        try:
-            os.close(self.fd)
-        except OSError:
-            pass
+        if not self.keep:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
 
 
 class Rig:

@@ -92,61 +92,36 @@ def _transfer(ids, uniq):
 
 class HdWatch:
     """The Switch controller's own check on its actuators while they play (seat_shaker_hd.SagWatch), fed from its
-    motion sensor. The sensor's descriptor is fetched on a thread of its own (the daemon may take its time; the
-    shaker's loop never waits for it) and read in the loop without waiting (ImuTap). Without a calibration of this
-    controller's response on its own sensor, or without the sensor, there is no watch: scale stays 1."""
+    motion sensor, read in the loop without waiting (ImuTap). `fd`: the sensor node as the output itself holds it
+    (HdOutput.motion_fd: the output grabs the node, so no other descriptor would get a sample), left open here.
+    Without a calibration of this controller's response on its own sensor, or without the sensor, there is no watch:
+    scale stays 1."""
 
-    def __init__(self, event, item, gate=None, opener=None):
+    def __init__(self, item, fd=None):
         from .seat_shaker_hd import SagWatch
         self.tap = self.watch = None
-        self._box, self._said, self._relearnt = {}, 1.0, 0
-        self._lock, self._closed = threading.Lock(), False
+        self._said, self._relearnt = 1.0, 0
         own = _cal.hd_own(item)
-        if own is None or (gate is None and opener is None):
+        if own is None or fd is None:
+            return
+        from .seat_shaker_calrun import ImuTap
+        try:
+            self.tap = ImuTap(fd, 0x057e, keep=True)
+        except OSError as e:
+            logging.info("Seat shaker: the Switch's motion sensor is not read (%s): no watch on its response", e)
             return
         self.watch = SagWatch(own, _cal.hd_spread(item), ((item or {}).get('imu') or {}).get('a'))
-        threading.Thread(target=self._open, args=(event, gate, opener), name='seat-shaker-imu-open', daemon=True).start()
-
-    def _open(self, event, gate, opener):
-        fd = None
-        try:
-            if opener is not None:
-                fd = opener(event)
-            else:
-                from .proxy.shaker_broker import device_of
-                dev = device_of(event)
-                if dev is not None and dev.motion:
-                    fd = gate.open_motion(min(dev.motion))
-        except Exception as e:                            # (no sensor: no watch, the amplitude limits still hold)
-            self._box['error'] = e
-        with self._lock:
-            if fd is not None and not self._closed:
-                self._box['fd'] = fd
-                return
-        if fd is not None:                                # (closed while it was being fetched: nobody would take it)
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        self._gravity, self._mean, self._seen = ((item or {}).get('imu') or {}).get('gravity'), None, 0     # the mount check
+        logging.info("Seat shaker: watching the Switch actuators' response on its own motion sensor")
 
     def feed(self, side, dt, far=0.0):
         """One pass: what was sent, and the pad's part at the sensor. Returns the scale for the next pass's amplitudes."""
         if self.watch is None:
             return 1.0
-        if self.tap is None:
-            fd = self._box.pop('fd', None)
-            if fd is None:
-                if 'error' in self._box:
-                    logging.info("Seat shaker: the Switch's motion sensor is not read (%s): no watch on its response",
-                                 self._box.pop('error'))
-                    self.watch = None
-                return 1.0
-            from .seat_shaker_calrun import ImuTap
-            self.tap = ImuTap(fd, 0x057e)
-            logging.info("Seat shaker: watching the Switch actuators' response on its own motion sensor")
         try:
             for t, a in self.tap.read():
                 self.watch.sample(t, a)
+                self._mount(a)
         except OSError as e:
             logging.info("Seat shaker: the Switch's motion sensor is lost (%s): no watch on its response", e)
             self.close()
@@ -166,17 +141,26 @@ class HdWatch:
             self._said = scale
         return scale
 
+    MOUNT_SAMPLES = 2000                                  # about 10 s of the sensor before its mean is taken for gravity
+
+    def _mount(self, a):
+        """Say once when the controller sits differently than at its calibration (the mean acceleration against the
+        stored gravity vector, seat_shaker_cal.MOUNT_DEG): its figures were measured on another mount."""
+        if self._gravity is None:
+            return
+        self._seen += 1
+        self._mean = a if self._mean is None else tuple(m + (v - m) / min(self._seen, self.MOUNT_SAMPLES) for m, v in zip(self._mean, a))
+        if self._seen >= self.MOUNT_SAMPLES:
+            moved = _cal.tilt(self._gravity, self._mean)
+            self._gravity = None                          # (checked once per opening)
+            if moved is not None and moved > _cal.MOUNT_DEG:
+                logging.warning("Seat shaker: the Switch controller sits %.0f degrees differently than at its calibration: "
+                                "its mount moved, calibrate the shaker again (chair empty)", moved)
+
     def close(self):
-        with self._lock:
-            self._closed = True                           # (one that arrives from now on is closed by its thread)
-            fd = self._box.pop('fd', None)                # (fetched and never used)
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        """Before the output is closed: the sensor's fuzz is put back through the output's own descriptor."""
         if self.tap is not None:
-            self.tap.close()                              # (the sensor's fuzz put back)
+            self.tap.close()
             self.tap = None
 
 
@@ -945,7 +929,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     controller, the node itself otherwise), which also writes the controllers' lights. The loop never waits for the
     daemon: an output is opened on the pass after the gate has its answer (`want`), tried again GATE_WAIT later until
     then. `opener` (the tests') opens them instead, and then there is no gate unless one is given
-    (`motion_opener`: theirs for the Switch's motion sensor)."""
+    (`motion_opener`: theirs for the Switch's motion sensor, in place of the output's own descriptor)."""
     _prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
     _prctl(PR_SET_NAME, b'countersteer-shaker')
     if parent and os.getppid() != parent:
@@ -971,7 +955,6 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
         gate = Gate()
     raw_opener = gate.open_raw if gate is not None and opener is None else None
     want = gate.want if gate is not None and opener is None else (lambda events=(), raws=(): True)
-    watch_gate = gate if opener is None else None   # (the tests' openers: a watch only with their `motion_opener`)
     opener = opener or gate.open_event
     last_frame, running = -1e9, True                # when the newest real sample came, and whether its game is running
     gate_logged, note_logged = False, {}
@@ -1165,7 +1148,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         hd_mapper = HdMapper(compensate=True, floors=_cal.hd_floors(item), limits=_cal.hd_limits(item))
                         if hd_watch is not None:
                             hd_watch.close()
-                        hd_watch, hd_scale = HdWatch(candidate['event'], item, watch_gate, motion_opener), 1.0
+                        fd = motion_opener(candidate['event']) if motion_opener else getattr(hd, 'motion_fd', lambda: None)()
+                        hd_watch, hd_scale = HdWatch(item, fd), 1.0
                         hd_event = candidate['event']
                         reasons.pop('hd', None)
                         logging.info("Seat shaker: HD rumble on %s (%s)", candidate['name'], candidate['hidraw'])
@@ -1197,10 +1181,10 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     reasons['hd'] = "{}: {}.".format(candidate['name'], candidate['reason'])
                     failed['hd'] = now
             if hd is not None and not use_hd:               # off or no longer chosen
-                hd.close()
                 if hd_watch is not None:
                     hd_watch.close()
                     hd_watch = None
+                hd.close()
                 hd = None
             for pid in pad_ids:
                 if pid in pads or now - failed.get(pid, -1e9) <= 2.0:
@@ -1282,16 +1266,19 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     hd_scale = hd_watch.feed(side, n / ss.RATE, far) if hd_watch is not None else 1.0
                 except OSError as e:                  # unplugged: the other outputs play on
                     logging.warning("Seat shaker: the Switch Pro Controller is lost: %s", e)
+                    if hd_watch is not None:
+                        hd_watch.close()
+                        hd_watch = None
                     hd.close()
                     hd, failed['hd'] = None, now
                     reasons['hd'] = "Lost: {}.".format(e.strerror or e)
     except (SystemExit, KeyboardInterrupt):
         pass
     finally:
+        if hd_watch is not None:
+            hd_watch.close()                            # (the sensor's fuzz put back, while the output still holds the node)
         if hd is not None:
             hd.close(wait=True)                         # (the silence goes out before the process ends)
-        if hd_watch is not None:
-            hd_watch.close()                            # (the sensor's fuzz put back)
         for pad in pads.values():
             pad.close()
         if audio is not None:

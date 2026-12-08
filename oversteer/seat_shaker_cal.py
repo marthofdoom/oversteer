@@ -61,6 +61,7 @@ TONE_DETECT = 3.0                # the same for a fitted sine (its noise is far 
 ENVELOPE_S = 0.06                # s: the running RMS a rise and a fall are timed on
 BAD_ALIAS_HZ = 10.0              # a drive frequency this near a fold onto 0 Hz or onto Nyquist is moved (clear_frequency)
 HARMONIC_HZ = 4.0                # a harmonic that folds this near the tone itself cannot be told from it (a 0.3 s window)
+MOUNT_DEG = 5.0                  # a gravity vector this far from the calibration's: the mount moved (a choice)
 START_DRIFT = 0.05               # a start that moved by this much since the run before (two fine steps of the sweep)
 RESPONSE_DRIFT = 3.0             # x the runs' own repeat spread, and at least RESPONSE_DRIFT_MIN, for a response to have moved
 RESPONSE_DRIFT_MIN = 0.15
@@ -421,13 +422,16 @@ def resolve_hz(views, low=5.0, high=400.0, tolerance=4.0):
 
 def noise_of(stream, pieces=6):
     """A sensor at rest: {'a', 'a_max', 'g', 'g_max', 'rate', 'n'}: the acceleration's and the gyro's RMS over the
-    whole rest and the largest over `pieces` parts of it (what a real vibration must clear). None: too few samples."""
+    whole rest and the largest over `pieces` parts of it (what a real vibration must clear), and 'gravity', the mean
+    acceleration in g on its three axes. None: too few samples. Nothing here or in rms/tone takes an axis for up: a
+    vibration is the three axes' together, the mean (gravity, wherever it points) taken off each."""
     if stream is None or len(stream) < 16 * pieces:
         return None
     t0, t1 = float(stream.t[0]), float(stream.t[-1]) + 1e-6
     span = (t1 - t0) / pieces
     parts = [stream.cut(t0 + i * span, t0 + (i + 1) * span) for i in range(pieces)]
-    return {'a': rms(stream, 'a'), 'a_max': max(rms(p, 'a') or 0.0 for p in parts),
+    return {'gravity': [round(float(v) / G, 4) for v in stream.a.mean(axis=0)],      # (how the controller sits: the mount check)
+            'a': rms(stream, 'a'), 'a_max': max(rms(p, 'a') or 0.0 for p in parts),
             'g': rms(stream, 'g'), 'g_max': max(rms(p, 'g') or 0.0 for p in parts),
             'rate': sample_rate(stream), 'n': len(stream)}
 
@@ -722,10 +726,23 @@ def coupling(own, far):
     return round(far / own, 4) if own and far else None
 
 
+def tilt(a, b):
+    """The angle (degrees) between two gravity vectors; None where either is missing or no vector."""
+    try:
+        na, nb = math.sqrt(sum(v * v for v in a)), math.sqrt(sum(v * v for v in b))
+        if len(a) != 3 or len(b) != 3 or not na > 0.0 or not nb > 0.0:
+            return None
+        return math.degrees(math.acos(min(max(sum(x * y for x, y in zip(a, b)) / (na * nb), -1.0), 1.0)))
+    except (TypeError, ValueError):
+        return None
+
+
 def summary(item):
     """One run's figures for a controller's history: its date, each motor's start and full response, the Switch's
     gains."""
     out = {'date': item.get('date')}
+    if (item.get('imu') or {}).get('gravity'):
+        out['gravity'] = item['imu']['gravity']
     for name in MOTORS:
         motor = (item.get('motors') or {}).get(name) or {}
         if motor:
@@ -750,6 +767,11 @@ def drift(before, now):
     RESPONSE_DRIFT times the two runs' own repeat spread (and at least RESPONSE_DRIFT_MIN); the Switch's response at a
     frequency changed by more than RESPONSE_DRIFT_MIN x 2."""
     out = []
+    moved = tilt((before or {}).get('gravity'), (now or {}).get('gravity'))
+    if moved is not None and moved > MOUNT_DEG:
+        # (it sits differently: what changed against that run is the mount's, not the motors')
+        return ["the controller sits {:.0f} degrees differently than on {}: its mount moved. This run is its calibration "
+                "now; the changes against the earlier one say nothing about wear".format(moved, before.get('date'))]
     for name in MOTORS:
         a, b = (before or {}).get(name) or {}, (now or {}).get(name) or {}
         if a.get('start') is not None and b.get('start') is not None and abs(b['start'] - a['start']) >= START_DRIFT - 1e-9:
@@ -771,7 +793,8 @@ def drift(before, now):
             out.append("the actuators' vibration at {:.0f} Hz is {:+.0%} against {}".format(hz, new[hz] / old[hz] - 1.0, before.get('date')))
     # (a limit one step of the sweep lower is the sweep's own grain, not wear; no limit counts as one step over the top)
     from .seat_shaker_hd import LIMIT_MARGIN
-    top = LIMIT_MARGIN * (1.0 + LIMIT_STEP)
+    from .seat_shaker_calrun import HD_AMPS
+    top = LIMIT_MARGIN * (HD_AMPS[-1] + LIMIT_STEP)
     old, new = dict(map(tuple, (before or {}).get('limits') or ())), dict(map(tuple, (now or {}).get('limits') or ()))
     for hz in sorted(set(old) & set(new)):
         if (new[hz] or top) < (old[hz] or top) - LIMIT_MARGIN * LIMIT_STEP - 1e-9:

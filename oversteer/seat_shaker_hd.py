@@ -264,16 +264,24 @@ class SagWatch:
     `sag` is the smoothed share the response is under the cold figure (TAU). Heating needs energy in: a sag counts
     only while the mean square amplitude of the last TAU_DOSE s is DOSE or more. Past `threshold` (SAG, or 3 x the
     calibration's repeat spread where that is more) for HOLD_S it is taken as heating and `scale`, which the caller
-    multiplies the amplitudes by, goes to STEP (half the heating); once. Heat would then go: back within half the
-    threshold for HOLD_S, `scale` is 1 again. A sag that has not gone RELEARN_S after the step was not heat but the
-    seat (the driver sits differently, the mount moved): the cold figures are learnt again and `scale` is 1; it
-    never goes further down. SAG 0.15 is about 40 K of copper. All of these are choices: no thermal figure is
-    published for these actuators, and none has been measured on one yet."""
+    multiplies the amplitudes by, goes to STEP (half the heating); once, never further. Back within half the
+    threshold for HOLD_S, `scale` is 1 again.
+
+    A driver who sits differently changes the ratio too, for good. The two are told apart by what the step does:
+    half the heating lets a hot coil cool, so its sag falls; the seat's does not. RELEARN_S after the step, a sag
+    that has not fallen by FELL of what it was is taken as the seat's and the cold figures are learnt again, `scale`
+    1. That can be wrong (a coil that settles hot at STEP where it was at the step), so the session's FIRST cold
+    figures are kept and `total`, the sag against those, is the bound: past twice the threshold nothing is learnt
+    again, `scale` goes to STEP even where `sag` is small and stays there until `total` is back under one threshold. A coil
+    that heats is so held between about one and two thresholds whatever was learnt in between; the price is that a
+    change of the seat of more than twice the threshold keeps the amplitudes at STEP for the session.
+    SAG 0.15 is about 40 K of copper. All of these are choices: no thermal figure is published for these actuators,
+    and none has been measured on one yet."""
 
     HIGHPASS_HZ = 10.0
     WINDOW_S = 1.0
     SHARE = 0.8
-    SEEN = 0.5                   # the share of what was played that must pass the high-pass for a window to count
+    SEEN = 0.25                  # the share of what was played (power) that must pass the high-pass for a window to count
     BASE = 20
     TAU = 20.0
     SAG = 0.15
@@ -281,6 +289,7 @@ class SagWatch:
     STEP = 0.7
     MIN_SCALE = STEP
     RELEARN_S = 180.0
+    FELL = 0.25                  # the share of its size at the step a sag must have lost for it to have been heat
     DOSE = 0.1
     TAU_DOSE = 60.0
     CLEAR = 3.0                  # x the sensor's noise: what a window's expected vibration must be to count
@@ -288,12 +297,15 @@ class SagWatch:
     def __init__(self, own, spread=None, noise=0.0, acts=True):
         self.own, self.noise, self.acts = own, noise or 0.0, acts
         self.threshold = max(self.SAG, 3.0 * (spread or 0.0))
-        self.scale, self.sag, self.dose, self.rate = 1.0, 0.0, 0.0, None
+        self.cap = 2.0 * self.threshold
+        self.scale, self.sag, self.total, self.dose, self.rate = 1.0, 0.0, 0.0, 0.0, None
         self.windows = self.counted = self.steps = self.relearnt = 0
         self._base = {}                              # third of an octave -> [sum of log ratios, how many]
-        self._level = 0.0
+        self._first = {}                             # the same, the session's first: never learnt again
+        self._level = self._whole = 0.0
         self._over = self._under = self._since = 0.0
-        self._last, self._hp = None, [0.0, 0.0, 0.0]
+        self._at_step = None                         # the sag at the step down, until it was judged
+        self._last, self._hp, self._hp2 = None, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
         self._t_last = None
         self._sum = self._n = 0
         self._time = self._own = self._raw = self._far = self._bin = 0.0
@@ -303,9 +315,11 @@ class SagWatch:
         if self._last is not None and self._t_last is not None:
             dt = min(max(t - self._t_last, 1e-4), 0.05)
             k = 1.0 / (1.0 + 2.0 * math.pi * self.HIGHPASS_HZ * dt)
-            for i in (0, 1, 2):
-                self._hp[i] = k * (self._hp[i] + a[i] - self._last[i])
-                self._sum += self._hp[i] * self._hp[i]
+            for i in (0, 1, 2):                      # (two first-order sections: 12 dB per octave under the corner)
+                before = self._hp[i]
+                self._hp[i] = k * (before + a[i] - self._last[i])
+                self._hp2[i] = k * (self._hp2[i] + self._hp[i] - before)
+                self._sum += self._hp2[i] * self._hp2[i]
             self._n += 1
         self._last, self._t_last = a, t
 
@@ -316,7 +330,7 @@ class SagWatch:
             return 1.0
         w = 2.0 * math.pi * abs(hz - self.rate * round(hz / self.rate)) / self.rate
         k = 1.0 / (1.0 + 2.0 * math.pi * self.HIGHPASS_HZ / self.rate)
-        return k * k * (2.0 - 2.0 * math.cos(w)) / (1.0 + k * k - 2.0 * k * math.cos(w))
+        return (k * k * (2.0 - 2.0 * math.cos(w)) / (1.0 + k * k - 2.0 * k * math.cos(w))) ** 2      # (both sections)
 
     def drive(self, side, dt, far=0.0):
         """What was sent for the last `dt` s: `side` ((low Hz, amplitude, high Hz, amplitude) or None) and `far`, the
@@ -339,6 +353,7 @@ class SagWatch:
     def _relearn(self):
         self._base, self._level, self.sag = {}, 0.0, 0.0
         self._over = self._under = self._since = 0.0
+        self._at_step = None
         self.scale = 1.0
         self.relearnt += 1
 
@@ -351,11 +366,14 @@ class SagWatch:
         known = self.rate is not None
         if n >= 16:                                  # (the sensor's rate, as it is: the folds depend on it)
             self.rate = n / span if self.rate is None else self.rate + 0.1 * (n / span - self.rate)
-        if self.scale < 1.0:
+        if self._at_step is not None:
             self._since += span
-            if self._since >= self.RELEARN_S:        # (backed off and still down: not heat, the seat changed)
-                self._relearn()
-                return
+            if self._since >= self.RELEARN_S:        # (judged once per step: did halving the heating let the sag fall?)
+                fell = self.sag < (1.0 - self.FELL) * self._at_step
+                self._at_step = None
+                if not fell and self.total <= self.cap and self.scale < 1.0:
+                    self._relearn()                  # (it did not, and the first cold figures allow it: the seat changed)
+                    return
         floor = self.CLEAR * self.noise
         if key is None or not known or n < 16 or own < floor * floor or own < self.SHARE * (own + far) or own < self.SEEN * raw:
             return
@@ -363,22 +381,28 @@ class SagWatch:
         if seen <= 0.0:
             seen = 1e-12
         value = 0.5 * math.log(seen / (own + far))
-        base = self._base.setdefault(key, [0.0, 0])
+        base, first = self._base.setdefault(key, [0.0, 0]), self._first.setdefault(key, [0.0, 0])
+        if first[1] < self.BASE:                     # (the session's first figure of this band)
+            first[0] += value
+            first[1] += 1
         if base[1] < self.BASE:                      # (still the cold figure of this band)
             base[0] += value
             base[1] += 1
             return
         self.counted += 1
-        self._level += (value - base[0] / base[1] - self._level) * (1.0 - math.exp(-span / self.TAU))
-        self.sag = 1.0 - math.exp(self._level)
+        gain = 1.0 - math.exp(-span / self.TAU)
+        self._level += (value - base[0] / base[1] - self._level) * gain
+        self._whole += (value - first[0] / first[1] - self._whole) * gain
+        self.sag, self.total = 1.0 - math.exp(self._level), 1.0 - math.exp(self._whole)
         dosed = self.dose >= self.DOSE
-        self._over = self._over + span if self.sag > self.threshold and dosed else 0.0
-        self._under = self._under + span if self.sag < 0.5 * self.threshold else 0.0
+        self._over = self._over + span if (self.sag > self.threshold or self.total > self.cap) and dosed else 0.0
+        # (whole again only well inside the bound: a coil held at STEP just under it would be let go and heat again)
+        self._under = self._under + span if self.sag < 0.5 * self.threshold and self.total <= self.threshold else 0.0
         if self._over >= self.HOLD_S and self.scale >= 1.0:
-            self.scale, self._over, self._since = self.STEP, 0.0, 0.0
+            self.scale, self._over, self._since, self._at_step = self.STEP, 0.0, 0.0, self.sag
             self.steps += 1
         elif self._under >= self.HOLD_S and self.scale < 1.0:
-            self.scale, self._under = 1.0, 0.0
+            self.scale, self._under, self._at_step = 1.0, 0.0, None
 
 
 def encode_side(low_hz, low_amp, high_hz, high_amp):
@@ -782,6 +806,15 @@ class HdOutput:
     @staticmethod
     def _open_raw(path):
         return os.open(path, os.O_WRONLY | os.O_CLOEXEC)
+
+    def motion_fd(self):
+        """The descriptor this output holds the controller's motion-sensor node with, or None. The node is grabbed
+        here, so only this descriptor gets its samples (seat_shaker_process.HdWatch reads them from it)."""
+        for dev in self._others:
+            fd = getattr(dev, 'fd', None)
+            if isinstance(fd, int) and fd >= 0:
+                return fd
+        return None
 
     def _open_other(self, node):
         from evdev import InputDevice
