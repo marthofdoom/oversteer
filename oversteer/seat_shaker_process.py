@@ -93,7 +93,8 @@ def _transfer(ids, uniq):
 class HdWatch:
     """The Switch controller's own check on its actuators while they play (seat_shaker_hd.SagWatch), fed from its
     motion sensor, read in the loop without waiting (ImuTap). `fd`: the sensor node as the output itself holds it
-    (HdOutput.motion_fd: the output grabs the node, so no other descriptor would get a sample), left open here.
+    (HdOutput.motion_fd: the output grabs the node, so a descriptor opened anew would get no sample); the watch reads
+    a duplicate of it, which shares the grab, and closes that itself. `fd` is left to the output.
     Without a calibration of this controller's response on its own sensor, or without the sensor, there is no watch:
     scale stays 1."""
 
@@ -105,8 +106,8 @@ class HdWatch:
         if own is None or fd is None:
             return
         from .seat_shaker_calrun import ImuTap
-        try:
-            self.tap = ImuTap(fd, 0x057e, keep=True)
+        try:                                              # (a descriptor of its own to the same open node: the output may
+            self.tap = ImuTap(os.dup(fd), 0x057e)         #  close its one at any time, and the number be used again)
         except OSError as e:
             logging.info("Seat shaker: the Switch's motion sensor is not read (%s): no watch on its response", e)
             return
@@ -158,7 +159,8 @@ class HdWatch:
                                 "its mount moved, calibrate the shaker again (chair empty)", moved)
 
     def close(self):
-        """Before the output is closed: the sensor's fuzz is put back through the output's own descriptor."""
+        """The sensor's fuzz is put back and the watch's descriptor closed (the node's grab ends when the output's
+        is closed too)."""
         if self.tap is not None:
             self.tap.close()
             self.tap = None

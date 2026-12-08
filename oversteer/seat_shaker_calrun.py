@@ -194,6 +194,7 @@ class ImuTap:
         os.set_blocking(fd, False)
         self._fuzz = {}
         self._state, self._res = [0] * 3, [1.0] * 3
+        self._dropping, self.dropped = False, 0          # inside a SYN_DROPPED batch; how many there were
         fallback = RESOLUTION.get(vendor, (8192, 1024))[0]
         try:
             for axis in range(3):
@@ -220,7 +221,14 @@ class ImuTap:
             return []
         out, now, state, res = [], self.clock(), self._state, self._res
         for _sec, _usec, kind, code, value in EVENT.iter_unpack(data[:len(data) - len(data) % EVENT.size]):
-            if kind == EV_ABS and code < 3:              # the accelerometer's axes
+            if kind == EV_SYN and code == SYN_DROPPED:   # the kernel's buffer overran: what follows, up to and with the
+                self._dropping = True                    # next SYN_REPORT, is no whole sample (evdev's rule)
+                self.dropped += 1
+            elif self._dropping:
+                if kind == EV_SYN and code == SYN_REPORT:
+                    self._dropping = False
+                    self._resync()
+            elif kind == EV_ABS and code < 3:            # the accelerometer's axes
                 state[code] = value
             elif kind == EV_SYN and code == SYN_REPORT:  # a sample (the arrival is near enough for a mean)
                 out.append((now, (state[0] / res[0] * cal.G, state[1] / res[1] * cal.G, state[2] / res[2] * cal.G)))
@@ -229,6 +237,14 @@ class ImuTap:
             out = [(now - span * (len(out) - 1 - i) / len(out), a) for i, (_t, a) in enumerate(out)]
         self._then = now
         return out
+
+    def _resync(self):
+        """The axes as the kernel has them now (after a dropped batch the changes that were lost are not sent again)."""
+        for axis in range(3):
+            try:
+                self._state[axis] = ABSINFO.unpack(fcntl.ioctl(self.fd, _eviocgabs(axis), bytes(ABSINFO.size)))[0]
+            except OSError:
+                pass
 
     def close(self):
         for axis, info in self._fuzz.items():

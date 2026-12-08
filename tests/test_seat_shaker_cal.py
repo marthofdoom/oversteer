@@ -1394,3 +1394,41 @@ def test_the_gravity_vector_is_kept_and_a_moved_mount_is_not_called_wear(caplog)
         watch.close()
         os.close(read_end)
         os.close(write_end)
+
+
+def test_the_watch_owns_a_duplicate_of_the_outputs_sensor_descriptor(monkeypatch):
+    """The output's writer thread closes its descriptors on a write error while the watch may still read: the watch
+    must never touch a number that was closed and given to something else."""
+    ioctl = _Fuzz()
+    monkeypatch.setattr(run.fcntl, 'ioctl', ioctl)
+    read_end, write_end = os.pipe()
+    item = {'kind': 'hd', 'own': [[80.0, 0.1], [160.0, 1.4]], 'imu': {'a': 0.01}}
+    watch = sp.HdWatch(item, read_end)
+    own = watch.tap.fd
+    assert own != read_end and os.path.sameopenfile(own, read_end) and ioctl.fuzz[0] == 0
+    os.close(read_end)                                                # the output lets go first
+    other = os.open(os.devnull, os.O_RDONLY)                          # ... and the number is taken by something else
+    os.write(write_end, run.EVENT.pack(0, 0, 3, 2, 4096) + run.EVENT.pack(0, 0, 0, 0, 0))
+    assert watch.feed((160.0, 0.5, 320.0, 0.0), 0.005) == 1.0 and watch.watch._last is not None     # still its own node
+    watch.close()
+    assert _closed(own) and ioctl.fuzz == {a: 16 for a in range(3)}   # the fuzz put back through its own descriptor
+    assert not _closed(other)                                         # and nothing else's was closed
+    os.close(other)
+    os.close(write_end)
+
+
+def test_the_tap_drops_a_batch_the_kernel_overran():
+    read_end, write_end = os.pipe()
+    tap = run.ImuTap(read_end, 0x057e)                                # (a pipe: resolution 4096 per g by the vendor)
+    ev = lambda kind, code, value: run.EVENT.pack(0, 0, kind, code, value)      # noqa: E731
+    sample = lambda z: ev(3, 2, z) + ev(0, 0, 0)                      # noqa: E731
+    os.write(write_end, sample(4096) + ev(0, 3, 0) + ev(3, 2, 99999) + ev(3, 0, 5) + ev(0, 0, 0) + sample(2048))
+    got = tap.read()
+    assert [round(a[2] / cal.G, 3) for _t, a in got] == [1.0, 0.5] and tap.dropped == 1      # the overrun batch is no sample
+    assert all(a[0] == 0.0 for _t, a in got)                          # and what it carried is not kept
+    os.write(write_end, ev(0, 3, 0) + ev(3, 2, 7))                    # an overrun whose end comes with the next read
+    assert tap.read() == []
+    os.write(write_end, ev(3, 2, 8) + ev(0, 0, 0) + sample(1024))
+    assert [round(a[2] / cal.G, 3) for _t, a in tap.read()] == [0.25] and tap.dropped == 2
+    tap.close()
+    os.close(write_end)
