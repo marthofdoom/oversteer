@@ -26,5 +26,5 @@ def test_aggregation():
     assert st.varies('a', 'susp') == 'yes' and st.varies('a', 'torque') == 'constant'
     assert st.pct('a', 'gear') == 50 and st.varies('b', 'susp') == '-'
     assert st.unfilled() == ['power']
-    text = tcm.render(st, {'a': ['x']}, 10, '2026-01-01')
+    text = tcm.render(st, {'a': ['x']}, '2026-01-01')
     assert '| susp | 100 | 0 |' in text and '`power`' in text
