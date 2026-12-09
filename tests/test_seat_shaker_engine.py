@@ -103,10 +103,19 @@ def test_the_order_is_chosen_only_from_a_known_range_and_the_pitch_moves_to_it_n
     synth.order_hook = lambda cyl, idle, top, car: asked.append((idle, top)) or 0.5
     synth.update(_car_frame(6000.0, max_rpm=None))                                   # (no max_rpm sent, no limit learnt: the range is partial)
     assert asked == [] and synth.order == 1.0 and synth.target['hz'] == pytest.approx(200.0)
-    synth.update(_car_frame(6000.0, max_rpm=8000.0))                                 # (the car's first update with its range: it snaps)
-    assert len(asked) == 1 and asked[0][1] == pytest.approx(8000.0 / 30.0) and synth.order == 0.5
-    synth.update(_car_frame(6000.0, max_rpm=None))                                   # (ACR sends it in half its packets: latched, the range stays known)
-    assert synth.order == 0.5 and synth.hz_range[1] == pytest.approx(8000.0 / 30.0)
+    synth.update(_car_frame(6000.0, max_rpm=8000.0))                                 # (the range becomes known mid-drive: no snap, the pitch moves to the order)
+    assert len(asked) == 1 and asked[0][1] == pytest.approx(8000.0 / 30.0) and synth.order == 1.0 and synth._order_to == 0.5
+    steps = []
+    for _ in range(80):
+        before = synth.order
+        synth.render(100)
+        synth.update(_car_frame(6000.0, max_rpm=None))                               # (ACR sends it in half its packets: latched, the range stays known)
+        steps.append(before - synth.order)
+    assert synth.order == 0.5 and synth.hz_range[1] == pytest.approx(8000.0 / 30.0) and max(steps) < 0.1 and all(d >= 0.0 for d in steps)
+    fresh = ss.Synth()                                                                # a car whose very first update has its range snaps (a game that sends it at once)
+    fresh.order_hook = lambda cyl, idle, top, car: 0.5
+    fresh.update(_car_frame(6000.0, max_rpm=8000.0))
+    assert fresh.order == 0.5
     # the pad plays the true pitch up to its knee and the order compresses what is over it, inside its pass
     assert ss.pad_pitch(60.0, 0.5, 267.0) == 60.0 and ss.pad_pitch(267.0, 0.5, 267.0) == pytest.approx(ss.PAD_PITCH_TOP) and ss.pad_pitch(200.0, 1.0, 267.0) == 200.0
     seen = [ss.pad_pitch(f, 0.5, 267.0) for f in range(10, 400, 5)]
@@ -681,3 +690,14 @@ def test_an_events_first_pulse_is_whole_even_just_over_the_floor():
     m._rand = lambda: 0.9
     first = m.bands(dict(parts(7000.0), slide=hd.FLOOR * 1.05), 0.0, 'full')
     assert first[0] is not None and first[0][3] > 0.0                                  # (not zeroed by the ramp that is for strength crossing the floor mid-event)
+
+
+def test_the_engine_keeps_its_floor_when_its_own_want_falls_faster_than_the_yield_releases():
+    m = mapper()
+    m._rand = lambda: 0.1
+    event = dict(spin=0.9, v_spinning=0.0)
+    for k in range(1, 60):
+        m.bands(dict(parts(7000.0, engine=0.9), **event), 0.005 * k, 'full')
+    low = m.bands(dict(parts(7000.0, engine=0.3), **event), 0.005 * 61, 'full')[0]
+    alone = mapper().bands(parts(7000.0, engine=0.3), 0.0, 'full')[0]
+    assert low[1] >= hd.ENGINE_KEEP * alone[1] - 1e-9

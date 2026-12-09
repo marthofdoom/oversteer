@@ -813,7 +813,7 @@ class HdMapper:
         # the engine yields to an event by the event's STRENGTH: a weak one (strong_w 0) takes only the room the engine leaves; a strong one takes over what it needs over that room, down to
         # the engine's felt floor (ENGINE_KEEP of its amplitude: never a cutout), the yield attacking over EVENT_ATTACK_S (the event itself plays at once, with the room that is there)
         targets = [min(max(ev + w - AMP_CEILING, 0.0), (1.0 - ENGINE_KEEP) * w) * strong_w for ev, w in zip((ev_left, ev_right), wants)]
-        yields = [f.step(now, y) for f, y in zip(self.follow, targets)]
+        yields = [min(f.step(now, y), (1.0 - ENGINE_KEEP) * w) for f, y, w in zip(self.follow, targets, wants)]      # (never over the floor, even where the want falls faster than the follower releases)
         if engine is not None:
             hz, mg = engine
             left_amp, right_amp = (max(w - y, 0.0) for w, y in zip(wants, yields))

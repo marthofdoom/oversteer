@@ -1230,17 +1230,17 @@ class Synth:
         want = 1.0
         if self.order_hook is not None and limit:
             want = self.order_hook(cylinders, self.hz_range[0], self.hz_range[1], self.car_serial) or 1.0
-        dt = min(max(self._clock - self._order_at, 0.0), 0.2)
+        dt = min(max(self._clock - self._order_at, 0.0), 0.025)     # (a gap in the updates, the engine not running, is not time the pitch moved)
         self._order_at = self._clock
         if self._order_fresh and want != 1.0:
             self.order, self._order_fresh = want, False
         elif want == 1.0 and self.order == 1.0:
             pass
         else:
-            self._order_fresh = False
             self.order += (want - self.order) * (1.0 - math.exp(-dt / ORDER_FADE_S))
             if abs(want - self.order) < 0.002:
                 self.order = want
+        self._order_fresh = False             # (only a car's very first update snaps: a range that becomes known later is reached by the move)
         self._order_to = want
 
     def _pinned(self, rpm, throttle):
