@@ -620,7 +620,7 @@ class PadOutput:
         self.xmax = _cal.demand_cap('erm_strong', item) if any(self.curves) else 1.0       # (where its curve ends at its max: the top of the demand)
         self.knee = _cal.erm_knee(item)                      # the calibration's linear share for this pad's motors (None: the shipped one; ss.knee_share)
         self.clunk = _cal.clunk_on_erm(item)                 # whether its strong motor can play the gear change's clunk
-        self.guards = (ss.DutyGuard(), ss.DutyGuard())       # each motor's protection against sustained high output
+        self.guards = (ss.DutyGuard(), ss.DutyGuard(minimum=ss.WEAK_MIN))       # each motor's protection against sustained high output
 
     def _ids(self, path):
         """(vendor, product) of the device: its evdev info (the broker's descriptor reads it too), else sysfs, else None."""
@@ -1175,6 +1175,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     audio, audio_for, audio_failed_at, audio_opened_at = None, None, 0.0, 0.0
     audio_delay, audio_unavailable, audio_logged = AUDIO_RETRY[0], False, ('', 0.0)
     channels = clean_channels()                       # the audio output's left and right (zone, strength)
+    weak_drive = {}                                   # each pad's weak motor's drive state (WeakDrive)
     strengths, pad_on = {}, {}                        # each output's strength 0..1 (id -> share), the pads' motors' hysteresis
     crossover, split_now, xo_mapper = ss.SPLIT_HZ, ss.SPLIT_HZ, None          # the pad/Switch crossover (Hz) and the pad mapper split there
     enabled, device, output, audio_device, outputs = False, None, 'controller', None, ('pad:',)
@@ -1338,20 +1339,13 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             split_now = ss.glide_split(split_now, crossover, n / ss.RATE, ss.ErmMapper.GLIDE_OCTAVES_PER_S)    # (an octave per 0.5 s)
             if xo_mapper is not None and xo_mapper.split != split_now:
                 xo_mapper.set_split(split_now)
-            if erm_route == 'low':                          # a pad beside the Switch controller: its motors split at the crossover
+            if any(i != 'hd' for i in pads):                # a pad: its motors split at the crossover, beside the Switch controller or alone
                 if xo_mapper is None:
                     xo_mapper = ss.ErmMapper(split=split_now)
-                waves = synth.render_parts(n)                  # each part, at its own frequency's share and fade (part_gains)
                 clunk_high = not all(p.clunk for i, p in pads.items() if i != 'hd')     # (measured: too short for that pad's motor)
-                gains = ss.part_gains(synth.parts, split_now, clunk_high)
                 if hd_mapper is not None:
                     hd_mapper.clunk_high = clunk_high
-                rows = range(n)
-                engine_low = [sum(gains[p][0] * waves[p][i] for p in ss.ENGINE_PARTS) for i in rows]
-                engine_high = [sum(gains[p][1] * waves[p][i] for p in ss.ENGINE_PARTS) for i in rows]
-                traction_low = [sum(gains[p][0] * waves[p][i] for p in ss.TRACTION_PARTS) for i in rows]
-                traction_high = [sum(gains[p][1] * waves[p][i] for p in ss.TRACTION_PARTS) for i in rows]
-                amplitudes = xo_mapper.feed_split(engine_low, engine_high, traction_low, traction_high)
+                amplitudes = ss.pad_feed(synth, xo_mapper, n, split_now, erm_route, clunk_high)    # (each part at its own frequency's share and fade)
             else:
                 amplitudes = mapper.feed(synth.render(n))
             if use_hd and hd is None and now - (hd_checked if 'hd' in pads else failed.get('hd', -1e9)) > 2.0:
@@ -1402,6 +1396,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 elif candidate['event']:               # no raw access: the same controller as an ordinary rumble pad
                     try:
                         pads['hd'] = PadOutput(candidate['event'], opener, hold=True, others=candidate.get('others'))
+                        pads['hd'].guards = (ss.DutyGuard(), ss.DutyGuard())     # (not an ERM: no weak minimum)
                         reasons.pop('hd', None)
                         hd_logged = _warn_limited(hd_logged, "{}: no HD rumble, {}; playing its ordinary rumble"
                                                   .format(candidate['name'], candidate['reason']), now)
@@ -1471,13 +1466,16 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     a = ss.route_magnitudes(amplitudes, hd_route if pid == 'hd' else erm_route)   # ('hd': the Switch as a plain pad)
                     scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
                     m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i], slope, pad.feel, pad.knee, pad.xmax) for i in (0, 1)]
+                    if pid != 'hd':                      # the weak motor: 0 or 0.75..1.0 (its top quarter); a spin's own drive by its level, whatever the strength but 0
+                        m[1] = ss.weak_motor(m[1], weak_drive.setdefault(pid, ss.WeakDrive()).step(synth.pad['spin'], scale))
                     m = [k.step(v, now) if k else v for k, v in zip(getattr(pad, 'kicks', None) or (None, None), m)]
                     cold = cold or (pid != 'hd' and m[0] > 0.0 and not on[0])      # (its strong motor starts from off)
                     on[:] = [v > 0.0 for v in m]
                     if back > 0.0 and pad.transfer and pad.curves[0]:
                         m, back = hand_back(m, pad, back, side[0]), 0.0
                     # protection: what a motor's guard holds back goes to the other motor (share_load)
-                    m, info = ss.share_load(m, pad.guards, pad.curves, n / ss.RATE, law=_laws(pad)[0])
+                    curves = (pad.curves[0], ss.weak_curve(pad.curves[1])) if pid != 'hd' else pad.curves     # (the weak motor starts at 0.75 for the sharing)
+                    m, info = ss.share_load(m, pad.guards, curves, n / ss.RATE, law=_laws(pad)[0], weak_min=ss.WEAK_MIN if pid != 'hd' else 0.0)
                     if info['engaged']:
                         shares[pid] = (pad, info)
                     pad.set(m[0], m[1], now)

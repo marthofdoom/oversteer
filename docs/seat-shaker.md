@@ -114,6 +114,35 @@ much of the time each motor is on, and where traction fires (launch, braking, cr
 ratios, the class counts, the amplitudes, how many shifts rang; `--shifts` lists each). Log
 `~/.cache/seat-shaker-check/latest.log`.
 
+## The pad's own events: spin, lock and slide
+
+A DualShock plays the three apart on its own motors, beside the Switch controller or alone. Beside the Switch, the Switch keeps
+its tread-frequency shares of spin and lock (hundreds of Hz: the pad's low share of them is nearly nothing) and the pad's events
+come in addition. Each event's level is `pad_level` of its slip in units of the tyre's peak: 0 at the peak, 0.86 at 1.5 units (0.33
+at 1.1), then rising to 1.0 at that kind's p99.95 slip (`PAD_TOP`: spin 84, lock 6.75, slide 10.3 units in 24 ACR and RBR captures)
+by the logarithm of the slip, so the strong motor's response curve reaches its top (1.0) only at the top of the demand, as it does
+for everything else. Only the strongest plays (`Synth._lead`, 1.2 x hysteresis), and while it plays the plain spin, lock and
+slide parts leave the pad (`pad_gate`; the Switch keeps them), so nothing beats against it. The rhythm is the car's, from
+telemetry:
+- **Wheelspin** (strong + weak motor): the level follows the driven wheels' slip itself (wheel surface speed minus real speed;
+  ACR `tyre_slip_ratio`, Forza `slip_ratio`, RBR's wheel turning), so the glimpses of grip, where the slip drops as the tyre hooks
+  up, and the re-spins after are the motor's. The weak motor is only reliable in its top quarter: from a spin level of 0.35
+  (1.1 units) it is driven at 0.75, rising to 1.0, off again under 0.25 (`WeakDrive`), whatever the output's strength.
+- **Lock** (strong motor): the level follows the locked wheel's slip itself (the lock units, as the spin's cadence does). The
+  measured lock cycle (`motion['lock_rate']`, 4 to 25 Hz) is too fast for an ERM to render: the Switch keeps it.
+- **Slide** (strong motor): the sliding axle's load hop (stick-slip) dips the level by up to `HOP_DEPTH` where the axle is
+  unloaded: the leading axle's two wheels' `tyre_load` (ACR, RBR), else `susp_vel`, `susp`, `susp_norm`, band-passed 0.5 to
+  3 Hz (`HOP_BAND`), over the band's rms with a floor in physical units (`HOP_FLOOR`, from the slides' own p5 in the captures: a
+  flat trace is not modulated). Steady where a game sends none.
+
+The weak motor is 0 or 0.75..1.0 on every route: other content on it (a pad alone's engine high band) is mapped through the
+motor's own start and curve once and dropped where that is under 0.75 (not felt), the sharing between a pad's motors starts it only at 0.75
+(`weak_curve`), and a hold by its guard that would leave it under that is 0 (`share_load(weak_min=)`, so the guard accounts what is
+really sent) and the load goes to the strong motor and the Switch. The weak guard (`DutyGuard(minimum=)`) stays off once dropped until
+its heat is back under the limit x 0.9, so a motor asked for all the time cycles on and off, never between. The strength slider
+scales a spin's weak drive within 0.75..1.0 (0: off). The pad alone (route 'full') uses the same path (`pad_feed`, `full_gains`); its
+engine's high band is on the weak motor at 0.75 or more, so with a pad alone the weak guard cycles often in a long drive.
+
 ## Gear changes and throttle reversals
 
 Only what the telemetry shows happened is played (`docs/seat-shaker-physics.md` has the inventory and each part's evidence).

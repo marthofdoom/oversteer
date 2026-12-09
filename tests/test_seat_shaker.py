@@ -376,6 +376,131 @@ def test_wheelspin_and_lockup_from_each_games_channels():
     assert synth.target['slide'] == 0.0
 
 
+def _pad_strong(synth, seconds=1.0):
+    waves = synth.render_parts(int(seconds * synth.rate))
+    return waves['pad_strong']
+
+
+def test_the_pads_event_levels_rise_from_zero_at_the_peak_and_are_clear_by_1_5_units():
+    for kind in ('spin', 'lock', 'slide'):
+        levels = [ss.pad_level(1.0 + i / 100.0, kind) for i in range(1, 700)]
+        assert ss.pad_level(1.0, kind) == 0.0 and levels == sorted(levels) and max(b - a for a, b in zip(levels, levels[1:])) < 0.05
+        assert abs(ss.pad_level(1.5, kind) - 0.8647) < 1e-3 and ss.pad_level(1.1, kind) < 0.4    # a clear event is near max, a gentle one modest
+        assert ss.pad_level(ss.PAD_TOP[kind], kind) == 1.0 and ss.pad_level(1000.0, kind) == 1.0
+        assert abs(ss.pad_level(1.5 + 1e-9, kind) - ss.pad_level(1.5, kind)) < 1e-6          # no step at the join
+    # the full mix and the audio still have the plain slide part, as before
+    synth = ss.Synth()
+    synth.update(frame(rpm=3000.0, speed=30.0, tyre_slip_angle=(0.3, 0.3, 0.1, 0.1)))
+    assert abs(synth.target['slide'] - ss.slip_target(synth.traction['slide']) * ss.TRACTION_PEAK * 0.7) < 1e-12
+    assert ss.TRACTION_HZ['slide'] == 65.0
+
+
+def test_the_weak_motor_is_0_or_in_its_top_quarter_with_hysteresis():
+    wd = ss.WeakDrive()
+    assert wd.step(0.2) == 0.0 and wd.step(0.35) == 0.75 and wd.step(0.30) == 0.75 and wd.step(0.26) == 0.75   # (on stays down to 0.25)
+    assert wd.step(0.24) == 0.0 and wd.step(0.30) == 0.0 and wd.step(1.0) == 1.0
+    assert wd.step(1.0, 0.5) == 0.875 and wd.step(1.0, 0.0) == 0.0 and wd.step(0.35, 0.5) == 0.75   # (strength scales within the band, 0 is off)
+    assert all(abs(v * ss.ErmMapper.STEPS - round(v * ss.ErmMapper.STEPS)) < 1e-9 for v in (wd.step(l / 97.0) for l in range(97)))   # (quantised)
+    assert ss.weak_motor(0.0, 0.0) == 0.0 and ss.weak_motor(0.5, 0.0) == 0.0 and ss.weak_motor(0.75, 0.0) == 0.75 and ss.weak_motor(0.9, 0.0) == 0.9 and ss.weak_motor(0.5, 0.9) == 0.9
+    curve = [(0.2, 0.1), (0.5, 0.4), (1.0, 1.0)]
+    assert ss.weak_curve(curve)[0][0] == 0.75 and ss.weak_curve(curve)[-1] == (1.0, 1.0)
+    # a hold that leaves it between 0 and 0.75 is not played: 0, the load lost once, and the guard accounts what was sent
+    guards = (ss.DutyGuard(), ss.DutyGuard())
+    guards[1].heat = 0.5
+    m, info = ss.share_load((0.0, 0.8), guards, (None, curve), 0.01, weak_min=ss.WEAK_MIN)
+    assert m == (0.0, 0.0) and info['engaged'] and info['lost'] > 0.0 and guards[1].heat < 0.5
+    assert ss.share_load((0.0, 0.8), (ss.DutyGuard(), ss.DutyGuard()), (None, curve), 0.01, weak_min=ss.WEAK_MIN)[0] == (0.0, 0.8)
+
+
+def test_the_weak_motor_asked_for_all_the_time_cycles_and_is_never_locked_off_nor_between_0_and_0_75():
+    guards = (ss.DutyGuard(), ss.DutyGuard(minimum=ss.WEAK_MIN))
+    curve = [(0.75, 100.0), (1.0, 400.0)]
+    played, states = [], []
+    for i in range(30000):                                                  # 300 s at 100 Hz
+        m, info = ss.share_load((0.0, 0.8), guards, (None, curve), 0.01, weak_min=ss.WEAK_MIN)
+        played.append(m[1])
+        states.append(m[1] > 0.0)
+    assert all(v == 0.0 or v >= 0.75 for v in played)
+    assert states[:100] == [True] * 100 and not all(states[5000:]) and any(states[20000:])      # off for a while, and back on: cycling
+    assert sum(states) > 0.3 * len(states)                                  # (not off for good)
+
+
+def test_curve_magnitude_at_the_top_is_the_lowest_magnitude_that_reaches_it():
+    curve = ((0.348, 100.0), (0.5, 281.0), (0.6, 431.0), (0.7, 431.0), (1.0, 431.0))
+    assert ss.curve_magnitude(curve, 1.0, 10.0, 100.0, None, 1.0) == 0.6
+    assert ss.curve_magnitude(((0.3, 100.0), (1.0, 400.0)), 1.0, 10.0, 100.0, None, 1.0) == 1.0     # a curve still rising: its end
+
+
+def test_a_spin_leads_over_a_slide_and_the_plain_parts_give_way():
+    synth = ss.Synth()
+    wheelspin = dict(rpm=6000.0, throttle=1.0, speed=20.0, drivetrain='rwd', slip_kind='normalised', slip_ratio=(0.0, 0.0, 3.0, 3.0))
+    synth.update(frame(**wheelspin, slip_angle=(1.1,) * 4))
+    waves = synth.render_parts(500)
+    assert max(waves['pad_strong']) > 0.85 * 0.7071 and synth.target['pad_slide'] == 0.0 and synth.pad['spin'] > 0.85   # the spin leads
+    assert min(waves['pad_gate']) < 0.05                                      # the plain parts are out of the pad while it plays its own
+    quiet = ss.Synth()
+    quiet.update(frame(rpm=3000.0, speed=30.0))
+    assert max(quiet.render_parts(200)['pad_strong']) == 0.0 and min(quiet.render_parts(200)['pad_gate']) == 1.0
+    slide = ss.Synth()
+    slide.update(frame(rpm=3000.0, speed=30.0, slip_angle=(2.0,) * 4, slip_kind='normalised'))
+    assert max(_pad_strong(slide)) > 0.85 * 0.7071 and slide.target['pad_spin'] == 0.0 and slide.pad['spin'] == 0.0
+
+
+def test_the_pad_alone_plays_the_same_events_as_beside_the_switch():
+    def drive(route):
+        synth, xo = ss.Synth(), ss.ErmMapper()
+        xo.cap = 1.0
+        synth.update(frame(rpm=6000.0, throttle=1.0, speed=20.0, drivetrain='rwd', slip_kind='normalised',
+                           slip_ratio=(0.0, 0.0, 3.0, 3.0), slip_angle=(0.1,) * 4))
+        for _ in range(30):
+            amps = ss.pad_feed(synth, xo, 50, ss.SPLIT_HZ, route)
+        return amps, synth.pad['spin']
+    for route in ('low', 'full'):
+        amps, level = drive(route)
+        assert amps[0] >= 0.85 and level > 0.85                              # the strong motor at the top, the weak one's drive from the level
+        assert ss.WeakDrive().step(level) >= 0.75
+
+
+def test_a_lock_follows_the_locked_wheels_slip_and_a_slide_the_axles_hop():
+    import math
+    synth = ss.Synth()
+    env = []
+    for i in range(300):
+        slip = -(1.0 + 0.8 * (1.0 + math.sin(2 * math.pi * 1.0 * i * 0.01)))      # a lock-up cadence of 1 Hz between 1 and 2.6 units
+        synth.update(frame(rpm=3000.0, brake=1.0, speed=30.0, slip_kind='normalised', slip_ratio=(slip,) * 4))
+        env.append(max(_pad_strong(synth, 0.01) or [0.0]))
+    assert max(env[100:]) - min(env[100:]) > 0.4                            # the level moves with the slip, no pattern of its own
+    synth = ss.Synth()
+    z = []
+    for i in range(400):
+        load = 3000.0 + 900.0 * math.sin(2 * math.pi * 1.5 * i * 0.01)
+        synth.update(frame(rpm=3000.0, speed=30.0, tyre_slip_angle=(0.5, 0.5, 0.1, 0.1), tyre_load=(load, load, 3000.0, 3000.0)))
+        synth.render_parts(10)
+        z.append(synth.rhythm['slide'])
+    assert min(z[200:]) < 0.75 and max(z[200:]) > 0.95                      # it follows the hop
+    flat = ss.Synth()
+    for i in range(400):
+        flat.update(frame(rpm=3000.0, speed=30.0, tyre_slip_angle=(0.5, 0.5, 0.1, 0.1), tyre_load=(3000.0 + 0.01 * (i % 2),) * 4))
+        flat.render_parts(10)
+    assert flat.rhythm['slide'] > 0.8                                       # a flat trace is not modulated (the physical floor)
+    steady = ss.Synth()
+    steady.update(frame(rpm=3000.0, speed=30.0, tyre_slip_angle=(0.5, 0.5, 0.1, 0.1)))
+    assert steady.rhythm['slide'] == 1.0                                    # no channel: steady
+
+
+def test_the_slide_rhythm_lives_with_several_updates_per_render():
+    import math
+    synth = ss.Synth()
+    z = []
+    for i in range(400):
+        load = 3000.0 + 900.0 * math.sin(2 * math.pi * 1.5 * i * 0.01)
+        for j in range(3):                                                   # (the live child: a few samples, then one render)
+            synth.update(frame(rpm=3000.0, speed=30.0, tyre_slip_angle=(0.5, 0.5, 0.1, 0.1), tyre_load=(load, load, 3000.0, 3000.0)))
+        synth.render_parts(10)
+        z.append(synth.rhythm['slide'])
+    assert min(z[200:]) < 0.75 and max(z[200:]) > 0.95
+
+
 def _units(**kw):
     kw.setdefault('car', 'rbr/unknown')
     return ss.Synth._derived_angle_units(ss.Frame(ss.frame_of(frame(**kw))))
@@ -2016,7 +2141,7 @@ def test_the_process_writes_a_trace_of_what_it_commanded_only_when_asked_to(monk
     """The calibration's --replay reads what the process wrote to the outputs, pass by pass: the real loop (synth,
     routing, guards, PadOutput) with a fake device, a Trace beside it; without one nothing is written."""
     import json
-    s = ('s', ss.frame_of(frame(rpm=6000.0, throttle=1.0, max_rpm=7000.0)))
+    s = ('s', ss.frame_of(frame(rpm=1500.0, throttle=1.0, max_rpm=7000.0)))   # (50 Hz: the strong motor's; the weak one plays only from 0.75)
     devices = []
 
     def opener(path):

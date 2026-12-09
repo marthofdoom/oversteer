@@ -123,11 +123,15 @@ def calibrated(stand_in=False, weak_full=WEAK_FULL):
 class Shared:
     """One drive through the pad's guards with the load shared, as the shaker process does it with a pad and the
     Switch controller both open: its own synth, each part split at the crossover (the pad: the low share on its strong
-    motor, the Switch: the high share), then the guards, the other motor, the Switch's low band."""
+    motor, the Switch: the high share), then the guards, the other motor, the Switch's low band. route 'full': the pad
+    alone (no Switch: the parts whole through the pad's own crossover, nothing handed on)."""
 
-    def __init__(self, rig, engine=1.0, traction=1.0):
-        self.rig, self.guards, self.on = rig, (ss.DutyGuard(), ss.DutyGuard()), [False, False]
+    def __init__(self, rig, engine=1.0, traction=1.0, route='low'):
+        self.route = route
+        self.rig, self.guards, self.on = rig, (ss.DutyGuard(), ss.DutyGuard(minimum=ss.WEAK_MIN)), [False, False]
+        self.weak_time = [0.0, 0.0]               # s the weak motor was asked for, and played
         self.synth, self.xo = ss.Synth(), ss.ErmMapper(split=ss.SPLIT_HZ)
+        self.weak = ss.WeakDrive()
         self.synth.set_levels(engine, traction)
         self.mapper = sh.HdMapper(compensate=True, floors=rig.floors, limits=rig.limits, slope=rig.slope)
         self.heat, self.square, self.asked = [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]
@@ -135,32 +139,37 @@ class Shared:
         self.line = [0.0, 0.0, 0.0, 0.0]          # s the strong motor and the Switch's low band played, and of that on the straight line
         self.hd_square = self.hd_moved = 0.0
 
+    PASS = 8                                      # points (ms) one render pass takes: the shaker process renders what a few samples
+                                                  # (updates) have brought, not one pass per sample
     def step(self, frame, t, n):
-        rig, synth, dt = self.rig, self.synth, n / ss.RATE
+        rig, synth = self.rig, self.synth
         synth.idle_time = lambda: t
         synth.update(frame)
-        if not n:
+        self.pending = getattr(self, 'pending', 0) + n
+        if self.pending < self.PASS:
             return
-        waves, gains = synth.render_parts(n), ss.part_gains(synth.parts, ss.SPLIT_HZ)
-        mix = [[sum(gains[p][k] * waves[p][i] for p in names) for i in range(n)]
-               for names in (ss.ENGINE_PARTS, ss.TRACTION_PARTS) for k in (0, 1)]
-        amplitudes = ss.route_magnitudes(self.xo.feed_split(*mix), 'low')
+        n, self.pending = self.pending, 0
+        dt = n / ss.RATE
+        amplitudes = ss.route_magnitudes(ss.pad_feed(synth, self.xo, n, ss.SPLIT_HZ, self.route), self.route)
         parts = synth.parts
         wanted = [ss.ErmMapper.magnitude(a, self.on[i], rig.starts[i], rig.curves[i], rig.slope, rig.feel)
                   for i, a in enumerate(amplitudes)]
+        wanted[1] = ss.weak_motor(wanted[1], self.weak.step(synth.pad['spin']))      # (the weak motor: 0 or 0.75..1.0)
         self.on[:] = [v > 0.0 for v in wanted]
         if wanted[0] > 0.0 and rig.curves[0] and rig.slope:        # under its knee: on the line every actuator shares
             knee = 1.0 + ss.KNEE * (ss.curve_top(rig.curves[0], rig.feel) - 1.0)
             self.line[0] += dt
             self.line[1] += dt * (ss.curve_response(rig.curves[0], wanted[0]) <= knee * rig.feel * 1.001)
-        m, info = ss.share_load(wanted, self.guards, rig.curves, dt)
-        side = self.mapper.bands(parts, t, 'high', ss.SPLIT_HZ)[0]
+        m, info = ss.share_load(wanted, self.guards, (rig.curves[0], ss.weak_curve(rig.curves[1])), dt, weak_min=ss.WEAK_MIN)
+        self.weak_time[0] += dt * (wanted[1] > 0.0)
+        self.weak_time[1] += dt * (m[1] > 0.0)
+        side = self.mapper.bands(parts, t, 'high', ss.SPLIT_HZ)[0] if self.route == 'low' else None
         self.time += dt
         if any(wanted):
             self.playing += dt
         if info['engaged']:
             missing = sp._missing(rig, info)
-            if missing > 0.0 and rig.transfer:
+            if missing > 0.0 and rig.transfer and side is not None:
                 before = side
                 side, missing = sh.take_load(side, missing, rig.transfer, ss.content_hz(parts), rig.limits)
                 self.hd_moved += dt * (side != before)
@@ -181,16 +190,18 @@ class Shared:
 
     def lines(self):
         t, playing, engaged = max(self.time, 1e-9), max(self.playing, 1e-9), self.engaged
-        yield '  with %s:' % self.rig.source
+        yield '  with %s (%s):' % (self.rig.source, 'the pad beside the Switch controller' if self.route == 'low' else 'the pad alone')
         yield ('    a guard engaged %.2f %% of the playing time; of that the vibration was made up in full %.1f %%, mean shortfall %.1f %% '
                '(the Switch took load %.1f %% of it); over the whole playing time %.3f %% of the vibration is missing'
                % (100.0 * engaged / playing, 100.0 * self.whole / max(engaged, 1e-9), 100.0 * self.short / max(engaged, 1e-9),
                   100.0 * self.hd_moved / max(engaged, 1e-9), 100.0 * self.short / playing))
+        yield '    the weak motor was asked for %.0f s and played %.0f s' % tuple(self.weak_time)
         yield '    ' + '  '.join('%s motor: mean square %.3f over the drive (asked %.3f), highest %.0f s mean square %.2f of the limit %.2f'
                                  % (name, self.square[i] / t, self.asked[i] / t, ss.DutyGuard.TAU, self.heat[i], ss.DutyGuard.LIMIT)
                                  for i, name in enumerate(('strong', 'weak')))
-        yield ('    Switch: mean square amplitude %.3f over the drive, an amplitude limit held %.2f %% of its playing passes'
-               % (self.hd_square / t, 100.0 * self.mapper.held / max(self.mapper.passes, 1)))
+        if self.route == 'low':
+            yield ('    Switch: mean square amplitude %.3f over the drive, an amplitude limit held %.2f %% of its playing passes'
+                   % (self.hd_square / t, 100.0 * self.mapper.held / max(self.mapper.passes, 1)))
         if self.line[0] or self.line[2]:
             yield ('    response curve (knee at %.2f of the range, reached by the strongest actuator at amplitude %.2f): on the straight line '
                    'the strong motor %.1f %% of its playing time, the Switch low band %.1f %% of its own'
@@ -206,7 +217,8 @@ def run(path, engine, traction, out, listing=False, fast=False, rig=None):
     rows = []
     last_t = None
     guards, heat = (ss.DutyGuard(), ss.DutyGuard()), [0.0, 0.0]
-    shared = Shared(rig or calibrated(), engine, traction)
+    rig = rig or calibrated()
+    shared, lone = Shared(rig, engine, traction), Shared(rig, engine, traction, route='full')
     seen, events, kept, game = 0, [], {}, None
     for t, s in samples:
         game = game or getattr(s, 'game', None)
@@ -226,6 +238,7 @@ def run(path, engine, traction, out, listing=False, fast=False, rig=None):
             seen = synth.line.count
         if not fast:
             shared.step(frame, t, n)
+            lone.step(frame, t, n)
         if fast:                                         # the shifts only: the clock is all the render gives them
             synth._clock += n / ss.RATE
             continue
@@ -261,7 +274,7 @@ def run(path, engine, traction, out, listing=False, fast=False, rig=None):
         ss.DutyGuard.LIMIT, ss.DutyGuard.TAU, '  '.join(
             '%s held %.2f %% of its playing time, highest mean square %.2f' % (name, 100.0 * g.held / max(g.passes, 1), h)
             for name, g, h in zip(('strong', 'weak'), guards, heat))))
-    for line in shared.lines():
+    for line in list(shared.lines()) + list(lone.lines()):
         out(line)
     # steady cruising: the speed a second either side within 0.3 m/s
     step = max(int(round(1.0 / max(np.median(np.diff(t)), 1e-3))), 1)
