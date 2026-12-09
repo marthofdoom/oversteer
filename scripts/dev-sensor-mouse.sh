@@ -39,7 +39,7 @@ nodes() {       # the device nodes of the mouse interfaces of vendor:product $1,
     for dev in /sys/bus/usb/devices/*; do
         [ "$(cat "$dev/idVendor" 2>/dev/null):$(cat "$dev/idProduct" 2>/dev/null)" = "$1" ] || continue
         for face in "$dev":*; do
-            [ "$(cat "$face/bInterfaceClass" 2>/dev/null)$(cat "$face/bInterfaceProtocol" 2>/dev/null)" = "0302" ] || continue
+            [ "$(cat "$face/bInterfaceClass" 2>/dev/null)$(cat "$face/bInterfaceSubClass" 2>/dev/null)$(cat "$face/bInterfaceProtocol" 2>/dev/null)" = "030102" ] || continue
             find "$face/" -maxdepth 6 \( -name 'event[0-9]*' -o -name 'hidraw[0-9]*' \) 2>/dev/null | while read -r entry; do
                 case "$(basename "$entry")" in
                     event*) echo "/dev/input/$(basename "$entry")" ;;
@@ -85,7 +85,7 @@ cat > "$RULE" <<RULES
 # user: $WHO
 ACTION=="remove", GOTO="oversteer_dev_mouse_end"
 SUBSYSTEM!="input|hidraw", GOTO="oversteer_dev_mouse_end"
-SUBSYSTEMS=="usb", ATTRS{bInterfaceClass}=="03", ATTRS{bInterfaceProtocol}=="02", ENV{.OVERSTEER_DEV_MOUSE}="1"
+SUBSYSTEMS=="usb", ATTRS{bInterfaceClass}=="03", ATTRS{bInterfaceSubClass}=="01", ATTRS{bInterfaceProtocol}=="02", ENV{.OVERSTEER_DEV_MOUSE}="1"
 ENV{.OVERSTEER_DEV_MOUSE}!="1", GOTO="oversteer_dev_mouse_end"
 SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="$VID", ATTRS{idProduct}=="$PID", ENV{ID_INPUT_MOUSE}=="1", ENV{ID_INPUT_KEYBOARD}!="1", RUN+="$SETFACL -m u:$WHO:r \$devnode"
 SUBSYSTEM=="hidraw", KERNEL=="hidraw*", ATTRS{idVendor}=="$VID", ATTRS{idProduct}=="$PID", RUN+="$SETFACL -m u:$WHO:r \$devnode"

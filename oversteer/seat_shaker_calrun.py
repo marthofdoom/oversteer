@@ -1429,7 +1429,8 @@ def _rest(rig, out):
 def ladder(rig, out=print):
     """--replay's strength ladder, up to what a drive plays: each ERM motor at LADDER_ERM, the LRA controller at
     LADDER_HD x LADDER_HD_AMPS (under its measured limit where it has one), CHECK_ON s each with CHECK_OFF s of rest
-    (the motors' mean magnitude stays under a tenth). Every reading with its SNR; under cal.SNR_MIN it is "not
+    (at 0.8 with 0.7 s on and 1.3 s off the motors' mean magnitude is about 0.28, the mean square about 0.22, under
+    the 0.25 duty limit). Every reading with its SNR; under cal.SNR_MIN it is "not
     measurable at this level". Returns {'rows': [{'label', 'drive', 't_on', 't_off', 'hz', 'readings': {sensor:
     [value in m/s2, its noise, SNR]}, 'mouse': cal.mouse_figures or None, 'seen'}], 'noise', 'rest', 'mouse_floor',
     'clear': {actuator: whether a step of it was measurable on some sensor}}."""
@@ -2021,10 +2022,10 @@ def main(argv=None, tools=None):
                 return 0
             if stretch:
                 frames, marks, settings, info = stretch
-                before = ladder(rig, out)
+                ladder_res = ladder(rig, out)
                 rig.release_outputs()                    # (the shaker's own process opens and plays them next)
                 time.sleep(1.0)
-                replay(rig, frames, marks, live_player(settings, log, out), out, before=before, info=info,
+                replay(rig, frames, marks, live_player(settings, log, out), out, before=ladder_res, info=info,
                        record=None if args.no_store else os.path.join(os.path.dirname(LOG), time.strftime('replay-%Y%m%d-%H%M%S.npz')))
                 return 0
             if args.check or args.check_first:
