@@ -4589,9 +4589,13 @@ class FfbEngine:
                      '?' if cap is None else cap, '?' if gain is None else '%.0f' % (gain * 100.0 / 65535.0))
 
     def _gear_wanted(self):
-        """What ffb_gear_cross should read while our force fully plays on a gear drive with the guard on, else None."""
+        """What ffb_gear_cross should read while our force fully plays on a gear drive with the guard on, else None. Only for a wheel whose
+        stored calibration says the pathway is 'gear' (a wheel without a calibration: the table's drive type)."""
         if not self._gear_on or self._gear_drive != 'gear' or not self._range_wanted() or self._gear_level <= 0.0:
             return None
+        pathway = wheel_torque.pathway_of(self._wheel_req)
+        if pathway is not None and pathway != 'gear':
+            return None                  # the calibration measured a belt or direct pathway: no backlash to guard (not calibrated: the table's drive type)
         stage = self._dyn
         return ffb_gear.text(self._gear_level, bool(stage is not None and stage.removal), self._gear_flip)
 

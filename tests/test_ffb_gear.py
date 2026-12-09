@@ -32,16 +32,17 @@ def reversals(x, swing=0.0):
 
 
 def test_the_defaults_and_100_about_2_fs_per_s():
-    assert fg.text(fg.OVERALL_GEAR_GUARD_LEVEL) == '200 1500 800 3300 40000'
+    assert fg.text(fg.OVERALL_GEAR_GUARD_LEVEL) == '200 600 400 7500 40000'
     p, flip, band, rate, rejoin = fg.params(100)
-    assert (p, flip, band, rejoin) == (0.02, 0.15, 0.08, 40.0) and 1.95 < rate < 2.05
+    assert (p, flip, band, rejoin) == (0.02, 0.06, 0.04, 40.0) and 4.5 < rate < 4.65
+    assert (fg.PRELOAD + fg.BAND) / fg.RATE == pytest.approx(0.008)          # a crossing of 8 ms
 
 
 def test_the_flip_point_is_its_own_setting():
-    assert fg.text(61, flip_pct=3) == '200 300 800 3300 40000' and fg.text(61, flip_pct=30) == '200 3000 800 3300 40000'
+    assert fg.text(61, flip_pct=3) == '200 300 400 7500 40000' and fg.text(61, flip_pct=30) == '200 3000 400 7500 40000'
     assert fg.params(61)[3] == fg.params(61, flip_pct=30)[3]
     assert fg.reversal_late_ms(61, flip_pct=30) > fg.reversal_late_ms(61) > fg.reversal_late_ms(61, flip_pct=3)
-    assert fg.reversal_late_ms(61) == pytest.approx(26, abs=2)
+    assert fg.reversal_late_ms(61) < 2.0 and fg.reversal_late_ms(61, flip_pct=15) > 5 * fg.reversal_late_ms(61)
 
 
 def test_level_is_continuous_in_steps_of_1_percent():
@@ -61,7 +62,7 @@ def test_level_zero_is_off_and_low_levels_stay_inside_the_drivers_limits():
 
 
 def test_friction_removal_halves_the_preload():
-    assert fg.text(fg.OVERALL_GEAR_GUARD_LEVEL, True) == '100 1500 800 3300 40000'
+    assert fg.text(fg.OVERALL_GEAR_GUARD_LEVEL, True) == '100 600 400 7500 40000'
 
 
 def test_small_noise_does_not_reverse_and_the_preload_holds():
@@ -81,7 +82,7 @@ def test_a_small_excursion_past_zero_does_not_flip():
     stage = fg.Crossing()
     out = run(stage, [0.2] * 10 + [-0.05] * 200)
     assert stage.side == 1 and out[-1] == pytest.approx(fg.PRELOAD)
-    assert run(stage, [-0.14] * 50)[-1] == pytest.approx(fg.PRELOAD)         # still under the flip
+    assert run(stage, [-0.055] * 50)[-1] == pytest.approx(fg.PRELOAD)        # still under the flip
 
 
 def test_a_flip_goes_through_zero_at_the_rate_then_rejoins_fast():
@@ -180,7 +181,7 @@ def test_written_while_our_force_plays_and_off_at_hand_back(tmp_path):
     engine, path, t = gear_play(tmp_path)
     engine.set_gear_guard(True, 61, 'gear')
     t = step_for(engine, t)
-    assert gear(path) == '200 1500 800 3300 40000'
+    assert gear(path) == '200 600 400 7500 40000'
     engine._fade_out(t, 'test')
     assert gear(path) == '0 0 0 0 0'
     engine.stop()
@@ -216,7 +217,7 @@ def test_removal_halves_what_is_written(tmp_path):
     engine.set_gear_guard(True, 61, 'gear')
     engine.set_dynamics(True, True, True)
     step_for(engine, t)
-    assert gear(path) == '100 1500 800 3300 40000'
+    assert gear(path) == '100 600 400 7500 40000'
     engine.stop()
 
 
@@ -273,12 +274,12 @@ def test_drive_table_and_unknown():
 
 
 def test_profile_flip_default_clamp_and_the_retired_column_key(tmp_path, caplog):
-    assert Model._texture_defaults(True, wid.LG_G29)['countersteer_gear_flip'] == 15
+    assert Model._texture_defaults(True, wid.LG_G29)['countersteer_gear_flip'] == 6
     assert Model._texture_defaults(False, wid.LG_G29)['countersteer_gear_flip'] is None
     model = object.__new__(Model)
     model.ui, model.data = None, {}
     model.set_if_changed = lambda key, value: model.data.update({key: value}) or True
-    assert model.get_countersteer_gear_flip() == 15
+    assert model.get_countersteer_gear_flip() == 6
     model.set_countersteer_gear_flip(99)
     assert model.get_countersteer_gear_flip() == 30
     model.set_countersteer_gear_flip(1)
@@ -321,3 +322,49 @@ def test_explicit_value_wins_over_the_drive_default():
     model.data.update(countersteer_gear_guard=None, countersteer_wheel_drive='gear')
     assert model.get_countersteer_gear_guard() is True
     assert model.get_countersteer_wheel_drive() == 'gear'
+
+
+# --- the continuous stage and the pathway gate (2026-12-09) ---
+
+def test_the_crossfade_swallows_no_reversal_and_never_holds_a_side():
+    # a small force swinging through zero every 20 ms (the latch held its side for these): every reversal comes out, the crossing taking ~8 ms
+    stage = fg.Crossfade()
+    force = [0.01 * (1 if (i // 10) % 2 == 0 else -1) for i in range(1000)]          # 100 reversals of a 1 % force
+    out = [stage.step(f, DT) for f in force]
+    assert reversals(force) == 99 and reversals(out) == 99
+    late = [next(j for j in range(i, i + 10) if (out[j] > 0) == (force[i] > 0)) - i for i in range(10, 990, 10)]
+    assert max(late) * DT <= 0.011
+    big = fg.Crossfade()
+    run_c = [big.step(f, DT) for f in [0.5] * 10 + [-0.5] * 60]
+    assert run_c[10 + 5] < 0.0 or run_c[10 + 8] < 0.0                                   # across zero within a few ms
+    assert run_c[-1] == -0.5
+
+
+def test_the_crossfade_is_continuous_in_the_force_and_hands_over_to_it_by_twice_the_flip():
+    stage = fg.Crossfade()
+    assert stage.weight(0.0) == 1.0 and stage.weight(fg.FLIP) == 1.0 and stage.weight(2 * fg.FLIP) == 0.0
+    ws = [stage.weight(i * 0.001) for i in range(0, 200)]
+    assert all(b <= a + 1e-12 for a, b in zip(ws, ws[1:])) and max(abs(a - b) for a, b in zip(ws, ws[1:])) < 0.05
+    for f in (0.13, 0.3, -0.5, 0.9):
+        stage = fg.Crossfade()
+        stage.step(f, DT)
+        assert stage.step(f, DT) == pytest.approx(f)                                    # above 2 x flip: the force itself
+    steady = fg.Crossfade()
+    out = [steady.step(0.009 * math.sin(2 * math.pi * 3 * i * DT), DT) for i in range(2000)]
+    assert max(abs(a - b) for a, b in zip(out, out[1:])) <= fg.RATE * DT * 1.01 + 0.002     # no jump larger than the crossing's rate
+
+
+def test_a_wheel_calibrated_as_belt_or_direct_gets_no_guard_a_gear_one_does(tmp_path):
+    for pathway, expect in (('gear', True), ('belt', False), ('direct', False), (None, True)):
+        engine, path, t = gear_play(_sub(tmp_path, pathway or 'none'))
+        engine.set_wheel_result({'pathway': pathway} if pathway else None)
+        engine.set_gear_guard(True, 61, 'gear')
+        t = step_for(engine, t)
+        assert (gear(path) == fg.text(61)) is expect
+        engine.stop()
+
+
+def _sub(tmp_path, name):
+    path = tmp_path / name
+    path.mkdir()
+    return path

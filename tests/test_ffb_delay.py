@@ -9,6 +9,22 @@ from oversteer import ffb_delay as fd, ffb_engine as fe, ffb_forza, ffb_gear as 
 OFF = {'gear_guard': False, 'gear_level': 61, 'rbr_cut_hz': 120}
 GEAR = {'drive': 'gear', 'fit_latency_ms': None}
 DEFAULT = {'gear_guard': True, 'gear_level': fg.OVERALL_GEAR_GUARD_LEVEL, 'rbr_cut_hz': 30}
+RESEARCH = dict(DEFAULT, gear_flip=15)           # the 2026-11-04 research's flip of 15 % (with its band and rate: the `research` fixture)
+
+
+@pytest.fixture
+def research(monkeypatch):
+    """The research's band (8 %) and rate (3.3 FS/s at level 61) the gear tests below were written against; the defaults since
+    2026-12-09 are a flip of 6 %, a band of 4 % and 7.5 FS/s."""
+    monkeypatch.setattr(fg, 'BAND', 0.08)
+    monkeypatch.setattr(fg, 'RATE', 3.3)
+
+
+def test_the_new_defaults_stay_far_under_the_soft_limit_even_at_the_strongest_level():
+    for game in fd.SOURCE_MS:
+        assert fd.estimated_total_ms(game, dict(DEFAULT, gear_level=100), GEAR) < fd.DELAY_SOFT_MS
+        assert fd.soft_level(game, DEFAULT, GEAR) is None
+    assert fd.gear_ms(DEFAULT, GEAR) < 2.0
 
 
 @pytest.mark.parametrize('game,expect', [('rbr', 2.0 + 5.0), ('acr', 3.0 + 5.0), ('beamng', 3.0 + 5.0),
@@ -43,7 +59,7 @@ def test_wheel_latency_from_the_fit_when_known():
 
 @pytest.mark.parametrize('rate,flip,late', [(3.3, 6, 22), (2.0, 6, 40), (1.0, 6, 90), (0.5, 6, 190), (3.3, 15, 26), (2.0, 15, 44),
                                             (1.0, 15, 94), (3.3, 25, 30)])
-def test_the_crossing_matches_the_research_sweep(rate, flip, late):
+def test_the_crossing_matches_the_research_sweep(research, rate, flip, late):
     level = fg.RATE * fg.OVERALL_GEAR_GUARD_LEVEL / rate
     if level > 100.0:                            # past the slider's end, the formula itself
         values = (fg.PRELOAD, flip / 100.0, fg.BAND, rate, fg.REJOIN)
@@ -58,10 +74,10 @@ def test_the_crossing_matches_the_research_sweep(rate, flip, late):
     assert got == pytest.approx(late, abs=2.0)
 
 
-def test_the_flip_point_moves_the_estimate_and_the_mark():
+def test_the_flip_point_moves_the_estimate_and_the_mark(research):
     low, high = dict(DEFAULT, gear_flip=3), dict(DEFAULT, gear_flip=30)
-    assert fd.estimated_total_ms('rbr', low, GEAR) < fd.estimated_total_ms('rbr', DEFAULT, GEAR) < fd.estimated_total_ms('rbr', high, GEAR)
-    assert fd.soft_level('rbr', low, GEAR) > fd.soft_level('rbr', DEFAULT, GEAR) > fd.soft_level('rbr', high, GEAR)
+    assert fd.estimated_total_ms('rbr', low, GEAR) < fd.estimated_total_ms('rbr', RESEARCH, GEAR) < fd.estimated_total_ms('rbr', high, GEAR)
+    assert fd.soft_level('rbr', low, GEAR) > fd.soft_level('rbr', RESEARCH, GEAR) > fd.soft_level('rbr', high, GEAR)
 
 
 @pytest.mark.parametrize('level', [100, 81, 61, 40])
@@ -91,13 +107,13 @@ def test_the_threshold_is_strict():
     assert not fd.over_soft(50.0) and fd.over_soft(50.01)
 
 
-def test_the_strongest_end_reads_over_on_rbr():
-    assert fd.over_soft(fd.estimated_total_ms('rbr', dict(DEFAULT, gear_level=100), GEAR))
+def test_the_strongest_end_reads_over_on_rbr(research):
+    assert fd.over_soft(fd.estimated_total_ms('rbr', dict(RESEARCH, gear_level=100), GEAR))
 
 
-def test_the_50_ms_level_on_rbr_with_the_defaults():
-    level = fd.soft_level('rbr', DEFAULT, GEAR)
-    assert fd.estimated_total_ms('rbr', dict(DEFAULT, gear_level=level), GEAR) == pytest.approx(50.0, abs=0.01)
+def test_the_50_ms_level_on_rbr_with_the_research_defaults(research):
+    level = fd.soft_level('rbr', RESEARCH, GEAR)
+    assert fd.estimated_total_ms('rbr', dict(RESEARCH, gear_level=level), GEAR) == pytest.approx(50.0, abs=0.01)
     assert fg.params(level)[3] == pytest.approx(2.5, abs=0.1)        # flip 15 %
     # at the flip of 6 % it was asked for at first, near 2.3 FS/s
     assert fg.params(fd.soft_level('rbr', dict(DEFAULT, gear_flip=6), GEAR))[3] == pytest.approx(2.3, abs=0.1)
@@ -114,8 +130,8 @@ def test_the_50_ms_level_separates_each_game(game):
         assert fd.estimated_total_ms(game, dict(DEFAULT, gear_level=level + 0.5), GEAR) > 50.0
 
 
-def test_a_stronger_cut_moves_the_mark_down():
-    assert fd.soft_level('rbr', dict(DEFAULT, rbr_cut_hz=15), GEAR) < fd.soft_level('rbr', DEFAULT, GEAR)
+def test_a_stronger_cut_moves_the_mark_down(research):
+    assert fd.soft_level('rbr', dict(RESEARCH, rbr_cut_hz=15), GEAR) < fd.soft_level('rbr', RESEARCH, GEAR)
 
 
 def test_no_mark_on_belt_or_direct():
@@ -134,7 +150,7 @@ def test_it_never_changes_a_setting():
     assert settings == before
 
 
-def test_the_guis_view():
+def test_the_guis_view(research):
     from oversteer.gui import Gui
     model = types.SimpleNamespace(
         get_countersteer_wheel_drive=lambda: 'gear', get_countersteer_gear_guard=lambda: True,
@@ -150,7 +166,7 @@ def test_the_guis_view():
     assert Gui.countersteer_delay(gui)['rbr_cut']['over'] is False
 
 
-def test_take_over_line_mentions_it():
+def test_take_over_line_mentions_it(research):
     engine = fe.FfbEngine.__new__(fe.FfbEngine)
     engine._gear_on, engine._gear_level, engine._gear_drive, engine._gear_flip, engine._dyn, engine._mode = True, 100.0, 'gear', 15.0, None, 'rbr'
     engine.rbr_rack = types.SimpleNamespace(cut_hz=30.0)
