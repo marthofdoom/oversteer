@@ -548,7 +548,7 @@ class HdMapper:
 
     def traction(self, parts, now, route='full', split=SPLIT_HZ):
         """(the pulse's amplitude now, the event's strength, the low band's carrier Hz or None for the resonance, the
-        high share of the event for this output); None where the tyres grip. The share (1 for the full mix) is the
+        high share of the event for this output, the pulse's amplitude where it is on); None where the tyres grip. The share (1 for the full mix) is the
         crossover's at the event's own frequency: the tread frequency where a rolling tyre gives one, else the
         frequency the synth renders that part at (TRACTION_HZ); the pad weighs the same part by the low share of that one
         frequency (`seat_shaker.part_gains`), so the two add up to one part."""
@@ -565,10 +565,10 @@ class HdMapper:
             return lr_weights(traction_frequency(parts, part), split)[1] if route == 'high' else 1.0
         if chatter >= spin and chatter >= slide:
             self._chatter = (self._chatter + dt * (parts.get('lock_rate') or CHATTER_RATE[kind])) % 1.0
-            return ((strength if self._chatter < 0.5 else 0.0), strength, self.carrier(parts.get('v_braked')), share(kind))
+            return ((strength if self._chatter < 0.5 else 0.0), strength, self.carrier(parts.get('v_braked')), share(kind), strength)
         if spin >= slide:
-            return ((strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spinning')), share('spin'))
-        return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, None, share('slide')
+            return ((strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spinning')), share('spin'), strength)
+        return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, None, share('slide'), 0.6 * strength
 
     def bands(self, parts, now=0.0, route='full', split=SPLIT_HZ, scale=1.0):
         """(left, right), each (low Hz, low amplitude, high Hz, high amplitude), the two the same; None for silence.
@@ -627,15 +627,27 @@ class HdMapper:
         high_hz = RESONANCE[1]
         high = engine_level(high_hz, self.boost, 'high') if engine is not None else 0.0
         if traction is not None:
-            pulse, strength, carrier, tshare = traction
-            pulse *= scale * tshare
-            high = felt(high_hz, pulse, 'high', tshare)
-            if strength >= STRONG:                      # both bands around resonance, nothing between the pulses
-                low_hz, low = RESONANCE[0], felt(RESONANCE[0], pulse, fade=tshare)
-                if carrier is not None:
-                    shares = self.weights(carrier)
-                    level = felt(carrier, pulse, fade=tshare)             # (the event's level, felt: once, then shared)
-                    low_hz, low, high_hz, high = carrier, level * shares[0], 2.0 * carrier, level * shares[1]
+            pulse, strength, carrier, tshare, peak = traction
+
+            def event(level):
+                """The event's (Hz, amplitude) on the low band (None below STRONG) and the high band at pulse `level`."""
+                level *= scale * tshare
+                t_low, t_high = None, (high_hz, felt(high_hz, level, 'high', tshare))
+                if strength >= STRONG:                  # both bands around resonance, nothing between the pulses
+                    t_low = (RESONANCE[0], felt(RESONANCE[0], level, fade=tshare))
+                    if carrier is not None:
+                        shares = self.weights(carrier)
+                        level = felt(carrier, level, fade=tshare)         # (the event's level, felt: once, then shared)
+                        t_low, t_high = (carrier, level * shares[0]), (2.0 * carrier, level * shares[1])
+                return t_low, t_high
+            # beside a pad, the event takes a band over only where, with its pulse on, it is felt louder there than the
+            # engine: an output that carries almost none of it (its share faded to 0) keeps its engine. The full mix
+            # always plays the event over the engine.
+            (on_low, on_high), (t_low, t_high) = event(peak), event(pulse)
+            if t_low is not None and (route != 'high' or on_low[1] >= low):
+                low_hz, low = t_low
+            if route != 'high' or on_high[1] >= high:
+                high_hz, high = t_high
         if self.limits:                                 # (protection: under where the response stopped being linear)
             ceilings = amp_limit(self.limits, low_hz), amp_limit(self.limits, high_hz)
             self.passes += 1

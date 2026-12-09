@@ -167,6 +167,19 @@ def test_traction_pulses_at_resonance_and_a_strong_event_mutes_the_engine():
     assert hd.HdMapper().bands(dict(engine, lock=2.0, slide=2.0), 0.0)[0][3] == 1.0
 
 
+def test_an_event_this_output_carries_none_of_leaves_the_engine_on_its_bands():
+    engine = {'hz': 200.0, 'engine': 0.4}
+    alone = hd.HdMapper().bands(engine, 0.0, 'high', 80.0)[0]
+    # a strong slide at 42 Hz: the pad has it, this output's share is faded to nothing: the engine plays on
+    for _ in range(20):
+        side = hd.HdMapper().bands(dict(engine, slide=1.0), 0.0, 'high', 80.0)[0]
+        assert side == alone and side[1] > 0.0
+    # the same strong event as the whole mix (share 1): the pulses take both bands, as before
+    full = hd.HdMapper()
+    sides = {full.bands(dict(engine, slide=1.0), 0.0)[0] for _ in range(50)}
+    assert sides <= {(160.0, 0.6, 320.0, 0.6), (160.0, 0.0, 320.0, 0.0)} and len(sides) == 2
+
+
 def test_a_rolling_tyres_tread_frequency_is_the_carrier_and_the_fold_has_no_jump():
     mapper = hd.HdMapper()
     assert mapper.carrier(4.5) == 150.0                                    # 4.5 m/s over 30 mm: 150 Hz, in the band
