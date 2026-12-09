@@ -999,6 +999,13 @@ def tone_noise(stream, hz, piece_s, search=None, tries=None):
     return max(fits) if fits else None
 
 
+READ_SNR = None                  # the SNR a reading counts from where it is not SNR_MIN: a seated run sets SEATED_SNR_MIN (seated_units); None: SNR_MIN
+
+
+def read_snr():
+    return SNR_MIN if READ_SNR is None else READ_SNR
+
+
 def snr(value, noise):
     """A reading over the noise it is read on (amplitudes); None where either is missing or the noise is 0."""
     if value is None or not noise or noise <= 0.0:
@@ -1007,9 +1014,9 @@ def snr(value, noise):
 
 
 def measurable(value, noise):
-    """Whether a reading may be used as a number: SNR_MIN x the noise or more."""
+    """Whether a reading may be used as a number: SNR_MIN x the noise or more (READ_SNR where a seated run sets it)."""
     ratio = snr(value, noise)
-    return ratio is not None and ratio >= SNR_MIN
+    return ratio is not None and ratio >= read_snr()
 
 
 def above(value, floor):
@@ -1207,15 +1214,15 @@ def hd_point(ladder, noise_tone):
     gain, detect = {}, {}
     for s in sensors:
         floor = (noise_tone or {}).get(s) or 0.0
-        seen = [(a, v[s]) for a, v in ladder if v.get(s) is not None and v[s] >= SNR_MIN * floor and v[s] > 0.0]
+        seen = [(a, v[s]) for a, v in ladder if v.get(s) is not None and v[s] >= read_snr() * floor and v[s] > 0.0]
         if len(seen) >= 2:
             gain[s] = sum(a * r for a, r in seen) / sum(a * a for a, _r in seen)
-            detect[s] = SNR_MIN * floor / gain[s] if gain[s] > 0.0 else None
+            detect[s] = read_snr() * floor / gain[s] if gain[s] > 0.0 else None
         else:
             gain[s], detect[s] = None, None
     seen_from = None
     for a, views in sorted(ladder, reverse=True):
-        if not any(v is not None and v > 0.0 and v >= SNR_MIN * ((noise_tone or {}).get(s) or 0.0) for s, v in views.items()):
+        if not any(v is not None and v > 0.0 and v >= read_snr() * ((noise_tone or {}).get(s) or 0.0) for s, v in views.items()):
             break
         seen_from = a
     top = max(ladder, key=lambda row: row[0])[1] if ladder else {}
@@ -1253,7 +1260,7 @@ def hd_onset(rows, floor_tone, floor_rms, spread=None):
             if line - sine > max(under * line, TONE_DETECT * floor_tone) \
                     or (rest > DETECT * floor_rms and beside > usual + BESIDE):
                 return amp
-        if sine >= SNR_MIN * floor_tone and sine > 0.0:        # (a step is on the line only as a number: measurable)
+        if sine >= read_snr() * floor_tone and sine > 0.0:        # (a step is on the line only as a number: measurable)
             seen.append((amp, sine, beside))
     return None
 
@@ -1511,7 +1518,10 @@ def store(results, pair=None, now=None):
         data['levelled'] = True
     for key, item in results.items():
         item = dict(item, date=date)
-        history = list((data['devices'].get(key) or {}).get('history') or ())
+        before = data['devices'].get(key) or {}
+        history = list(before.get('history') or ())
+        if bool((item.get('conditions') or {}).get('seated')) != bool((before.get('conditions') or {}).get('seated')):
+            history = []                   # (a seated run's levels are not the empty chair's: no wear is read between the two, the history starts again)
         this = summary(item)
         item['wear'] = drift(history[-1], this) if history else []
         item['history'] = (history + [this])[-HISTORY:]
@@ -1574,6 +1584,48 @@ SEATED_HP_HZ = 10.0              # Hz: a person's own movements (breathing, shif
 SEATED_NOISE_X = 3.0             # x the empty chair's phone noise: a rest noisier than this is "sit still", its readings are refused
 
 
+SEATED_SNR_MIN = 3.0             # x the phone's noise a seated reading counts from (SNR_MIN is 10: seated, the phone reads a DualShock's motors at 6 to 60 mg against 1.5 mg of noise,
+#                                  and the noise's power is taken off, so a reading at 3 x is good to a few percent)
+SEATED_FEEL_SNR = 8.0            # x the phone's high-passed noise at rest = what a seated driver feels as "just": the seated calibration's feel level (SEATED_FEEL_MG)
+FEEL_UNIT = ss.FEEL_MG           # the shipped feel threshold in mg: what the shaker's curves are in (seat_shaker_process: units of FEEL_MG)
+
+
+def seated_feel_mg(noise_hp):
+    """The seated feel level in mg from the phone's high-passed noise at rest (m/s2): SEATED_FEEL_SNR x it (about 12 mg on the first seated hardware run: the
+    empty chair's 100 mg x the x0.12 the pad's strong motor read seated over empty). A driver's seat surface moves about a tenth of the bare seat's, so the
+    100 mg of the empty chair is not a seated level; the measured response shape and this level are the seated calibration."""
+    return SEATED_FEEL_SNR * float(noise_hp) / G * 1000.0
+
+
+def seated_units(feel_mg):
+    """A context manager: for the analysis of a seated run the feel threshold is `feel_mg` (seat_shaker.FEEL_MG, which every floor, start and curve here is
+    judged against) and a reading counts from SEATED_SNR_MIN; both are put back on exit."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def units():
+        global READ_SNR
+        before = (ss.FEEL_MG, READ_SNR)
+        ss.FEEL_MG, READ_SNR = float(feel_mg), SEATED_SNR_MIN
+        try:
+            yield
+        finally:
+            ss.FEEL_MG, READ_SNR = before
+    return units()
+
+
+def scale_levels(motor, gain):
+    """A motor entry (erm_motor's) with every level in mg at the seat times `gain`: a seated run is analysed against the seated feel level and stored in the
+    shaker's units (the feel level there is FEEL_UNIT: gain = FEEL_UNIT / the seated feel level), so that its curve starts at FEEL_UNIT as the empty chair's does."""
+    out = dict(motor)
+    if out.get('curve'):
+        out['curve'] = [[m, mg * gain] for m, mg in out['curve']]
+    out['steps'] = [dict(r, **({'seat': r['seat'] * gain} if r.get('seat') else {})) for r in out.get('steps') or ()]
+    if isinstance(out.get('full'), dict) and out['full'].get('seat'):
+        out['full'] = dict(out['full'], seat=out['full']['seat'] * gain)
+    return out
+
+
 def highpass(stream, cutoff=SEATED_HP_HZ):
     """`stream` with what is under `cutoff` Hz taken off (a FFT ramp from half the cutoff to the cutoff; the samples taken as even in time,
     the phone's are within 0.01 ms). Read a window with margin around it and cut it again: the ends of a short piece ring."""
@@ -1621,12 +1673,16 @@ def seated_curve(rows):
 
 
 def seated_floors(empty, ratios, grid):
-    """The Switch's seated floors: the empty chair's low-band floors ([[Hz, floor]]) divided by the seated / empty response `ratios` ([[Hz, ratio]] of the
-    both-actuators sweep, phone against phone) at that frequency, interpolated on log frequency between the two neighbouring tones of `grid` that were both
-    read; a frequency without that keeps the empty chair's floor (so refused and unseen frequencies, and the ladder's shape, stay). At most FLOOR_MAX
-    ('unfeelable' in the flags where it would be more). [[Hz, floor, flags]]."""
+    """The Switch's seated floors: the empty chair's low-band floors ([[Hz, floor]]) shifted by the SHAPE of the seated response, not its level: the seated /
+    empty response `ratios` ([[Hz, ratio]] of the both-actuators sweep, phone against phone) over their median (a driver's seat moves about a tenth of the
+    bare seat's at every frequency, which is no reason for the floors to be ten times higher: that was the empty chair's 100 mg rule applied to a seat that
+    never shows 100 mg). The floor at a frequency is the empty chair's divided by its ratio over the median, interpolated on log frequency between the two
+    neighbouring tones of `grid` that were both read; a frequency without that keeps the empty chair's floor (so refused and unseen frequencies, and the
+    ladder's shape, stay). At most FLOOR_MAX ('unfeelable' in the flags where it would be more: a frequency the seat shows under a tenth of its usual).
+    [[Hz, floor, flags, ratio over the median]]."""
     from .seat_shaker_hd import FLOOR_MAX
     have = dict((float(h), float(r)) for h, r in ratios or () if r)
+    middle = sorted(have.values())[len(have) // 2] if have else None
     grid = sorted(float(g) for g in grid or ())
     out = []
     for hz, floor in sorted((float(h), float(f)) for h, f in empty or ()):
@@ -1634,7 +1690,7 @@ def seated_floors(empty, ratios, grid):
         for g0, g1 in zip(grid, grid[1:]):
             if g0 <= hz <= g1 and g0 in have and g1 in have:
                 x = math.log(hz / g0) / math.log(g1 / g0)
-                ratio = math.exp(math.log(have[g0]) + x * (math.log(have[g1]) - math.log(have[g0])))
+                ratio = math.exp(math.log(have[g0]) + x * (math.log(have[g1]) - math.log(have[g0]))) / middle
                 break
         need = floor / ratio if ratio else floor
         out.append([hz, round(min(need, FLOOR_MAX), 3), [] if need <= FLOOR_MAX else ['unfeelable'], round(ratio, 3) if ratio else None])

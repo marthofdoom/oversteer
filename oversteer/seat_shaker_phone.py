@@ -9,6 +9,7 @@ every request has a timeout; a phone that stops answering is said once and the r
 
 import json
 import math
+import time
 import urllib.request
 
 from . import seat_shaker_cal as cal
@@ -73,6 +74,8 @@ class Phone:
         self.timeout, self.out = timeout, out
         self.opener = opener or _open
         self.warned = False
+        self.last = None                                   # the newest record finish() fetched
+        self.started = None                                # (before, after) of the last start() on time.monotonic (the run's clock): the phone's own t = 0 lies between
 
     def _get(self, path, timeout=None):
         if not path.startswith(ALLOWED):
@@ -90,12 +93,14 @@ class Phone:
 
     def start(self):
         """Clear and start the recording; False (said) where the phone does not answer."""
+        before = time.monotonic()
         try:
             self._get('/control?cmd=clear')
             self._get('/control?cmd=start')
         except Exception as e:                          # (http.client's IncompleteRead and BadStatusLine are no OSError)
             self._warn("did not answer ({})".format(e))
             return False
+        self.started = (before, time.monotonic())
         self.out("  phone recording: {}".format(self.base))
         return True
 
@@ -142,7 +147,8 @@ class Phone:
         if len(whole) < 100:
             self._warn("its record is empty")
             return None
-        return {'t': whole[:, 0], 'a': whole[:, 1:]}
+        self.last = {'t': whole[:, 0], 'a': whole[:, 1:]}            # (kept: a record that could not be aligned is still the user's seat time)
+        return self.last
 
 
 def _power(t, a):
@@ -165,8 +171,8 @@ def _envelope(t, power, n, scale=1.0):
     return np.sqrt(total / np.maximum(count, 1))
 
 
-def _correlate(x, y):
-    """(best lag in bins of y against x, the normalised correlation there): x[i + lag] ~ y[i]."""
+def _correlate(x, y, within=None):
+    """(best lag in bins of y against x, the normalised correlation there): x[i + lag] ~ y[i]; `within` (low, high): only lags in that range of bins."""
     import numpy as np
     x, y = x - x.mean(), y - y.mean()
     size = 1 << int(math.ceil(math.log2(len(x) + len(y))))
@@ -174,6 +180,8 @@ def _correlate(x, y):
     lags = np.concatenate([cross[:len(x)], cross[size - len(y) + 1:]])
     where = np.concatenate([np.arange(len(x)), np.arange(-len(y) + 1, 0)])
     norm = math.sqrt(float((x ** 2).sum() * (y ** 2).sum())) or 1.0
+    if within is not None:
+        lags = np.where((where >= within[0]) & (where <= within[1]), lags, -np.inf)
     k = int(np.argmax(lags))
     return int(where[k]), float(lags[k]) / norm
 
@@ -208,6 +216,47 @@ def align(data, reference):
     return {'offset': r0 + lag * ENV_DT, 'scale': scale, 'score': score}
 
 
+SCHEDULE_SCALE = (0.998, 1.002)  # the phone's clock against the run's when the schedule aligns it (measured 1.000 +/- 0.0005: a wider search fits noise)
+START_SLACK_S = 1.5              # s: the phone's own t = 0 is within this of the run's clock when its start was asked (the pattern of a pass repeats every few seconds: without it the search takes a neighbour)
+SCHEDULE_EDGE_S = 6.0            # s of the model either side of the first and last step
+
+
+def align_schedule(data, windows, started, scale_range=SCHEDULE_SCALE, slack=START_SLACK_S):
+    """Where the phone's record lies on the run's clock, found from what the run played: `windows` [(t0, t1)] are the stretches of the run clock
+    that something was driven, and the offset (and a scale within `scale_range`) is the one at which the envelope of the phone's high-passed record
+    follows that on/off pattern best, the offset within `slack` s of `started` (the run's clock when the phone was told to start, (before, after) or one time). {'offset',
+    'scale', 'score'} as align's, or None. The seated body damps the controllers' own sensors, so the
+    reference of align is weak there; the schedule is exact (the drive times are the run's own clock), and the phone's clock is good to 0.05 %."""
+    import numpy as np
+    windows = sorted((float(a), float(b)) for a, b in windows or () if b > a)
+    if not windows or data is None or len(data['t']) < 200 or started is None:
+        return None
+    first, last = (started, started) if isinstance(started, (int, float)) else started
+    r0 = windows[0][0] - SCHEDULE_EDGE_S
+    n = int((windows[-1][1] + SCHEDULE_EDGE_S - r0) / ENV_DT) + 1
+    model = np.zeros(n)
+    for a, b in windows:
+        model[max(int((a - r0) / ENV_DT), 0):max(int((b - r0) / ENV_DT), 0)] = 1.0
+    power = _power(data['t'], data['a'])
+    best = None
+
+    def trial(scale):
+        nonlocal best
+        span = int(float(data['t'][-1]) * scale / ENV_DT) + 1
+        env = np.sqrt(_envelope(data['t'], power, span, scale))
+        lag, score = _correlate(model, env, (int((first - slack - r0) / ENV_DT), int((last + slack - r0) / ENV_DT)))
+        if best is None or score > best[0]:
+            best = (score, scale, lag)
+    lo, hi = scale_range
+    for scale in np.linspace(lo, hi, 9):
+        trial(float(scale))
+    centre = best[1]
+    for scale in np.linspace(centre - 0.0005, centre + 0.0005, 11):
+        trial(float(scale))
+    score, scale, lag = best
+    return {'offset': r0 + lag * ENV_DT, 'scale': scale, 'score': score}
+
+
 def to_stream(data, fit):
     """The phone's record as a cal.Stream on the run's clock (no gyro)."""
     import numpy as np
@@ -236,20 +285,22 @@ def tone_line(hz, rate):
     return hz, bool(rate) and (abs(hz - rate / 2.0) < cal.NYQUIST_BAND or abs(hz - rate) < cal.RATE_BAND)
 
 
-def attach(rig, reference, out=print):
-    """The phone's record, fetched and aligned to the run's clock by `reference` ({sensor: cal.Stream}). Returns
-    {'stream', 'noise' (at its quietest stretch), 'scale', 'rate', 'fit': {'offset', 'scale', 'score'}, 'raw'} or None
-    (said): nothing here may stop a pass, whatever the phone or the record is. The phone is a report, never an input
-    of a decision."""
-    phone = getattr(rig, 'phone', None)
-    if phone is None:
-        return None
+def prepare(data, reference, drives, started, out=print):
+    """A fetched record `data` aligned to the run's clock and read for its noise: {'stream', 'noise' (at its quietest stretch), 'scale', 'rate', 'fit':
+    {'offset', 'scale', 'score'}, 'raw': data, 'drives', 'how'} or None (said). The offset and scale come from what the run played (`drives` [(start, end)],
+    `started` the run's clock when the phone was told to start: align_schedule) where there is a schedule; from the correlation with `reference` (a
+    cal.Stream of a controller's motion sensor) where there is none or it does not fit."""
     try:
-        data = phone.finish()
-        if data is None:
-            return None
-        ref = reference.get('erm') or next((s for s in reference.values() if s is not None), None)
-        fit = align(data, ref)
+        fit, how = None, 'the controllers\' sensor'
+        if drives and started is not None:
+            # (what the run played is exact on the run's clock and needs no controller sensor: the seated body damps those, and a free scale fitted to
+            # their envelope found +0.46 % on a clock that is good to 0.05 %, and an offset half a second out)
+            fit = align_schedule(data, drives, started)
+            how = 'the schedule'
+            if fit is not None and fit['score'] < SCORE_MIN:
+                fit = None
+        if fit is None:
+            fit, how = align(data, reference), 'the controllers\' sensor'
         if fit is None or fit['score'] < SCORE_MIN:
             out("  phone: its record could not be aligned with the run (correlation {}): going on without it".format(
                 'none' if fit is None else '{:.2f}'.format(fit['score'])))
@@ -262,6 +313,26 @@ def attach(rig, reference, out=print):
     except Exception as e:
         out("  phone: its record could not be used ({}): going on without it".format(e))
         return None
-    out("  phone: {:.0f} Hz, its clock {:+.2f} % against the run's (correlation {:.2f}), noise {:.2f} mg at rest".format(
-        n['rate'] or 0.0, 100.0 * (fit['scale'] - 1.0), fit['score'], 1000.0 * n['a'] / cal.G))
-    return {'stream': stream, 'noise': n, 'scale': cal.scale_of(n), 'rate': n['rate'], 'fit': fit, 'raw': data}
+    out("  phone: {:.0f} Hz, its clock {:+.2f} % against the run's (correlation {:.2f}, aligned by {}), noise {:.2f} mg at rest".format(
+        n['rate'] or 0.0, 100.0 * (fit['scale'] - 1.0), fit['score'], how, 1000.0 * n['a'] / cal.G))
+    return {'stream': stream, 'noise': n, 'scale': cal.scale_of(n), 'rate': n['rate'], 'fit': fit, 'raw': data, 'drives': drives, 'how': how}
+
+
+def attach(rig, reference, out=print):
+    """The phone's record, fetched and aligned to the run's clock (prepare) by the run's drive log (rig.drive_log since the phone was started) where
+    the rig keeps one, else by `reference` ({sensor: cal.Stream}). Returns prepare's dict or None (said): nothing here may stop a pass, whatever the
+    phone or the record is. The phone is a report, never an input of a decision."""
+    phone = getattr(rig, 'phone', None)
+    if phone is None:
+        return None
+    try:
+        data = phone.finish()
+        if data is None:
+            return None
+        ref = reference.get('erm') or next((s for s in reference.values() if s is not None), None)
+        started = getattr(phone, 'started', None)
+        drives = [w for w in (getattr(rig, 'drive_log', None) or ()) if started is not None and w[0] >= started[0]]
+    except Exception as e:
+        out("  phone: its record could not be used ({}): going on without it".format(e))
+        return None
+    return prepare(data, ref, drives, started, out)

@@ -1567,7 +1567,7 @@ class GtkUi:
         self.seat_shaker_crossover_row = self._setting_row(_("Crossover"), None, _(self.SEAT_SHAKER_CROSSOVER_TOOLTIP),
                                                            (self.seat_shaker_crossover, Gtk.Label(label=_("Hz"))))
         shaker.add(self.seat_shaker_crossover_row)
-        self.seat_shaker_cal_button = Gtk.Button(label=_("Calibrate shaker (chair empty)"))
+        self.seat_shaker_cal_button = Gtk.Button(label=_("Calibrate shaker (seated)"))
         self.seat_shaker_cal_button.connect('clicked', lambda w: self._on_seat_shaker_calibrate())
         self.seat_shaker_cal_status = self._status_label()
         self.seat_shaker_cal_status.set_text(self._seat_shaker_cal_text())
@@ -1749,9 +1749,9 @@ class GtkUi:
     SEAT_SHAKER_CROSSOVER_RANGE = (40, 200)
     SEAT_SHAKER_CAL_TOOLTIP = ("Measures what the ticked controllers deliver on this seat with their own motion sensors: each motor's start "
                                "and response, the Switch Pro's floor per frequency, the crossover and the strengths that make the two "
-                               "equal. Get off the chair first: it takes about three minutes, the controllers buzz in short bursts and "
+                               "equal. Sit on the chair, still, feet down and hands off: it takes about ten minutes, the controllers buzz in short bursts and "
                                "the shaker pauses meanwhile. The crossover and the strengths it sets stay yours to change.")
-    SEAT_SHAKER_CAL_CONFIRM = ("Calibrate the seat shaker now?\n\nLeave the chair empty and do not touch it for about three minutes. "
+    SEAT_SHAKER_CAL_CONFIRM = ("Calibrate the seat shaker now?\n\nSit on the chair, still, feet down, hands off the controllers and the wheel, for about ten minutes (it starts 5 seconds after you confirm). "
                                "The controllers under it will buzz in short bursts; the seat shaker pauses until it is done.")
 
     def _seat_shaker_cal_text(self):
@@ -1775,7 +1775,7 @@ class GtkUi:
         if not self.controller.calibrate_seat_shaker():
             return
         self.seat_shaker_cal_button.set_sensitive(False)
-        self.seat_shaker_cal_status.set_text(_("Calibrating: leave the chair empty..."))
+        self.seat_shaker_cal_status.set_text(_("Calibrating: sit still..."))
         GLib.timeout_add(500, self._poll_seat_shaker_calibration)
 
     def _poll_seat_shaker_calibration(self):

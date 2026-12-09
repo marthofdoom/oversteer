@@ -534,7 +534,7 @@ envelopes (scale 1.000 +/- 0.0005 on real data, 3 % searched; a correlation unde
 
 ## Calibration from the controllers' own motion sensors
 
-"Calibrate shaker (chair empty)" on the seat shaker page, or `scripts/seat-shaker-calibrate.py` (log:
+"Calibrate shaker" on the seat shaker page (the chair-empty run is `--empty`; the default is the seated calibration, below), or `scripts/seat-shaker-calibrate.py` (log:
 `~/.cache/seat-shaker-calibrate/latest.log`; `--list` only says which controllers and sensors it would use). It plays
 test signals through the ticked controllers and reads the accelerometer and gyro each of them carries, so the shaker's
 settings come from what the motors deliver on this mount, not from feel. The chair must be empty and left alone; the
@@ -810,7 +810,51 @@ its depth and its lateness (the log says beside them what the model predicts for
 and a lost controller (EPIPE/ENODEV) silences the motors and goes to the run's restart. Stored under `erm_model` of the pad's entry per motor: rise, fall, delay, full vibration, the speed
 table, per rate the lead, gain, measured depth and error, the depth the simulation reaches and the plain drive's (`seat_shaker_cal.erm_model(item, motor)` reads it; the synth does not use
 it yet). Old keys are untouched.
-## The seated pass (`--seated`)
+## The seated calibration (the default) and why the phone must be aligned by the schedule
+
+The shaker is used with a driver on the seat, so the calibration is made that way, once: `scripts/seat-shaker-calibrate.py` with nothing else
+checks, plays the interactions and calibrates with you seated. It prints the plan (check about 0:40, interactions and kick tests about 4:00, calibration
+about 5:30: about 10 minutes, at most 12) and "Sit still on the chair, feet down, hands off the controllers and the wheel; starting in 5 s". The phone
+stays where it was (strapped to the bare seat under you); the shaker is switched off in the app. The chair-empty run is kept as a developer's
+diagnostic behind `--empty` (everything as described above, nothing seated); a file with only empty-chair data reads as before, and a seated
+calibration replaces the controller's entry (its wear history starts again: seated and empty levels are not compared).
+
+Every step is measured seated: the check, the ladders, the Switch's per-side sweep, the pitch steps, the kick tests, the pad's motor model. The same hardware
+rules hold: no continuous drive over 1.5 s (MAX_ON), a rest at least as long as an ERM drive, the weak motor never between 0 and 0.75 (the rig refuses it:
+its seated ladder is 0.75, 0.8, 0.9, 1.0, its pitch step starts at 0.75, its kick targets are lifted to 0.75), an overdrive at most 0.2 s per rise, nothing above
+the stored and encoded limits, silence in `finally`, every phone request bounded, nothing stored on a failure.
+
+The check accepts a seated driver. The body damps the controllers' own motion sensors, so a motor or tone that the controller's sensor cannot measure is
+not a FAIL where the phone reads it (SNR 3 on the phone); FAIL is for real faults: a sensor that sent nothing, an actuator that no sensor and not the
+phone reads, a step that does not end, overruns, not hidden, a light on.
+
+**The phone is aligned by what the run played, not by a controller's sensor.** The first hardware seated pass read almost everything as "unseen" or
+"(noise)" (Switch 135 Hz 2 mg, strong motor 0.8 to 1.0 noise) while an ad-hoc recording minutes earlier at the same phone position read cleanly (Switch 140 Hz
+45/85/58 mg, strong motor 6 to 53 mg). The readings themselves were right: the same fits on the ad-hoc recording gave the ad-hoc numbers to within 8 %. The
+cause was the alignment: the phone's record was laid on the run's clock by correlating its envelope with the controller's own sensor (correlation 0.61 seated, where
+the body damps that sensor) with a free clock scale, which fitted +0.46 % on a clock that is good to 0.05 %, and an offset about half a second out, so most
+1.1 s windows landed on rests or on a neighbour. Now the run logs every stretch it drives on its own clock (`Rig.drive_log`) and the phone's start
+(`Phone.started`), and `seat_shaker_phone.align_schedule` finds the offset (and a scale within +/- 0.2 %) at which the phone's high-passed envelope best follows
+that on/off pattern, with the offset limited to 1.5 s around when the phone was told to start (the sweep repeats every 2.3 s: without that prior a search takes the
+neighbouring step). On the ad-hoc recording it finds the offset to 10 ms and the scale to 0.01 %. The controller correlation stays as the fallback where there is no schedule.
+
+**The feel level is relative.** The empty chair's 100 mg (`FEEL_MG`) is what the bare seat surface must show to be felt. With a driver on it the phone reads about a
+tenth of that (DualShock strong motor 6 to 57 mg at drive 0.3 to 1.0, x0.10 to 0.20 of the empty chair), and the driver clearly feels it. So seated nothing is
+discarded or called unfeelable by the 100 mg rule: the analysis runs against a seated feel level, 8 x the phone's high-passed noise at rest (about 10 to 12 mg,
+what the strong motor's 0.45 delivers seated), a reading counts from 3 x the phone's noise (the noise's power is taken off first, so it is good to a few percent;
+`SEATED_SNR_MIN`), floors are the amplitude that delivers the seated feel level at each frequency (the measured seated response shape), a motor's start is where it
+delivers it and its curve is the measured seated shape from there up. `unfeelable` now means the seat shows that frequency under the seated feel level even at the
+sweep's amplitude, and unread (under noise) frequencies keep their neighbours' floor or the stored one. The curves and `seat` levels are stored times
+`FEEL_UNIT / feel level` (the shaker's units, in which its level 1 is 100 mg), so the shaker's mapping needs no change; each entry's `conditions` says
+`{'seated': True, 'feel_mg', 'gain'}`. The linear shares are ratios and need no scaling. The feel level is an assumption about the driver (that the seated
+feel threshold is that many times the phone's noise); it can be changed in one place (`seat_shaker_cal.SEATED_FEEL_SNR`) and is logged.
+
+**Raw records.** Every seated pass and calibration saves the phone's raw record and the schedule to `~/.cache/seat-shaker-calibrate/seated-<date>.npz`.
+`scripts/seat-shaker-calibrate.py --reanalyse FILE` aligns and reads it again with the current code and prints the readings (a top-up pass's record: the whole
+analysis; a calibration's: the alignment and the phone's level in every drive, since the rest of that analysis needs the controllers' sensors, which are not
+saved); it stores only with `--store`, and only for a top-up pass. A reading bug never needs another sit.
+
+## The seated top-up pass (`--seated`)
 
 The calibration above measures the empty chair. With a driver on the seat the seat answers differently (mass and damping), so a second,
 separate pass measures it seated: `scripts/seat-shaker-calibrate.py --seated`, started only once you sit down, with the phone strapped to
@@ -840,7 +884,7 @@ What it is stored as: beside the empty chair's keys, which are never changed, un
 strong motor's `knee`). A new empty-chair calibration replaces the controller's entry, seated pass included: run `--seated` again after it.
 
 What it changes when the shaker plays (`seat_shaker_cal.py`): what is felt is mapped by the seated reading where there is one, the empty chair's
-otherwise (an older file reads exactly as before): the Switch's low-band floors per frequency (the empty floor over the seated / empty response of both actuators, phone against phone, where the two neighbouring tones were read; the empty chair's floor at the other frequencies, at most the usual 0.7), the pad's response curves and its linear share (and
+otherwise (an older file reads exactly as before): the Switch's low-band floors per frequency (the empty floor shifted by the shape of the seated / empty response of both actuators, phone against phone: that ratio over its median, where the two neighbouring tones were read; the empty chair's floor at the other frequencies, at most the usual 0.7; not the empty chair's 100 mg applied to a seat that never shows it), the pad's response curves and its linear share (and
 so the strongest felt drive of the strong motor). What protects stays the empty chair's, with anything stricter the seated pass found: the Switch's limits are
 the lower of the two per frequency, and a motor never starts under the empty chair's start (its own turning threshold; a seated curve that begins
 lower is cut there). The Switch's two bands' linear shares keep the empty run's on purpose: a linear share needs the amplitude ladder up to its top (where the response stops being linear), and the seated pass plays one amplitude, which cannot show that.

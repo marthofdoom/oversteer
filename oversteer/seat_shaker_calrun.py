@@ -72,6 +72,7 @@ CHECK_REST, CHECK_ON, CHECK_OFF, CHECK_MEASURE_S = 2.0, 0.7, 1.3, 0.3      # (th
 CHECK_ERM = ((0, 0.30), (0, 0.45), (0, 0.60), (0, 0.80), (1, 0.45), (1, 0.60), (1, 0.80))
 CHECK_HD, CHECK_HD_AMP = (60.0, 120.0, 160.0, 250.0), 0.4            # (160 Hz: the actuators' resonance, where they show best)
 CHECK_HD_UP = ((160.0, 0.7), (160.0, 0.9), (60.0, 0.9), (250.0, 0.9))     # and up to what a drive plays (under the measured limit where there is one)
+CHECK_ERM_SEATED = ((0, 0.30), (0, 0.45), (0, 0.60), (0, 0.80), (1, 0.80), (1, 1.0))   # the seated check: the weak motor only from 0.75
 LADDER_ERM = (0.45, 0.6, 0.8)                                        # --replay's ladder: each motor, as a drive plays it
 LADDER_HD, LADDER_HD_AMPS = (160.0, 60.0, 320.0), (0.4, 0.7, 0.9)    # the resonance, one low, one high
 REPLAY_S, REPLAY_LEAD = 45.0, 4.0  # s of a capture played back; s of standstill kept before the launch it starts at
@@ -537,6 +538,8 @@ class Rig:
         self.mouse = mouse                               # a MouseReader or None (a developer's third sensor)
         self.hd_cap = None                               # (Hz, amplitude) -> the amplitude under this controller's measured limit
         self.phone = None                                # a seat_shaker_phone.Phone or None (a developer's extra sensor)
+        self.weak_min = 0.0                              # a seated run sets WEAK_MIN: the pad's weak motor is then never driven between 0 and it (hold and play refuse)
+        self.drive_log = []                              # [(start, end)] of everything driven, on `clock`: the phone is aligned to it (seat_shaker_phone.align_schedule)
         self.models = {}                                 # {'erm' | 'hd': 'vvvv:pppp'} of each sensor's controller (cal.IMU_PHONE's keys)
 
     def has(self, which):
@@ -561,7 +564,10 @@ class Rig:
         phases of the two making 'both' something other than their sum). Returns when it started."""
         if (strong or weak or side or pair) and seconds > MAX_ON:
             raise ValueError("a test signal longer than MAX_ON")
+        self._weak_ok(weak)
         start = self.clock()
+        if strong or weak or side or pair:
+            self.drive_log.append((start, start + seconds))
         if self.erm is not None:
             self.erm.set(strong, weak, start)
         end = start + seconds
@@ -580,7 +586,11 @@ class Rig:
         Returns when it started. (A rhythm: seat_shaker_erm.plan.)"""
         if len(drive) * dt > MAX_ON + 1e-9:
             raise ValueError("a test signal longer than MAX_ON")
+        if index == 1:
+            for u in drive:
+                self._weak_ok(u)
         start = self.clock()
+        self.drive_log.append((start, start + len(drive) * dt))
         for k, u in enumerate(drive):
             due = start + k * dt
             while True:
@@ -593,6 +603,10 @@ class Rig:
             if self.erm is not None:
                 self.erm.set(*((u, 0.0) if index == 0 else (0.0, u)), now)
         return start
+
+    def _weak_ok(self, weak):
+        if weak and weak < self.weak_min - 1e-9:
+            raise ValueError("the weak motor is never driven between 0 and {}".format(self.weak_min))
 
     def silence(self):
         for stop in ((lambda: self.erm.set(0.0, 0.0, self.clock())) if self.erm is not None else None,
@@ -738,19 +752,24 @@ def _erm_motor(rig, index, noise, rates, out):
     """One motor's sweep; its entry (seat_shaker_cal.erm_motor) with 'clunk_share', 'rise_63' and 'fall_37' at its start; with the
     phone's accelerometer each step's spin frequency is its own and a pitch step is played (_pitch_step; read after the run in run())."""
     own_noise = {'own': noise.get('erm'), 'far': noise.get('hd')}
-    steps = [_erm_step(rig, index, m, noise, rates, out) for m in ERM_COARSE]
+    # (seated, the pad's weak motor is never driven under SEATED_WEAK_MIN: its ladder is SEATED_WEAK, with no fine steps; the strong motor's fine steps
+    # are played under SEATED_FINE_AT where the controllers' own sensors, damped by the body, see no first step)
+    seated = bool(getattr(rig, 'weak_min', 0.0))
+    steps = [_erm_step(rig, index, m, noise, rates, out) for m in (SEATED_WEAK if seated and index == 1 else ERM_COARSE)]
     coarse = cal.erm_motor(steps, own_noise)
     # fine steps under the first step that is felt (FEEL_MG at the seat; the first that shows where none is): the
     # start lies between two of them
     first = coarse['reached'] if coarse['reached'] is not None else coarse['turns']
-    if first is not None:
+    if seated and index == 0 and first is None:
+        first = SEATED_FINE_AT
+    if first is not None and not (seated and index == 1):
         fine, m = [], round(first - 0.1 + ERM_FINE, 3)
         while m < first - 1e-9:
             if m > 0.0:
                 fine.append(m)
             m = round(m + ERM_FINE, 3)
         steps += [_erm_step(rig, index, m, noise, rates, out) for m in fine]
-    again = _erm_step(rig, index, 1.0, noise, rates, out) if first is not None else None
+    again = _erm_step(rig, index, 1.0, noise, rates, out) if first is not None or seated else None
     which = 'own' if own_noise['own'] else 'far'
     repeat = [s[which] for s in steps if s['m'] == 1.0] + ([again[which]] if again else [])
     motor = cal.erm_motor(steps, own_noise, repeat=[r for r in repeat if r])
@@ -770,6 +789,7 @@ def _pitch_step(rig, index, out):
     long as it ran (the duty its makers' life tests run at); the times are kept in rig.pitch_steps[index] for the phone's record (_pitch_results).
     The motors are silenced where anything raises."""
     low, high = PITCH_STEPS[index]
+    low = max(low, getattr(rig, 'weak_min', 0.0)) if index == 1 else low        # (seated: the weak motor never under SEATED_WEAK_MIN)
     drive = lambda m: {'strong': m, 'weak': 0.0} if index == 0 else {'strong': 0.0, 'weak': m}
     try:
         starts = [rig.hold(seconds, **drive(m)) for seconds, m in zip(PITCH_SEGMENTS, (low, high, low))]
@@ -1187,9 +1207,21 @@ def _tick_results(phone, ticks, out):
     return table
 
 
-def run(rig, out=print):
+def run(rig, out=print, seated=False, record=None):
     """The whole run on `rig`; returns (results {'erm': entry, 'hd': entry} for the outputs there are, the pair's
-    result or None, notes). Nothing is stored here."""
+    result or None, notes). Nothing is stored here. `seated`: the driver sits on the chair (the default calibration): every step is read on the phone
+    under the driver, a reading counts from cal.SEATED_SNR_MIN x its noise and the feel level is the seated one (cal.seated_feel_mg: the empty chair's
+    100 mg is a bare seat's; the curves and floors are the measured seated shape against it, stored in the shaker's units), the pad's weak motor is never driven
+    between 0 and SEATED_WEAK_MIN, and each entry has 'conditions' {'seated': True, 'feel_mg', 'gain'}."""
+    import contextlib
+    if seated:
+        rig.weak_min = SEATED_WEAK_MIN
+    with contextlib.ExitStack() as units:
+        return _run(rig, out, units if seated else None, record)
+
+
+def _run(rig, out, units, record=None):
+    """run's body; `units` (an ExitStack) is where the seated units are entered once the phone's rest gives the seated feel level, None for the empty chair."""
     notes = []
     _phone_begin(rig)                                    # (the phone records the whole run: its record is read once, after the measurements)
     out("Rest: {:.0f} s of silence".format(REST_S))
@@ -1231,6 +1263,17 @@ def run(rig, out=print):
                            "aligned with the run: see the lines above): a calibration without the phone's levels would store "
                            "guesses, so nothing is stored. Check that phyphox is running with remote access on, the phone awake, "
                            "and strapped to the seat, then run again")
+    if record and phone is not None:
+        _seated_save(record, phone['raw'], getattr(rig.phone, 'started', None), phone['drives'], {'kind': 'run'}, out)
+    gain, conditions = 1.0, None
+    if units is not None and phone is not None:
+        feel = cal.seated_feel_mg(cal.rms(cal.highpass(phone['rest'])) or phone['noise']['a'])
+        units.enter_context(cal.seated_units(feel))
+        gain = cal.FEEL_UNIT / feel
+        conditions = {'seated': True, 'feel_mg': round(feel, 2), 'gain': round(gain, 3), 'snr_min': cal.SEATED_SNR_MIN}
+        out("Seated: the feel level is {:.1f} mg ({:.0f} x the phone's noise at rest; the empty chair's {:.0f} mg is a bare seat's), a reading counts from SNR {:.0f}; "
+            "curves and floors are the measured seated shape against it, stored in the shaker's units (x{:.1f}).".format(
+                feel, cal.SEATED_FEEL_SNR, cal.FEEL_UNIT, cal.SEATED_SNR_MIN, gain))
     heard = _sweep_results(sweep, phone, out)
     pitch = _pitch_results(rig, phone, out) if phone is not None else {}
     live = (phone or {}).get('live') or {}
@@ -1274,6 +1317,8 @@ def run(rig, out=print):
             slope = cal.ss.feel_slope(cal.ss.curve_top(cal.ss.clean_curve(strong['curve']), cal.ss.FEEL_MG))
         knee = cal.knee_entry('erm_strong', strong['full'].get('seat'), strong['full'].get('seat'), slope=slope)       # (a motor is linear up to its most)
         out("Response curve's linear share, pad: {} {}".format('-' if knee['share'] is None else '{:.2f}'.format(knee['share']), knee['why']))
+        if gain != 1.0:                                  # (the knee above is a ratio of mg at the seat in the seated units; what is stored is in the shaker's)
+            motors = {name: cal.scale_levels(m, gain) for name, m in motors.items()}
         model = erm_model_step(rig, motors, out) if phone is not None else None
         results['erm'] = {'kind': 'erm', 'imu': noise.get('erm'), 'phone_noise': phone_noise, 'motors': motors, 'knee': knee, **({'erm_model': model} if model else {}),
                           'clunk': cal.clunk_view(strong.get('clunk_share'), strong.get('rise_63'), strong.get('fall_37')),
@@ -1310,6 +1355,9 @@ def run(rig, out=print):
             pad_true = full.get('phone') and full['phone'] * (phone and cal.scale_of(phone['noise']) or 1.0)
             pair = cal.pair_result({'erm': full.get('own'), 'hd': full.get('far')}, full.get('hz'), points['low'], rates, scales,
                                    pad_true=pad_true)
+    if conditions:
+        for item in results.values():
+            item['conditions'] = conditions
     return results, pair, notes
 
 
@@ -1367,15 +1415,17 @@ def _sysfs_state(found):
             (not lit, "all off" if not lit else "lit with the shaker off: " + ', '.join(lit)))
 
 
-def check(rig, out=print, state=None):
+def check(rig, out=print, state=None, seated=False):
     """The check before a calibration, about 35 s, nothing stored: the sensors at rest, each ERM motor in steps up
     to what a drive plays (0.8), the LRA controller's tones through the path the shaker plays it by, up to 0.9 (under
     its measured limit), and the health of it all. Every reading is said with its SNR (over its sensor's noise); an
     actuator passes where at least one of its steps is measurable (cal.SNR_MIN) on at least one sensor, a mouse
     read along (rig.mouse) among them. Returns [(item, passed, text)]; each is also said through `out` as PASS or FAIL. `state`:
-    () -> ((hidden ok, text), (lights ok, text)), the hiding and the lights (None: not looked at)."""
+    () -> ((hidden ok, text), (lights ok, text)), the hiding and the lights (None: not looked at). `seated`: the driver sits on the chair: the controllers'
+    own sensors are damped by the body, so a motor or tone they cannot measure is no fault where the phone reads it (cal.SEATED_SNR_MIN x its noise); what fails is
+    a dead sensor, an actuator nothing reads, a step that does not end, overruns, not hidden, lights; the pad's weak motor is only driven from SEATED_WEAK_MIN."""
     from .seat_shaker_hd import RESONANCE
-    items = []
+    items, deferred = [], []
 
     def say(name, ok, text):
         items.append((name, bool(ok), text))
@@ -1466,14 +1516,26 @@ def check(rig, out=print, state=None):
         return {which: v for which, v in net.items() if which in ratios and cal.measurable(*ratios[which])}, seen, text
     if rig.has('erm'):
         top, parts = {}, []
-        for motor, magnitude in CHECK_ERM:
+        labels = {}
+        for motor, magnitude in CHECK_ERM_SEATED if seated else CHECK_ERM:
             label = '{} {:.2f}'.format(cal.MOTORS[motor], magnitude)
+            labels[label] = motor
             net, seen, text = step(label, **{cal.MOTORS[motor]: magnitude})
             top[motor] = top.get(motor) or seen          # (each motor needs one step that some sensor measures)
             parts.append("{}: {} mg at the seat ({})".format(label, _f(cal.seat(net, scales), 0), text))
-        say("ERM motors", all(top.get(m) for m in (0, 1)), '; '.join(parts) + "; a motor passes with one step at SNR {:.0f} or more on a sensor{}".format(
-            cal.SNR_MIN, '' if all(top.get(m) for m in (0, 1)) else ": the {} motor has none".format(
-                ' and '.join(cal.MOTORS[m] for m in (0, 1) if not top.get(m)))))
+
+        def erm_item(phone_seen=None):
+            got_it = dict(top)
+            for label, was in (phone_seen or {}).items():
+                if was and label in labels:
+                    got_it[labels[label]] = True
+            say("ERM motors", all(got_it.get(m) for m in (0, 1)), '; '.join(parts) + "; a motor passes with one step at SNR {:.0f} or more on a sensor{}{}".format(
+                cal.SNR_MIN, " (the controllers', or seated the phone's at SNR {:.0f})".format(cal.SEATED_SNR_MIN) if phone_seen is not None else '',
+                '' if all(got_it.get(m) for m in (0, 1)) else ": the {} motor has none".format(' and '.join(cal.MOTORS[m] for m in (0, 1) if not got_it.get(m)))))
+        if seated and getattr(rig, 'phone', None) is not None:
+            deferred.append(erm_item)
+        else:
+            erm_item()
     if rig.has('hd'):
         parts, shown, failed = [], 0, None
         rates = [n['rate'] for n in noise.values() if n.get('rate')]
@@ -1493,8 +1555,18 @@ def check(rig, out=print, state=None):
         # (each tone as a fitted sine against the noise at its frequency. One that is not measurable is a fact about
         # the actuator, weak far from its resonance and at a gentle amplitude, and is said; the path fails only where
         # no step is measurable at all)
-        say("LRA tones (played path)", failed is None and shown > 0,
-            "the output failed: {}".format(failed) if failed is not None else '; '.join(parts) + "; {} of {} steps are measurable (SNR {snr:.0f} or more on a sensor; one is enough). Over {:.0f} Hz the sensors' own low-pass takes the level down: the mg there say that it plays, not how strongly".format(shown, len(parts), cal.TRUST_HZ, snr=cal.SNR_MIN))
+        hd_labels = [l for l, _hz, _on, _off in phone_log if l.startswith('LRA')]
+
+        def hd_item(phone_seen=None):
+            extra = sum(1 for l in hd_labels if (phone_seen or {}).get(l))
+            say("LRA tones (played path)", failed is None and (shown > 0 or extra > 0),
+                "the output failed: {}".format(failed) if failed is not None else '; '.join(parts) + "; {} of {} steps are measurable (SNR {snr:.0f} or more on a sensor; one is enough{}). Over {:.0f} Hz the sensors' own low-pass takes the level down: the mg there say that it plays, not how strongly".format(
+                    shown + extra, len(parts),
+                    "" if phone_seen is None else "; seated, the phone's at SNR {:.0f} counts too: {} of them".format(cal.SEATED_SNR_MIN, extra), cal.TRUST_HZ, snr=cal.SNR_MIN))
+        if seated and getattr(rig, 'phone', None) is not None and failed is None:
+            deferred.append(hd_item)
+        else:
+            hd_item()
         stream = rig.stream('hd')
         if stream is None or len(stream) < 2:
             say("LRA input reports", False, "its sensor sent nothing: not measured")
@@ -1524,9 +1596,16 @@ def check(rig, out=print, state=None):
             '-' if not falls else '{:.0f}'.format(1000.0 * falls[len(falls) // 2]), early, len(mine),
             "" if good else ": NOT in step with the commands (motion within {:.0f} ms of the command, none before it)".format(1000.0 * CHECK_LAG)))
     kernel = {which: getattr(reader, 'kernel_clock', None) for which, reader in (getattr(rig, 'imus', None) or {}).items() if reader is not None}
-    say("Sensor timing", ok, '; '.join(parts) + (
+    timing = lambda: say("Sensor timing", ok, '; '.join(parts) + (
         "" if not kernel else "; samples timed by {}".format(', '.join('{}: {}'.format(w, "the kernel's event time" if k else "their reading") for w, k in sorted(kernel.items()))))
         if parts else "no step showed: not measured")
+    if seated and not parts and getattr(rig, 'phone', None) is not None:
+        def timing(phone_seen=None):                    # (no controller sensor saw a step: the body damps them; the phone's reading of the steps stands for it)
+            say("Sensor timing", any((phone_seen or {}).values()), "not measured on the controllers' sensors (the body damps them); the phone read {} of {} steps".format(
+                sum(1 for v in (phone_seen or {}).values() if v), len(phone_seen or {})))
+        deferred.append(timing)
+    else:
+        timing()
     say("Silent after each step", not quiet, "all" if not quiet else "still moving after: " + '; '.join(quiet))
     if rig.stream('mouse') is not None:
         _mouse_cross(rig, cross, out)
@@ -1536,7 +1615,9 @@ def check(rig, out=print, state=None):
         say("Hidden from games", hidden_ok, hidden_text)
         say("Lights", lights_ok, lights_text)
     if getattr(rig, 'phone', None) is not None:
-        _phone_steps(rig, phone_log, out)
+        phone_seen = _phone_steps(rig, phone_log, out, cal.SEATED_SNR_MIN if seated else None)
+        for late in deferred:
+            late(phone_seen or {})
     return items
 
 
@@ -1591,6 +1672,9 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
     import numpy as np
     from .seat_shaker_hd import RESONANCE
     repeats = max(int(repeats or INTERACT_REPEATS), 1)
+    weak_min = getattr(rig, 'weak_min', 0.0)
+    # (seated, the pad's weak motor is never driven under weak_min: its kick targets are lifted to it, the strong motor's stay)
+    kick_targets = {m: tuple(sorted({max(t, weak_min) if m == 'weak' else t for t in ts})) for m, ts in KICK_TARGETS.items()}
     seed = int(time.time()) % 100000 if seed is None else seed
     rng = random.Random(seed)
     found = {'sum': {}, 'beat': {}, 'delay': {}, 'fill': {}, 'kick': {}, 'repeats': repeats, 'seed': seed}
@@ -1705,7 +1789,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
 
     def kick_conditions(motor, overdrive):
         found_c = {}
-        for target in KICK_TARGETS[motor]:
+        for target in kick_targets[motor]:
             found_c[(motor, target, 0.0, 0.0)] = [(KICK_ON, {motor: target})]
             for level in KICK_LEVELS:
                 for seconds in KICK_SECONDS:
@@ -1715,7 +1799,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
         return found_c
 
     def spin_up(motor):
-        return {(motor, 'full'): [(KICK_FULL_S, {motor: 1.0})], **{(motor, 'pre', target): [(KICK_ON, {motor: target})] for target in KICK_TARGETS[motor]}}
+        return {(motor, 'full'): [(KICK_FULL_S, {motor: 1.0})], **{(motor, 'pre', target): [(KICK_ON, {motor: target})] for target in kick_targets[motor]}}
 
     def kick_plan(motor):
         """From the spin-up just played: per target that ran, how long full drive takes to bring the pad's vibration
@@ -1732,7 +1816,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
         info = {'full': full, 'latency': latency, 'overdrive': {}, 'latency_borrowed': borrowed}
         overdrive = {}
         if full is not None and cal.measurable(full, floor):
-            for target in KICK_TARGETS[motor]:
+            for target in kick_targets[motor]:
                 level = settled_of((motor, 'pre', target))
                 if level is None or not cal.measurable(level, floor):
                     continue
@@ -1752,7 +1836,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
     for m in (cal.MOTORS if erm else ()):
         plan += [("Kick-start, {} motor: spin-up".format(m), spin_up(m)), ("Kick-start, {} motor".format(m), (lambda m=m: kick_plan(m)))]
     plan = [(title, conditions) for title, conditions in plan if conditions]
-    longest = {m: {t: max(KICK_SECONDS) for t in KICK_TARGETS[m]} for m in cal.MOTORS}
+    longest = {m: {t: max(KICK_SECONDS) for t in kick_targets[m]} for m in cal.MOTORS}
     expected = CHECK_REST + swept + sum(repeats * sum(sum(spent(parts, title.startswith('Kick'))) for parts in c.values()) for title, c in plan if not callable(c))
     expected += sum(repeats * sum(sum(spent(parts, True)) for parts in kick_conditions(m, longest[m]).values()) for m in (cal.MOTORS if erm else ()))
     out("This pass takes about {:.0f} min {:02.0f} s ({} sections, every burst {} times in a random order, seed {}). Keep the chair empty until it says it is done.".format(
@@ -1949,7 +2033,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
                 return cal.above(cal.rms(streams[which].cut(t[-1] - KICK_SETTLED_S, t[-1])) or 0.0, floor)
             # (the level each target settles at WITHOUT a kick, over the last KICK_SETTLED_S of its long burst: the
             # reference for the overshoot and for the times to 63 % and 90 % of every start at that target)
-            reference = {target: _stat([settled_run(t) for t in trials[(motor, target, 0.0, 0.0)]])[0] for target in KICK_TARGETS[motor]}
+            reference = {target: _stat([settled_run(t) for t in trials[(motor, target, 0.0, 0.0)]])[0] for target in kick_targets[motor]}
             for (_motor, target, level, seconds) in conditions:
                 runs = []
                 for t in trials[(motor, target, level, seconds)]:
@@ -1979,8 +2063,8 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
             up = [r['target'] for r in rows if not r['level'] and r['started']]
             found['kick'][motor] = {'use': use, 'why': why, 'rows': rows, 'start': min(up) if up else None, 'spin': spin[motor]}
             out("  {} motor by itself: {}".format(motor, "runs every time from {:.2f} up, of the {} tested".format(
-                min(up), ', '.join('{:.2f}'.format(t) for t in KICK_TARGETS[motor])) if up else "did not run every time at any of {}".format(
-                ', '.join('{:.2f}'.format(t) for t in KICK_TARGETS[motor]))))
+                min(up), ', '.join('{:.2f}'.format(t) for t in kick_targets[motor])) if up else "did not run every time at any of {}".format(
+                ', '.join('{:.2f}'.format(t) for t in kick_targets[motor]))))
             out("  -> {} motor: {}".format(motor, "full magnitude for {} at a start from off, by the magnitude commanded ({}); it goes through the duty guard like any magnitude (the guard holds a mean of 0.5)".format(
                 ', '.join('{:.2f}: {:.0f} ms'.format(t, 1000.0 * v) for t, v in sorted(use['times'].items())), why) if use else why))
     use = cal.interaction_use(found)
@@ -2030,18 +2114,22 @@ def _phone_begin(rig):
     return bool(phone) and phone.start()
 
 
-def _phone_steps(rig, log, out):
+def _phone_steps(rig, log, out, minimum=None):
     """After a check: each step's reading on the phone (developer's sensor; informational, no item of the check), the
     steps of `log` [(label, hz, t_on, t_off)]. A tone is fitted at its true frequency, also over half the phone's rate; near half the rate or the rate it is refused."""
     got = phone_module.attach(rig, {w: rig.stream(w) for w in ('erm', 'hd') if rig.stream(w) is not None}, out)
     if got is None:
-        return
+        return None
     stream, floor, rate = got['stream'], got['noise']['a'], got['rate']
     rest = phone_module.quiet_window(stream)
+    minimum = cal.SNR_MIN if minimum is None else minimum
+    seen = {}
     for label, hz, _t_on, t_off in log:
         cut = stream.cut(t_off - CHECK_MEASURE_S, t_off)
         level = cal.rms(cut)
-        text = "{} mg, SNR {}".format(_mg(cal.above(level, floor) if level is not None else None), _f(cal.snr(level, floor), 0))
+        ratio = cal.snr(level, floor)
+        seen[label] = ratio is not None and ratio >= minimum
+        text = "{} mg, SNR {}".format(_mg(cal.above(level, floor) if level is not None else None), _f(ratio, 0))
         if hz is not None:
             shown, lower = phone_module.tone_line(hz, rate)
             fitted = cal.tone(cut, shown, search=phone_module.TONE_SEARCH)
@@ -2049,7 +2137,9 @@ def _phone_steps(rig, log, out):
             text += "; the tone at {:.0f} Hz{}: {} mg, SNR {}".format(
                 shown, " (near half the phone's rate: refused)" if lower else (" (over its Nyquist: read at the true frequency)" if rate and hz >= rate / 2.0 else ""),
                 _mg(None if lower else fitted), _f(None if lower else cal.snr(fitted, noise_tone), 0))
+            seen[label] = not lower and cal.snr(fitted, noise_tone) is not None and cal.snr(fitted, noise_tone) >= minimum
         out("  phone  {}: {}".format(label, text))
+    return seen
 
 
 def ladder(rig, out=print):
@@ -2628,7 +2718,8 @@ def check_passed(now=None):
 
 SEATED_GRID = tuple(40.0 * 2.0 ** (i / 4.0) for i in range(13)) + (340.0,)      # 40 .. 340 Hz in 1/4 octaves (the empty run's 1/6 octave and its ladder's own frequencies are not added)
 SEATED_WEAK_MIN = 0.75               # the weak motor is played only at 0 or from here to 1.0 (never between)
-SEATED_WEAK = (0.75, 0.8, 0.9, 1.0)  # its steps where the empty chair's run stored none in that range
+SEATED_WEAK = (0.75, 0.8, 0.9, 1.0)  # its steps where the empty chair's run stored none in that range (and the seated run's ladder)
+SEATED_FINE_AT = 0.5                 # the strong motor's fine steps run under this where nothing else says where it starts (the seated run: the controllers' own sensors are damped)
 SEATED_ERM_OFF = 1.3                 # s of rest after an ERM step (the empty run's 1.0: the rotor and the seat ring for about 0.6 s, so the noise is read from SEATED_REST_ERM on)
 SEATED_REST_ERM = (0.85, 1.15)       # s after the off that the ERM rest's noise is read over (0.15 s short of the next step: the phone's alignment is good to about 0.1 s)
 SEATED_HD_OFF = 0.9                  # s of rest after a Switch tone (the empty run's 0.25: the actuator rings for about 0.6 s)
@@ -2684,13 +2775,13 @@ def _empty_response(item, mode, hz):
     return next((a for f, a in rows if abs(f - hz) < 1e-6), None)
 
 
-def seated(rig, stored, out=print):
+def seated(rig, stored, out=print, record=None, keys=None):
     """The seated pass on `rig`: the Switch's per-side sweep (SEATED_GRID, SWEEP_AMP under the stored limits, no top tones: nothing is driven harder than the
     empty chair's ladder and sweep were) and the pad's ladder (the magnitudes of the empty chair's run, the weak motor only from SEATED_WEAK_MIN; ERM_ON of drive and
     ERM_OFF of rest each), read on the phone (the same fits as the run's; the pad's levels through a high-pass over cal.SEATED_HP_HZ). `stored` {'erm': the stored
-    calibration of the pad or None, 'hd': of the Switch controller or None}. A reading is refused where the rests around it (their median) are louder than cal.SEATED_NOISE_X x the
-    chair's own phone noise ('sit still'; where the stored calibration has none, the opening rest's), and the whole pass where over half are. Returns ({'erm': entry or
-    None, 'hd': entry or None} for cal.store_seated, notes). Nothing is stored here; the outputs are silenced where anything raises."""
+    calibration of the pad or None, 'hd': of the Switch controller or None}. `record`: a path the raw phone record and the schedule are written to (.npz:
+    seated_reanalyse reads it again, so a mistake in the reading never needs another sit). Returns ({'erm': entry or None, 'hd': entry or None} for
+    cal.store_seated, notes); see _seated_read for the rules of the reading. Nothing is stored here; the outputs are silenced where anything raises."""
     from .seat_shaker_hd import RESONANCE
     hd_item, erm_item = stored.get('hd'), stored.get('erm')
     play_hd, play_erm = rig.has('hd') and hd_item is not None, rig.has('erm') and erm_item is not None
@@ -2725,9 +2816,107 @@ def seated(rig, stored, out=print):
                     steps.append({'index': index, 'm': m, 'window': (t_off - MEASURE_S, t_off), 'rest': (t_off + SEATED_REST_ERM[0], t_off + SEATED_REST_ERM[1])})
     finally:
         _silence(rig)
-    got = phone_module.attach(rig, {w: rig.stream(w) for w in ('erm', 'hd') if rig.stream(w) is not None}, out)
+    phone = getattr(rig, 'phone', None)
+    streams = {w: rig.stream(w) for w in ('erm', 'hd') if rig.stream(w) is not None}
+    got = phone_module.attach(rig, streams, out)
+    started = getattr(phone, 'started', None)
+    if record:
+        _seated_save(record, getattr(phone, 'last', None), started, [w for w in rig.drive_log if started and w[0] >= started[0]],
+                     {'t_rest': t_rest, 'sweep': sweep, 'steps': steps, 'freqs': freqs, 'stored': stored, 'play_hd': play_hd, 'play_erm': play_erm, 'keys': keys or {}}, out)
     if got is None:
         raise RuntimeError("the phone gave no usable record (see the lines above): the seated pass is read on it, so nothing is stored")
+    return _seated_read(got, t_rest, sweep, steps, freqs, stored, play_hd, play_erm, out)
+
+
+def _seated_save(path, data, started, drives, schedule, out):
+    """The pass's raw phone record and everything needed to read it again (the schedule on the run's clock, the stored calibrations the pass is read against)
+    to `path` (.npz: phone_t, phone_a, meta as JSON). Said; a failure is said and goes on (it is no part of the measurement)."""
+    import json
+    import numpy as np
+    if data is None:
+        out("  raw record: the phone gave none: nothing saved")
+        return
+    try:
+        meta = dict(schedule, **{'kind': schedule.get('kind', 'seated')}, started=list(started) if started else None, drives=[list(w) for w in drives])
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+        np.savez_compressed(path, phone_t=data['t'], phone_a=data['a'], meta=json.dumps(meta, default=list))
+        out("  raw record saved: {} (scripts/seat-shaker-calibrate.py --reanalyse reads it again)".format(path))
+    except (OSError, TypeError, ValueError) as e:
+        out("  raw record could not be saved ({})".format(e))
+
+
+def seated_reanalyse(path, out=print):
+    """Read a pass saved by _seated_save again with today's code (alignment, readings, rules): (results, notes) as seated returns them. Nothing is played or stored."""
+    import json
+    import numpy as np
+    with np.load(path, allow_pickle=False) as z:
+        data, meta = {'t': z['phone_t'], 'a': z['phone_a']}, json.loads(str(z['meta']))
+    if meta.get('kind') == 'run':
+        return _run_reanalyse(data, meta, out)
+    if meta.get('kind') != 'seated':
+        raise ValueError("{} is not a seated pass's record".format(path))
+    fix = lambda rows, keys: [dict(r, **{k: tuple(r[k]) for k in keys if r.get(k) is not None}) for r in rows]
+    sweep, steps = fix(meta['sweep'], ('window', 'rest')), fix(meta['steps'], ('window', 'rest'))
+    drives = [tuple(w) for w in meta['drives']]
+    got = phone_module.prepare(data, None, drives, tuple(meta['started']) if meta.get('started') else None, out)
+    if got is None:
+        raise RuntimeError("the record could not be aligned with the schedule: nothing to read")
+    stored = meta['stored']
+    return _seated_read(got, meta['t_rest'], sweep, steps, meta['freqs'], stored, meta['play_hd'], meta['play_erm'], out)
+
+
+def _run_reanalyse(data, meta, out):
+    """A seated calibration's saved phone record read again: its alignment with the drives the run played and the phone's level (high-passed) in each drive
+    against its rest, in the order played. The run's own analysis needs the controllers' sensors too (not saved): this is what a reading bug in the phone side
+    would have shown. ({}, [])"""
+    drives = [tuple(w) for w in meta['drives']]
+    got = phone_module.prepare(data, None, drives, tuple(meta['started']) if meta.get('started') else None, out)
+    if got is None:
+        raise RuntimeError("the record could not be aligned with the schedule: nothing to read")
+    stream = got['stream']
+    rest = cal.rms(cal.highpass(phone_module.quiet_window(stream))) or got['noise']['a']
+    out("  {} drives; the phone's high-passed rest {:.2f} mg:".format(len(drives), 1000.0 * rest / cal.G))
+    for i, (a, b) in enumerate(drives):
+        level = cal.rms(_hp_cut(stream, a + 0.3, b - 0.1)) if b - a > 0.6 else None
+        out("  drive {:3d}: {:.1f} s at {:.1f}: {} mg, SNR {}".format(i + 1, b - a, a - drives[0][0], '-' if level is None else '{:.1f}'.format(1000.0 * level / cal.G), _f(cal.snr(level, rest), 1)))
+    return {}, []
+
+
+def _reanalyse(path, store, out):
+    """--reanalyse: a saved record read with today's code, printed; stored (a seated top-up pass only) with --store. Returns the exit code."""
+    try:
+        results, notes = seated_reanalyse(path, out)
+    except (OSError, ValueError, RuntimeError, KeyError) as e:
+        out("Stopped: {}; nothing stored.".format(e))
+        return 1
+    for note in notes:
+        out("Note: " + note)
+    if not store:
+        out("Nothing stored (--store stores what a seated pass would have).")
+        return 0
+    import json
+    import numpy as np
+    with np.load(path, allow_pickle=False) as z:
+        keys = json.loads(str(z['meta'])).get('keys') or {}
+    if not results or not any(results.values()):
+        out("This record is not a seated pass's: nothing to store.")
+        return 1
+    try:
+        cal.store_seated({keys[which]: item for which, item in results.items() if item and keys.get(which)})
+    except (OSError, ValueError, KeyError) as e:
+        out("Could not be stored ({}).".format(e))
+        return 1
+    out("Stored beside the empty-chair calibration in {}".format(cal.path()))
+    return 0
+
+
+def _seated_read(got, t_rest, sweep, steps, freqs, stored, play_hd, play_erm, out):
+    """The seated pass's readings from the aligned phone record `got` (phone_module.prepare) and the schedule (`sweep`, `steps` as seated played them).
+    The analysis runs in the seated units (cal.seated_units): a reading counts from cal.SEATED_SNR_MIN x the phone's noise, and the feel level is the
+    seated one (cal.seated_feel_mg: the seat surface of a driver moves about a tenth of the bare seat's, so the empty chair's 100 mg is no seated
+    threshold; the floors and the curves are the measured seated shape against that level). A reading is refused where the rests around it (their median) are louder than
+    cal.SEATED_NOISE_X x the chair's own phone noise ('sit still'; where the stored calibration has none, the opening rest's), and the whole pass where over half are."""
+    hd_item, erm_item = stored.get('hd'), stored.get('erm')
     stream, rate = got['stream'], got['rate']
     rest = stream.cut(t_rest, t_rest + REST_S)
     noise = cal.noise_of(rest)
@@ -2766,11 +2955,18 @@ def seated(rig, stored, out=print):
     if refused:
         notes.append("{} of {} seated readings were refused (sit still): those frequencies and steps keep the empty chair's".format(refused, total))
     phone = {'stream': stream, 'rest': rest, 'rate': rate, 'noise': noise}
+    feel = cal.seated_feel_mg(opening)
+    out("  seated feel level {:.1f} mg ({:.0f} x the noise at rest; the empty chair's {:.0f} mg is a bare seat's): floors and curves are the measured seated shape against it, stored in the shaker's units (x{:.1f})".format(
+        feel, cal.SEATED_FEEL_SNR, cal.FEEL_UNIT, cal.FEEL_UNIT / feel))
     results = {'erm': None, 'hd': None}
-    if play_hd:
-        results['hd'] = _seated_hd(sweep, phone, hd_item, freqs, ceiling, reference, refused, out)
-    if play_erm:
-        results['erm'] = _seated_erm(steps, phone, erm_item, ceiling, reference, out)
+    with cal.seated_units(feel):
+        if play_hd:
+            results['hd'] = _seated_hd(sweep, phone, hd_item, freqs, ceiling, reference, refused, out)
+        if play_erm:
+            results['erm'] = _seated_erm(steps, phone, erm_item, ceiling, reference, out, gain=cal.FEEL_UNIT / feel)
+    for item in results.values():
+        if item:
+            item['feel'] = {'mg': round(feel, 2), 'gain': round(cal.FEEL_UNIT / feel, 3)}
     return results, notes
 
 
@@ -2804,10 +3000,11 @@ def _seated_hd(sweep, phone, item, freqs, ceiling, reference, refused, out):
             'limits': []}
 
 
-def _seated_erm(steps, phone, item, ceiling, reference, out):
+def _seated_erm(steps, phone, item, ceiling, reference, out, gain=1.0):
     """The pad's seated entry from its steps (see seated): per motor 'steps' [{'m', 'seat' (mg at the seat, the phone's, through the high-pass, or None),
     'snr', 'hz' (the spin frequency), 'why'}], 'curve' and 'start' (cal.seated_curve), 'full' (the seat level at its top step), 'ratio' [[m, seated / empty]];
-    'knee' of the strong motor (cal.knee_entry, as the empty run's)."""
+    'knee' of the strong motor (cal.knee_entry, as the empty run's). Judged against the seated feel level (the caller's cal.seated_units); the levels stored
+    ('seat', 'curve', 'full') are times `gain` (the shaker's units: the seated feel level is the shaker's FEEL_MG there), 'ratio' is the true seated / empty."""
     stream, noise = phone['stream'], phone['noise']
     quiet = cal.rms(cal.highpass(phone['rest']))
     scale = cal.scale_of(noise)
@@ -2852,6 +3049,10 @@ def _seated_erm(steps, phone, item, ceiling, reference, out):
         slope = cal.ss.feel_slope(cal.ss.curve_top(cal.ss.clean_curve(strong['curve']), cal.ss.FEEL_MG))
         knee = cal.knee_entry('erm_strong', strong['full'], strong['full'], slope=slope)
         out("Response curve's linear share seated, pad: {} {}".format('-' if knee['share'] is None else '{:.2f}'.format(knee['share']), knee['why']))
+    for motor in motors.values():
+        motor['steps'] = [dict(r, **({'seat': r['seat'] * gain} if r.get('seat') else {})) for r in motor['steps']]
+        motor['curve'] = [[m, mg * gain] for m, mg in motor['curve']] if motor['curve'] else motor['curve']
+        motor['full'] = motor['full'] * gain if motor['full'] else motor['full']
     return {'kind': 'erm', 'phone_noise': {'a': noise['a'], 'rate': phone['rate'], 'reference': reference, 'ceiling': ceiling}, 'motors': motors, 'knee': knee}
 
 
@@ -3004,6 +3205,22 @@ def _phone_url(text):
 REBIND_SETTLE = 6.0              # s after a controller's nodes disappear (the broker's REBIND_CHECK is 5 s) before they are fetched again
 
 
+SEATED_COUNTDOWN_S = 5.0             # s between "sit still" and the first step
+SEATED_INTERACT_REPEATS = 2          # times each interaction condition is played in the seated calibration (INTERACT_REPEATS is 3 for the chair-empty diagnostic)
+PLAN_S = {'check': 40.0, 'interact': 240.0, 'run': 330.0}      # s of the three parts as the seated plan plays them (their holds x about 1.1: the phone's fetches, the sections' pauses; a test keeps them honest)
+
+
+def plan_seconds(check=True, interact=True, calibrate=True):
+    """{'check', 'interact', 'run', 'total' (s), 'text'} of the seated calibration's parts that are played."""
+    parts = [(name, PLAN_S[name]) for name, on in (('check', check), ('interact', interact), ('run', calibrate)) if on]
+    names = {'check': 'check', 'interact': 'interactions and kick tests', 'run': 'calibration (ladders, per-side sweeps, pitch, motor model)'}
+    return {'total': sum(v for _n, v in parts), 'text': ', '.join('{} about {}'.format(names[n], _minutes(v)) for n, v in parts), **{n: v for n, v in parts}}
+
+
+def _minutes(seconds):
+    return '{:d}:{:02d} min'.format(int(seconds) // 60, int(seconds) % 60)
+
+
 def rebound(error):
     """Whether `error` is what a controller re-enumerating under the run looks like: a write to or a read of a node that went
     (EPIPE, ENODEV, ENXIO), or a sensor that sent no samples. The proxy daemon rebinds a hung Switch Pro's driver and its nodes
@@ -3018,7 +3235,7 @@ def main(argv=None, tools=None):
     and config_dir(), the analysis scripts' own (scripts/seat-shaker-calibrate.py gives them): --replay reads a
     capture and the app's settings with them."""
     import argparse
-    parser = argparse.ArgumentParser(description="Calibrate the seat shaker with the controllers' own motion sensors (chair empty; --seated: the seated pass after it).")
+    parser = argparse.ArgumentParser(description="Calibrate the seat shaker, seated (sit still on the chair; --empty: the developer's chair-empty diagnostic; --seated: the seated top-up pass after an empty calibration).")
     parser.add_argument('--pad', help="the rumble pad's name (default: the seat shaker's hidden pad)")
     parser.add_argument('--no-pad', action='store_true')
     parser.add_argument('--no-hd', action='store_true')
@@ -3038,11 +3255,21 @@ def main(argv=None, tools=None):
     parser.add_argument('--off-method', choices=OFF_METHODS, help="how the pad's motors are switched off in this run (default: both, as the shaker does)")
     parser.add_argument('--off-ab', action='store_true', help="compare the three ways of switching the pad's motors off (about 40 s, gentle; nothing stored)")
     parser.add_argument('--no-check', action='store_true', help="calibrate without a check passed in the last ten minutes")
+    parser.add_argument('--empty', action='store_true', help="developer's diagnostic: the whole calibration with the chair EMPTY, as before the seated calibration (the default now: sit on the chair, still, feet down, hands off; "
+                        "check, interactions and calibration run with you seated, about 10 minutes, and the result is what the shaker reads first)")
+    parser.add_argument('--reanalyse', metavar='NPZ', help="read a seated pass's saved record again with the current code and print the readings (nothing played, nothing stored unless --store); "
+                        "records are saved to ~/.cache/seat-shaker-calibrate/seated-<date>.npz by every seated pass")
+    parser.add_argument('--store', action='store_true', help="with --reanalyse: store the recomputed readings (as the pass would have)")
     parser.add_argument('--seated', action='store_true', help="the SEATED pass, started only once you sit on the chair (needs the empty-chair calibration of these controllers, and the phone): "
                         "the Switch's per-side sweep (1/4 octave, 40-340 Hz, no top tones) and the pad's ladder at the levels a drive plays, about 2 minutes, sit still; stored beside the empty chair's "
                         "calibration, which stays: the shaker then maps what is felt by the seated response and keeps the stricter limits of the two")
     args = parser.parse_args(argv)
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    # (seated is the default: one calibration, the driver on the chair, still. --empty is the diagnostic; the pass-only flags and --replay keep to themselves)
+    default_run = not (args.check or args.check_first or args.interact or args.no_check or args.off_ab or args.seated or args.replay is not None or args.list or args.reanalyse)
+    seated_run = not (args.empty or args.seated or args.off_ab or args.replay is not None or args.list or args.reanalyse)
+    if default_run and not args.empty:
+        args.check_first = True
     with open(LOG, 'w') as log:
         def out(line):
             print(line, flush=True)
@@ -3050,6 +3277,8 @@ def main(argv=None, tools=None):
             log.flush()
         logging.basicConfig(level=logging.INFO, format='%(message)s', handlers=[logging.StreamHandler(), logging.StreamHandler(log)], force=True)
         out("Seat shaker calibration, {}".format(time.strftime('%Y-%m-%d %H:%M:%S')))
+        if args.reanalyse:
+            return _reanalyse(args.reanalyse, args.store, out)
         found = find(args.pad, not args.no_pad, not args.no_hd)
         for which, label in (('erm', "ERM pad (FF_RUMBLE)"), ('hd', "LRA controller (HD rumble)")):
             target = found[which]
@@ -3120,7 +3349,7 @@ def main(argv=None, tools=None):
                 out("No pad or Switch output is ticked in the app: nothing would play.")
                 return 2
             stretch = (frames, marks, settings, dict(holds, path=path, start=start))
-        stored = {}
+        stored, keys = {}, {}
         if args.seated:
             if args.check or args.check_first or args.interact or args.off_ab or args.replay is not None:
                 out("--seated is a pass of its own: leave out --check, --check-first, --interact, --off-ab and --replay.")
@@ -3168,6 +3397,8 @@ def main(argv=None, tools=None):
                     return 2
                 if phone_url:
                     rig.phone = phone_module.Phone(phone_url, out=out)
+                if seated_run or args.seated:
+                    rig.weak_min = SEATED_WEAK_MIN
                 if args.off_method and rig.erm is not None:
                     rig.erm.OFF_METHOD = args.off_method
                     out("The pad's motors are switched off by: {}".format(args.off_method))
@@ -3182,9 +3413,14 @@ def main(argv=None, tools=None):
                     replay(rig, frames, marks, live_player(settings, log, out), out, before=ladder_res, info=info,
                            record=None if args.no_store else os.path.join(os.path.dirname(LOG), time.strftime('replay-%Y%m%d-%H%M%S.npz')))
                     return 0
+                if seated_run and (args.check or args.check_first or args.interact or args.no_check or default_run):
+                    plan = plan_seconds(bool(args.check or args.check_first), bool(args.interact or args.check_first), not (args.check and not args.check_first) and not (args.interact and not args.check_first))
+                    out("Seated calibration plan: {} = {}".format(plan['text'], _minutes(plan['total'])))
+                    out("Sit still on the chair, feet down, hands off the controllers and the wheel; starting in {:.0f} s".format(SEATED_COUNTDOWN_S))
+                    time.sleep(SEATED_COUNTDOWN_S)
                 if args.check or args.check_first:
                     out("Check before the calibration (up to what a drive plays, about 35 s; nothing is stored):")
-                    items = check(rig, out, lambda: _sysfs_state(found))
+                    items = check(rig, out, lambda: _sysfs_state(found), seated=seated_run)
                     failed = [name for name, ok, _text in items if not ok]
                     if any('no samples' in text for _name, ok, text in items if not ok):
                         raise RuntimeError("a motion sensor sent samples: none (its controller may have re-enumerated)")
@@ -3197,19 +3433,20 @@ def main(argv=None, tools=None):
                     if args.check and not args.interact:
                         return 0
                 if args.interact or args.check_first:
-                    out("How the actuators act together (in-game levels; about six minutes):")
+                    out("How the actuators act together (in-game levels; about {} minutes):".format("four" if seated_run else "six"))
                     acting = interact(rig, out, record=None if args.no_store else os.path.join(
-                        os.path.dirname(LOG), time.strftime('interact-%Y%m%d-%H%M%S.npz')))
+                        os.path.dirname(LOG), time.strftime('interact-%Y%m%d-%H%M%S.npz')), repeats=SEATED_INTERACT_REPEATS if seated_run else None)
                     if found.get('erm') and acting['sum'] and not args.no_store:
                         cal.store_interaction(found['erm']['key'], (found.get('hd') or {}).get('key'), acting)
                         out("Stored in {}".format(cal.path()))
                         kept = "the calibration was not stored; the interaction pass already was ({})".format(cal.path())
                     if args.interact:
                         return 0
+                raw = os.path.join(os.path.dirname(LOG), time.strftime('seated-%Y%m%d-%H%M%S.npz'))
                 if args.seated:
-                    done, notes = seated(rig, stored, out)
+                    done, notes = seated(rig, stored, out, record=raw, keys=keys)
                 else:
-                    results, pair, notes = run(rig, out)
+                    results, pair, notes = run(rig, out, seated=seated_run, record=raw if seated_run else None)
             except Busy as e:
                 out("Stopped: {}".format(e))
                 return 2

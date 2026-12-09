@@ -1416,11 +1416,11 @@ def test_every_way_out_of_the_run_silences_the_motors_and_stores_nothing(monkeyp
     monkeypatch.setattr(run, 'REBIND_SETTLE', 0.0)
     monkeypatch.setattr(run, 'CHECK_STAMP', str(tmp_path / 'check-passed'))
     before = signal.getsignal(signal.SIGTERM)
-    assert run.main([]) == 3 and rig.calls == []                      # no check passed: not even opened
+    assert run.main(['--empty']) == 3 and rig.calls == []                      # no check passed: not even opened
     assert 'no check passed' in (tmp_path / 'latest.log').read_text()
     (tmp_path / 'check-passed').write_text('x')
     assert run.check_passed() and not run.check_passed(now=os.stat(run.CHECK_STAMP).st_mtime + run.CHECK_VALID + 1.0)
-    assert run.main([]) == code
+    assert run.main(['--empty']) == code
     assert rig.calls == ['silent', 'sensor closed', 'gate closed'] * (2 if how == 'lost' else 1)       # (a lost node: once more, then given up)
     assert signal.getsignal(signal.SIGTERM) is before                 # the handler is ours only while it runs
     assert cal.load(fresh=True).get('devices') in (None, {})
@@ -1968,15 +1968,15 @@ def test_main_runs_the_check_alone_and_the_interaction_only_after_it(tmp_path, m
     state = [((True, "every node root-only"), (False, "lit with the shaker off: hd player-1"))]
     monkeypatch.setattr(run, '_sysfs_state', lambda found: state[0])
     monkeypatch.setattr(run, 'INTERACT_REPEATS', 1)
-    assert run.main(['--interact']) == 3                              # no check passed yet
-    assert run.main(['--check']) == 3 and not run.check_passed()      # a light is on: FAIL, and no stamp
+    assert run.main(['--empty', '--interact']) == 3                              # no check passed yet
+    assert run.main(['--empty', '--check']) == 3 and not run.check_passed()      # a light is on: FAIL, and no stamp
     log = (tmp_path / 'latest.log').read_text()
     assert 'FAIL  Lights: lit with the shaker off' in log and 'Check FAILED (Lights)' in log
     assert 'this model was never measured by us' in log and 'measured on this model over USB' in log
     state[0] = ((True, "every node root-only"), (True, "all off"))
-    assert run.main(['--check']) == 0 and run.check_passed()
+    assert run.main(['--empty', '--check']) == 0 and run.check_passed()
     assert not os.path.exists(cal.path())                             # the check stores nothing in the calibration
-    assert run.main(['--interact']) == 0
+    assert run.main(['--empty', '--interact']) == 0
     stored = cal.interaction_of(cal.load(fresh=True), 'pad')
     assert stored['hd'] == 'hd' and stored['sum']['motors'][0] == 'power' and not cal.load(fresh=True).get('devices')
     assert [f for f in os.listdir(str(tmp_path)) if f.startswith('interact-') and f.endswith('.npz')]      # the raw samples, beside the log
@@ -2412,7 +2412,7 @@ def test_calibration_refuses_without_a_phone_but_the_check_does_not_need_one(tmp
     monkeypatch.setattr(run, 'CHECK_STAMP', str(tmp_path / 'check-passed'))
     monkeypatch.setattr(run, 'shaker_settings', lambda _dir: {'phone': ''})
     (tmp_path / 'check-passed').write_text('x')
-    assert run.main(['--no-check']) == 2 and rig.calls == []
+    assert run.main(['--empty', '--no-check']) == 2 and rig.calls == []
     text = (tmp_path / 'latest.log').read_text()
     assert 'strap a phone running phyphox' in text and 'docs/seat-shaker.md' in text and 'shipped best-guess defaults' in text
 
@@ -2523,7 +2523,7 @@ def test_a_rebind_of_the_controller_under_the_run_starts_it_over_once(tmp_path, 
             return _ExitRig(lambda: None)
         monkeypatch.setattr(run, 'open_rig', open_rig)
         finds.clear()
-        got = run.main([])
+        got = run.main(['--empty'])
         text = (tmp_path / 'latest.log').read_text()
         assert 're-enumerated under the run' in text
         assert len(opened) == 2 and len(finds) == 2 + 0 or len(finds) >= 2          # the nodes were fetched again, the run started over once

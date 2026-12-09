@@ -249,7 +249,7 @@ class HdWatch:
             self._gravity = None                          # (checked once per opening)
             if moved is not None and moved > _cal.MOUNT_DEG:
                 logging.warning("Seat shaker: the Switch controller sits %.0f degrees differently than at its calibration: "
-                                "its mount moved, calibrate the shaker again (chair empty)", moved)
+                                "its mount moved, calibrate the shaker again (seated)", moved)
 
     def close(self):
         """The sensor's fuzz is put back and the watch's descriptor closed (the node's grab ends when the output's

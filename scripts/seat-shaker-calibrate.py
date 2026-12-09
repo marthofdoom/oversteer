@@ -2,8 +2,10 @@
 """Calibrate the seat shaker with the controllers' own motion sensors (oversteer/seat_shaker_calrun.py has the run,
 oversteer/seat_shaker_cal.py the analysis and the stored file).
 
-    scripts/seat-shaker-calibrate.py [--list] [--check [--interact] | --interact | --check-first | --no-check] [--pad NAME] [--no-pad] [--no-hd] [--no-store]
-    scripts/seat-shaker-calibrate.py --seated   (once SEATED: needs the empty-chair calibration and the phone; about 2 minutes 20)
+    scripts/seat-shaker-calibrate.py [--empty] [--list] [--check [--interact] | --interact | --check-first | --no-check] [--pad NAME] [--no-pad] [--no-hd] [--no-store]
+    scripts/seat-shaker-calibrate.py            (the default: SIT on the chair, still, feet down, hands off; check, interactions and calibration, about 10 minutes, plan printed)
+    scripts/seat-shaker-calibrate.py --reanalyse FILE [--store]   (a saved seated record, ~/.cache/seat-shaker-calibrate/seated-*.npz, read again; nothing played)
+    scripts/seat-shaker-calibrate.py --seated   (a top-up pass: needs an empty-chair calibration (--empty) and the phone; about 2 minutes 20)
     scripts/seat-shaker-calibrate.py --replay [CAPTURE] [--replay-from S] [--replay-seconds S]   (or --replay --capture PATH --start S --seconds N)
     (a developer's third sensor with any of them: --mouse VID:PID [--mouse-cpi N], docs/dev/sensor-mouse.md)
 
@@ -33,7 +35,10 @@ from 40 to 340 Hz and the pad's ladder (the weak motor only from 0.75), at the l
 without the empty-chair calibration of these controllers. Stored under 'seated' beside the empty chair's keys, which stay; the shaker then maps what
 is felt by it and keeps the lower of the two limits. Every reading is logged with its ratio to the empty chair's.
 
-Chair EMPTY, seat shaker switched off in the app, no game running. About three minutes: each motor in short bursts with
+The default calibration is made SEATED (docs/seat-shaker.md, "The seated calibration"): every step with you on the chair, the phone where it was, the weak motor
+never between 0 and 0.75, a relative feel level; --empty is the developer's chair-empty diagnostic described below.
+
+--empty: chair EMPTY, seat shaker switched off in the app, no game running. About three minutes: each motor in short bursts with
 rests, then the Switch Pro's actuators. --list only says which controllers and sensors would be used (sysfs: nothing is
 opened or played). The result is stored per controller in the app's data folder (seat-shaker-calibration.json) and
 taken up by the app the next time the shaker starts.
