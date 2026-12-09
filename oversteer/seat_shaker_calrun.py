@@ -71,7 +71,7 @@ SWEEP_HZ, SWEEP_AMP, SWEEP_S = (40.0, 60.0, 80.0, 100.0, 120.0, 160.0), 0.9, 0.5
 SWEEP_BELOW = 100.0              # Hz: the tone near the motor's speed is looked for under this
 KICK_TARGETS = {'strong': (0.30, 0.45), 'weak': (0.6, 0.8)}         # per motor: where it starts slowly or not at all, and where the weak one starts
 KICK_LEVELS, KICK_SECONDS = (1.0,), (0.06, 0.10, 0.15, 0.20)         # long enough to change a spin-up of 160-360 ms
-KICK_ON, KICK_OFF, KICK_SETTLED_S = 1.5, 0.8, 0.3                   # s at the target (long enough for the plain motor to settle), of rest, and of the end the settled level is read from
+KICK_ON, KICK_OFF, KICK_SETTLED_S = 1.3, 0.8, 0.3                   # s at the target (a kick of up to 0.2 s and this stay within MAX_ON; long enough for the plain motor to settle), of rest, and of the end the settled level is read from
 KICK_FULL_S = 0.6                # s of full drive in the spin-up burst (the crossing time is read from its start)
 INTERACT_REPEATS = 3             # times every condition is played
 DUTY_WINDOW, DUTY_NEAR, COOL_S = 30.0, 0.4, 8.0                    # the ERM motors' mean magnitude over this many s; a cool-down from here (the guard: 0.5)
@@ -1303,7 +1303,8 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
     ended = rig.hold(0.0)
     found['seconds'], found['duty'] = ended - began, duty['most']
     streams = {which: rig.stream(which) for which in noise}
-    phone_fit = phone_module.attach(rig, streams, noise, scales, rates, out)          # (developer's phone: one more sensor, aligned afterwards)
+    phone = phone_module.attach(rig, streams, out)       # (developer's phone: reported, never an input of a decision)
+    phone_fit = phone and dict(phone['fit'], raw=phone['raw'])
     out("Done playing after {:.0f} min {:02.0f} s; the motors' mean magnitude over any {:.0f} s was {:.2f} at most ({} cool-down{}).".format(
         (ended - began) // 60, (ended - began) % 60, DUTY_WINDOW, duty['most'], duty['cooled'], '' if duty['cooled'] == 1 else 's'))
 
@@ -1323,11 +1324,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
         return value is not None and value >= cal.SNR_MIN
 
     def seat(key):
-        """The seat's level from the sensors that measured the burst (cal.SNR_MIN); None where none did. The
-        developer's phone, where it measured the burst, is the absolute reference (the controllers' sensors are
-        relative over cal.TRUST_HZ): it alone."""
-        if 'phone' in noise and clear(key, 'phone'):
-            return cal.seat({'phone': _stat(nets(key, 'phone'))[0]}, scales)
+        """The seat's level from the sensors that measured the burst (cal.SNR_MIN); None where none did."""
         return cal.seat({which: _stat(nets(key, which))[0] for which in noise if clear(key, which)}, scales)
 
     # every burst's reading over its sensor's noise: only the measurable ones are used as numbers below
@@ -1336,18 +1333,29 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
     out("Readings over the sensors' noise (SNR; under {:.0f} a reading is not measurable at this level and is not used):".format(cal.SNR_MIN))
     for key in sorted(trials, key=str):
         cells = ['{}{}'.format(which, _snr(_stat([cal.rms(cut) for cut in cuts(key, which)])[0], noise[which]['a']) or ' -') for which in sorted(noise)]
+        if phone:
+            cells.append('phone{}'.format(_snr(_stat([cal.rms(phone['stream'].cut(t[-1] - INTERACT_MEASURE_S, t[-1])) for t in trials[key]])[0], phone['noise']['a']) or ' -'))
         if mouse is not None:
             moved = _stat([cal.rms(mouse.cut(t[-1] - INTERACT_MEASURE_S, t[-1])) for t in trials[key]])[0]
             cells.append('mouse {} um{}'.format(_f(None if moved is None else moved * 1e6, 1), _snr(moved, mouse_floor) or ' -'))
         out("  {}: {}".format(key if isinstance(key, str) else ' '.join(str(v) for v in key), ', '.join(cells)))
 
-    if 'phone' in noise and swept_hz:
-        floor_rest = phone_module.quiet_window(streams['phone'])
+    if phone:
+        # (the phone's absolute levels of the bursts it measured, SNR_MIN x its noise: for the report only, nothing stored or decided from them)
+        levels = []
+        for key in sorted(k for k in trials if k in ('away', 'near_tone', 'half', 'near', 'pair', 'split', 'fill', 'strong', 'weak', 'motors', 'low')):
+            reads = [cal.rms(phone['stream'].cut(t[-1] - INTERACT_MEASURE_S, t[-1])) for t in trials[key]]
+            mean = _stat(reads)[0]
+            if cal.measurable(mean, phone['noise']['a']):
+                levels.append("{} {} mg".format(key, _mg(cal.above(mean, phone['noise']['a']))))
+        out("Phone (developer's sensor, absolute; the pass decides nothing from it): {}".format(', '.join(levels) or "no burst measurable"))
+    if phone and swept_hz:
+        floor_rest = phone_module.quiet_window(phone['stream'])
         cells = []
         for requested, sent in swept_hz:
             t = trials[('sweep', requested)][-1]
-            shown, lower = phone_module.tone_line(sent, rates['phone'])
-            cut = streams['phone'].cut(t[0] + 0.1, t[-1])
+            shown, lower = phone_module.tone_line(sent, phone['rate'])
+            cut = phone['stream'].cut(t[0] + 0.1, t[-1])
             fitted = cal.tone(cut, shown, search=phone_module.TONE_SEARCH)
             snr = cal.snr(fitted, cal.tone_noise(floor_rest, shown, SWEEP_S - 0.1, search=phone_module.TONE_SEARCH))
             cells.append("{:.0f} Hz{}: {} mg, SNR {}{}".format(sent, "" if not lower else " (shows at {:.0f} Hz: a lower bound)".format(shown), _mg(fitted), _f(snr, 0),
@@ -1530,7 +1538,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
             if getattr(rig, 'mouse', None) is not None:      # (the mouse's reports as read: times and counts)
                 arrays.update(zip(('mouse_t', 'mouse_x', 'mouse_y'), (np.asarray(v, float) for v in rig.mouse.raw())))
             if phone_fit:
-                arrays.update(phone_raw_t=phone_fit['raw']['t'], phone_raw_a=phone_fit['raw']['a'])
+                arrays.update(phone_raw_t=phone_fit['raw']['t'], phone_raw_a=phone_fit['raw']['a'], phone_t=phone['stream'].t, phone_a=phone['stream'].a)
             meta = {'seed': seed, 'phone': phone_fit and {k: phone_fit[k] for k in ('offset', 'scale', 'score')}, 'mouse_cpi': getattr(getattr(rig, 'mouse', None), 'cpi', None), 'repeats': repeats, 'noise': noise, 'scales': scales, 'rates': rates, 'bursts': log, 'found': found,
                     'hz': {'speed': speed, 'near': hz_near, 'away': hz_away}}
             np.savez_compressed(record, meta=json.dumps(meta, default=lambda v: list(v) if isinstance(v, (tuple, set)) else float(v)), **arrays)
@@ -1566,18 +1574,17 @@ def _phone_begin(rig):
 def _phone_steps(rig, log, out):
     """After a check: each step's reading on the phone (developer's sensor; informational, no item of the check), the
     steps of `log` [(label, hz, t_on, t_off)]. A tone over half the phone's rate is read at its folded line, a lower bound."""
-    streams, noise, scales, rates = {w: rig.stream(w) for w in ('erm', 'hd') if rig.stream(w) is not None}, {}, {}, {}
-    fit = phone_module.attach(rig, streams, noise, scales, rates, out)
-    if fit is None or 'phone' not in noise:
+    got = phone_module.attach(rig, {w: rig.stream(w) for w in ('erm', 'hd') if rig.stream(w) is not None}, out)
+    if got is None:
         return
-    stream, floor = streams['phone'], noise['phone']['a']
+    stream, floor, rate = got['stream'], got['noise']['a'], got['rate']
     rest = phone_module.quiet_window(stream)
     for label, hz, _t_on, t_off in log:
         cut = stream.cut(t_off - CHECK_MEASURE_S, t_off)
         level = cal.rms(cut)
         text = "{} mg, SNR {}".format(_mg(cal.above(level, floor) if level is not None else None), _f(cal.snr(level, floor), 0))
         if hz is not None:
-            shown, lower = phone_module.tone_line(hz, rates['phone'])
+            shown, lower = phone_module.tone_line(hz, rate)
             fitted = cal.tone(cut, shown, search=phone_module.TONE_SEARCH)
             noise_tone = cal.tone_noise(rest, shown, CHECK_MEASURE_S, search=phone_module.TONE_SEARCH)
             text += "; the tone at {:.0f} Hz{}: {} mg, SNR {}{}".format(
@@ -1783,8 +1790,8 @@ def replay(rig, frames, marks, play, out=print, record=None, before=None, info=N
     t0, t1, rows = play(frames)
     rig.hold(CHECK_OFF)                                  # (the motors' spin-down belongs to the record)
     streams = {which: rig.stream(which) for which in noise}
-    noise, scales = dict(noise), dict(scales)
-    phone_fit = phone_module.attach(rig, streams, noise, scales, {}, out)      # (developer's phone: one more sensor)
+    phone = phone_module.attach(rig, streams, out)       # (developer's phone: a column of the report, no part of the seat's level or the events)
+    phone_fit = phone and dict(phone['fit'], raw=phone['raw'])
     mouse = rig.stream('mouse')
     seconds = cal.replay_seconds(rows, t0, t1)
     pads = sorted({pid for row in seconds for pid in row['pads']})
@@ -1792,7 +1799,7 @@ def replay(rig, frames, marks, play, out=print, record=None, before=None, info=N
     out("Per second: commanded (mean; peak) per output and the synth's parts (mean level), then delivered at each sensor (mg RMS, SNR):")
     out("    s | {}{} | {} | {}{}".format(
         ' | '.join('{} strong weak peak'.format(p) for p in pads), ' | hd low high peak' if any(row['hd'] for row in seconds) else '',
-        ' '.join(parts) or 'no part played', ' | '.join('{} mg SNR'.format(w) for w in sorted(streams)) + ' | seat mg',
+        ' '.join(parts) or 'no part played', ' | '.join('{} mg SNR'.format(w) for w in sorted(streams)) + ' | seat mg' + (' | phone mg SNR' if phone else ''),
         ' | mouse counts/s um SNR' if mouse is not None else ''))
     for row in seconds:
         a, b = t0 + row['t'], t0 + row['t'] + 1.0
@@ -1807,6 +1814,10 @@ def replay(rig, frames, marks, play, out=print, record=None, before=None, info=N
         cells.append(' '.join('{:.2f}'.format(row['parts'].get(p) or 0.0) for p in parts))
         cells += ['{} {}'.format(_mg(levels[w]), _f(cal.snr(levels[w], noise[w]['a']), 0)) for w in sorted(streams)]
         cells.append(_f(row['seat'], 0) if row['seat'] is not None else 'not measurable')
+        if phone:
+            level = cal.rms(phone['stream'].cut(a, b))
+            row['phone'] = [level, cal.snr(level, phone['noise']['a'])]
+            cells.append('{} {}'.format(_mg(level), _f(row['phone'][1], 0)))
         if mouse is not None:
             figures = cal.mouse_figures(mouse.cut(a, b))
             row['mouse'] = figures
@@ -1859,7 +1870,7 @@ def replay(rig, frames, marks, play, out=print, record=None, before=None, info=N
                 arrays['cmd_pad{}'.format(i)] = np.asarray([(row.get('pads') or {}).get(pid) or (0.0, 0.0) for row in rows], float).reshape(-1, 2)
             arrays['cmd_parts'] = np.asarray([[(row.get('parts') or {}).get(p) or 0.0 for p in part_names] for row in rows], float).reshape(-1, len(part_names))
             if phone_fit:
-                arrays.update(phone_raw_t=phone_fit['raw']['t'], phone_raw_a=phone_fit['raw']['a'])
+                arrays.update(phone_raw_t=phone_fit['raw']['t'], phone_raw_a=phone_fit['raw']['a'], phone_t=phone['stream'].t, phone_a=phone['stream'].a)
             meta = {'phone': phone_fit and {k: phone_fit[k] for k in ('offset', 'scale', 'score')}, 't0': t0, 't1': t1, 'pads': names, 'parts': part_names, 'noise': noise, 'scales': scales, 'marks': marks, 'info': info,
                     'mouse_cpi': getattr(getattr(rig, 'mouse', None), 'cpi', None), 'mouse_floor': mouse_floor,
                     'ladder': before.get('rows'), 'seconds': seconds, 'events': events, 'snr_min': cal.SNR_MIN}
@@ -2063,6 +2074,14 @@ def open_rig(found, gate=None, mouse=None, cpi=None, out=print):
     return rig
 
 
+def _phone_url(text):
+    import argparse
+    try:
+        return phone_module.check_url(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
+
+
 def main(argv=None, tools=None):
     """`tools`: () -> an object with walk(path) -> (meta, (t, Sample) in order), capture_path(name), captures_dir()
     and config_dir(), the analysis scripts' own (scripts/seat-shaker-calibrate.py gives them): --replay reads a
@@ -2082,7 +2101,7 @@ def main(argv=None, tools=None):
     parser.add_argument('--replay-seconds', '--seconds', dest='replay_seconds', type=float, default=REPLAY_S, metavar='S', help="the stretch's length (default 45)")
     parser.add_argument('--mouse', metavar='VID:PID', help="developer's aid: read this mouse along as a third vibration sensor (docs/dev/sensor-mouse.md; scripts/dev-sensor-mouse.sh gives the access)")
     parser.add_argument('--mouse-cpi', type=float, metavar='N', help="the mouse's counts per inch (default: asked of the mouse where it can be, else 800, assumed)")
-    parser.add_argument('--phone', metavar='http://HOST:PORT', help="developer's aid: a phone running phyphox (remote access on) read along as one more, absolute vibration sensor in --check, --replay and --interact (docs/dev/sensor-phone.md)")
+    parser.add_argument('--phone', metavar='http://HOST:PORT', type=_phone_url, help="developer's aid: a phone running phyphox (remote access on) read along as one more, absolute vibration sensor in --check, --replay and --interact (docs/dev/sensor-phone.md)")
     parser.add_argument('--check-first', action='store_true', help="run the check, then the calibration if it passed")
     parser.add_argument('--interact', action='store_true', help="how the actuators act together (about 3 min, after a passed check): summing, beats, timing; stored for the synth")
     parser.add_argument('--off-method', choices=OFF_METHODS, help="how the pad's motors are switched off in this run (default: both, as the shaker does)")

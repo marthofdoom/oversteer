@@ -3,7 +3,7 @@
 The phyphox app serves its sensors over the LAN: GET /control?cmd=clear|start|stop, and GET
 /get?acc_time=full&accX=full&accY=full&accZ=full answers {"buffer": {name: {"buffer": [...]}}} (m/s2, gravity
 included, about 414 Hz, very low noise). The tools start it before a run and fetch it after: the phone's clock is its
-own (it runs slow by about a percent), so its record is aligned to the run's clock afterwards by cross-correlating the
+own (on real data its scale is 1.000 +/- 0.0005 against the run's), so its record is aligned to the run's clock afterwards by cross-correlating the
 envelope of the high-passed phone against the controller's motion sensor, fitting an offset and a scale. Only urllib;
 every request has a timeout; a phone that stops answering is said once and the run goes on without it."""
 
@@ -22,11 +22,19 @@ QUIET_S = 2.0                    # s: the quietest stretch of the phone's record
 NAMES = ('acc_time', 'accX', 'accY', 'accZ')
 
 
+def check_url(base):
+    """`base` as 'http://HOST:PORT' (phyphox serves plain http; nothing else is opened, no file: or ftp: URL); ValueError else."""
+    if not isinstance(base, str) or not base.lower().startswith('http://') or len(base) < 9:
+        raise ValueError("the phone's address must be http://HOST:PORT")
+    return base
+
+
 class Phone:
     """A phyphox phone at `base` ('http://HOST:PORT'). start(), then finish() -> {'t', 'a' (n x 3)} or None.
     `opener(url, timeout=)` is urllib's urlopen (the tests': a fake)."""
 
     def __init__(self, base, timeout=3.0, opener=None, out=print):
+        base = check_url(base)
         self.base = base.rstrip('/')
         self.timeout, self.out = timeout, out
         self.opener = opener or urllib.request.urlopen
@@ -46,7 +54,7 @@ class Phone:
         try:
             self._get('/control?cmd=clear')
             self._get('/control?cmd=start')
-        except (OSError, ValueError) as e:
+        except Exception as e:                          # (http.client's IncompleteRead and BadStatusLine are no OSError)
             self._warn("did not answer ({})".format(e))
             return False
         self.out("  phone (developer's sensor) recording: {}".format(self.base))
@@ -57,7 +65,7 @@ class Phone:
         try:
             self._get('/config', timeout=1.0)
             return True
-        except (OSError, ValueError) as e:
+        except Exception as e:
             self._warn("stopped answering ({})".format(e))
             return False
 
@@ -67,20 +75,23 @@ class Phone:
         try:
             try:
                 self._get('/control?cmd=stop')
-            except (OSError, ValueError):
+            except Exception:
                 pass                                   # (a stop that is lost still leaves a record to fetch)
             body = json.loads(self._get('/get?' + '&'.join('{}=full'.format(n) for n in NAMES), timeout=max(self.timeout, 15.0)))
-            columns = [np.asarray([float(v) for v in body['buffer'][n]['buffer'] if v is not None], float) for n in NAMES]
-        except (OSError, ValueError, KeyError, TypeError) as e:
+            columns = [np.asarray([float('nan') if v is None else float(v) for v in body['buffer'][n]['buffer']], float) for n in NAMES]
+        except Exception as e:
             self._warn("its record could not be fetched ({})".format(e))
             return None
         n = min(len(c) for c in columns)
         if n < 100:
             self._warn("its record is empty")
             return None
-        t, a = columns[0][:n], np.stack(columns[1:], axis=1)[:n]
-        ok = np.isfinite(t) & np.isfinite(a).all(axis=1)
-        return {'t': t[ok], 'a': a[ok]}
+        whole = np.stack([c[:n] for c in columns], axis=1)
+        whole = whole[np.isfinite(whole).all(axis=1)]          # (one mask for the four columns: a row is whole or gone)
+        if len(whole) < 100:
+            self._warn("its record is empty")
+            return None
+        return {'t': whole[:, 0], 'a': whole[:, 1:]}
 
 
 def _power(t, a):
@@ -174,27 +185,32 @@ def tone_line(hz, rate):
     return shown, bool(rate) and hz > rate / 2.0
 
 
-def attach(rig, streams, noise, scales, rates, out=print):
-    """The phone's record, fetched and aligned, as the sensor 'phone' among `streams` / `noise` / `scales` / `rates`
-    (its rest: its quietest stretch). Returns the alignment {'offset', 'scale', 'score', 'raw'} or None (said)."""
+def attach(rig, reference, out=print):
+    """The phone's record, fetched and aligned to the run's clock by `reference` ({sensor: cal.Stream}). Returns
+    {'stream', 'noise' (at its quietest stretch), 'scale', 'rate', 'fit': {'offset', 'scale', 'score'}, 'raw'} or None
+    (said): nothing here may stop a pass, whatever the phone or the record is. The phone is a report, never an input
+    of a decision."""
     phone = getattr(rig, 'phone', None)
     if phone is None:
         return None
-    data = phone.finish()
-    if data is None:
+    try:
+        data = phone.finish()
+        if data is None:
+            return None
+        ref = reference.get('erm') or next((s for s in reference.values() if s is not None), None)
+        fit = align(data, ref)
+        if fit is None or fit['score'] < SCORE_MIN:
+            out("  phone: its record could not be aligned with the run (correlation {}): going on without it".format(
+                'none' if fit is None else '{:.2f}'.format(fit['score'])))
+            return None
+        stream = to_stream(data, fit)
+        n = cal.noise_of(quiet_window(stream))
+        if not n:
+            out("  phone: no quiet stretch in its record: going on without it")
+            return None
+    except Exception as e:
+        out("  phone: its record could not be used ({}): going on without it".format(e))
         return None
-    reference = streams.get('erm') or next((s for s in streams.values() if s is not None), None)
-    fit = align(data, reference)
-    if fit is None or fit['score'] < SCORE_MIN:
-        out("  phone: its record could not be aligned with the run (correlation {}): going on without it".format(
-            'none' if fit is None else '{:.2f}'.format(fit['score'])))
-        return None
-    stream = to_stream(data, fit)
-    n = cal.noise_of(quiet_window(stream))
-    if not n:
-        out("  phone: no quiet stretch in its record: going on without it")
-        return None
-    streams['phone'], noise['phone'], scales['phone'], rates['phone'] = stream, n, cal.scale_of(n), n['rate']
     out("  phone: {:.0f} Hz, its clock {:+.2f} % against the run's (correlation {:.2f}), noise {:.2f} mg at rest".format(
         n['rate'] or 0.0, 100.0 * (fit['scale'] - 1.0), fit['score'], 1000.0 * n['a'] / cal.G))
-    return dict(fit, raw=data)
+    return {'stream': stream, 'noise': n, 'scale': cal.scale_of(n), 'rate': n['rate'], 'fit': fit, 'raw': data}

@@ -1655,7 +1655,7 @@ def _gentle(holds, most=0.8):
             on += seconds
             i += 1
         if on:
-            assert on <= run.MAX_ON + max(run.KICK_SECONDS) + 1e-9 and i < len(holds) and holds[i][0] >= on - 1e-9
+            assert on <= run.MAX_ON + 1e-9 and i < len(holds) and holds[i][0] >= on - 1e-9
         i += 1
 
 
@@ -1702,7 +1702,7 @@ def test_interact_measures_how_the_actuators_add_and_when_they_start(tmp_path):
         assert od['level'] == 1.0 and 0.02 <= od['seconds'] <= cal.KICK_MAX_S and od['overshoot'] is not None and od['t63'] < plain['t63']
         assert kick['start'] == min(r['target'] for r in kick['rows'] if not r['level'] and r['started'])
     # every kick burst holds the target long enough for the plain motor to settle (its settled level is the reference)
-    assert sum(1 for h in rig.holds if h[0] == run.KICK_ON and (h[1] in (0.3, 0.45) or h[2] in (0.6, 0.8))) >= 3 * 6 * 2 and run.KICK_ON >= 1.5
+    assert sum(1 for h in rig.holds if h[0] == run.KICK_ON and (h[1] in (0.3, 0.45) or h[2] in (0.6, 0.8))) >= 3 * 6 * 2 and run.KICK_ON + max(run.KICK_SECONDS) <= run.MAX_ON + 1e-9 and run.KICK_ON >= 1.3
     assert all(r['overshoot'] is None or isinstance(r['overshoot'], float) for m in cal.MOTORS for r in found['kick'][m]['rows'])
     stall = next(r for r in found['kick']['strong']['rows'] if r['target'] == 0.30 and not r['level'])
     assert stall['ran'] == 0 and not stall['started']                 # (this chair's motor does not hold 0.30, kicked or not)

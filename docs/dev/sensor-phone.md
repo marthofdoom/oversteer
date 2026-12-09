@@ -1,7 +1,8 @@
 # A phone as a vibration sensor (developer note)
 
 Dev only: not in the user docs or the changelog. `scripts/seat-shaker-calibrate.py --phone http://HOST:PORT` (with
-`--check`, `--replay` or `--interact`) reads a phone along as one more sensor, `phone`, next to `erm` and `hd`.
+`--check`, `--replay` or `--interact`) reads a phone along as one more sensor, `phone`, next to `erm` and `hd`. It is
+reported only: no stored value and no decision of a pass (the laws, the fill, the kick table) uses it. Only `http://` addresses are accepted.
 
 **Setup.** Phyphox on the phone, the "Acceleration (without g)" experiment is not wanted: take "Acceleration with g",
 and switch on *Allow remote access* (the app shows `http://IP:8080`). Put the phone on the bare metal of the seat
@@ -12,14 +13,14 @@ frame, flat, not on the cushion.
 gravity, about 414 Hz, very low noise). Only `urllib`, every request with a timeout. A phone that stops answering is
 said once and the pass goes on without it.
 
-**Alignment.** The phone's clock is its own and runs about 1.3 % slow. After the pass its high-passed envelope is
+**Alignment.** The phone's clock is its own (on real data its scale against the run's is 1.000 +/- 0.0005; the search allows 3 %). After the pass its high-passed envelope is
 cross-correlated with the pad sensor's over the whole run, the scale searched over 0.97 to 1.03 (then refined) and the
 offset from the lag: `run time = offset + scale x phone time` (`seat_shaker_phone.align`). A correlation under 0.3 is
 no alignment and the phone is left out, said. Its rest is its quietest 2 s.
 
 **Readings.** The phone's mg per step, with its SNR (10 x its own noise, as for the controllers). Where it clears the
-SNR rule it is the absolute reference for a level (the controllers' sensors are relative over 100 Hz,
-`seat_shaker_cal.TRUST_HZ`); where it does not, the controllers' sensors are used as before. The LRA sweep is also
+SNR rule its level is the absolute reference for the controllers' sensors, which are relative over 100 Hz
+(`seat_shaker_cal.TRUST_HZ`): the report lists the absolute levels of the bursts it measured. The LRA sweep is also
 read on the phone alone (the tone fitted within +/-3 % of the frequency). The phone samples at about 414 Hz: a tone
 over 207 Hz shows at its fold (`cal.fold`) and its level is only a lower bound, said.
 

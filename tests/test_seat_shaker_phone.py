@@ -125,6 +125,7 @@ def test_the_interaction_pass_reads_the_phone_as_a_sensor_and_saves_its_raw_reco
     text = '\n'.join(lines)
     assert "  phone: 409 Hz, its clock +1.30 % against the run's" in text
     assert any(l.startswith("  strong full:") and 'phone SNR' in l for l in lines)           # the readings list carries the phone
+    assert any(l.startswith("Phone (developer's sensor, absolute; the pass decides nothing from it): ") and 'away' in l for l in lines)
     assert any(l.startswith("Phone (developer's sensor, absolute) on the LRA sweep") for l in lines)
     raw = np.load(str(tmp_path / 'raw.npz'))
     meta = json.loads(str(raw['meta']))
@@ -147,3 +148,56 @@ def test_the_check_says_each_steps_reading_on_the_phone_and_a_tone_over_half_its
     steps = [l for l in lines if l.startswith('  phone  ')]
     assert len(steps) >= 7 and any('SNR' in l for l in steps)
     assert any("(the fold of" in l and "a lower bound" in l for l in steps) or not any(hz > 207.0 for hz in run.CHECK_HD)
+
+
+def test_the_phone_decides_nothing_the_pass_stores_is_the_same_with_or_without_it():
+    def alone(phone):
+        rig = FakeRig(tau=(0.16, 0.12), full=(2.0, 3.0))
+        if phone:
+            rig.phone = ph.Phone('http://phone:8080', opener=FakePhone(lambda: phone_record(rig.stream('erm'), offset=rig.stream('erm').t[0] + 2.0)),
+                                 out=lambda line: None)
+        return run.interact(rig, lambda line: None, repeats=2, seed=11)
+    without, with_phone = alone(False), alone(True)
+    for key in ('sum', 'fill', 'delay', 'kick'):
+        assert json.dumps(without[key], sort_keys=True, default=str) == json.dumps(with_phone[key], sort_keys=True, default=str)
+
+
+class Truncated(FakePhone):
+    """A reply that breaks off in the middle (http.client.IncompleteRead is no OSError)."""
+
+    def __call__(self, url, timeout=None):
+        if '/get?' in url:
+            import http.client
+            raise http.client.IncompleteRead(b'{"buffer": ', 100)
+        return FakePhone.__call__(self, url, timeout)
+
+
+def test_a_phone_raising_incompleteread_or_a_bad_record_only_warns_and_the_pass_is_still_recorded(tmp_path, monkeypatch):
+    said = []
+    phone = ph.Phone('http://phone:8080', opener=Truncated(lambda: None), out=said.append)
+    assert phone.start() and phone.finish() is None and any('could not be fetched' in l for l in said)
+    rig = FakeRig(tau=(0.16, 0.12), full=(2.0, 3.0))
+    rig.phone = ph.Phone('http://phone:8080', opener=Truncated(lambda: None), out=lambda line: None)
+    found = run.interact(rig, lambda line: None, record=str(tmp_path / 'a.npz'), repeats=1, seed=5)
+    assert found['sum'] and (tmp_path / 'a.npz').exists() and 'phone_t' not in np.load(str(tmp_path / 'a.npz'))
+    # a record that cannot be aligned (the alignment itself raises): the same
+    other = FakeRig(tau=(0.16, 0.12), full=(2.0, 3.0))
+    other.phone = ph.Phone('http://phone:8080', opener=FakePhone(lambda: phone_record(other.stream('erm'))), out=lambda line: None)
+    monkeypatch.setattr(ph, 'align', lambda *_a: 1 / 0)
+    lines = []
+    again = run.interact(other, lines.append, record=str(tmp_path / 'b.npz'), repeats=1, seed=5)
+    assert again['sum'] and (tmp_path / 'b.npz').exists() and any('could not be used' in l for l in lines)
+
+
+def test_one_mask_keeps_the_phones_rows_whole_and_only_http_addresses_are_opened():
+    t = np.arange(0.0, 2.0, 1.0 / RATE)
+    body = {'buffer': {n: {'buffer': list(map(float, v))} for n, v in dict(acc_time=t, accX=t * 0, accY=t * 0, accZ=t * 0 + 9.8).items()}}
+    body['buffer']['accX']['buffer'][10] = None                 # (one column has a hole: that row goes from all four)
+    phone = ph.Phone('http://p:1', opener=lambda url, timeout=None: Reply(json.dumps(body).encode()), out=lambda line: None)
+    data = phone.finish()
+    assert len(data['t']) == len(t) - 1 and data['t'][10] == pytest.approx(t[11]) and data['a'][10, 2] == 9.8
+    for bad in ('file:///etc/passwd', 'ftp://x', 'https://x:1', '192.168.1.5:8080', ''):
+        with pytest.raises(ValueError):
+            ph.Phone(bad)
+    with pytest.raises(SystemExit):
+        run.main(['--phone', 'file:///etc/passwd', '--list'])
