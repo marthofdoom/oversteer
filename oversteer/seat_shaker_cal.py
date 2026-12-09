@@ -525,8 +525,8 @@ def interaction_use(entry):
     from off (seat_shaker_process.OnsetHold): the measured gap from rest, at most DELAY_MAX; 0 where that is under
     DELAY_MIN, where the pad is not the slower one, or where a motor that already turns answers within DELAY_MIN
     ('running': then the two are together most of the time and a hold would part them more often than join), 'fill': whether the pad's weak motor adds under the
-    other controller's tone without taking it over, 'kick': per motor (magnitude, s) played at a start from off, or
-    None (kick_verdict)}. A law that was not clearly measured ('less', 'cancel',
+    other controller's tone without taking it over, 'kick': per motor ((target magnitude, s of full magnitude) ... ascending: seat_shaker_process.Kick) at a start from off,
+    or None (kick_verdict)}. A law that was not clearly measured ('less', 'cancel',
     'unclear': what one place of the chair saw) stays the power sum of unrelated vibrations."""
     use = {'motors': 2.0, 'pair': 2.0, 'delay': 0.0, 'fill': False, 'kick': [None, None]}
     if not isinstance(entry, dict):
@@ -547,9 +547,11 @@ def interaction_use(entry):
         use['fill'] = (entry.get('fill') or {}).get('useful') is True
         for i, name in enumerate(MOTORS):
             kick = ((entry.get('kick') or {}).get(name) or {}).get('use')
-            if isinstance(kick, dict) and number(kick.get('level')) and number(kick.get('seconds')) \
-                    and 0.0 < kick['level'] <= 1.0 and 0.0 < kick['seconds'] <= KICK_MAX_S:
-                use['kick'][i] = (float(kick['level']), float(kick['seconds']))
+            times = kick.get('times') if isinstance(kick, dict) else None
+            if isinstance(times, dict):
+                table = sorted((float(t), float(v)) for t, v in times.items() if number(float(t)) and number(v) and 0.0 < float(t) <= 1.0 and 0.0 < v <= KICK_MAX_S)
+                if table and len(table) == len(times):
+                    use['kick'][i] = tuple(table)
     except (TypeError, AttributeError, IndexError):
         return {'motors': 2.0, 'pair': 2.0, 'delay': 0.0, 'fill': False, 'kick': [None, None]}
     return use
@@ -600,55 +602,71 @@ def peak_level(stream, t0, t1, floor=0.0):
 
 
 def kick_verdict(rows, feel=None):
-    """Whether one ERM motor gets a kick (a high magnitude for a while at a start from off), from the experiment's rows:
-    each {'target', 'level' (0: no kick), 'seconds', 'started' (it turned and held at the target), 'settled', 'peak'
-    (levels in the unit of `feel`; over several starts: the settled mean, the highest peak), 't63' (s from the
-    command to 63 % of the settled level, None: not reached), and from several starts 'ran' (how many ran; 'started':
-    all of them) and 't63_sd'}.
-    A kick is taken only where it measurably helps and is not felt as something the telemetry did not ask for:
+    """Whether one ERM motor gets a kick (full magnitude for a time at a start from off; the time depends on the
+    magnitude commanded: seat_shaker_process.Kick), from the experiment's rows: each {'target', 'level' (0: no kick;
+    1.0), 'seconds', 'overdrive' (the time was computed for this target), 'started' (it turned and held at the target),
+    'settled', 'peak' (levels in the unit of `feel`; over several starts: the settled mean, the highest peak), 't63'
+    (s from the command to 63 % of the settled level, None: not reached), and from several starts 'ran' (how many
+    ran; 'started': all of them), 'peak_mid' and 't63_sd'}.
+    A candidate is a table {target: seconds}: the overdrive times each target was given, or one fixed time at every
+    target. It is taken only where it measurably helps and is not felt as something the telemetry did not ask for,
+    judged at EVERY target it has a time for:
       helps: a target that does not start by itself starts and holds with it ('lowers'), or 63 % of a target's level
              comes KICK_GAIN sooner ('sooner': the most over the targets, s);
-      not felt: at every target where the motor then runs, the peak stays within KICK_OVER of the level without the
-             kick (the settled level, or the plain starts' own peak where that is higher, the median of them ('peak_mid'; one
-             noisy start does not loosen it): the running RMS of a
-             steady motor swings by itself), or under `feel` (the 100 mg threshold) where the level is small.
-    Of the kicks that pass, the one with the least level x time. Returns ({'level', 'seconds', 'lowers', 'sooner'}
-    or None, why)."""
+      not felt: the peak stays within KICK_OVER of the level without the kick (the PLAIN starts' settled level, or
+             their own median peak where that is higher: the running RMS of a steady motor swings by itself; the
+             kicked start's own settled level is no reference, a long kick raises it), or under `feel` (the 100 mg
+             threshold) where the level is small;
+      never worse: a target that runs every time by itself still runs every time with it.
+    Of the candidates that pass, the one with the least total time. Returns ({'times': {target: s}, 'level': 1.0,
+    'kind', 'lowers', 'sooner'} or None, why)."""
     plain = {r['target']: r for r in rows if not r['level']}
-    kicks = {}
-    for r in rows:
-        if r['level']:
-            kicks.setdefault((r['level'], r['seconds']), []).append(r)
-    if not kicks or not plain:
+    kicked = [r for r in rows if r['level']]
+    candidates = {}
+    for r in kicked:
+        candidates.setdefault(('fixed', r['seconds']), {})[r['target']] = r
+        if r.get('overdrive'):
+            candidates.setdefault(('overdrive', None), {})[r['target']] = r
+    # (a table needs a time for every target that runs by itself: one that skips a target is no candidate for the motor)
+    candidates = {k: g for k, g in candidates.items() if {t for t, b in plain.items() if b['started']} <= set(g)}
+    if not candidates or not plain:
         return None, "not measured"
-    passed, felt, useless = [], 0, 0
-    for (level, seconds), group in sorted(kicks.items(), key=lambda kv: kv[0][0] * kv[0][1]):
-        lowers, sooner, ok = False, 0.0, True
-        for r in group:
-            base = plain.get(r['target'])
-            if base is None or not r['started'] or not r['settled']:
+    passed, felt, useless, stopped = [], 0, 0, 0
+    for (kind, _s), group in sorted(candidates.items(), key=lambda kv: sum(r['seconds'] for r in kv[1].values()) / len(kv[1])):
+        lowers, sooner, ok, stops = False, 0.0, True, False
+        for target, r in group.items():
+            base = plain.get(target)
+            if base is None:
                 continue
-            allowed = KICK_OVER * max(r['settled'], (base.get('peak_mid', base['peak']) or 0.0) if base['started'] else 0.0)
+            by_itself = base['started']
+            if by_itself and not r['started']:                  # (a kick that stops a target from running is a failure)
+                stops = True
+                continue
+            if not r['started']:
+                continue
+            allowed = KICK_OVER * max(base['settled'] or 0.0, (base.get('peak_mid', base['peak']) or 0.0) if by_itself else 0.0)
             if r['peak'] is not None and r['peak'] > allowed and not (feel and r['peak'] < feel):
                 ok = False
-            if not base.get('ran', 1 if base['started'] else 0):  # (it never ran by itself, and runs every time with the kick)
+            if not base.get('ran', 1 if by_itself else 0):      # (it never ran by itself, and runs every time with the kick)
                 lowers = True
-            elif base['started'] and r['t63'] is not None and base['t63'] is not None:
+            elif by_itself and r['t63'] is not None and base['t63'] is not None:
                 # (sooner by more than the two means' spreads)
                 sooner = max(sooner, base['t63'] - r['t63'] - (base.get('t63_sd') or 0.0) - (r.get('t63_sd') or 0.0))
-        if not ok:
+        if stops:
+            stopped += 1
+        elif not ok:
             felt += 1
         elif lowers or sooner >= KICK_GAIN:
-            passed.append({'level': level, 'seconds': seconds, 'lowers': lowers, 'sooner': sooner})
+            passed.append({'times': {t: r['seconds'] for t, r in group.items()}, 'level': 1.0, 'kind': kind, 'lowers': lowers, 'sooner': sooner})
         else:
             useless += 1
     if passed:
         best = passed[0]
-        return best, "{}{}".format("starts a level that does not start by itself" if best['lowers'] else "",
-                                   ("; " if best['lowers'] and best['sooner'] >= KICK_GAIN else "")
-                                   + ("63 % comes {:.0f} ms sooner".format(1000.0 * best['sooner']) if best['sooner'] >= KICK_GAIN else ""))
-    return None, "no kick: {} of {} overshoot (a bump nobody asked for), {} neither lower the start nor bring 63 % {:.0f} ms sooner".format(
-        felt, len(kicks), useless, 1000.0 * KICK_GAIN)
+        return best, "{}{}{}".format("starts a level that does not start by itself" if best['lowers'] else "",
+                                     "; " if best['lowers'] and best['sooner'] >= KICK_GAIN else "",
+                                     "63 % comes {:.0f} ms sooner".format(1000.0 * best['sooner']) if best['sooner'] >= KICK_GAIN else "")
+    return None, "no kick: {} of {} overshoot (a bump nobody asked for), {} stop a target running, {} neither lower the start nor bring 63 % {:.0f} ms sooner".format(
+        felt, len(candidates), stopped, useless, 1000.0 * KICK_GAIN)
 
 
 TRUST_HZ = 100.0                 # Hz up to which a motion sensor's level is taken as absolute: over it the sensors' own low-pass

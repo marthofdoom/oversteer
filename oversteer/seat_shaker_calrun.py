@@ -1109,14 +1109,14 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
     Sections: how the actuators add (each combination alone and together, compared at each sensor; the LRA's tone
     near the motor's speed is at the frequency a sweep at the start found measurable), their timing (from rest, and
     from a motor that already turns), the weak motor under an LRA tone, and per ERM motor its spin-up (full drive and
-    each target) and a kick-start (full magnitude for KICK_SECONDS, and an overdrive for the time the spin-up's
-    first-order time constant asks for; seat_shaker_cal.kick_verdict).
+    each target) and a kick-start (full magnitude for KICK_SECONDS, and an overdrive for the time the full-drive spin-up takes to cross each
+    target's level; seat_shaker_cal.kick_verdict).
     Returns what is stored (seat_shaker_cal.store_interaction; the synth's part: interaction_use): {'sum': {'motors'
     | 'near' | 'pair' | 'split' | 'fill': [law, both over the power sum, amplitude confirmed]}, 'beat': {the same
     keys: {sensor: [Hz, depth]}}, 'delay': {'erm', 'hd': [s to 10 %, s to 63 %], 'gap', 'gap_sd' (s the LRA starts
     ahead from rest), 'erm_running', 'running', 'running_sd' (the same with the motor already turning)}, 'fill':
     {'gain', 'gain_sd', 'tone', 'same_line', 'useful'}, 'kick': {motor: {'use', 'why', 'rows', 'start' (the lowest target
-    that ran every time), 'spin' ({'tau', 'full', 'overdrive': {target: s}})}}, 'repeats', 'seed',
+    that ran every time), 'spin' ({'full', 'latency', 'overdrive': {target: s}})}}, 'repeats', 'seed',
     'seconds', 'duty'}. `record`: a path the pass's raw samples of every sensor and every burst's times are
     written to (.npz: <sensor>_t, _a, _g and 'meta', JSON), for looking again without another run."""
     import json
@@ -1246,31 +1246,30 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
         return {(motor, 'full'): [(KICK_ON, {motor: 1.0})], **{(motor, 'pre', target): [(KICK_ON, {motor: target})] for target in KICK_TARGETS[motor]}}
 
     def kick_plan(motor):
-        """From the spin-up just played: the motor's first-order time constant tau (its 63 % of the vibration, which
-        goes with the speed squared, is 1.58 tau) and, per target that ran, the full drive's time to reach its speed
-        (the speed share is the square root of the level share): t_kick = tau ln(1 / (1 - share)), at most the longest
-        kick."""
-        floor = noise[ekey]['a']
+        """From the spin-up just played: per target that ran, how long full drive takes to bring the pad's vibration
+        to that target's settled level (the full-drive bursts' running RMS first reaching it), less half the RMS
+        window and the latency of a motor that already turns (the step's time to 10 %): that long a kick, then the
+        target. A time over the longest kick (KICK_MAX_S), or under a packet, is not tried."""
+        floor, stream = noise[ekey]['a'], rig.stream(ekey)
         full = settled_of((motor, 'full'))
-        rises = [cal.envelope_times(rig.stream(ekey), t[0], t[-1], cal.above(cal.rms(rig.stream(ekey).cut(t[-1] - KICK_SETTLED_S, t[-1])) or 0.0, floor),
-                                    floor, marks=(0.63,))[0].get(0.63) for t in trials[(motor, 'full')]]
-        t63 = _stat(rises)[0] if all(v is not None for v in rises) else None
-        info = {'tau': None, 'full': None, 'overdrive': {}}
+        steps = [cal.step_time(stream, t[1], t[2], floor) for t in trials.get('step', ())]
+        latency = _stat(steps)[0] if steps and all(v is not None for v in steps) else 0.0
+        info = {'full': full, 'latency': latency, 'overdrive': {}}
         overdrive = {}
-        if t63 and full is not None and cal.measurable(full, floor):
-            info['tau'], info['full'] = t63 / math.log(1.0 / (1.0 - math.sqrt(0.63))), full
+        if full is not None and cal.measurable(full, floor):
             for target in KICK_TARGETS[motor]:
                 level = settled_of((motor, 'pre', target))
-                if level is not None and cal.measurable(level, floor) and level < full:
-                    seconds = round(min(info['tau'] * math.log(1.0 / (1.0 - math.sqrt(level / full))), max(KICK_SECONDS)), 3)
-                    seconds = max(seconds, 0.02)
-                    while any(abs(seconds - s_) < 1e-6 for s_ in KICK_SECONDS):
-                        seconds += 0.001
+                if level is None or not cal.measurable(level, floor):
+                    continue
+                crossed = [cal.envelope_times(stream, t[0], t[-1], level, floor, marks=(1.0,))[0].get(1.0) for t in trials[(motor, 'full')]]
+                if not crossed or any(v is None for v in crossed):
+                    continue
+                seconds = round(_stat(crossed)[0] - cal.ENVELOPE_S / 2.0 - latency, 3)
+                if 0.01 <= seconds <= cal.KICK_MAX_S:
                     overdrive[target] = info['overdrive'][str(target)] = seconds
         spin[motor] = info
-        out("  {} motor's spin-up: full drive reaches {} mg, 63 % after {} ms (tau {} ms); overdrive per target: {}".format(
-            motor, _f(None if full is None else full * scales.get(ekey, 1.0) / cal.G * 1000.0, 0), _f(None if t63 is None else 1000.0 * t63, 0),
-            _f(None if info['tau'] is None else 1000.0 * info['tau'], 0),
+        out("  {} motor's spin-up: full drive reaches {} mg; a motor that turns answers in {} ms; full drive takes this long to reach the target's level (the overdrive): {}".format(
+            motor, _f(None if full is None else full * scales.get(ekey, 1.0) / cal.G * 1000.0, 0), _f(None if latency is None else 1000.0 * latency, 0),
             ', '.join('{:.2f}: {:.0f} ms'.format(float(k), 1000.0 * v) for k, v in info['overdrive'].items()) or "none"))
         kicks[motor] = kick_conditions(motor, overdrive)
         return kicks[motor]
@@ -1473,14 +1472,14 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
             out("  {} motor by itself: {}".format(motor, "runs every time from {:.2f} up, of the {} tested".format(
                 min(up), ', '.join('{:.2f}'.format(t) for t in KICK_TARGETS[motor])) if up else "did not run every time at any of {}".format(
                 ', '.join('{:.2f}'.format(t) for t in KICK_TARGETS[motor]))))
-            out("  -> {} motor: {}".format(motor, "kick {:.2f} for {:.0f} ms at a start from off ({}); it goes through the duty guard like any magnitude (the guard holds a mean of 0.5)".format(
-                use['level'], 1000.0 * use['seconds'], why) if use else why))
+            out("  -> {} motor: {}".format(motor, "full magnitude for {} at a start from off, by the magnitude commanded ({}); it goes through the duty guard like any magnitude (the guard holds a mean of 0.5)".format(
+                ', '.join('{:.2f}: {:.0f} ms'.format(t, 1000.0 * v) for t, v in sorted(use['times'].items())), why) if use else why))
     use = cal.interaction_use(found)
     out("For the synth: the ERM motors add by exponent {:.0f}, the two controllers by {:.0f} (2: powers, 1: amplitudes); {}; the weak motor {} under the LRA; kick: {}.".format(
         use['motors'], use['pair'],
         "no start is held back" if not use['delay'] else "the LRA's start is held back {:.0f} ms when the motor starts from off".format(1000.0 * use['delay']),
         "fills in" if use['fill'] else "does not fill in",
-        ', '.join("{} {}".format(m, "none" if k is None else "{:.2f} for {:.0f} ms".format(k[0], 1000.0 * k[1])) for m, k in zip(cal.MOTORS, use['kick']))))
+        ', '.join("{} {}".format(m, "none" if k is None else '/'.join("{:.2f}: {:.0f} ms".format(t, 1000.0 * v) for t, v in k)) for m, k in zip(cal.MOTORS, use['kick']))))
     if record:
         try:
             arrays = {}

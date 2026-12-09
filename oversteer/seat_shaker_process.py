@@ -120,30 +120,44 @@ class OnsetHold:
 
 
 class Kick:
-    """A short high magnitude at a motor's start from rest (the interaction pass found it starting the motor lower
-    or sooner without a bump of its own: seat_shaker_cal.kick_verdict). step(magnitude, now): for `seconds` from a
-    start the magnitude is at least `level`; nothing else changes. A start counts only after the motor was off for
-    `rest` s (its measured fall, else seat_shaker_cal.KICK_REST): before that the rotor still turns, a kick was
-    never measured there and would be a bump of its own, and a magnitude that flickers about the motor's floor
+    """Full magnitude for a time at a motor's start from rest, the time by the magnitude commanded (the interaction
+    pass measured, per target magnitude, the time the full drive takes to bring the motor to that target's level
+    without a bump of its own: seat_shaker_cal.kick_verdict). `table`: ((target, s) ...) ascending. step(magnitude,
+    now): at a start the time is read from the table at the commanded magnitude (between two targets: linear; over
+    the highest: its time; under the lowest: no kick), and while the magnitude keeps rising in the first
+    KICK_MAX_S the longest time asked so far holds; nothing else changes. A start counts only after the motor was
+    off for `rest` s (its measured fall, else seat_shaker_cal.KICK_REST): before that the rotor still turns, a kick
+    was never measured there and would be a bump of its own, and a magnitude that flickers about the motor's floor
     would be kicked again and again. It is applied before the duty guards, so they count it as any magnitude."""
 
-    def __init__(self, level, seconds, rest=None):
-        self.level, self.seconds, self.rest = level, seconds, _cal.KICK_REST if rest is None else rest
-        self.until, self.off_since = None, float('-inf')
+    def __init__(self, table, rest=None):
+        self.table = sorted((float(t), float(s)) for t, s in table)
+        self.rest = _cal.KICK_REST if rest is None else rest
+        self.until, self.began, self.off_since = None, None, float('-inf')
+
+    def seconds(self, magnitude):
+        """The kick's time at this commanded magnitude (0: none)."""
+        if not self.table or magnitude < self.table[0][0] - 1e-9:
+            return 0.0
+        for (t0, s0), (t1, s1) in zip(self.table, self.table[1:]):
+            if magnitude <= t1:
+                return s0 + (s1 - s0) * (magnitude - t0) / (t1 - t0)
+        return self.table[-1][1]
 
     def step(self, magnitude, now):
         if magnitude <= 0.0:
-            self.until = None
+            self.until = self.began = None
             if self.off_since is None:
                 self.off_since = now
             return magnitude
         if self.off_since is not None:                       # a start
             if now - self.off_since >= self.rest - 1e-9:
-                self.until = now + self.seconds
+                self.began, self.until = now, now
             self.off_since = None
+        if self.began is not None and now - self.began <= _cal.KICK_MAX_S + 1e-9 and (self.until is None or now < self.until - 1e-9 or self.until == self.began):
+            self.until = max(self.until if self.until is not None else self.began, self.began + self.seconds(magnitude))
         if self.until is not None and now < self.until - 1e-9:
-            return max(magnitude, self.level)
-        self.until = None
+            return max(magnitude, 1.0)
         return magnitude
 
 
@@ -582,7 +596,7 @@ class PadOutput:
         # (the pad's transfer to the Switch controller it was calibrated with: what its guard takes off may go there)
         self.transfer = _transfer(self.ids, uniq) if item is not None else None
         self.rig = _interaction(self.ids, uniq)              # how its motors and the other controller add, start, fill
-        self.kicks = [Kick(k[0], k[1], fall) if k else None for k, fall in zip(self.rig['kick'], _cal.erm_fall(item))]
+        self.kicks = [Kick(k, fall) if k else None for k, fall in zip(self.rig['kick'], _cal.erm_fall(item))]
         # (a voice coil played through FF_RUMBLE has no speed that goes with its magnitude: hand_back)
         self.kind = _cal.device_info(self.ids[0], self.ids[1])['kind'] if self.ids else 'erm'
         self.speeds = _cal.erm_speeds(item)                  # the strong motor's speed per magnitude (hand_back)
