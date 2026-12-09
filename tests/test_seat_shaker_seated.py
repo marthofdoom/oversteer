@@ -112,10 +112,10 @@ def test_the_sweep_is_per_side_in_quarter_octaves_without_top_tones_and_the_whol
     tones = [h for h in rig.holds if h[3]]
     assert all(h[0] == run.MAX_ON for h in tones)                     # (no HD_ON top tones)
     freqs = got['hd']['sweep_grid']
-    assert 12 <= len(freqs) <= 14 and freqs[0] == pytest.approx(40.0, rel=0.04) and freqs[-1] <= 340.0 * 1.01
+    assert 12 <= len(freqs) <= 16 and freqs[0] == pytest.approx(40.0, rel=0.04) and freqs[-1] <= 340.0 * 1.01
     assert set(got['hd']['sweep_sides']) == {'left', 'right', 'both'}
     assert len(tones) == len(freqs) * 3
-    assert sum(h[0] for h in rig.holds) <= 150.0                       # (2.5 minutes)
+    assert sum(h[0] for h in rig.holds) <= 160.0                       # (2.5 minutes and the 200 and 213 Hz rows)
     assert all(a <= run.SWEEP_AMP + 1e-9 for _s, _a, _w, side in rig.holds if side for a in (side[1],))
 
 

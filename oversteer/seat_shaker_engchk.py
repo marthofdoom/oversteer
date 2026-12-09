@@ -29,7 +29,7 @@ import signal
 import time
 
 from . import seat_shaker as ss
-from .seat_shaker_engine import SideFade
+from .seat_shaker_engine import PeakFollower
 from . import seat_shaker_cal as cal
 from . import seat_shaker_calrun as run
 from . import seat_shaker_phone as phone_module
@@ -53,6 +53,12 @@ FILTER_HZ = 200.0                                   # Hz: over it the phone's se
 PASSES = 110                                        # 10 ms passes the synth runs for a row (the process's pass: 10 points at 1000 Hz)
 KEEP = 50                                           # of which the last ones are averaged (the idle lope, a rhythm: a hold holds their mean)
 BLOCK = 10
+ONSET_EVENT = 0.9                                   # the strong motor's magnitude of the event whose onset is read (a big jolt)
+ONSET_ENGINE = 0.4                                  # and where the pad's engine is not known, the magnitude it is already turning at
+ONSET_SEG_S = 0.7                                   # s of each segment of an onset step (a run of two is HOLD_S: under MAX_ON)
+ONSET_REST_S = HOLD_S                               # s of rest after an onset step (at least the run, the duty rule)
+ONSET_STEP_S = 0.005                                # s between the points of the phone's onset envelope
+ONSET_WINDOW_S = 0.02                               # s of each of its windows
 LOW_SHARE = 0.8                                     # right-only under this share of both: reported
 LEAD_S = run.REST_S                                 # the opening rest
 TAIL_S = 2.0                                        # s of rest after the last hold (the phone's record ends in silence)
@@ -85,7 +91,7 @@ class Chain:
         self.law = None if legacy or not hd_item else engine_law(hd_item, log=_QUIET, split=self.split)
         self.mapper = self._mapper(hd_item)
         self.solo = self._mapper(hd_item)                 # the same, the engine on the right actuator alone (what an event that takes the left leaves)
-        self.solo.fade.pinned = 0.0
+        self.solo.left_pin = 0.0
         self.ceiling = AMP_CEILING
         self.limit = lambda hz: min(amp_limit(self.mapper.limits, hz), AMP_CEILING)
         right = cal.hd_limits(hd_item, side='right')
@@ -118,14 +124,15 @@ class Chain:
             xo = ss.ErmMapper(split=self.split)
             xo.cap = pad.xmax or 1.0
         sides, pads, pairs, solos = [], [], [], []
-        self.mapper.fade, self.solo.fade = SideFade(), SideFade()
-        self.solo.fade.pinned = 0.0
+        self.mapper.follow, self.solo.follow = (PeakFollower(), PeakFollower()), (PeakFollower(), PeakFollower())
+        self.solo.left_pin = 0.0
         for k in range(PASSES):
             if k % BLOCK == 0:
                 synth.update(frame)                                   # (a packet every 100 ms: a game sends faster; the targets are the same)
             now = k * BLOCK / ss.RATE
             if pad is not None:
-                amplitudes = ss.pad_feed(synth, xo, BLOCK, self.split, self.pad_route, clunk_high)
+                boost = self.mapper.pad_boost(synth.parts, self.hd_route, self.split) if self.law is not None else 1.0
+                amplitudes = ss.pad_feed(synth, xo, BLOCK, self.split, self.pad_route, clunk_high, boost)
             else:
                 synth.render(BLOCK)
             pair = self.mapper.bands(synth.parts, now, self.hd_route, self.split, self.hd_scale)
@@ -185,12 +192,23 @@ def build_plan(chain, rpms=RPMS):
             if (config in ('both', 'right', 'left') and not side_on) or (config == 'pad' and not pad_on) or (config == 'mix' and not (side_on and pad_on)):
                 continue                                          # (an all-zero command is neither played nor logged; a mix of one output repeats another configuration)
             steps.append({'row': i, 'config': config, 'hold': HOLD_S, 'rest': ERM_REST_S if uses_pad else HD_REST_S})
-    return {'rows': rows, 'configs': list(configs), 'steps': steps}
+    return {'rows': rows, 'configs': list(configs), 'steps': steps, 'onsets': onset_steps(chain, rows)}
+
+
+def onset_steps(chain, rows):
+    """The pad's onset steps, [{'name', 'segments': [(strong magnitude, s)], 'rest'}], only with a pad: an event on the strong motor from rest, and the same while it is already
+    turning at the engine's level (the middle rpm row's pad magnitude): the phone reads how long each takes to show (the pad's own start, erm_running of the interaction pass)."""
+    if chain.pad is None:
+        return []
+    engine = next((r['pad'][0] for r in rows if r['rpm'] == 4900.0 and r['throttle'] and r.get('pad')), None) or ONSET_ENGINE
+    return [{'name': 'rest', 'segments': [(ONSET_EVENT, ONSET_SEG_S)], 'rest': ONSET_REST_S},
+            {'name': 'running', 'segments': [(min(engine, ONSET_EVENT - 0.05), ONSET_SEG_S), (ONSET_EVENT, ONSET_SEG_S)], 'rest': ONSET_REST_S}]
 
 
 def plan_seconds(plan):
     """Seconds the whole check takes: the countdown, the opening rest, every hold and its rest, the tail, and the phone's start and fetch (PHONE_S)."""
-    return run.SEATED_COUNTDOWN_S + LEAD_S + sum(s['hold'] + s['rest'] for s in plan['steps']) + TAIL_S + PHONE_S
+    onsets = sum(sum(d for _m, d in o['segments']) + o['rest'] for o in plan.get('onsets') or ())
+    return run.SEATED_COUNTDOWN_S + LEAD_S + sum(s['hold'] + s['rest'] for s in plan['steps']) + onsets + TAIL_S + PHONE_S
 
 
 def commands(plan, step):
@@ -232,6 +250,10 @@ def validate(plan, limit=None, weak_min=ss.WEAK_MIN):
             for hz, amp in ((side[0], side[1]), (side[2], side[3])):
                 if amp > min(limit(hz), AMP_CEILING) + 1e-9:
                     raise ValueError("amplitude {:.3f} at {:.0f} Hz is over the stored limit or {:.2f}".format(amp, hz, AMP_CEILING))
+    for step in plan.get('onsets') or ():
+        run_s = sum(d for _m, d in step['segments'])
+        if run_s > HOLD_S + 1e-9 or run_s > run.MAX_ON or step['rest'] < run_s - 1e-9 or any(not 0.0 <= m <= 1.0 for m, _d in step['segments']):
+            raise ValueError("the onset step {} breaks the hard rules (a run of {:.2f} s, a rest of {:.2f} s)".format(step['name'], run_s, step['rest']))
     return plan
 
 
@@ -253,6 +275,12 @@ def play(rig, plan, out=print):
                            'window': [t_on + read[0], t_on + step['hold'] - read[1]], 'rest': [t_off + REST_AT[0], t_off + REST_AT[1]]})
             if n % 13 == 12:
                 out("  {} of {} holds played (rpm {:.0f})".format(n + 1, len(plan['steps']), row['rpm']))
+        plan['onset_played'] = []
+        for step in plan.get('onsets') or ():
+            times = []
+            for magnitude, seconds in step['segments']:
+                times.append(rig.hold(seconds, magnitude, 0.0))
+            plan['onset_played'].append({'name': step['name'], 'change': times[-1], 'end': times[-1] + step['segments'][-1][1], 'rest': rig.hold(step['rest']), 'running': len(times) > 1})
         rig.hold(TAIL_S)
     finally:
         run._silence(rig)
@@ -283,7 +311,30 @@ def read(got, t_rest, plan, played, out=print):
                 why[key] = 'noise'
             else:
                 readings[key] = 1000.0 * cal.above(level, opening) / cal.G
-    return {'noise_mg': noise_mg, 'readings': readings, 'why': why, 'rate': got['rate']}
+    onsets = {item['name']: onset_times(stream, item['change'], item['end'], item.get('running'), noise_mg) for item in plan.get('onset_played') or ()}
+    return {'noise_mg': noise_mg, 'readings': readings, 'why': why, 'rate': got['rate'], 'onsets': onsets}
+
+
+def onset_times(stream, change, end, running, noise_mg):
+    """(s to 10 %, s to 63 %, the level before and after in mg) of the way from the level before an event's onset at `change` to the level it settles at (the last
+    0.25 s before `end`), from the phone's high-passed RMS in windows of ONSET_WINDOW_S every ONSET_STEP_S: the first window at each share of the step. None where it
+    never shows (the step is under cal.SEATED_SNR_MIN x the noise, or the level never reaches the share)."""
+    def level(t0, t1):
+        value = cal.rms(run._hp_cut(stream, t0, t1, margin=0.0))
+        return None if value is None else 1000.0 * value / cal.G
+    after = level(end - 0.25, end - 0.02)
+    before = level(change - 0.3, change - 0.05) if running else 0.0
+    if after is None or before is None or after < cal.SEATED_SNR_MIN * noise_mg or after <= before:
+        return None
+    found = {}
+    t = change - 0.04
+    while t < end - 0.2 and len(found) < 2:
+        value = level(t, t + ONSET_WINDOW_S)
+        for share, key in ((0.1, 't10'), (0.63, 't63')):
+            if key not in found and value is not None and value >= before + share * (after - before):
+                found[key] = t + 0.5 * ONSET_WINDOW_S - change                  # (the window's middle against the command)
+        t += ONSET_STEP_S
+    return None if 't10' not in found else (found['t10'], found.get('t63'), before, after)
 
 
 def _cell(result, key):
@@ -342,6 +393,13 @@ def report(plan, result, out=print):
             ', '.join('{:.0f}'.format(r) for r, _v in short if r not in full) or "none"))
     else:
         out("Right alone is at {:.0f} % of both or more at every rpm that was read.".format(100.0 * LOW_SHARE))
+    for name, found in (result.get('onsets') or {}).items():
+        label = "from rest" if name == 'rest' else "while already turning at the engine's level"
+        if found is None:
+            out("Pad onset {}: not read (under {:.0f} x the noise, or it never showed).".format(label, cal.SEATED_SNR_MIN))
+        else:
+            out("Pad onset {}: {:.0f} ms to 10 %, {} to 63 % of the step ({:.1f} -> {:.1f} mg).".format(
+                label, 1000.0 * found[0], '-' if found[1] is None else '{:.0f} ms'.format(1000.0 * found[1]), found[2], found[3]))
     unread = sum(1 for why in result['why'].values() if why)
     if unread:
         out("{} of {} holds were not read ('<noise' or 'moved' in the table): they are left out of the ratios.".format(unread, len(result['why'])))

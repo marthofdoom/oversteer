@@ -51,7 +51,7 @@ import time
 
 from .seat_shaker import (BELIEVABLE, CLUNK_HZ, SPLIT_HZ, SURGE_HZ, TREAD, feel_curve, lr_weights, minor_fade,
                           traction_frequency)
-from .seat_shaker_engine import SideFade
+from .seat_shaker_engine import PeakFollower
 
 VENDOR, PRODUCT = 0x057E, 0x2009            # the Switch Pro Controller (Joy-Cons are Bluetooth only: not played raw)
 BUS_USB = 0x0003
@@ -71,7 +71,10 @@ ENGINE_HZ = (41.0, 300.0)                    # the low band's range for the engi
 RESONANCE = (160.0, 320.0)                   # Hz, low and high band: where the actuators are far stronger (see HdMapper)
 CHATTER_RATE = {'lock': 17.0, 'abs': 14.0}   # Hz (the synth's): lock-up and ABS pulse at the part's own rate
 STRONG_HZ = (RESONANCE[0] / 2 ** 0.5, RESONANCE[0] * 2 ** 0.5)     # the octave around the low resonance (113 to 226 Hz)
-STRONG = 0.3                                 # traction amplitude from which an event takes both bands and mutes the engine
+STRONG = 0.3                                 # traction amplitude from which an event takes both bands and mutes the engine (the old chain)
+STRONG_FADE = 0.1                            # strength over STRONG across which the event's second tone (the weak one's 320 Hz) gives way to the strong one's (bands_split)
+PAD_BOOST_MAX = 3.0                          # the most the pad's low path is raised to keep the share the Switch cannot reach (pad_boost)
+TONE_DIP = 0.05                              # octaves about the middle of STRONG_HZ across which a carrier event changes between its tone and its octave, through zero
 ENGINE_BOOST = 0.0                           # 0..1: the engine also at the high band's resonance, this share of its amplitude
 # Where each actuator first FEELS a sine of that frequency on the seat (amplitude 0..1), per band, at a few frequencies
 # across the band; between them it is interpolated over log frequency, outside held. NOT MEASURED YET: 0.5 everywhere is
@@ -483,10 +486,12 @@ class HdMapper:
         self.clunk_high = bool(clunk_high)           # the clunk is this output's whole (seat_shaker.part_gains)
         self.boost = ENGINE_BOOST if boost is None else min(max(float(boost), 0.0), 1.0)
         self._noise = 0x1F123BB5
+        self._event = False                          # an event was playing on the last pass (traction)
         self._chatter, self._last = 0.0, None        # the pulse's phase (cycles) and when it was last moved on
         self.law = None                              # seat_shaker_engine.EngineLaw: the engine as a tone of its own in the band the actuators work in, at a felt level, on the right actuator
                                                      # (the left too while no event needs it); None: the engine at its own pitch on both, as before (bands_split)
-        self.fade = SideFade()                       # how much of the engine the left plays (bands_split)
+        self.follow = (PeakFollower(), PeakFollower())   # the room an event takes from the engine on each actuator (left, right): its peak, not its pulses (bands_split)
+        self.left_pin = None                         # the share of the engine the left plays, held (the engine check plays the right alone with 0.0): None free
 
     @staticmethod
     def carrier(speed):
@@ -567,7 +572,11 @@ class HdMapper:
         strength = min(max(spin, chatter, slide), self.cap)
         dt, self._last = (0.0 if self._last is None else min(max(now - self._last, 0.0), 0.1)), now
         if strength < FLOOR:
+            self._event = False
             return None
+        first, self._event = not self._event, True        # (the first pulse of an event is always on: an onset is not left to the random gate)
+        if first:
+            self._chatter = 0.0
 
         def share(part):
             return lr_weights(traction_frequency(parts, part), split)[1] if route == 'high' else 1.0
@@ -575,8 +584,8 @@ class HdMapper:
             self._chatter = (self._chatter + dt * (parts.get('lock_rate') or CHATTER_RATE[kind])) % 1.0
             return ((strength if self._chatter < 0.5 else 0.0), strength, self.carrier(parts.get('v_braked')), share(kind), strength)
         if spin >= slide:
-            return ((strength if self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spinning')), share('spin'), strength)
-        return (0.6 * strength if self._rand() < 0.6 else 0.0), strength, None, share('slide'), 0.6 * strength
+            return ((strength if first or self._rand() < 0.6 else 0.0), strength, self.carrier(parts.get('v_spinning')), share('spin'), strength)
+        return (0.6 * strength if first or self._rand() < 0.6 else 0.0), strength, None, share('slide'), 0.6 * strength
 
     def bands(self, parts, now=0.0, route='full', split=SPLIT_HZ, scale=1.0):
         """(left, right), each (low Hz, low amplitude, high Hz, high amplitude), the two the same (with `law` set: bands_split); None for silence.
@@ -663,6 +672,9 @@ class HdMapper:
             self.passes += 1
             self.held += low > ceilings[0] or high > ceilings[1]
             low, high = min(low, ceilings[0]), min(high, ceilings[1])
+        if low + high > AMP_CEILING:                    # (no two-tone stroke data exists: the two channels together stay under the ceiling)
+            k = AMP_CEILING / (low + high)
+            low, high = low * k, high * k
         side = (low_hz, low, high_hz, high)
         return side, side
 
@@ -674,89 +686,118 @@ class HdMapper:
         return ((feel(hz, level, self.floors.get(band), band, self._top(hz, band), self.slope, self.shares.get(band), self.cap) if self.compensate else level)
                 * (minor_fade(fade) if fade < 0.5 else 1.0))
 
+    def engine_tone(self, parts, route='full', split=SPLIT_HZ):
+        """(the tone the engine law plays, the Switch's share of the engine at it): the engine order's own frequency in the band (EngineLaw.played_hz, the order chosen once per car:
+        Synth.parts 'car_serial', 'cylinders'), and, beside a pad (route 'high'), the crossover's share at the firing frequency held to what the Switch reaches there
+        (EngineLaw.reach): the pad keeps what it cannot deliver. None where the engine is silent."""
+        law = self.law
+        terms = self._terms(parts)
+        if terms is None:
+            return None
+        lo, hi = law.band
+        hz_idle, hz_top = parts.get('hz_idle') or 0.0, parts.get('hz_top') or 0.0
+        if hz_idle > 0.0 and hz_top > 0.0:
+            order = law.order_for(int(parts.get('cylinders') or 4), hz_top, parts.get('car_serial'))
+            hz = law.played_hz(terms[1], hz_idle, hz_top, order)
+        else:
+            hz = min(max(terms[0], lo), hi)
+        share = min(lr_weights(terms[1], split)[1], law.reach(hz)) if route == 'high' else 1.0
+        return hz, share
+
+    def pad_boost(self, parts, route='full', split=SPLIT_HZ):
+        """The factor on the engine's gain into the pad's low path (>= 1): the share of the engine the Switch cannot reach (engine_tone) stays with the pad, over the share the
+        crossover's low path gives it: (1 - the Switch's share) / (1 - the crossover's), 1 where the Switch reaches its crossover share. Capped at PAD_BOOST_MAX."""
+        if self.law is None or not self.law.usable or route != 'high':
+            return 1.0
+        terms, tone = self._terms(parts), self.engine_tone(parts, route, split)
+        if terms is None or tone is None:
+            return 1.0
+        crossover = lr_weights(terms[1], split)[1]
+        if tone[1] >= crossover or crossover >= 1.0:
+            return 1.0
+        return min((1.0 - tone[1]) / (1.0 - crossover), PAD_BOOST_MAX)
+
     def bands_split(self, parts, now=0.0, route='full', split=SPLIT_HZ, scale=1.0):
-        """(left, right) with the engine as seat_shaker_engine says (`law`): a tone of its own in the band the actuators work in (EngineLaw.played_hz: the idle at
-        the band's low end, the redline at its high end) at the amplitude that FEELS like the intended level does on the pad (EngineLaw.amplitude), and split. The
-        RIGHT actuator always plays it; the left too, the same tone, while no traction or road event takes the left's low band (a strong one: STRONG and over, or a tread
-        carrier): at the amplitude of both actuators playing where that gives more at the body (EngineLaw.mode_at). Then the engine is on the right alone, at the
-        amplitude that makes up the loss (the right response, within its own limit), and the left plays the event: SideFade moves between the two in SIDE_FADE_S, as a
-        dip through zero on the left (the engine down, the tone changed at zero, the event up), so nothing clicks. The events are bands()' own (their tones and levels
-        through this output's response, feel), with their high band on BOTH actuators (the engine has none) and their low band on the left at the amplitude that gives
-        what both gave (the 'both' response over the 'left' one), within the left's limit; where the event cannot reach that there it takes both low bands and the engine is
-        muted, as before the law. A weak event (the high band only) leaves the engine on the left, which keeps its low band; so does one that is not the louder where a pad
-        has the low end (route 'high': as bands() lets the engine keep an output that carries almost none of the event). `route` and `split` weigh each
-        engine component by its share as bands() does. The pitch law needs Synth.parts' 'hz_idle' and 'hz_top'; without them the engine keeps its own tone inside
-        the band. The engine's high-band boost (ENGINE_BOOST) is not used here."""
+        """(left, right) with the engine as seat_shaker_engine says (`law`): the engine order's own tone in the band the actuators work in (EngineLaw.played_hz) at the
+        amplitude that FEELS like the intended level does on the pad (EngineLaw.amplitude), on the LOW channel of both actuators (the right alone where that gives more at the
+        body: EngineLaw.mode_at). An event plays on the HIGH channel of each actuator (a channel the engine does not use: no hop, no gate, the onset is at once): a strong one
+        (STRONG and over: its tone, the tread carrier or the low resonance) on the left at min(E / gL, the left's limit), E the felt level both actuators gave it before the
+        law, gL the left's response, and on the right the rest, sqrt(E^2 - (gL aL)^2) / gR; a weak one its 320 Hz on both as before; across STRONG..STRONG + STRONG_FADE the two give way
+        to each other through zero (one channel plays one tone). Per actuator the low and high amplitudes together stay under AMP_CEILING, the engine yielding what the event's
+        smoothed peak takes (PeakFollower), the left's first. Everything is continuous in the event's strength. `route` and `split` weigh each engine component by its share
+        as bands() does (the engine's by engine_tone). The engine's high-band boost (ENGINE_BOOST) is not used here."""
         law = self.law
         if route == 'high':
-            law.set_split(split)                                # (the band and the onset follow the crossover as it glides)
+            law.set_split(split)                                # (the band follows the crossover as it glides)
         terms, traction = self._terms(parts), self.traction(parts, now, route, split)
         engine = None                                           # (Hz played, the intended level in mg at the body at that frequency)
-        if terms is not None and terms[2] + terms[3] + terms[4] > 0.0:
+        tone = self.engine_tone(parts, route, split)
+        if terms is not None and tone is not None and terms[2] + terms[3] + terms[4] > 0.0:
             total = terms[2] + terms[3] + terms[4]
             keep = min(total, self.cap) / total
+            hz, share = tone
             frequencies = (terms[1], CLUNK_HZ, terms[5] or SURGE_HZ)
-            parts_in = [(a * keep * scale, lr_weights(f, split)[1] if route == 'high' else 1.0) for a, f in zip(terms[2:5], frequencies)]
+            parts_in = [(a * keep * scale, (share if i == 0 else lr_weights(f, split)[1]) if route == 'high' else 1.0)
+                        for i, (a, f) in enumerate(zip(terms[2:5], frequencies))]
             if route == 'high' and self.clunk_high:
                 parts_in[1] = (parts_in[1][0], 1.0)
             levels = [(a * h, minor_fade(h) if h < 0.5 else 1.0) for a, h in parts_in]
             if amp_step(min(sum(level for level, _f in levels), self.cap)) > 0:
                 linear = sum(level * f for level, f in levels)
                 present = [f for level, f in levels if amp_step(level) > 0] or [max(levels, key=lambda lf: lf[0])[1]]
-                lo, hi = law.band
-                hz_idle, hz_top = parts.get('hz_idle') or 0.0, parts.get('hz_top') or 0.0
-                hz = law.played_hz(terms[1], hz_idle, hz_top, law.onset_hz() if route == 'high' else None) if hz_idle > 0.0 and hz_top > 0.0 else min(max(terms[0], lo), hi)
                 engine = (hz, law.wanted_mg(min(linear, self.cap), hz, max(present)))
-        t_low = t_high = None
-        needs = fallback = False
-        event_gain = 1.0
+        # the events: per channel, (Hz, amplitude) for the left and the right; and the same at the pulse's peak (the room they take from the engine)
+        high_left = high_right = None
+        budget = (None, None)
         if traction is not None:
             pulse, strength, carrier, tshare, peak = traction
-            high_hz = RESONANCE[1]
+            x = min(max((strength - STRONG) / STRONG_FADE, 0.0), 1.0)
+            weak_w, strong_w = min(max(1.0 - 2.0 * x, 0.0), 1.0), min(max(2.0 * x - 1.0, 0.0), 1.0)
+            gate = min(max((strength - FLOOR) / FLOOR, 0.0), 1.0)         # (an event comes in over FLOOR to 2 x FLOOR, not as a step of its feel floor)
+            weak_w, strong_w = weak_w * gate, strong_w * gate
 
-            def event(level):
-                """The event's (low band (Hz, amplitude) or None below STRONG, high band) at pulse `level`."""
+            def sides(level):
+                """The high channel of (left, right) at pulse `level`: (Hz, amplitude) or None each."""
                 level *= scale * tshare
-                low, high = None, (high_hz, self._felt(high_hz, level, 'high', tshare))
-                if strength >= STRONG:                  # both bands around resonance, nothing between the pulses
-                    low = (RESONANCE[0], self._felt(RESONANCE[0], level, fade=tshare))
+                if strong_w > 0.0:
+                    hz, a = RESONANCE[0], self._felt(RESONANCE[0], level, fade=tshare)
                     if carrier is not None:
-                        shares = self.weights(carrier)
-                        level = self._felt(carrier, level, fade=tshare)         # (the event's level, felt: once, then shared)
-                        low, high = (carrier, level * shares[0]), (2.0 * carrier, level * shares[1])
-                return low, high
-            t_low, t_high = event(pulse)
-            if t_low is not None:
-                # beside a pad the event takes the low band only where, with its pulse on, it is the louder there (bands(): the engine keeps an output that carries almost none of it)
-                on_low = event(peak)[0]
-                engine_amp = law.amplitude('both', engine[0], engine[1])[0] if engine is not None else 0.0
-                needs = route != 'high' or on_low[1] >= engine_amp
-                # the left alone plays the event: the amplitude that gives what both did (the old chain), within the left's limit; where that cannot be reached the event
-                # takes both low bands and the engine is muted (as before the law)
-                event_gain = law.gain('both', on_low[0]) / law.gain('left', on_low[0])
-                fallback = needs and on_low[1] * event_gain > law.cap('left', on_low[0])
-        share = self.fade.step(now, needs)
-        ee, ev = self.fade.engine_envelope(share), self.fade.event_envelope(share)
+                        pos = math.log2(carrier / STRONG_HZ[0])
+                        lv = self._felt(carrier, level, fade=tshare)
+                        # the tone or its octave, whichever weights() gives the full share (the carrier from the middle of STRONG_HZ up, its octave below), through zero between
+                        hz, a = (carrier, lv) if pos >= 0.5 else (2.0 * carrier, lv)
+                        a *= min(abs(pos - 0.5) / TONE_DIP, 1.0)
+                    gain_both, gain_left, gain_right = law.gain('both', hz), law.gain('left', hz), law.gain('right', hz)
+                    felt = a * gain_both                                                   # (mg at the body: both at the old amplitude)
+                    a_left = min(felt / gain_left, law.cap('left', hz), AMP_CEILING)
+                    rest = math.sqrt(max(felt * felt - (gain_left * a_left) ** 2, 0.0))        # (the right adds what the left could not, as power)
+                    a_right = min(rest / gain_right, law.cap('right', hz), AMP_CEILING)
+                    return (hz, a_left * strong_w), (hz, a_right * strong_w)
+                if weak_w > 0.0:
+                    weak = (RESONANCE[1], self._felt(RESONANCE[1], level, 'high', tshare) * weak_w)
+                    return weak, weak
+                return None, None
+            high_left, high_right = sides(pulse)
+            budget = sides(peak)
+        peak_left = self.follow[0].step(now, budget[0][1] if budget[0] else 0.0)
+        peak_right = self.follow[1].step(now, budget[1][1] if budget[1] else 0.0)
         left_low = right_low = None
         if engine is not None:
             hz, mg = engine
             mode = law.mode_at(hz)
             both, held_both = law.amplitude('both', hz, mg)
             right, held_right = law.amplitude('right', hz, mg)
-            alone = mode == 'right' or share < 0.5
-            left_amp, right_amp = (0.0, right) if mode == 'right' else (both * ee, both * share + right * (1.0 - share))
-            right_amp = min(right_amp, law.cap('right', hz))
-            if fallback:
-                right_amp *= ee                                   # (the engine leaves the right with the left's dip: the event takes both low bands)
+            want_left = 0.0 if mode == 'right' else both * (1.0 if self.left_pin is None else self.left_pin)
+            left_amp = min(want_left, max(AMP_CEILING - peak_left, 0.0), law.cap('both', hz))
+            lshare = left_amp / both if both > 0.0 else 0.0                  # (the left's share of the engine: the right makes up what it does not play)
+            right_amp = both * lshare + right * (1.0 - lshare)
+            right_amp = min(right_amp, law.cap('right', hz), max(AMP_CEILING - peak_right, 0.0))
             law.passes += 1
-            law.held += held_right if alone else held_both
-            right_low = (hz, right_amp) if right_amp > 0.0 or not fallback else None
+            law.held += held_right if lshare < 0.5 else held_both
+            right_low = (hz, right_amp)
             left_low = (hz, left_amp) if left_amp > 0.0 else None
-        if needs and t_low is not None and ev > 0.0:
-            if left_low is None:                              # (the engine's half of the fade is over: the left's low band is the event's)
-                left_low = (t_low[0], t_low[1] * ev if fallback else min(t_low[1] * event_gain, law.cap('left', t_low[0])) * ev)
-            if fallback and right_low is None:
-                right_low = (t_low[0], t_low[1] * ev)
+        left_high = high_left if high_left and high_left[1] > 0.0 else None
+        right_high = high_right if high_right and high_right[1] > 0.0 else None
         if self.limits:                                 # (protection: under where the response stopped being linear)
             def held(band):
                 if band is None:
@@ -765,9 +806,7 @@ class HdMapper:
                 limit = amp_limit(self.limits, band[0])
                 self.held += band[1] > limit
                 return (band[0], min(band[1], limit))
-            left_low, left_high, right_low, right_high = held(left_low), held(t_high), held(right_low), held(t_high)
-        else:
-            left_high = right_high = t_high
+            left_low, left_high, right_low, right_high = held(left_low), held(left_high), held(right_low), held(right_high)
 
         def side(low, high):
             if low is None and high is None:
@@ -775,7 +814,6 @@ class HdMapper:
             low, high = low or (RESONANCE[0], 0.0), high or (RESONANCE[1], 0.0)
             return (low[0], low[1], high[0], high[1])
         return side(left_low, left_high), side(right_low, right_high)
-
 
 
 

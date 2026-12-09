@@ -20,6 +20,7 @@ in units of ENGINE_PEAK; --shifts lists each one), the lash clunks of throttle r
 Log: ~/.cache/seat-shaker-check/latest.log. Reads only.
 """
 import argparse
+import math
 import os
 import sys
 import types
@@ -196,7 +197,7 @@ class EngineBands:
         self.old = sh.HdMapper(compensate=True, floors=rig.floors, limits=rig.limits, slope=rig.slope)
         self.new = sh.HdMapper(compensate=True, floors=rig.floors, limits=rig.limits, slope=rig.slope)
         self.solo = sh.HdMapper(compensate=True, floors=rig.floors, limits=rig.limits, slope=rig.slope)      # the law with the engine on the right alone (an event on the left)
-        self.solo.fade.pinned = 0.0
+        self.solo.left_pin = 0.0
         for mapper in (self.old, self.new, self.solo):
             mapper.shares = seat_shaker_cal.hd_knees(rig.hd_item)
             mapper.cap = seat_shaker_cal.demand_cap('hd', rig.hd_item)
@@ -401,9 +402,13 @@ class Shared:
                    % (ss.KNEE, ss.KNEE_AT, 100.0 * self.line[1] / max(self.line[0], 1e-9), 100.0 * self.line[3] / max(self.line[2], 1e-9)))
 
 
-def engine_sweep(rig, out):
+def engine_sweep(rig, out, cylinders=None, redline=None):
     """The engine's felt level per rpm for a synthetic engine through seat_shaker_engchk.Chain (the engine check's own chain), before (legacy) and after (the law)."""
     from oversteer import seat_shaker_engchk as chk
+    if cylinders:
+        chk.CYLINDERS = int(cylinders)
+    if redline:
+        chk.MAX_RPM = float(redline)
     if not rig.hd_item:
         out('engine sweep: the stand-in has no per-side sweep; it needs the stored calibration of the Switch')
         return
@@ -412,19 +417,20 @@ def engine_sweep(rig, out):
     responses = seat_shaker_cal.hd_responses(rig.hd_item, ESTIMATE_SOURCES)
     chains = {'before': chk.Chain(settings, pad, rig.hd_item, legacy=True), 'after': chk.Chain(settings, pad, rig.hd_item)}
     law = chains['after'].law
-    out('engine sweep, %s: crossover %.0f Hz, 4 cylinders, idle %.0f, redline %.0f rpm, full throttle; felt level mm/s at the body (Switch by the seated sweep)'
-        % (rig.source, rig.split, chk.IDLE_RPM, chk.MAX_RPM))
-    out('  %6s %7s | %6s | %-21s | %-45s' % ('rpm', 'fire Hz', 'pad', 'Switch before (Hz)', 'Switch after: both (Hz), right alone (an event on the left), its amplitude both -> alone'))
-    for rpm in range(900, 8001, 500):
+    out('engine sweep, %s: crossover %.0f Hz, %d cylinders, idle %.0f, redline %.0f rpm, full throttle; felt level mm/s at the body (Switch by the seated sweep)'
+        % (rig.source, rig.split, chk.CYLINDERS, chk.IDLE_RPM, chk.MAX_RPM))
+    out('  %6s %7s | %6s | %-21s | %-45s' % ('rpm', 'fire Hz', 'pad', 'Switch before (Hz)', 'Switch after: both (Hz), right alone (an event on the left), its amplitude both -> alone; total felt (pad + Switch, as power)'))
+    for rpm in range(900, int(min(chk.MAX_RPM - 400.0, 12000.0)) + 1, 500):
         rows = {k: c.row(float(rpm), 1.0) for k, c in chains.items()}
         pad_m = (rows['after']['pad'] or [0.0, 0.0])[0]
         before = side_felt(responses, rows['before']['side'] and tuple(rows['before']['side']), rows['before']['side'] and tuple(rows['before']['side']))
         after = rows['after']
         both = side_felt(responses, after.get('left') and tuple(after['left']), after.get('right') and tuple(after['right']))
         solo = side_felt(responses, None, after.get('solo') and tuple(after['solo']))
-        out('  %6d %7.1f | %6.2f | %6.2f (%3.0f Hz)         | %6.2f (%3.0f Hz)  %6.2f  amplitude %.2f -> %.2f'
+        out('  %6d %7.1f | %6.2f | %6.2f (%3.0f Hz)         | %6.2f (%3.0f Hz)  %6.2f  amplitude %.2f -> %.2f   total %.2f (before %.2f)'
             % (rpm, rows['after']['hz'], pad_felt(rig, pad_m), before[0], before[2], both[0], both[2], solo[0],
-               (after.get('right') or [0, 0])[1], (after.get('solo') or [0, 0])[1]))
+               (after.get('right') or [0, 0])[1], (after.get('solo') or [0, 0])[1], math.hypot(pad_felt(rig, pad_m), both[0]),
+               math.hypot(pad_felt(rig, (rows['before']['pad'] or [0.0, 0.0])[0]), before[0])))
     if law is not None:
         out('  law: band %.0f to %.0f Hz; the pad plays what is under the crossover, the Switch what is over it (the sum is the power of both where they overlap)' % law.band)
 
@@ -652,6 +658,8 @@ def main():
     p.add_argument('--shifts', action='store_true', help='list every shift and lash clunk')
     p.add_argument('--fast', action='store_true', help='the shifts only (no waveform, traction or motor shares)')
     p.add_argument('--engine-bands', action='store_true', help="per capture, the engine's felt level (mm/s at the body) per rpm band on the pad and on the Switch before and after the engine law, at the calibrated crossover (needs the stored calibration of the Switch)")
+    p.add_argument('--cylinders', type=int, default=None, help='--engine-sweep: the engine synthetic engine\'s cylinders (default 4)')
+    p.add_argument('--redline', type=float, default=None, help='--engine-sweep: its redline in rpm (default 8500)')
     p.add_argument('--engine-sweep', action='store_true', help="no capture: the same table for a synthetic engine (4 cylinders, idle 900, redline 8500, full throttle) from 900 to 8000 rpm, and what the right actuator alone plays (an event on the left)")
     p.add_argument('--plausible', action='store_true', help='the protection with the stand-in calibration even where one is stored')
     p.add_argument('--weak-full', type=float, default=WEAK_FULL, help="the stand-in's weak motor at full, as a share of the strong one's (default: from the 2026-12-08 bursts)")
@@ -665,7 +673,7 @@ def main():
             log.write(line + '\n')
         pooled, evs = {}, {}
         if args.engine_sweep:
-            engine_sweep(calibrated(args.plausible, args.weak_full), out)
+            engine_sweep(calibrated(args.plausible, args.weak_full), out, args.cylinders, args.redline)
         for c in args.captures:
             game, flags, events = run(tools.capture_path(c), args.engine / 100.0, args.traction / 100.0, out, args.shifts, args.fast,
                                       calibrated(args.plausible, args.weak_full), args.engine_bands)

@@ -1898,12 +1898,8 @@ def test_the_synth_uses_the_measured_laws_delay_and_fill():
     pad.rig = {'motors': 1.0, 'pair': 1.0}
     assert sp._missing(pad, {'wanted': 5.0, 'lost': 2.0, 'blind': False}) == pytest.approx(2.0 / 4.0)
     assert sp._shortfall(pad, {'wanted': 5.0, 'lost': 2.0, 'blind': False}, 0.5) == pytest.approx(0.4)
-    # the hold: only the start, only when the slower motor starts from off; never the stream as a whole
-    hold = sp.OnsetHold(0.04)
-    steps = [('a', 0.00, False), ('b', 0.02, True), ('c', 0.04, False), ('d', 0.06, False), ('e', 0.08, False), ('f', 0.10, True), ('g', 0.15, False)]
-    assert [hold.step(v, t, cold) for v, t, cold in steps] == ['a', 'a', 'a', 'd', 'e', 'e', 'g']
-    assert sp.OnsetHold(0.0).step('x', 1.0, True) == 'x'
-    assert sp.onset_hold([SimpleNamespace(rig=None), SimpleNamespace(rig={'delay': 0.03})]) == 0.03 and sp.onset_hold([]) == 0.0
+    # (no hold: the Switch's onset is never delayed to match a pad's slower start)
+    assert not hasattr(sp, 'OnsetHold') and not hasattr(sp, 'onset_hold')
     # the kick: at a start from off only, at least its level for its time; the guards see it (it is in the magnitude)
     kick = sp.Kick(((0.3, 0.04), (0.6, 0.12)))
     assert kick.rest == cal.KICK_REST

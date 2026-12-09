@@ -41,12 +41,14 @@ not clear, it plays as before):
   quarters of the way from the power sum to the plain sum (`clearly_amplitude`): motors at unrelated speeds add as
   powers, and it takes more than a burst on one sensor to say otherwise. 'Less', 'cancel' and 'unclear' are what one
   place on the chair saw, not a law: they leave the power sum.
-- **The start held back.** The LRA's start is held back by the measured gap (`OnsetHold`; 20 ms up to 60 ms,
-  `DELAY_MIN`/`DELAY_MAX`) only in the passes after an ERM pad's strong motor went from off to on, so a clunk or a
-  bump played on both from rest is one event. The stream is never delayed as a whole. And only where the pass found
-  the pad slower both from rest and with its motor already turning (a step from 0.45 to 0.60), each by 20 ms beyond
-  its spread: a motor that turns answers at once, it turns most of the time while driving, and a hold would then
-  part the two more often than join them. With the motor turning in time there is no hold at all.
+- **No start held back.** The Switch is never delayed to match a pad's slower start (the old `OnsetHold` is gone): a start is within the
+  perceptual window (about 25-50 ms) best effort, so the synth's attack is 4 ms (`ATTACK_S`), an event's first pulse is always on, RBR's
+  segment window does not hold a rise back (`_Segments.FAST_CONFIRM`), and the pad keeps its kick. `--engine-check` ends with two pad-onset steps
+  (from rest, and while turning at the engine's level) and prints ms to 10 % and 63 % of the step read on the phone.
+  Engine law (2026-12-09): pitch is the engine order's own frequency in the band (1:1 between 1.1 x lo and hi / 1.1, exponential slope-1 knees to idle
+  and redline; the order is chosen once per car and logged), the band is cut per frequency by the right actuator's reach, and the Switch's share
+  of the engine follows that reach with the pad keeping the rest (`pad_boost`). Events play on each actuator's high channel, the engine on its low
+  channel at what the ceiling leaves (low + high <= `AMP_CEILING`), following the event's peak with a 50 ms release; there is no side fade.
 - **The fill.** Where the ERM's weak motor was measured to add level under an LRA tone without taking the tone over
   (the seat gets 1.1 x or more beyond the spread, the tone's own size within 15 %, the strongest line still the
   LRA's in every repeat), it may make up what the LRA's protection takes off its low band (`hand_back` -> `_fill`),

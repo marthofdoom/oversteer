@@ -2753,7 +2753,7 @@ def check_passed(now=None):
 
 # -- the seated pass (--seated): the empty chair's readings again with a driver on the seat, stored beside them (cal.store_seated) --
 
-SEATED_GRID = tuple(40.0 * 2.0 ** (i / 4.0) for i in range(13)) + (340.0,)      # 40 .. 340 Hz in 1/4 octaves (the empty run's 1/6 octave and its ladder's own frequencies are not added)
+SEATED_GRID = tuple(40.0 * 2.0 ** (i / 4.0) for i in range(13)) + (200.0, 213.0, 340.0)      # 40 .. 340 Hz in 1/4 octaves, and 200 and 213 Hz (190 is the grid's 190.3): the engine's top band reads over the phone's Nyquist (the empty run's 1/6 octave and its ladder's own frequencies are not added)
 SEATED_WEAK_MIN = 0.75               # the weak motor is played only at 0 or from here to 1.0 (never between)
 SEATED_WEAK = (0.75, 0.8, 0.9, 1.0)  # its steps where the empty chair's run stored none in that range (and the seated run's ladder)
 SEATED_FINE_AT = 0.5                 # the strong motor's fine steps run under this where nothing else says where it starts (the seated run: the controllers' own sensors are damped; rig.seated_start, the last seated calibration's start, comes first)

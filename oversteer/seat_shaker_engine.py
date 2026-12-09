@@ -6,14 +6,16 @@ The problem (the seated engine check, 2026-12-09): the pad plays the engine from
 the sensation, which follows velocity a / (2 pi f) above 16 Hz, is 5 to 10 times weaker than the pad's. So the Switch plays the engine as a tone of its
 own, in the band where its actuators work, at the level that FEELS like the engine does elsewhere.
 
-Pitch (EngineLaw.played_hz): the band is TARGET_BAND (127 to 195 Hz: about 1.45 times the pitch from the bottom to the top, readable as low, mid and high) cut at
-the highest frequency where the RIGHT actuator alone, at its amplitude ceiling, still reaches BAND_REACH of BAND_FELT (the felt level the engine has at full load) times
-the Switch's share of the engine at that rpm (reach_band: with a pad under the crossover the Switch carries little at low rpm, so the band's low end needs little; its top
-is where the engine is the Switch's whole). The response is the seated sweep's, with the rows over the phone's Nyquist that continue the true-frequency ones
-(seat_shaker_cal.hd_responses): where the data cannot support the top the band stops at the last supported frequency (engine_law says so). The played frequency is a power
-law of the firing frequency f from the Switch's onset (onset_hz: where its crossover share is ONSET_SHARE, 0.1; the idle where the Switch plays alone) to the redline
-(Synth.parts 'hz_idle', 'hz_top'): hz = lo x (f / f_on) ^ p, p = ln(hi / lo) / ln(f_top / f_on), held between lo and hi. It is monotonic and continuous in rpm,
-the onset plays lo, the redline hi, and every rpm interval keeps its musical interval raised to p (the revs stay readable).
+Pitch (EngineLaw.played_hz): the engine's rpm must read true, so the played tone is the engine's own order at its own frequency (1:1 in log frequency) wherever the
+band allows: in [lo x 1.1, hi / 1.1] the identity, outside it exponential knees (slope 1 at the joins): the upper lands the redline exactly on hi, the lower the idle on
+lo; monotonic and continuous in rpm, within [lo, hi]. Which order is played is chosen ONCE per car (engine_order): the true firing order where its redline frequency fits
+under hi x ORDER_FIT, else the highest real sub-order (k / 2 per revolution) that does, so the pitch stays exactly proportional to rpm over the identity region (the half
+order for a V8, 2 for a V6 at 7000 rpm, 1.5 for a four at 8500). The band is TARGET_BAND (127 to 195 Hz: about 1.5 times the pitch) cut at the highest frequency, from the
+response's best, where the right actuator alone, at its amplitude ceiling, still reaches BAND_REACH of BAND_FELT (the felt level the engine has at full load) times the
+Switch's crossover share at that frequency (reach_band): the top of it is where the engine is the Switch's whole. Where 1:1 puts low and mid rpm on the weak 127 to 140 Hz
+region the Switch cannot deliver its crossover share: its share follows its reach (EngineLaw.reach, HdMapper.switch_share) and the pad keeps the rest, so the total felt level
+stays on target. The response is the seated sweep's, with the rows over the phone's Nyquist that continue the true-frequency ones (seat_shaker_cal.hd_responses); where
+the data cannot support the top the band stops at the last supported frequency (engine_law says so).
 Felt level (EngineLaw.amplitude): the engine's intended level x (the synth's engine part: idle floor, rpm share and load, the load being the throttle
 times the torque curve) is the same vibration on every output: 1 + slope x feel thresholds (the rig's line, seat_shaker.feel_curve below its knee) as the pad
 plays it at about PAD_EVENT_HZ, in felt units (velocity): a tone at f needs f / PAD_EVENT_HZ times the acceleration (seat_shaker.felt_ratio). The amplitude
@@ -22,27 +24,25 @@ of it, then a tanh that arrives at the limit): where the band cannot reach the t
 Channels (docs/telemetry-channels.md): the engine's rpm, max_rpm / idle_rpm (ACR, FH6 send max_rpm, FH6 and DiRT idle_rpm; RBR neither: learnt, as the synth
 does), throttle and torque (FH6 only) drive it; the synth's own fallbacks stand where a game lacks one.
 
-Split (SideFade): the engine plays on the RIGHT actuator and, while no traction or road event needs the left, on the left too, the same tone; an event that
-takes the left's low band (a strong one) moves the engine to the right alone, which raises its amplitude to make up (EngineLaw.amplitude with the
-'right' response and limit), over SIDE_FADE_S, as a dip through zero at the left (the tone changes there: no click).
-The event's low band plays on the left at the amplitude that gives what both gave (gain 'both' over 'left'), within the left's limit, its high band on both; where the left
-cannot reach that the event takes both low bands and the engine is muted, as before the law (HdMapper.bands_split).
+Split: the engine plays on the LOW channel of both actuators (the same tone), at the amplitude that gives the felt level (both: each actuator at that amplitude; the right
+alone where it gives more). An event plays on the HIGH channel of each actuator (a free channel: the engine never hops channels and nothing is gated: an onset is
+immediate): the left at min(E / gL, cap), E the felt level the old chain gave (both actuators at the event's amplitude) and gL the left's response; the right the rest,
+sqrt(E^2 - (gL aL)^2) / gR (powers add). Per actuator the low and high amplitudes together stay under AMP_CEILING (no two-tone stroke data exists): the engine yields
+what the event's smoothed peak takes (PeakFollower: instant attack, EVENT_RELEASE_S release), the left's engine first. Everything is continuous in the event's strength.
 """
 import math
 
 from . import seat_shaker as ss
 
-TARGET_BAND = (127.0, 195.0)     # Hz: the band the engine is played in where the actuators allow it (a choice: 1.45 x from low to high, over the 113 Hz where the seat starts to feel the tone)
+TARGET_BAND = (127.0, 195.0)     # Hz: the band the engine is played in where the actuators allow it (a choice: 1.5 x from low to high, over the 113 Hz where the seat starts to feel the tone)
 BAND_FELT = 1.1                  # mm/s: the engine's felt level at full load (docs/seat-shaker.md, the engine sweep) the right actuator alone must reach, times the Switch's share
 BAND_REACH = 0.9                 # the share of that it must reach for a frequency to be in the band
-BAND_STEPS = 20                  # the positions along the band checked
-NOMINAL_TOP_HZ = 270.0           # Hz: the firing frequency of a nominal redline (8000 rpm four-cylinder), for the Switch's share along the band (the band is not a car's)
-ONSET_SHARE = 0.1                # the Switch's crossover share at which it starts to play the engine (seat_shaker.minor_fade: 0 up to it): the band's low end
+BAND_STEPS = 200                 # the frequencies checked along the band (log spaced)
 BAND_MIN_RATIO = 1.1             # a band narrower than this (hi / lo) is no band: the engine keeps its true pitch there
+KNEE = 1.1                       # the identity region is [lo x KNEE, hi / KNEE]; the knees' compression is spent in the KNEE beyond each end
+ORDER_FIT = 1.3                  # an engine order plays when its redline frequency is at most hi x this (the knee then compresses the last of it)
+EVENT_RELEASE_S = 0.05           # s over which the engine takes back the room an event leaves (the smoothed peak's release; its attack is instant)
 SOFT_KNEE = 0.8                  # the share of an actuator's limit up to which an amplitude is played as asked; above it a tanh arrives at the limit
-SIDE_FADE_S = 0.05               # s the engine takes to move between both actuators and the right alone
-SIDE_GAP = 0.2                   # the share of the fade in the middle in which the left plays neither: the tone changes there
-SIDE_HOLD_S = 0.25               # s an event must have been gone before the engine goes back to the left (a pulsing event keeps it away)
 HD_SIDE_DUTY = 0.5               # the mean square amplitude of one actuator over DutyGuard.TAU from which its guard holds it (no published figure for these
                                  # actuators: the vibration motors' 50 % duty rule, seat_shaker.DutyGuard)
 
@@ -75,36 +75,74 @@ def engine_pos(hz, hz_idle, hz_top):
     return min(max(math.log(hz / hz_idle) / math.log(hz_top / hz_idle), 0.0), 1.0)
 
 
-def onset_hz(split):
-    """The firing frequency where the LR4 crossover at `split` gives the Switch the share ONSET_SHARE (lr_weights: x^4 / (1 + x^4) with x = f / split)."""
-    return split * (ONSET_SHARE / (1.0 - ONSET_SHARE)) ** 0.25
+def reach_ratio(response, cap, hz, felt=BAND_FELT, reach=BAND_REACH):
+    """How much of the engine's felt level `felt` (mm/s at the body) the actuator reaches at `hz` at its ceiling (`response` ((Hz, mg per unit of amplitude), rising) x `cap(Hz)`),
+    over `reach` of it: 1 where it does, less where it falls short."""
+    return min(ss.seat_felt(loglog(response, hz) * cap(hz), hz) / (reach * felt), 1.0)
 
 
-def reach_band(response, cap, split, target=TARGET_BAND, felt=BAND_FELT, reach=BAND_REACH, top_hz=NOMINAL_TOP_HZ):
-    """(lo, hi) Hz of the Switch's engine band from a seated `response` ((Hz, mg per unit of amplitude), rising) of the right actuator and `cap(Hz)` (the most
-    amplitude played there): lo the target's low end (or the response's), hi the highest frequency up to the target's top (and the response's last) such that, along
-    the band from the onset to a nominal redline, the response at the cap reaches `reach` x `felt` (mm/s at the seat) x the Switch's share there (at the pad crossover
-    `split`). None where there is no band of BAND_MIN_RATIO."""
+def reach_band(response, cap, split, target=TARGET_BAND):
+    """(lo, hi) Hz of the Switch's engine band from a seated `response` of the right actuator and `cap(Hz)` (the most amplitude played there): lo the target's low end (or the
+    response's), hi the end of the run of frequencies, upward from where the actuator reaches the most, in which its reach (reach_ratio) is at least the Switch's crossover share
+    there (lr_weights at that frequency, the pad's `split`): the engine is the Switch's whole at the top of the band and it must deliver it there. Under it the Switch's share
+    follows its reach (HdMapper.switch_share) and the pad keeps the rest. None where there is no band of BAND_MIN_RATIO."""
     if not response or len(response) < 2:
         return None
     lo = max(target[0], response[0][0])
-    f_on = onset_hz(split)
-    f_top = max(top_hz, f_on * 1.5)
+    top = min(target[1], response[-1][0])
+    if top < lo * BAND_MIN_RATIO:
+        return None
+    grid = [lo * (top / lo) ** (i / BAND_STEPS) for i in range(BAND_STEPS + 1)]
+    ratio = [reach_ratio(response, cap, hz) for hz in grid]
+    best = max(range(len(grid)), key=lambda i: ratio[i])
+    if ratio[best] < 0.2:
+        return None
+    hi = best
+    while hi < len(grid) - 1 and ratio[hi + 1] >= ss.lr_weights(grid[hi + 1], split)[1]:
+        hi += 1
+    return (lo, grid[hi]) if grid[hi] / lo >= BAND_MIN_RATIO else None
 
-    def clears(hi):
-        for i in range(BAND_STEPS + 1):
-            pos = i / BAND_STEPS
-            hz = lo * (hi / lo) ** pos
-            share = ss.lr_weights(f_on * (f_top / f_on) ** pos, split)[1]
-            if ss.seat_felt(loglog(response, hz) * cap(hz), hz) < reach * felt * share:
-                return False
-        return True
-    hi = min(target[1], response[-1][0])
-    while hi >= lo * BAND_MIN_RATIO:
-        if clears(hi):
-            return lo, hi
-        hi *= 0.995
-    return None
+
+def engine_order(cylinders, hz_top, hi, fit=ORDER_FIT):
+    """The multiplier on the firing frequency of the engine order that is played (chosen once per car): 1 (the firing order, cylinders / 2 per revolution) where its redline
+    frequency `hz_top` is at most hi x `fit`, else the highest real sub-order (k / 2 per revolution, k = cylinders - 1 down to 1) that fits: k / cylinders. 1 where no range is known."""
+    if not (hz_top > 0.0 and cylinders >= 1):
+        return 1.0
+    for k in range(int(cylinders), 0, -1):
+        if hz_top * k / cylinders <= hi * fit:
+            return k / cylinders
+    return 1.0 / cylinders
+
+
+def _knee_scale(span, drop):
+    """T of the knee y = T (1 - exp(-x / T)) that has dropped `drop` (log units) at x = `span`: g(T) = drop. None where span <= drop (no knee needed)."""
+    if span <= drop * 1.0001:
+        return None
+    lo, hi = 1e-6, 1e6
+    for _ in range(80):
+        mid = math.sqrt(lo * hi)
+        if mid * (1.0 - math.exp(-span / mid)) < drop:
+            lo = mid
+        else:
+            hi = mid
+    return math.sqrt(lo * hi)
+
+
+def pitch_law(hz, hz_idle, hz_top, lo, hi, knee=KNEE):
+    """The tone played for the (order-scaled) frequency `hz` of an engine from `hz_idle` to `hz_top`: the identity in [lo x knee, hi / knee], an exponential knee with slope 1
+    at each join above and below, the upper landing `hz_top` on `hi`, the lower `hz_idle` on `lo`; held within [lo, hi]. Monotonic in `hz`."""
+    if not hz > 0.0:
+        return lo
+    a, b, u = math.log(lo * knee), math.log(hi / knee), math.log(hz)
+    if a <= u <= b:
+        return hz
+    if u > b:
+        t = _knee_scale(math.log(hz_top) - b, math.log(hi) - b) if hz_top > hi else None
+        y = u if t is None else b + t * (1.0 - math.exp(-(u - b) / t))
+        return min(math.exp(y), hi)
+    t = _knee_scale(a - math.log(hz_idle), a - math.log(lo)) if 0.0 < hz_idle < lo else None
+    y = u if t is None else a - t * (1.0 - math.exp(-(a - u) / t))
+    return max(math.exp(y), lo)
 
 
 class EngineLaw:
@@ -122,6 +160,7 @@ class EngineLaw:
         self._amp_limit, self._ceiling = amp_limit, AMP_CEILING
         self.split = split
         self.band = self._band()
+        self._order = {}                                      # car key -> the engine order chosen for it (kept)
         best = max((gain * self.cap('both', hz) for hz, gain in self.responses.get('both', ())), default=0.0) / feel_mg
         self.own_slope = ss.feel_slope(best)                 # this controller's own line (its strongest response at its ceiling)
         self.slope = slope or self.own_slope
@@ -138,9 +177,11 @@ class EngineLaw:
             self.split = split
             self.band = self._band() or self.band
 
-    def onset_hz(self):
-        """The firing frequency the played pitch starts at when a pad plays the low end (onset_hz at the crossover in force)."""
-        return onset_hz(self.split)
+    def reach(self, hz):
+        """How far the right actuator alone, at its ceiling, reaches the engine's felt level at the tone `hz`, 0..1 (reach_ratio): the Switch's share of the engine cannot be
+        more than this where a pad can carry the rest."""
+        mode = 'right' if 'right' in self.responses else 'both'
+        return reach_ratio(self.responses[mode], lambda f: self.cap(mode, f), hz)
 
     @property
     def usable(self):
@@ -154,16 +195,21 @@ class EngineLaw:
         """mg at the body per unit of amplitude of `mode` at `hz` (the 'both' response where this mode has none)."""
         return loglog(self.responses.get(mode) or self.responses['both'], hz)
 
-    def played_hz(self, hz, hz_idle, hz_top, onset=None):
-        """The tone the Switch plays for the firing frequency `hz` (see the module text): the band's low end at the anchor, its high end at the redline. The anchor is the
-        idle, or `onset` (onset_hz: where the Switch starts to carry the engine beside a pad) where that is over it."""
+    def played_hz(self, hz, hz_idle, hz_top, order=1.0):
+        """The tone the Switch plays for the firing frequency `hz` of an engine from `hz_idle` to `hz_top` (see the module text) with the engine order `order` (a multiplier
+        on the firing frequency, engine_order): the order's own frequency where it is in the band, the knees' compression outside."""
         lo, hi = self.band
-        anchor = max(onset or 0.0, hz_idle)
-        span = math.log(hz_top / anchor) if hz_top > anchor * 1.05 and anchor > 0.0 else 0.0
-        if span <= 0.0 or not hz > 0.0:
-            return lo
-        exponent = math.log(hi / lo) / span
-        return min(max(lo * (hz / anchor) ** exponent, lo), hi)
+        if not (hz_idle > 0.0 and hz_top > hz_idle * 1.05):
+            return min(max(hz * order, lo), hi)
+        return pitch_law(hz * order, hz_idle * order, hz_top * order, lo, hi)
+
+    def order_for(self, cylinders, hz_top, key=None):
+        """The engine order to play (engine_order), chosen once per `key` (the car) and kept."""
+        if key not in self._order:
+            self._order[key] = engine_order(cylinders, hz_top, self.band[1])
+            if len(self._order) > 64:
+                self._order.pop(next(iter(self._order)))
+        return self._order[key]
 
     def mode_at(self, hz):
         """Which way of playing gives more felt level at `hz` for the same per-actuator amplitude: 'both' (on both actuators) or 'right'. (The sweep's
@@ -184,39 +230,18 @@ class EngineLaw:
         return soft_cap(mg / self.gain(mode, hz), self.cap(mode, hz))
 
 
-class SideFade:
-    """How much of the engine the LEFT actuator plays, 0..1 (1: both actuators, 0: the right alone), moved at 1 / SIDE_FADE_S per second toward 0 while an event
-    needs the left and toward 1 once none has for SIDE_HOLD_S. `step(now, needs)` returns it."""
+class PeakFollower:
+    """A level followed with an instant attack and a release of EVENT_RELEASE_S: `step(now, x)` returns max(x, the last value decayed). The room an event takes from the
+    engine follows its peak, not its pulses (a pulse off between two on would otherwise give the room back and take it again)."""
 
-    def __init__(self):
-        self.share, self._last, self._free = 1.0, None, None
-        self.pinned = None                                   # a share held fixed (the engine check plays the right alone with 0.0)
+    def __init__(self, release=EVENT_RELEASE_S):
+        self.release, self.value, self._last = release, 0.0, None
 
-    def step(self, now, needs):
-        if self.pinned is not None:
-            self.share = self.pinned
-            return self.share
+    def step(self, now, x):
         dt = 0.0 if self._last is None else min(max(now - self._last, 0.0), 0.1)
         self._last = now
-        if needs:
-            self._free, goal = None, 0.0
-        else:
-            self._free = now if self._free is None else self._free
-            goal = 1.0 if now - self._free >= SIDE_HOLD_S else self.share
-        step = dt / SIDE_FADE_S
-        self.share += min(max(goal - self.share, -step), step)
-        return self.share
-
-    @staticmethod
-    def engine_envelope(share):
-        """The engine's amplitude share on the left while its tone is the engine's: 1 at share 1, 0 from SIDE_GAP above the middle down."""
-        return min(max((share - 0.5 - 0.5 * SIDE_GAP) / (0.5 - 0.5 * SIDE_GAP), 0.0), 1.0)
-
-    @staticmethod
-    def event_envelope(share):
-        """The event's amplitude share on the left while its tone is the event's: 1 at share 0, 0 from SIDE_GAP below the middle up. Between the two
-        envelopes the left is silent for SIDE_GAP of the fade (the tone changes there, even if a pass falls on either side of the middle)."""
-        return min(max((0.5 - 0.5 * SIDE_GAP - share) / (0.5 - 0.5 * SIDE_GAP), 0.0), 1.0)
+        self.value = max(x, self.value * math.exp(-dt / self.release)) if self.release > 0.0 else x
+        return self.value
 
 
 # -- the torque curve --

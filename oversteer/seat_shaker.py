@@ -260,6 +260,8 @@ class _Segments:
     GAP = 12                           # steps lost between packets beyond which the count starts again
     KEEP = 48                          # changes remembered per wheel
     SIGN = (1, -1, 1, -1)              # FL, FR, RL, RR: forward is up on the left, down on the right
+    FAST_CONFIRM = 1.15                # each of the newest two intervals must be this much quicker than the window's rate for them to lead it
+    FAST_CAP = 1.5                     # and they lead it by no more than this: the window's rate bounds the level (the tread is not turned evenly)
 
     def __init__(self):
         self.last = None
@@ -311,6 +313,11 @@ class _Segments:
                 hold = 2.0 * math.pi / 8.0 / ((span + idle) * self.STEP_S)   # and it is known to a segment only
             else:
                 rate = net / span
+            if rate > 0.0 and not hold and len(h) >= 3:        # (a wheel that is speeding up: the newest two intervals lead the window, which lags an onset by up to MAX_S)
+                d1, d2 = h[-1][1] - h[-2][1], h[-2][1] - h[-3][1]
+                i1, i2 = h[-1][0] - h[-2][0], h[-2][0] - h[-3][0]
+                if d1 == d2 == (1 if up else -1) and i1 > 0 and i2 > 0 and min(1.0 / i1, 1.0 / i2) > self.FAST_CONFIRM * rate:
+                    rate = min(2.0 / (i1 + i2), self.FAST_CAP * rate)       # (confirmed by both intervals; the window still bounds the level)
             out.append(math.copysign(rate / self.STEP_S, 1.0 if up else -1.0) * (2.0 * math.pi / 8.0))
             errors.append(TIMING_SIGMA / span)
             slack.append(hold)
@@ -370,6 +377,7 @@ SLIP_MAX = 100.0
 # glimpses of grip included), the sliding axle's load hop (slide).
 PAD_TAU = 0.25
 PAD_TOP = {'spin': 84.0, 'lock': 6.75, 'slide': 10.3}     # units of the peak: p99.95 of each kind's slip over 24 ACR and RBR captures (>1 unit)
+ATTACK_S = 0.004                             # s: the amplitude smoothing's attack (the release is 20 ms): an onset reaches 63 % of its level within 4 ms
 PAD_MARGIN = 1.02                            # the strong wave's over-run, so the smoothed level reaches the response curve's top exactly
 # The traction events' strength from power. A slide, a lock-up or a wheelspin is friction dragging a tyre over the road: it dissipates
 # the sum over the wheels of friction force x slip speed (W); the engine delivers torque x angular speed (W). One law gives the
@@ -399,6 +407,7 @@ MU_PAST_PEAK = 0.79              # |F| / Fz of ACR's tyres past their peak (medi
 MASS_DEFAULT = 1400.0            # kg: a car with no table entry and no learnt mass
 POWER_DEFAULT = 150e3            # W: the rated power of a car with no table entry and no power channel
 POWER_FLOOR = 50e3               # W: the rated power is never under this
+POWER_WINDOW_RANGE = 0.8         # the share of the redline's firing frequency the window's rpm must have reached for a weaker engine to be taken as one
 POWER_WINDOW_S = 45.0           # s of full throttle over which a weaker engine than the rating is noticed (an engine swap down: POWER_STEP under it for the whole window)
 FULL_THROTTLE_N = 100            # updates over 0.9 throttle after which the highest power seen is taken as the rating
 ETA = 0.9                        # the driveline's share of the engine's power that reaches the wheels
@@ -982,6 +991,7 @@ class Synth:
         self._car = None
         self._shapes = {}                  # (car, cylinders, rated power bin) -> its seat_shaker_engine.TorqueShape (kept across cars: a car met again keeps its curve)
         self.firing = None                 # the engine's firing intervals over its cycle (clean_firing); even where the game sends none
+        self.cylinders, self.car_serial = CYLINDERS_DEFAULT, 0     # the engine's cylinders, and a count that rises with each car (the Switch's engine order is chosen once per car)
         self.hz_range = (0.0, 0.0)         # the firing frequency at the idle and at the redline now (Hz): what the Switch's pitch law maps between
         self._reset_car()
         self.line = _Shifts()
@@ -1025,6 +1035,7 @@ class Synth:
 
     def _reset_car(self):
         """What was learnt about the last car (its radius, torque, rpm range, limiter) does not carry to another."""
+        self.car_serial = vars(self).get('car_serial', 0) + 1
         self._radius = [None] * 4
         self._segments = _Segments()
         self._tyre_radius = None
@@ -1033,7 +1044,7 @@ class Synth:
         self._power_max = 0.0              # W: the highest engine power seen (FH6's `power`, else torque x rpm)
         self._entry, self._looked = None, False       # the car table's entry (looked up once per car, on every path)
         self._rated = 0.0                  # W: the car table's rated power (0: none)
-        self._power_window = None          # [start, highest power, updates] over the full-throttle updates of POWER_WINDOW_S (a weaker engine)
+        self._power_window = None          # [start, highest power, updates, highest firing Hz] over the full-throttle updates of POWER_WINDOW_S (a weaker engine)
         self._full_n = 0                   # updates seen with the throttle over 0.9 (the rating is the highest power seen after FULL_THROTTLE_N)
         self._mass = None                  # ffb_forza.MassLearner (FH6: the mass from power, rpm and pos)
         self._rpm_max = 0.0
@@ -1151,6 +1162,7 @@ class Synth:
         else:
             load = throttle * shape.shape(rpm, idle, top)
         self.firing = clean_firing(getattr(s, 'firing', None), cylinders)
+        self.cylinders = cylinders
         self.hz_range = (idle / 60.0 * cylinders / 2.0, (top or 8000.0) / 60.0 * cylinders / 2.0)
         self.idleness = _sat(1.0 - (rpm - idle) / (0.35 * idle)) if rpm < 1.35 * idle else 0.0
         t['hz'] = rpm / 60.0 * cylinders / 2.0
@@ -1223,10 +1235,12 @@ class Synth:
             self._power_max = max(self._power_max, self.power['engine'])
             if throttle > 0.9:                                  # (a weaker engine: a whole window at full throttle that never came within POWER_STEP of the rating)
                 from .seat_shaker_engine import POWER_STEP
-                w = self._power_window = self._power_window or [self._clock, 0.0, 0]
-                w[1], w[2] = max(w[1], self.power['engine']), w[2] + 1
+                w = self._power_window = self._power_window or [self._clock, 0.0, 0, 0.0]
+                hz = rpm / 60.0 * self.cylinders / 2.0
+                w[1], w[2], w[3] = max(w[1], self.power['engine']), w[2] + 1, max(w[3], hz)
                 if self._clock - w[0] >= POWER_WINDOW_S:
-                    if w[2] >= 4 * FULL_THROTTLE_N and w[1] * POWER_STEP < self._power_max:
+                    # (only a window that reached up the rev range says anything: under it the power peak may simply not have been visited)
+                    if w[2] >= 4 * FULL_THROTTLE_N and w[3] >= POWER_WINDOW_RANGE * self.hz_range[1] and w[1] * POWER_STEP < self._power_max:
                         self._power_max = w[1]
                     self._power_window = None
         elif self._rated > 0.0:
@@ -1620,7 +1634,8 @@ class Synth:
 
     def _render(self, n, zones, split=None):
         dt = 1.0 / self.rate
-        k = 1.0 - math.exp(-dt / 0.02)                            # amplitudes' smoothing, 20 ms
+        k = 1.0 - math.exp(-dt / 0.02)                            # amplitudes' release smoothing, 20 ms
+        ka = 1.0 - math.exp(-dt / ATTACK_S)                       # their attack: fast, an onset must not wait for the smoothing
         kf = 1.0 - math.exp(-dt / 0.03)                           # the firing frequency's, 30 ms
         kn = 1.0 - math.exp(-dt / 0.0012)                         # the scrub noise's low-pass (~130 Hz)
         now, tgt, ph = self._now, self.target, self._phase
@@ -1632,7 +1647,7 @@ class Synth:
         el, tl = self.engine_level, self.traction_level
         for _ in range(n):
             for key in ('engine', 'spin', 'lock', 'abs', 'slide', 'road', 'pad_spin', 'pad_lock', 'pad_slide', 'cue_spin', 'pad_on'):
-                now[key] += (tgt[key] - now[key]) * k
+                now[key] += (tgt[key] - now[key]) * (ka if tgt[key] > now[key] else k)
             now['hz'] += (tgt['hz'] - now['hz']) * kf
             hz = min(now['hz'], 0.45 * self.rate)
             for key, f in (('engine', hz), ('spin', 38.0), ('lock', 17.0), ('abs', 14.0), ('lope', 2.7), ('limit', 11.0)):
@@ -1682,7 +1697,8 @@ class Synth:
         if n > 0:
             self.pad = {k: now['pad_' + k] * (1.0 if tl > 0.0 else 0.0) for k in ('spin', 'lock', 'slide')}
             self.cue = {'spin': now['cue_spin'] * (1.0 if tl > 0.0 else 0.0)}
-            self.parts = {'hz': now['hz'], 'hz_idle': self.hz_range[0], 'hz_top': self.hz_range[1], 'engine': amp_sum / n * el,
+            self.parts = {'hz': now['hz'], 'hz_idle': self.hz_range[0], 'hz_top': self.hz_range[1], 'cylinders': self.cylinders, 'car_serial': self.car_serial,
+                          'engine': amp_sum / n * el,
                           'thump': (self._thump + self._surge) * ENGINE_PEAK * el if self._thump + self._surge > 0.01 else 0.0,
                           'surge': self._surge * ENGINE_PEAK * el if self._surge > 0.01 else 0.0, 'surge_hz': self._surge_hz,
                           'spin': now['spin'] * tl, 'lock': now['lock'] * tl, 'abs': now['abs'] * tl,
@@ -1787,12 +1803,15 @@ def full_gains(split=SPLIT_HZ):
     return out
 
 
-def pad_feed(synth, xo, n, split, route='low', clunk_high=False):
+def pad_feed(synth, xo, n, split, route='low', clunk_high=False, boost=1.0):
     """(strong, weak) amplitudes of a pad after `n` points of `synth`: the engine and traction parts by their shares at
     the crossover (route 'low', beside the Switch controller: part_gains) or whole (route 'full', alone: full_gains),
-    through `xo` (an ErmMapper)."""
+    through `xo` (an ErmMapper). `boost`: the engine's gain into the low path raised by this (the share of it the Switch cannot reach stays with the pad:
+    seat_shaker_hd.HdMapper.pad_boost)."""
     waves = synth.render_parts(n)
     gains = part_gains(synth.parts, split, clunk_high) if route == 'low' else full_gains(split)
+    if boost != 1.0 and 'engine' in gains:
+        gains = dict(gains, engine=(gains['engine'][0] * boost, gains['engine'][1]))
     rows = range(n)
     low = [sum(gains[p][0] * waves[p][i] for p in ENGINE_PARTS) for i in rows]
     high = [sum(gains[p][1] * waves[p][i] for p in ENGINE_PARTS) for i in rows]

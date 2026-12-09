@@ -96,29 +96,6 @@ def _interaction(ids, uniq):
         return _cal.interaction_use(None)
 
 
-class OnsetHold:
-    """The faster controller's start held back when the slower one starts from off, so that an event played on both
-    is one event (the interaction pass measured how far apart they start: seat_shaker_cal.interaction_use). Only
-    that: step(value, now, cold) passes every command through as it comes, and for `seconds` after a pass where the
-    slower actuator went from off to on (`cold`) it repeats the command it gave last. A motor that already turns
-    answers at once, and nothing is held then; the stream is never delayed as a whole."""
-
-    def __init__(self, seconds):
-        self.seconds, self.last, self.until = max(float(seconds), 0.0), None, None
-
-    def step(self, value, now, cold=False):
-        if self.seconds <= 0.0:
-            return value
-        if cold and self.until is None:
-            self.until = now + self.seconds
-        if self.until is not None:
-            if now < self.until - 1e-9:
-                return self.last
-            self.until = None
-        self.last = value
-        return value
-
-
 class Kick:
     """Full magnitude for a time at a motor's start from rest, the time by the magnitude commanded (the interaction
     pass measured, per target magnitude, the time the full drive takes to bring the motor to that target's level
@@ -167,12 +144,6 @@ class Kick:
             self.began = self.until = None
             self.kicked = False
         return magnitude
-
-
-def onset_hold(pads):
-    """s the other controller's start is held back when a pad starts from off: from the first pad whose interaction
-    pass found it worth it, else 0."""
-    return next((p.rig['delay'] for p in pads if (getattr(p, 'rig', None) or {}).get('delay', 0.0) > 0.0), 0.0)
 
 
 def _transfer(ids, uniq):
@@ -1259,7 +1230,6 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     reporter = OutputReporter()
     hd_guards = hd_side_guards(False)                 # each actuator's own protection: left, right (None without an engine law: the old chain has none)
     guard_logged = {}                                 # output -> what was last said of its protection
-    hd_hold = OnsetHold(0.0)                          # the Switch's start held back with a pad's from off (onset_hold)
     hd_watch, hd_scale = None, 1.0                    # the Switch's watch on its own response, and what it scales the amplitudes by
     pending, report_retry_at = None, 0.0               # the latest report not sent yet (only the newest is kept)
     last_sample = 0.0
@@ -1412,7 +1382,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 clunk_high = not all(p.clunk for i, p in pads.items() if i != 'hd')     # (measured: too short for that pad's motor)
                 if hd_mapper is not None:
                     hd_mapper.clunk_high = clunk_high
-                amplitudes = ss.pad_feed(synth, xo_mapper, n, split_now, erm_route, clunk_high)    # (each part at its own frequency's share and fade)
+                boost = hd_mapper.pad_boost(synth.parts, hd_route, split_now) if hd is not None and hd_mapper is not None else 1.0   # (what the Switch cannot reach of the engine stays with the pad)
+                amplitudes = ss.pad_feed(synth, xo_mapper, n, split_now, erm_route, clunk_high, boost)    # (each part at its own frequency's share and fade)
             else:
                 amplitudes = mapper.feed(synth.render(n))
             if use_hd and hd is None and now - (hd_checked if 'hd' in pads else failed.get('hd', -1e9)) > 2.0:
@@ -1511,7 +1482,6 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             if xo_mapper is not None:
                 xo_mapper.cap = cap
             slope = rig_slope(pads.values())                 # one line for every actuator: the same amplitude, the same vibration
-            hd_wait, cold = onset_hold(pads.values()) if hd is not None else 0.0, False
             left = right = side = None                       # the Switch's two sides (left, right: bands: (low Hz, amplitude, high Hz, amplitude) or None); the one the watch and the log read
             asked = (0.0, 0.0)                               # the levels the mapper asked of each side (for the guards)
             back, far = 0.0, 0.0                             # what its watch took off (share of a pad's strong motor); the pads' part at its sensor
@@ -1549,7 +1519,6 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     if pid != 'hd':                      # the weak motor: 0 or 0.75..1.0 (its top quarter); a spin's own drive by its level, whatever the strength but 0
                         m[1] = ss.weak_motor(m[1], weak_drive.setdefault(pid, ss.WeakDrive()).step(synth.cue['spin'], scale))
                     m = [k.step(v, now) if k else v for k, v in zip(getattr(pad, 'kicks', None) or (None, None), m)]
-                    cold = cold or (pid != 'hd' and m[0] > 0.0 and not on[0])      # (its strong motor starts from off)
                     on[:] = [v > 0.0 for v in m]
                     if back > 0.0 and pad.transfer and pad.curves[0]:
                         m, back = hand_back(m, pad, back, side[0]), 0.0
@@ -1572,11 +1541,16 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 if missing > 0.0 and hd is not None and pad.transfer and pid != 'hd' and hd_scale >= 1.0:
                     from .seat_shaker_hd import take_load
                     # (at the frequency of what the pad plays, never merged into another tone)
+                    before, held_before = right, missing
                     right, missing = take_load(right, missing, pad.transfer, ss.content_hz(synth.parts, split_now), hd_mapper.limits)
                     if hd_mapper.law is None:                # (the old chain plays the same on both)
                         left = right
-                    if hd_guards is not None:
+                    if hd_guards is not None:                # (under the guards' ceilings again: what the clamp took off was not delivered, so it is still missing)
+                        taken = side_level(right) - side_level(before)
                         left, right = (clamp_side(g, x) for g, x in zip(hd_guards, (left, right)))
+                        if taken > 1e-9 and held_before > missing:
+                            kept = min(max((side_level(right) - side_level(before)) / taken, 0.0), 1.0)
+                            missing = held_before - (held_before - missing) * kept
                     side = merge_sides(left, right)
                 short = _shortfall(pad, info, missing)
                 pad.shared[0] += 1
@@ -1588,10 +1562,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     guard_logged = _share_log(guard_logged, pid, None)
             if hd is not None:
                 try:
-                    if hd_wait != hd_hold.seconds:
-                        hd_hold = OnsetHold(hd_wait)
-                    held = hd_hold.step((left, right), now, cold)     # (its start waits for a pad's motor starting from off)
-                    left, right = held if held is not None else (None, None)
+                    # (the Switch is never held back to match a pad's slower start: an onset leads on the fast actuator and the pad adds body as it spins up)
                     side = merge_sides(left, right)
                     if hd_guards is not None:                # (the guards count what is really sent: after the backing off, the hold and what a pad's load added)
                         for g, was, x in zip(hd_guards, asked, (left, right)):

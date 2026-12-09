@@ -126,7 +126,13 @@ def test_the_hard_rules_hold_for_every_hold_played():
         for side in pair or ():
             assert side is None or max(side[1], side[3]) <= 1.0
     # a pad's motor rests at least as long as it ran
-    for (t0, t1, strong, weak, _pair), (r0, r1, *_rest) in zip(rig.events, rig.events[1:]):
+    runs = []                                                                     # (the onset step's two segments run on as one: the rest follows the pair)
+    for ev in rig.events:
+        if runs and (ev[2] or ev[3]) and (runs[-1][2] or runs[-1][3]) and abs(runs[-1][1] - ev[0]) < 0.05:
+            runs[-1] = (runs[-1][0], ev[1], ev[2], ev[3], ev[4])
+        else:
+            runs.append(ev)
+    for (t0, t1, strong, weak, _pair), (r0, r1, *_rest) in zip(runs, runs[1:]):
         if strong or weak:
             assert r1 - r0 >= t1 - t0 - 1e-9 and not (_rest[0] or _rest[1] or _rest[2])
     assert chk.plan_seconds(plan) - chk.PHONE_S == pytest.approx(rig.now - 100.0, abs=0.01)
