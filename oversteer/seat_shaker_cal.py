@@ -587,7 +587,7 @@ def store_interaction(erm_key, hd_key, found, now=None):
 
 KICK_OVER = 1.15                 # a kick's peak may be this much over the level without it (settled, or the plain start's own peak)
 KICK_GAIN = 0.02                 # s: a kick has to bring 63 % of the level this much sooner to be worth it
-KICK_MAX_S = 0.1
+KICK_MAX_S = 0.2                 # s: the longest kick that is stored (the pass tests up to this)
 
 
 def peak_level(stream, t0, t1, floor=0.0):
@@ -600,7 +600,7 @@ def peak_level(stream, t0, t1, floor=0.0):
 
 
 def kick_verdict(rows, feel=None):
-    """Whether one ERM motor gets a kick (a short high magnitude at a start from off), from the experiment's rows:
+    """Whether one ERM motor gets a kick (a high magnitude for a while at a start from off), from the experiment's rows:
     each {'target', 'level' (0: no kick), 'seconds', 'started' (it turned and held at the target), 'settled', 'peak'
     (levels in the unit of `feel`; over several starts: the settled mean, the highest peak), 't63' (s from the
     command to 63 % of the settled level, None: not reached), and from several starts 'ran' (how many ran; 'started':

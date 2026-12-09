@@ -1644,14 +1644,14 @@ def test_beat_and_the_summing_laws():
     assert cal.summing(1.0, 0.1, 1.0)[0] == 'unclear' and cal.summing(None, 1.0, 1.0) == (None, None)
 
 
-def _gentle(holds, most=0.7):
-    """Every run of driven holds is short, followed by a rest at least as long, and only a kick goes over `most`."""
+def _gentle(holds, most=0.8):
+    """Every run of driven holds is short, followed by a rest at least as long, and only a kick (or a full-drive spin-up) goes over `most`."""
     i = 0
     while i < len(holds):
         on = 0.0
         while i < len(holds) and any(holds[i][1:]):
             seconds, a, b, _side = holds[i]
-            assert max(a, b) <= most or seconds <= max(run.KICK_SECONDS) + 1e-9
+            assert max(a, b) <= most or seconds <= run.KICK_ON + 1e-9
             on += seconds
             i += 1
         if on:
@@ -1672,12 +1672,14 @@ def test_interact_measures_how_the_actuators_add_and_when_they_start(tmp_path):
     assert delay['running'] < cal.DELAY_MIN and cal.interaction_use(found)['delay'] == 0.0    # a motor that turns answers at once: nothing held
     assert "nothing is held back" in text and "+/-" in text
     assert found['fill']['gain'] > 1.1 and found['fill']['useful']
-    assert lines[0].startswith("This pass takes about 2 min") and "Keep the chair empty" in lines[0] and "seed 7" in lines[0]
-    assert [l[:5] for l in lines if l.startswith('[')] == ['[1/3]', '[2/3]', '[3/3]'] and any(l.startswith("Done playing after") for l in lines)
+    head = next(l for l in lines if l.startswith("This pass takes about "))
+    assert "gentle" not in text and "Keep the chair empty" in head and "seed 7" in head and '40 Hz (played' in text
+    assert [l[:5] for l in lines if l.startswith('[')] == ['[1/5]', '[2/5]', '[3/5]', '[4/5]', '[5/5]'] and any(l.startswith("Done playing after") for l in lines)
     assert sum(line.startswith('  -> ') for line in lines) >= 7      # a verdict for each
-    assert 120.0 <= found['seconds'] <= 240.0 and found['duty'] < run.DUTY_NEAR and found['repeats'] == 3
+    assert 180.0 <= found['seconds'] <= 270.0 and found['duty'] < run.DUTY_NEAR and found['repeats'] == 3
     _gentle(rig.holds)
-    assert max(side[1] for *_r, side in rig.holds if side) <= 0.3
+    assert 0.7 <= max(side[1] for *_r, side in rig.holds if side) <= 0.9 < 1.0       # LRA at 0.7-0.9, under the cap
+    assert max(a for _s, a, _b, _side in rig.holds if a < 1.0) <= 0.8 and any('Hz, 0.9 s' not in l and l.startswith('  ') and ' Hz (played ' in l for l in lines)       # the sweep
     # every condition three times, and not in blocks
     bursts = [(a, b, side) for s_, a, b, side in rig.holds if (a or b or side) and s_ == run.INTERACT_ON]
     assert bursts.count((run.INTERACT_STRONG, run.INTERACT_WEAK, None)) == 3
@@ -1689,17 +1691,23 @@ def test_interact_measures_how_the_actuators_add_and_when_they_start(tmp_path):
     # the kick-start: every motor's rows and a verdict
     for motor in cal.MOTORS:
         kick = found['kick'][motor]
-        assert len(kick['rows']) == 14 and all(r['n'] == 3 for r in kick['rows']) and kick['why']
-        plain = next(r for r in kick['rows'] if r['target'] == 0.45 and not r['level'])
-        hard = next(r for r in kick['rows'] if r['target'] == 0.45 and r['level'] == 1.0 and r['seconds'] == 0.06)
+        target = run.KICK_TARGETS[motor][-1]
+        assert all(r['n'] == 3 for r in kick['rows']) and kick['why'] and kick['spin']['tau'] and kick['spin']['overdrive']
+        assert len(kick['rows']) == len(run.KICK_TARGETS[motor]) * (1 + len(run.KICK_SECONDS)) + len(kick['spin']['overdrive'])
+        plain = next(r for r in kick['rows'] if r['target'] == target and not r['level'])
+        hard = next(r for r in kick['rows'] if r['target'] == target and r['level'] == 1.0 and r['seconds'] == 0.2)
         assert plain['started'] and hard['t63'] < plain['t63'] and hard['peak'] > plain['peak']       # sooner, and a bump
+        od = next(r for r in kick['rows'] if r['overdrive'] and r['target'] == target)
+        assert od['level'] == 1.0 and 0.02 <= od['seconds'] <= cal.KICK_MAX_S and od['overshoot'] is not None and od['t63'] < plain['t63']
+        assert kick['start'] == min(r['target'] for r in kick['rows'] if not r['level'] and r['started'])
     stall = next(r for r in found['kick']['strong']['rows'] if r['target'] == 0.30 and not r['level'])
     assert stall['ran'] == 0 and not stall['started']                 # (this chair's motor does not hold 0.30, kicked or not)
+    assert {r['target'] for r in found['kick']['weak']['rows']} == {0.6, 0.8}      # the weak motor is tried where it runs
     # the raw samples, for looking again
     raw = np.load(str(tmp_path / 'raw.npz'))
     meta = json.loads(str(raw['meta']))
     assert len(raw['erm_t']) == len(raw['erm_a']) > 10000 and raw['hd_a'].shape[1] == 3
-    assert meta['seed'] == 7 and len(meta['bursts']) == 3 * (12 + 14 + 14) and meta['found']['sum']['motors'][0] == 'power'
+    assert meta['seed'] == 7 and len(meta['bursts']) == len(run.SWEEP_HZ) + 3 * (12 + 2 * 3 + sum(len(found['kick'][m]['rows']) for m in cal.MOTORS)) and meta['found']['sum']['motors'][0] == 'power'
     assert lines[-1].startswith("Raw samples of the whole pass: ") and lines[-2].startswith("For the synth: ")
     # a pad alone, or the LRA alone: what there is
     alone = run.interact(FakeRig(hd_out=False), lambda line: None, repeats=1)

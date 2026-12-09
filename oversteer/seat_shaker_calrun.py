@@ -63,12 +63,14 @@ REPLAY_S, REPLAY_LEAD = 45.0, 4.0  # s of a capture played back; s of standstill
 REPLAY_OPEN = 8.0                 # s the shaker's process gets to open its outputs
 REPLAY_EVENTS = 14                # events listed one by one (all of them are counted)
 CHECK_GAP = 0.25                 # s without a sample from the LRA controller's sensor: its input reports stopped
-INTERACT_ON, INTERACT_OFF, INTERACT_MEASURE_S = 0.9, 0.9, 0.6       # (long enough for a beat of 2 Hz to show)
-INTERACT_STRONG, INTERACT_WEAK, INTERACT_LOW = 0.6, 0.7, 0.45       # magnitudes: each motor, and the strong one for the split
-INTERACT_AMP, INTERACT_HALF = 0.3, 0.2                              # the Switch's amplitude, and for the split
-KICK_TARGETS = (0.30, 0.45)                                         # one a motor may not start at by itself, one it starts slowly at
-KICK_LEVELS, KICK_SECONDS = (0.8, 1.0), (0.02, 0.04, 0.06)
-KICK_ON, KICK_OFF, KICK_SETTLED_S = 0.5, 0.6, 0.25                  # s at the target, of rest, and of the end the settled level is read from
+INTERACT_ON, INTERACT_OFF, INTERACT_MEASURE_S = 0.9, 1.2, 0.6       # (long enough for a beat of 2 Hz to show)
+INTERACT_STRONG, INTERACT_WEAK, INTERACT_LOW = 0.7, 0.8, 0.6        # magnitudes at in-game levels: each motor, and the strong one for the split
+INTERACT_AMP, INTERACT_HALF = 0.9, 0.7                              # the Switch's amplitude (under the 1.0 cap), and for the split
+SWEEP_HZ, SWEEP_AMP, SWEEP_S = (40.0, 60.0, 80.0, 100.0, 120.0, 160.0), 0.9, 0.5      # the LRA's sweep for where it is measurable
+SWEEP_BELOW = 100.0              # Hz: the tone near the motor's speed is looked for under this
+KICK_TARGETS = {'strong': (0.30, 0.45), 'weak': (0.6, 0.8)}         # per motor: where it starts slowly or not at all, and where the weak one starts
+KICK_LEVELS, KICK_SECONDS = (1.0,), (0.06, 0.10, 0.15, 0.20)         # long enough to change a spin-up of 160-360 ms
+KICK_ON, KICK_OFF, KICK_SETTLED_S = 0.5, 0.8, 0.25                  # s at the target, of rest, and of the end the settled level is read from
 INTERACT_REPEATS = 3             # times every condition is played
 DUTY_WINDOW, DUTY_NEAR, COOL_S = 30.0, 0.4, 8.0                    # the ERM motors' mean magnitude over this many s; a cool-down from here (the guard: 0.5)
 INTERACT_STEP = 0.7                                                  # s at each level of the step from a turning motor
@@ -1097,21 +1099,24 @@ def _pm(stat, digits=0, scale=1.0):
 
 
 def interact(rig, out=print, record=None, seed=None, repeats=None):
-    """How an ERM pad and an LRA controller act together, about three minutes, gentle. Every condition is played
+    """How an ERM pad and an LRA controller act together, about four minutes, at in-game levels. Every condition is played
     `repeats` times (INTERACT_REPEATS) in an order drawn at random within its section (`seed`: said, for a rerun), so
     that warming and drift do not line up with one condition; what is reported is the mean and the spread over the
     repeats, and every decision needs a clear margin over the spread. Each burst is followed by a rest at least as
     long, the ERM motors' mean magnitude over the last DUTY_WINDOW s is watched and a cool-down taken where it nears
     DUTY_NEAR (the guard holds 0.5). Nothing here knows the devices: 'erm' is whatever plays FF_RUMBLE, 'hd'
     whatever plays a tone of a chosen frequency.
-    Sections: how the actuators add (each combination alone and together, compared at each sensor), their timing
-    (from rest, and from a motor that already turns), the weak motor under an LRA tone, and a kick-start per ERM
-    motor (seat_shaker_cal.kick_verdict).
+    Sections: how the actuators add (each combination alone and together, compared at each sensor; the LRA's tone
+    near the motor's speed is at the frequency a sweep at the start found measurable), their timing (from rest, and
+    from a motor that already turns), the weak motor under an LRA tone, and per ERM motor its spin-up (full drive and
+    each target) and a kick-start (full magnitude for KICK_SECONDS, and an overdrive for the time the spin-up's
+    first-order time constant asks for; seat_shaker_cal.kick_verdict).
     Returns what is stored (seat_shaker_cal.store_interaction; the synth's part: interaction_use): {'sum': {'motors'
     | 'near' | 'pair' | 'split' | 'fill': [law, both over the power sum, amplitude confirmed]}, 'beat': {the same
     keys: {sensor: [Hz, depth]}}, 'delay': {'erm', 'hd': [s to 10 %, s to 63 %], 'gap', 'gap_sd' (s the LRA starts
     ahead from rest), 'erm_running', 'running', 'running_sd' (the same with the motor already turning)}, 'fill':
-    {'gain', 'gain_sd', 'tone', 'same_line', 'useful'}, 'kick': {motor: {'use', 'why', 'rows'}}, 'repeats', 'seed',
+    {'gain', 'gain_sd', 'tone', 'same_line', 'useful'}, 'kick': {motor: {'use', 'why', 'rows', 'start' (the lowest target
+    that ran every time), 'spin' ({'tau', 'full', 'overdrive': {target: s}})}}, 'repeats', 'seed',
     'seconds', 'duty'}. `record`: a path the pass's raw samples of every sensor and every burst's times are
     written to (.npz: <sensor>_t, _a, _g and 'meta', JSON), for looking again without another run."""
     import json
@@ -1141,7 +1146,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
 
     def spent(parts):
         on = sum(seconds for seconds, _drive in parts)
-        return on, max(on, INTERACT_OFF if on > KICK_ON + max(KICK_SECONDS) else KICK_OFF)
+        return on, max(on, INTERACT_OFF if on > KICK_ON + max(KICK_SECONDS) + 1e-9 else KICK_OFF)
 
     def play(section, key, parts):
         """One burst: its parts one after the other, then a rest at least as long (a cool-down first where the
@@ -1168,16 +1173,39 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
         for key in order:
             play(title, key, conditions[key])
 
-    # the plan (the tone near the strong motor's speed needs that speed: one burst first)
+    # the plan (the tone near the strong motor's speed needs that speed: one burst first; and the frequency where the
+    # LRA is measurable: a sweep)
     speed = None
     hz_away = played_hz(cal.clear_frequency(played_hz(INTERACT_AWAY, 'low'), list(rates.values())), 'low') if hd else None
     hz_near = None
+    swept = 0.0
     if erm and hd:
         t_on = rig.hold(INTERACT_ON, strong=INTERACT_STRONG)
         played.append((t_on, INTERACT_ON, INTERACT_STRONG, 0.0))
         t_off = rig.hold(INTERACT_OFF)
         speed = cal.resolve_hz([(cal.peak_hz(rig.stream(w).cut(t_off - INTERACT_MEASURE_S, t_off), rates[w]), rates[w]) for w in noise])[0]
-        hz_near = played_hz(cal.clear_frequency(played_hz(min(max(speed or 50.0, 41.0), 300.0), 'low'), list(rates.values())), 'low')
+        out("The LRA at {:.1f}, {} Hz, {:.1f} s each, for where it is measurable:".format(SWEEP_AMP, '/'.join('{:.0f}'.format(h) for h in SWEEP_HZ), SWEEP_S))
+        measurable = []
+        for hz in SWEEP_HZ:
+            sent = played_hz(cal.clear_frequency(played_hz(hz, 'low'), list(rates.values())), 'low')
+            play('Sweep', ('sweep', hz), [(SWEEP_S, tone(sent, SWEEP_AMP))])
+            t = trials[('sweep', hz)][-1]
+            snr = {w: cal.snr(cal.rms(rig.stream(w).cut(t[0] + 0.1, t[-1])), noise[w]['a']) for w in noise}
+            seen = any(v is not None and v >= cal.SNR_MIN for v in snr.values())
+            swept += sum(spent([(SWEEP_S, None)]))
+            out("  {:.0f} Hz (played {:.0f}): {}{}".format(hz, sent, ', '.join('{} SNR {}'.format(w, _f(v, 0)) for w, v in sorted(snr.items())),
+                                                           "" if seen else "  not measurable"))
+            if seen:
+                measurable.append(sent)
+        under = [h for h in measurable if h < SWEEP_BELOW]
+        if under:
+            hz_near = min(under, key=lambda h: abs(h - (speed or 50.0)))
+        elif measurable:
+            hz_near = min(measurable)
+            out("  no frequency under {:.0f} Hz is measurable: 'near' runs at {:.0f} Hz, the lowest that is".format(SWEEP_BELOW, hz_near))
+        else:
+            hz_near = hz_away
+            out("  no frequency is measurable at this level: 'near' and 'split' run at {:.0f} Hz and will read as not measurable".format(hz_near))
     adding = {}
     if erm:
         adding.update(strong=[(INTERACT_ON, {'strong': INTERACT_STRONG})], weak=[(INTERACT_ON, {'weak': INTERACT_WEAK})],
@@ -1193,16 +1221,70 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
             split=[(INTERACT_ON, dict(tone(hz_near, INTERACT_HALF), strong=INTERACT_LOW))],
             fill=[(INTERACT_ON, dict(tone(hz_away, INTERACT_AMP), weak=INTERACT_WEAK))],
             step=[(INTERACT_STEP, {'strong': INTERACT_LOW}), (INTERACT_STEP, {'strong': INTERACT_STRONG})])
-    kicks = {motor: {(motor, target, level, seconds): ([(seconds, {motor: level})] if level else []) + [(KICK_ON, {motor: target})]
-                     for target in KICK_TARGETS for level, seconds in [(0.0, 0.0)] + [(l, d) for l in KICK_LEVELS for d in KICK_SECONDS]}
-             for motor in (cal.MOTORS if erm else ())}
-    plan = [("How the actuators add, and their timing", adding)] + [("Kick-start, {} motor".format(m), k) for m, k in kicks.items()]
+    # a kick-start: per motor first its spin-up (full drive, and each target, for the time constant and the levels the
+    # overdrive's time comes from), then every kick at every target in a random order
+    kicks, spin = {}, {}
+    ekey = own['erm']
+
+    def settled_of(key):
+        """The mean settled level (the noise taken off) of a key's bursts on the pad's sensor, or None."""
+        values = [cal.above(cal.rms(rig.stream(ekey).cut(t[-1] - KICK_SETTLED_S, t[-1])) or 0.0, noise[ekey]['a']) for t in trials.get(key, ())]
+        return _stat(values)[0]
+
+    def kick_conditions(motor, overdrive):
+        found_c = {}
+        for target in KICK_TARGETS[motor]:
+            found_c[(motor, target, 0.0, 0.0)] = [(KICK_ON, {motor: target})]
+            for level in KICK_LEVELS:
+                for seconds in KICK_SECONDS:
+                    found_c[(motor, target, level, seconds)] = [(seconds, {motor: level}), (KICK_ON, {motor: target})]
+            if target in overdrive:
+                found_c[(motor, target, 1.0, overdrive[target])] = [(overdrive[target], {motor: 1.0}), (KICK_ON, {motor: target})]
+        return found_c
+
+    def spin_up(motor):
+        return {(motor, 'full'): [(KICK_ON, {motor: 1.0})], **{(motor, 'pre', target): [(KICK_ON, {motor: target})] for target in KICK_TARGETS[motor]}}
+
+    def kick_plan(motor):
+        """From the spin-up just played: the motor's first-order time constant tau (its 63 % of the vibration, which
+        goes with the speed squared, is 1.58 tau) and, per target that ran, the full drive's time to reach its speed
+        (the speed share is the square root of the level share): t_kick = tau ln(1 / (1 - share)), at most the longest
+        kick."""
+        floor = noise[ekey]['a']
+        full = settled_of((motor, 'full'))
+        rises = [cal.envelope_times(rig.stream(ekey), t[0], t[-1], cal.above(cal.rms(rig.stream(ekey).cut(t[-1] - KICK_SETTLED_S, t[-1])) or 0.0, floor),
+                                    floor, marks=(0.63,))[0].get(0.63) for t in trials[(motor, 'full')]]
+        t63 = _stat(rises)[0] if all(v is not None for v in rises) else None
+        info = {'tau': None, 'full': None, 'overdrive': {}}
+        overdrive = {}
+        if t63 and full is not None and cal.measurable(full, floor):
+            info['tau'], info['full'] = t63 / math.log(1.0 / (1.0 - math.sqrt(0.63))), full
+            for target in KICK_TARGETS[motor]:
+                level = settled_of((motor, 'pre', target))
+                if level is not None and cal.measurable(level, floor) and level < full:
+                    seconds = round(min(info['tau'] * math.log(1.0 / (1.0 - math.sqrt(level / full))), max(KICK_SECONDS)), 3)
+                    seconds = max(seconds, 0.02)
+                    while any(abs(seconds - s_) < 1e-6 for s_ in KICK_SECONDS):
+                        seconds += 0.001
+                    overdrive[target] = info['overdrive'][str(target)] = seconds
+        spin[motor] = info
+        out("  {} motor's spin-up: full drive reaches {} mg, 63 % after {} ms (tau {} ms); overdrive per target: {}".format(
+            motor, _f(None if full is None else full * scales.get(ekey, 1.0) / cal.G * 1000.0, 0), _f(None if t63 is None else 1000.0 * t63, 0),
+            _f(None if info['tau'] is None else 1000.0 * info['tau'], 0),
+            ', '.join('{:.2f}: {:.0f} ms'.format(float(k), 1000.0 * v) for k, v in info['overdrive'].items()) or "none"))
+        kicks[motor] = kick_conditions(motor, overdrive)
+        return kicks[motor]
+    plan = [("How the actuators add, and their timing", adding)]
+    for m in (cal.MOTORS if erm else ()):
+        plan += [("Kick-start, {} motor: spin-up".format(m), spin_up(m)), ("Kick-start, {} motor".format(m), (lambda m=m: kick_plan(m)))]
     plan = [(title, conditions) for title, conditions in plan if conditions]
-    expected = CHECK_REST + sum(repeats * sum(sum(spent(parts)) for parts in conditions.values()) for _title, conditions in plan)
+    longest = {m: {t: max(KICK_SECONDS) for t in KICK_TARGETS[m]} for m in cal.MOTORS}
+    expected = CHECK_REST + swept + sum(repeats * sum(sum(spent(parts)) for parts in c.values()) for _title, c in plan if not callable(c))
+    expected += sum(repeats * sum(sum(spent(parts)) for parts in kick_conditions(m, longest[m]).values()) for m in (cal.MOTORS if erm else ()))
     out("This pass takes about {:.0f} min {:02.0f} s ({} sections, every burst {} times in a random order, seed {}). Keep the chair empty until it says it is done.".format(
         expected // 60, expected % 60, len(plan), repeats, seed))
     for number, (title, conditions) in enumerate(plan, 1):
-        section("[{}/{}] {}".format(number, len(plan), title), conditions)
+        section("[{}/{}] {}".format(number, len(plan), title), conditions() if callable(conditions) else conditions)
     ended = rig.hold(0.0)
     found['seconds'], found['duty'] = ended - began, duty['most']
     streams = {which: rig.stream(which) for which in noise}
@@ -1354,11 +1436,11 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
                        else "it adds, but it takes the tone over: only where the pitch does not matter" if gain[0] - gain[1] >= 1.1
                        else "it adds nothing worth its noise beside the LRA"))
     if kicks:
-        # a kick: a short high magnitude before a low one, from rest. Does it start the motor lower or sooner, and
+        # a kick: full magnitude for a while before a low one, from rest (and an overdrive for the time the spin-up's time constant asks). Does it start the motor lower or sooner, and
         # is it felt as a bump of its own? (seat_shaker_cal.kick_verdict; levels in mg on the judging sensor)
         which = own['erm']
         unit, floor = scales.get(which, 1.0) / cal.G * 1000.0, noise[which]['a']
-        out("Kick-start (a short high magnitude, then the target; mg on the {} sensor, {} starts each; a kick's highest peak may be {:.0f} % over the level without it, or stay under {:.0f} mg):".format(
+        out("Kick-start (full magnitude for a while, then the target; mg on the {} sensor, {} starts each; a kick's highest peak may be {:.0f} % over the level without it, or stay under {:.0f} mg):".format(
             which, repeats, 100.0 * (cal.KICK_OVER - 1.0), FEEL_MG()))
         for motor, conditions in kicks.items():
             rows = []
@@ -1373,18 +1455,24 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
                 t63, t90 = _stat([r[3] for r in runs]), _stat([r[4] for r in runs])
                 peaks = [r[2] for r in runs if r[2] is not None]
                 settled = _stat([r[1] for r in runs])
-                rows.append({'target': target, 'level': level, 'seconds': seconds, 'n': len(runs), 'ran': ran, 'started': ran == len(runs),
+                over = bool(level) and seconds == spin[motor]['overdrive'].get(str(target))
+                rows.append({'target': target, 'level': level, 'seconds': seconds, 'overdrive': bool(over), 'n': len(runs), 'ran': ran, 'started': ran == len(runs),
                              'settled': settled[0] * unit, 'settled_sd': settled[1] * unit, 'peak': max(peaks) * unit if peaks else None,
                              'peak_mid': float(np.median(peaks)) * unit if peaks else None,
                              't63': t63[0] if ran == len(runs) else None, 't63_sd': t63[1], 't90': t90[0] if ran == len(runs) else None,
                              'cost': max(level - target, 0.0) * seconds})
                 r = rows[-1]
-                out("  {} {:.2f}, {}: runs in {} of {}, settled {} mg, highest peak {} mg, 63 % after {} ms, 90 % after {} ms{}".format(
-                    motor, target, "no kick" if not level else "kick {:.2f} for {:.0f} ms".format(level, 1000.0 * seconds), ran, len(runs),
-                    _pm(settled, 0, unit), _f(r['peak'], 0), _pm(t63, 0, 1000.0), _pm(t90, 0, 1000.0),
+                r['overshoot'] = (r['peak'] / r['settled'] - 1.0) if r['started'] and r['peak'] is not None and r['settled'] else None
+                out("  {} {:.2f}, {}: runs in {} of {}, settled {} mg, highest peak {} mg ({} over), 63 % after {} ms, 90 % after {} ms{}".format(
+                    motor, target, "no kick" if not level else "{} {:.2f} for {:.0f} ms".format("overdrive" if over else "kick", level, 1000.0 * seconds), ran, len(runs),
+                    _pm(settled, 0, unit), _f(r['peak'], 0), '-' if r['overshoot'] is None else '{:+.0f} %'.format(100.0 * r['overshoot']), _pm(t63, 0, 1000.0), _pm(t90, 0, 1000.0),
                     "" if not level else "; costs {:.3f} magnitude-seconds a start".format(r['cost'])))
             use, why = cal.kick_verdict(rows, FEEL_MG())
-            found['kick'][motor] = {'use': use, 'why': why, 'rows': rows}
+            up = [r['target'] for r in rows if not r['level'] and r['started']]
+            found['kick'][motor] = {'use': use, 'why': why, 'rows': rows, 'start': min(up) if up else None, 'spin': spin[motor]}
+            out("  {} motor by itself: {}".format(motor, "runs every time from {:.2f} up, of the {} tested".format(
+                min(up), ', '.join('{:.2f}'.format(t) for t in KICK_TARGETS[motor])) if up else "did not run every time at any of {}".format(
+                ', '.join('{:.2f}'.format(t) for t in KICK_TARGETS[motor]))))
             out("  -> {} motor: {}".format(motor, "kick {:.2f} for {:.0f} ms at a start from off ({}); it goes through the duty guard like any magnitude (the guard holds a mean of 0.5)".format(
                 use['level'], 1000.0 * use['seconds'], why) if use else why))
     use = cal.interaction_use(found)
@@ -2041,7 +2129,7 @@ def main(argv=None, tools=None):
                 if args.check and not args.interact:
                     return 0
             if args.interact or args.check_first:
-                out("How the actuators act together (gentle; about three minutes):")
+                out("How the actuators act together (in-game levels; about four minutes):")
                 acting = interact(rig, out, record=None if args.no_store else os.path.join(
                     os.path.dirname(LOG), time.strftime('interact-%Y%m%d-%H%M%S.npz')))
                 if found.get('erm') and acting['sum'] and not args.no_store:
