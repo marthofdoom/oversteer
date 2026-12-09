@@ -239,7 +239,7 @@ def expected_envelope(windows, r0, n, default_kind=None, taus=None):
     first-order rise and fall of its kind's (SCHEDULE_TAUS, or `taus`: {kind: (rise, fall)}); windows without a kind take `default_kind`, and where that is None too the
     window is plain on/off (no lag). Each kind is filtered on its own, then they are summed (at most 1). The motor's coast-down otherwise skews the fit early."""
     import numpy as np
-    taus = SCHEDULE_TAUS if taus is None else taus
+    taus = SCHEDULE_TAUS if taus is None else taus      # ({} makes every window plain; a dict of some kinds: those kinds only)
     drive = {}
     for w in windows:
         kind = w[2] if len(w) > 2 else default_kind
@@ -342,7 +342,7 @@ def tone_line(hz, rate):
     return hz, bool(rate) and (abs(hz - rate / 2.0) < cal.NYQUIST_BAND or abs(hz - rate) < cal.RATE_BAND)
 
 
-def prepare(data, reference, drives, started, out=print, strict=False, default_kind=None):
+def prepare(data, reference, drives, started, out=print, strict=False, default_kind=None, taus=None):
     """A fetched record `data` aligned to the run's clock and read for its noise: {'stream', 'noise' (at its quietest stretch), 'scale', 'rate', 'fit':
     {'offset', 'scale', 'score'}, 'raw': data, 'drives', 'how'} or None (said). The offset and scale come from what the run played (`drives` [(start, end)],
     `started` the run's clock when the phone was told to start: align_schedule) where there is a schedule; from the correlation with `reference` (a
@@ -354,7 +354,7 @@ def prepare(data, reference, drives, started, out=print, strict=False, default_k
             # (what the run played is exact on the run's clock and needs no controller sensor: the seated body damps those, and a free scale fitted to
             # their envelope found +0.46 % on a clock that is good to 0.05 %, and an offset half a second out)
             reasons = []
-            fit = align_schedule(data, drives, started, why=reasons, default_kind=default_kind)
+            fit = align_schedule(data, drives, started, why=reasons, default_kind=default_kind, taus=taus)
             how = 'the schedule'
             if fit is None and strict:
                 out("  phone: its record could not be aligned with the run: {}: refused (a controller's sensor is not asked seated)".format(reasons[0] if reasons else "no schedule fit"))
@@ -381,7 +381,7 @@ def prepare(data, reference, drives, started, out=print, strict=False, default_k
     return {'stream': stream, 'noise': n, 'scale': cal.scale_of(n), 'rate': n['rate'], 'fit': fit, 'raw': data, 'drives': drives, 'how': how}
 
 
-def attach(rig, reference, out=print):
+def attach(rig, reference, out=print, taus=None):
     """The phone's record, fetched and aligned to the run's clock (prepare) by the run's drive log (rig.drive_log since the phone was started) where
     the rig keeps one, else by `reference` ({sensor: cal.Stream}). Returns prepare's dict or None (said): nothing here may stop a pass, whatever the
     phone or the record is. The phone is a report, never an input of a decision."""
@@ -398,4 +398,4 @@ def attach(rig, reference, out=print):
     except Exception as e:
         out("  phone: its record could not be used ({}): going on without it".format(e))
         return None
-    return prepare(data, ref, drives, started, out, strict=bool(getattr(rig, 'weak_min', 0.0)))
+    return prepare(data, ref, drives, started, out, strict=bool(getattr(rig, 'weak_min', 0.0)), taus=taus)

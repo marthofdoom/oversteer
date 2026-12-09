@@ -2281,7 +2281,7 @@ def _erm_sequence(rig, index, holds):
     return log, rest + on
 
 
-def _erm_record(rig, play, out):
+def _erm_record(rig, play, out, taus=None):
     """`play()` between the start and the end of a phone recording (after the phone reports samples, then ERM_LEAD_S of rest); returns the frames (t, envelope)
     of the Hilbert envelope of the band-passed record on the run's clock with the rest's noise taken off, or None (said): the phone's record is aligned to
     the run's clock by the pad's sensor; a phone under seat_shaker_erm.PHONE_RATE_MIN refuses. Returns {'t', 'env' (the phone's), 'noise' (its envelope at rest, the
@@ -2305,7 +2305,7 @@ def _erm_record(rig, play, out):
     play()
     t1 = rig.clock()
     refs = {w: rig.stream(w).cut(t0 - 0.5, t1 + 1.0) for w in ('erm', 'hd') if rig.stream(w) is not None}
-    got = phone_module.attach(rig, refs, out)
+    got = phone_module.attach(rig, refs, out, taus=taus)
     if got is None:
         return None
     if got.get('rate') and got['rate'] < erm.PHONE_RATE_MIN:
@@ -2398,7 +2398,8 @@ def _erm_learn(rig, models, out, felts=None):
                 finally:
                     _silence(rig)
                 rig.hold(on)                             # (a rest as long as it ran)
-        got = _erm_record(rig, play, out)
+        got = _erm_record(rig, play, out, taus={'erm': (sum(m.tau_up for m in models.values()) / len(models), sum(m.tau_down for m in models.values()) / len(models)),
+                                                'lra': phone_module.SCHEDULE_TAUS['lra']})        # (the template follows the motors just fitted)
         if got is None:
             out("  rhythms: no phone record{}".format(" in try {}".format(iteration + 1) if iteration else ""))
             break
