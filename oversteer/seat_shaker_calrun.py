@@ -2296,6 +2296,18 @@ def _phone_url(text):
         raise argparse.ArgumentTypeError(str(e))
 
 
+REBIND_SETTLE = 6.0              # s after a controller's nodes disappear (the broker's REBIND_CHECK is 5 s) before they are fetched again
+
+
+def rebound(error):
+    """Whether `error` is what a controller re-enumerating under the run looks like: a write to or a read of a node that went
+    (EPIPE, ENODEV, ENXIO), or a sensor that sent no samples. The proxy daemon rebinds a hung Switch Pro's driver and its nodes
+    come back as new ones."""
+    import errno
+    return (isinstance(error, OSError) and error.errno in (errno.EPIPE, errno.ENODEV, errno.ENXIO)) or \
+        (isinstance(error, RuntimeError) and 'sent samples' in str(error))
+
+
 def main(argv=None, tools=None):
     """`tools`: () -> an object with walk(path) -> (meta, (t, Sample) in order), capture_path(name), captures_dir()
     and config_dir(), the analysis scripts' own (scripts/seat-shaker-calibrate.py gives them): --replay reads a
@@ -2410,78 +2422,92 @@ def main(argv=None, tools=None):
                 "address with --phone http://HOST:PORT or in the app's settings; see docs/seat-shaker.md. Until then the shaker runs on "
                 "the shipped best-guess defaults.")
             return 2
-        rig, kept = None, None                           # (what a stop leaves stored)
+        for attempt in range(2):                         # (a rebind of the controller under the run: once more, from the start)
+            restart = False
+            rig, kept = None, None                           # (what a stop leaves stored)
 
-        def terminated(_signum, _frame):                 # (SIGTERM, the app's stop: the cleanup below runs as for Ctrl-C)
-            raise KeyboardInterrupt
-        try:
-            before = signal.signal(signal.SIGTERM, terminated)
-        except ValueError:                               # (not the main thread: no handler can be set)
-            before = None
-        try:
-            rig = open_rig(found, mouse=mouse, cpi=args.mouse_cpi, out=out)
-            for which in ('erm', 'hd'):
-                reader = rig.imus.get(which)
-                out("  {} sensor: {}".format(which, "not read" if reader is None else "open, fuzz {} set to 0".format(reader.fuzz or "none")))
-            if not any(r is not None for r in rig.imus.values()):
-                out("No motion sensor could be opened (see above): nothing can be measured.")
-                return 2
-            if phone_url:
-                rig.phone = phone_module.Phone(phone_url, out=out)
-            if args.off_method and rig.erm is not None:
-                rig.erm.OFF_METHOD = args.off_method
-                out("The pad's motors are switched off by: {}".format(args.off_method))
-            if args.off_ab:
-                off_ab(rig, out)
-                return 0
-            if stretch:
-                frames, marks, settings, info = stretch
-                ladder_res = ladder(rig, out)
-                rig.release_outputs()                    # (the shaker's own process opens and plays them next)
-                time.sleep(1.0)
-                replay(rig, frames, marks, live_player(settings, log, out), out, before=ladder_res, info=info,
-                       record=None if args.no_store else os.path.join(os.path.dirname(LOG), time.strftime('replay-%Y%m%d-%H%M%S.npz')))
-                return 0
-            if args.check or args.check_first:
-                out("Check before the calibration (up to what a drive plays, about 35 s; nothing is stored):")
-                items = check(rig, out, lambda: _sysfs_state(found))
-                failed = [name for name, ok, _text in items if not ok]
-                if failed:
-                    out("Check FAILED ({}): no calibration until it passes.".format(', '.join(failed)))
-                    return 3
-                with open(CHECK_STAMP, 'w') as stamp:
-                    stamp.write(time.strftime('%Y-%m-%d %H:%M:%S\n'))
-                out("Check passed: a calibration may run for the next {:.0f} minutes.".format(CHECK_VALID / 60.0))
-                if args.check and not args.interact:
-                    return 0
-            if args.interact or args.check_first:
-                out("How the actuators act together (in-game levels; about six minutes):")
-                acting = interact(rig, out, record=None if args.no_store else os.path.join(
-                    os.path.dirname(LOG), time.strftime('interact-%Y%m%d-%H%M%S.npz')))
-                if found.get('erm') and acting['sum'] and not args.no_store:
-                    cal.store_interaction(found['erm']['key'], (found.get('hd') or {}).get('key'), acting)
-                    out("Stored in {}".format(cal.path()))
-                    kept = "the calibration was not stored; the interaction pass already was ({})".format(cal.path())
-                if args.interact:
-                    return 0
-            results, pair, notes = run(rig, out)
-        except Busy as e:
-            out("Stopped: {}".format(e))
-            return 2
-        except KeyboardInterrupt:
-            out("Stopped; {}.".format(kept or "nothing stored"))
-            return 130
-        except (OSError, RuntimeError) as e:
-            out("Stopped: {}; {}.".format(e, kept or "nothing stored"))
-            return 1
-        finally:
+            def terminated(_signum, _frame):                 # (SIGTERM, the app's stop: the cleanup below runs as for Ctrl-C)
+                raise KeyboardInterrupt
             try:
-                if rig is not None:
-                    rig.close()                          # (motors silent, the sensors' fuzz put back)
-                    rig.gate.close()
+                before = signal.signal(signal.SIGTERM, terminated)
+            except ValueError:                               # (not the main thread: no handler can be set)
+                before = None
+            try:
+                rig = open_rig(found, mouse=mouse, cpi=args.mouse_cpi, out=out)
+                for which in ('erm', 'hd'):
+                    reader = rig.imus.get(which)
+                    out("  {} sensor: {}".format(which, "not read" if reader is None else "open, fuzz {} set to 0".format(reader.fuzz or "none")))
+                if not any(r is not None for r in rig.imus.values()):
+                    out("No motion sensor could be opened (see above): nothing can be measured.")
+                    return 2
+                if phone_url:
+                    rig.phone = phone_module.Phone(phone_url, out=out)
+                if args.off_method and rig.erm is not None:
+                    rig.erm.OFF_METHOD = args.off_method
+                    out("The pad's motors are switched off by: {}".format(args.off_method))
+                if args.off_ab:
+                    off_ab(rig, out)
+                    return 0
+                if stretch:
+                    frames, marks, settings, info = stretch
+                    ladder_res = ladder(rig, out)
+                    rig.release_outputs()                    # (the shaker's own process opens and plays them next)
+                    time.sleep(1.0)
+                    replay(rig, frames, marks, live_player(settings, log, out), out, before=ladder_res, info=info,
+                           record=None if args.no_store else os.path.join(os.path.dirname(LOG), time.strftime('replay-%Y%m%d-%H%M%S.npz')))
+                    return 0
+                if args.check or args.check_first:
+                    out("Check before the calibration (up to what a drive plays, about 35 s; nothing is stored):")
+                    items = check(rig, out, lambda: _sysfs_state(found))
+                    failed = [name for name, ok, _text in items if not ok]
+                    if any('no samples' in text for _name, ok, text in items if not ok):
+                        raise RuntimeError("a motion sensor sent samples: none (its controller may have re-enumerated)")
+                    if failed:
+                        out("Check FAILED ({}): no calibration until it passes.".format(', '.join(failed)))
+                        return 3
+                    with open(CHECK_STAMP, 'w') as stamp:
+                        stamp.write(time.strftime('%Y-%m-%d %H:%M:%S\n'))
+                    out("Check passed: a calibration may run for the next {:.0f} minutes.".format(CHECK_VALID / 60.0))
+                    if args.check and not args.interact:
+                        return 0
+                if args.interact or args.check_first:
+                    out("How the actuators act together (in-game levels; about six minutes):")
+                    acting = interact(rig, out, record=None if args.no_store else os.path.join(
+                        os.path.dirname(LOG), time.strftime('interact-%Y%m%d-%H%M%S.npz')))
+                    if found.get('erm') and acting['sum'] and not args.no_store:
+                        cal.store_interaction(found['erm']['key'], (found.get('hd') or {}).get('key'), acting)
+                        out("Stored in {}".format(cal.path()))
+                        kept = "the calibration was not stored; the interaction pass already was ({})".format(cal.path())
+                    if args.interact:
+                        return 0
+                results, pair, notes = run(rig, out)
+            except Busy as e:
+                out("Stopped: {}".format(e))
+                return 2
+            except KeyboardInterrupt:
+                out("Stopped; {}.".format(kept or "nothing stored"))
+                return 130
+            except (OSError, RuntimeError) as e:
+                if rebound(e) and attempt == 0:
+                    out("The Switch Pro Controller re-enumerated under the run ({}: the daemon's hang recovery binds its driver again): "
+                        "waiting {:.0f} s for its nodes to settle, fetching them again, and starting over once.".format(e, REBIND_SETTLE))
+                    restart = True
+                else:
+                    out("Stopped: {}; {}.{}".format(e, kept or "nothing stored", " The controller re-enumerated again: giving up." if rebound(e) else ""))
+                    return 1
             finally:
-                if before is not None:
-                    signal.signal(signal.SIGTERM, before)
+                try:
+                    if rig is not None:
+                        rig.close()                          # (motors silent, the sensors' fuzz put back)
+                        rig.gate.close()
+                finally:
+                    if before is not None:
+                        signal.signal(signal.SIGTERM, before)
+            if restart:
+                time.sleep(REBIND_SETTLE)
+                found = find(args.pad, not args.no_pad, not args.no_hd)
+                continue
+            break
         report(results, pair, notes, out)
         if args.no_store:
             return 0

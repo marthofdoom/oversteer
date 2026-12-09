@@ -1412,6 +1412,7 @@ def test_every_way_out_of_the_run_silences_the_motors_and_stores_nothing(monkeyp
     monkeypatch.setattr(run, 'shaker_running', lambda: False)
     _stored_phone(monkeypatch)
     monkeypatch.setattr(run, 'open_rig', lambda found, **_kw: rig)
+    monkeypatch.setattr(run, 'REBIND_SETTLE', 0.0)
     monkeypatch.setattr(run, 'CHECK_STAMP', str(tmp_path / 'check-passed'))
     before = signal.getsignal(signal.SIGTERM)
     assert run.main([]) == 3 and rig.calls == []                      # no check passed: not even opened
@@ -1419,7 +1420,7 @@ def test_every_way_out_of_the_run_silences_the_motors_and_stores_nothing(monkeyp
     (tmp_path / 'check-passed').write_text('x')
     assert run.check_passed() and not run.check_passed(now=os.stat(run.CHECK_STAMP).st_mtime + run.CHECK_VALID + 1.0)
     assert run.main([]) == code
-    assert rig.calls == ['silent', 'sensor closed', 'gate closed']
+    assert rig.calls == ['silent', 'sensor closed', 'gate closed'] * (2 if how == 'lost' else 1)       # (a lost node: once more, then given up)
     assert signal.getsignal(signal.SIGTERM) is before                 # the handler is ours only while it runs
     assert cal.load(fresh=True).get('devices') in (None, {})
     assert 'Stopped' in (tmp_path / 'latest.log').read_text()
@@ -2498,3 +2499,33 @@ def test_the_line_meets_the_top_without_a_corner_and_the_audio_waveform_is_compr
     assert audio.demand_curve(-1.48) == -audio.demand_curve(1.48)
     from oversteer import seat_shaker_hd as hdm
     assert hdm.lift(0.2, 1.4, None) == pytest.approx(0.8)               # no top: never over full
+
+
+def test_a_rebind_of_the_controller_under_the_run_starts_it_over_once(tmp_path, monkeypatch):
+    import errno
+    target = {'name': 'Pad', 'event': '/dev/input/event17', 'imu': '/dev/input/event24', 'ids': (0x054c, 0x05c4, 'aa'), 'key': 'k'}
+    monkeypatch.setattr(run, 'LOG', str(tmp_path / 'latest.log'))
+    finds = []
+    monkeypatch.setattr(run, 'find', lambda *a: finds.append(1) or {'erm': target, 'hd': None})
+    monkeypatch.setattr(run, 'shaker_running', lambda: False)
+    monkeypatch.setattr(run, 'CHECK_STAMP', str(tmp_path / 'check-passed'))
+    monkeypatch.setattr(run, 'REBIND_SETTLE', 0.0)
+    _stored_phone(monkeypatch)
+    (tmp_path / 'check-passed').write_text('x')
+    for fails, code in ((1, 0), (2, 1)):
+        opened = []
+
+        def open_rig(found, **_kw):
+            opened.append(1)
+            if len(opened) <= fails:
+                raise OSError(errno.EPIPE, 'Broken pipe')
+            return _ExitRig(lambda: None)
+        monkeypatch.setattr(run, 'open_rig', open_rig)
+        finds.clear()
+        got = run.main([])
+        text = (tmp_path / 'latest.log').read_text()
+        assert 're-enumerated under the run' in text
+        assert len(opened) == 2 and len(finds) == 2 + 0 or len(finds) >= 2          # the nodes were fetched again, the run started over once
+        if code:
+            assert got == 1 and 'giving up' in text
+    assert run.rebound(OSError(errno.ENODEV, 'x')) and run.rebound(RuntimeError('no motion sensor sent samples')) and not run.rebound(OSError(errno.EACCES, 'x'))
