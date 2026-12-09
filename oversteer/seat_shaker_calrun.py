@@ -52,7 +52,7 @@ HD_HIGH = (160.0, 320.0, 640.0)
 # the check before a calibration (check): short and gentle
 CHECK_STAMP = os.path.expanduser('~/.cache/seat-shaker-calibrate/check-passed')
 CHECK_VALID = 600.0              # s a passed check lets a calibration start
-CHECK_REST, CHECK_ON, CHECK_OFF, CHECK_MEASURE_S = 2.0, 0.7, 0.7, 0.3
+CHECK_REST, CHECK_ON, CHECK_OFF, CHECK_MEASURE_S = 2.0, 0.7, 1.3, 0.3      # (the rest: a motor's spin-down and the seat's ringing take 0.6 s; silence is read from 0.9 s on)
 CHECK_ERM = ((0, 0.30), (0, 0.45), (0, 0.60), (1, 0.45), (1, 0.70))       # (motor, magnitude)
 CHECK_HD, CHECK_HD_AMP = (60.0, 120.0, 160.0, 250.0), 0.4            # (160 Hz: the actuators' resonance, where they show best)
 CHECK_GAP = 0.25                 # s without a sample from the LRA controller's sensor: its input reports stopped
@@ -598,7 +598,7 @@ def _sysfs_state(found):
 
 
 def check(rig, out=print, state=None):
-    """The check before a calibration, about 15 s, gentle, nothing stored: the sensors at rest, a few steps of each
+    """The check before a calibration, about 20 s, gentle, nothing stored: the sensors at rest, a few steps of each
     ERM motor, three tones of the LRA controller through the path the shaker plays it by, and the
     health of it all. Returns [(item, passed, text)]; each is also said through `out` as PASS or FAIL. `state`:
     () -> ((hidden ok, text), (lights ok, text)), the hiding and the lights (None: not looked at)."""
@@ -631,7 +631,7 @@ def check(rig, out=print, state=None):
     scales = {which: cal.scale_of(n) for which, n in noise.items()}
     quiet = []                                           # steps after which a sensor still saw the motor
     tones = {}                                           # tone -> {sensor: (the fitted sine, the noise it has to clear)}
-    lags = {}                                            # sensor -> [(step, s command to motion, s stop to gone, moving before the command)]
+    lags = {}                                            # sensor -> [(step, s command to motion, s stop to gone, moving before the command, its level)]
 
     def step(label, hz=None, **drive):
         """Play one step and rest; ({sensor: net m/s2 while it played}, whether any sensor saw it). `hz`: a tone, which
@@ -649,7 +649,7 @@ def check(rig, out=print, state=None):
                 rise, fall = cal.envelope_times(rig.stream(which), t_on, t_off, net, noise[which]['a'])
                 # (and just before the command: a sensor whose clock runs ahead shows the motion there already)
                 before = cal.rms(rig.stream(which).cut(t_on - CHECK_EARLY[0], t_on - CHECK_EARLY[1]))
-                lags.setdefault(which, []).append((label, rise.get(0.1), fall, before is not None and before > 0.5 * level))
+                lags.setdefault(which, []).append((label, rise.get(0.1), fall, before is not None and before > 0.5 * level, level))
         seen = any(v is not None and which in noise and v > cal.DETECT * noise[which]['a_max'] for which, v in on.items())
         loud = [which for which, v in after.items() if v is not None and which in noise and v > cal.DETECT * noise[which]['a_max']]
         net = {which: cal.above(v, noise[which]['a']) for which, v in on.items() if v is not None and which in noise}
@@ -688,11 +688,13 @@ def check(rig, out=print, state=None):
                 break
             shown += seen
             parts.append("{:.0f} Hz at {:.1f}: {}{}".format(
-                hz, CHECK_HD_AMP, ("plays (relative only over {:.0f} Hz)".format(cal.TRUST_HZ) if hz > cal.TRUST_HZ else "plays") if seen else "does not show",
+                hz, CHECK_HD_AMP, ("plays (relative only over {:.0f} Hz)".format(cal.TRUST_HZ) if hz > cal.TRUST_HZ else "plays") if seen else "too weak to show at this amplitude (an LRA is weak away from its resonance)",
                 ''.join(', {} {} mg (to clear: {})'.format(w, _mg(v), '-' if f is None else '{:.1f}'.format(cal.TONE_DETECT * f / cal.G * 1000.0))
                         for w, (v, f) in tones.get(label, {}).items())))
         # (the tone as a fitted sine against the noise at its frequency x TONE_DETECT; most of the tones have to show)
-        say("LRA tones (played path)", failed is None and 2 * shown > len(CHECK_HD),
+        # (a tone that does not show is a fact about the actuator, weak far from its resonance, and is said; the
+        # path fails only where none shows at all)
+        say("LRA tones (played path)", failed is None and shown > 0,
             "the output failed: {}".format(failed) if failed is not None else '; '.join(parts) + "; {} of {} play. Over {:.0f} Hz the sensors' own low-pass takes the level down: the mg there say that it plays, not how strongly".format(shown, len(parts), cal.TRUST_HZ))
         stream = rig.stream('hd')
         if stream is None or len(stream) < 2:
@@ -708,8 +710,10 @@ def check(rig, out=print, state=None):
     say("Sensor overruns", not any(dropped.values()), ', '.join('{} {}'.format(w, n) for w, n in sorted(dropped.items())) or "none read")
     parts, ok = [], bool(lags)
     for which in sorted(lags):
-        # the sensor's own controller's steps where it has an output, else all: the largest one says it best
-        mine = [row for row in lags[which] if row[0].startswith('LRA') == (which == 'hd')] or lags[which]
+        # the steps this sensor saw plainly (half its largest or more): a faint one's start and end are noise's, and
+        # the tail of the step before it is as large as it is
+        most = max(row[4] for row in lags[which])
+        mine = [row for row in lags[which] if row[4] >= 0.5 * most]
         onsets = sorted(row[1] for row in mine if row[1] is not None)
         falls = sorted(row[2] for row in mine if row[2] is not None)
         early = sum(1 for row in mine if row[3])
@@ -1230,7 +1234,7 @@ def main(argv=None):
     parser.add_argument('--no-hd', action='store_true')
     parser.add_argument('--list', action='store_true', help="say which controllers and sensors would be used; nothing is opened")
     parser.add_argument('--no-store', action='store_true', help="measure and report only")
-    parser.add_argument('--check', action='store_true', help="the 15 s check only: sensors, a few gentle steps, the Switch's path, hiding, lights")
+    parser.add_argument('--check', action='store_true', help="the 20 s check only: sensors, a few gentle steps, the Switch's path, hiding, lights")
     parser.add_argument('--check-first', action='store_true', help="run the check, then the calibration if it passed")
     parser.add_argument('--interact', action='store_true', help="how the actuators act together (about 3 min, after a passed check): summing, beats, timing; stored for the synth")
     parser.add_argument('--off-method', choices=OFF_METHODS, help="how the pad's motors are switched off in this run (default: both, as the shaker does)")
@@ -1291,7 +1295,7 @@ def main(argv=None):
                 off_ab(rig, out)
                 return 0
             if args.check or args.check_first:
-                out("Check before the calibration (gentle, about 15 s; nothing is stored):")
+                out("Check before the calibration (gentle, about 20 s; nothing is stored):")
                 items = check(rig, out, lambda: _sysfs_state(found))
                 failed = [name for name, ok, _text in items if not ok]
                 if failed:

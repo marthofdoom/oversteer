@@ -5,6 +5,7 @@ sustained high output, and the wear watch. No device: a simulated rig and pipes.
 import json
 import math
 import os
+import re
 import struct
 from types import SimpleNamespace
 
@@ -1908,11 +1909,15 @@ def test_the_check_measures_each_sensors_lag_and_fails_a_clock_out_of_step():
                 whole = FakeRig.stream(self, which)
                 return whole if whole is None or not len(whole) else cal.Stream(whole.t + lag, whole.a, whole.g)
         return timing(Lagged(full=(2.0, 3.0)))
-    (ok, text), silent = lagged(0.45)                                 # late: the motion long after the command, and still there after the stop
-    assert not ok and not silent and "NOT in step with the commands" in text
+    (ok, text), silent = lagged(0.45)                                 # late: the motion long after the command
+    assert not ok and "NOT in step with the commands" in text
     assert 400 <= int(text.split("erm sensor: motion ")[1].split(" ms")[0]) <= 520
     (ok, text), _silent = lagged(-0.3)                                # ahead: the motion before its command
-    assert not ok and "moving before the command in 4 of 4" in text
+    assert not ok and re.search(r"erm sensor: .*moving before the command in (\d+) of \1", text)
+    # a slow rotor and a seat that rings on (the hardware: about 0.6 s to settle) is no fault: silence is read from 0.9 s
+    # after the off, and a faint step in the tail of a strong one does not time the sensor
+    slow = {name: ok for name, ok, _text in run.check(FakeRig(full=(2.0, 3.0), tau=(0.2, 0.15)), lambda line: None)}
+    assert slow["Silent after each step"] and slow["Sensor timing"] and slow["LRA tones (played path)"]
     (ok, text), _silent = timing(FakeRig(lowpass={'erm': 1.0, 'hd': 1.0}))
     assert not ok and text == "no step showed: not measured"
 
@@ -1991,6 +1996,12 @@ def test_the_check_finds_a_gentle_tone_under_the_sensors_whole_noise_by_its_own_
     class Mute(FakeRig):                                              # the path plays nothing at all
         def hold(self, seconds, strong=0.0, weak=0.0, side=None):
             return FakeRig.hold(self, seconds, strong, weak, None)
+    # one tone that shows is a path that plays; the ones that do not are said, not failed
+    class Low(FakeRig):
+        def hold(self, seconds, strong=0.0, weak=0.0, side=None):
+            return FakeRig.hold(self, seconds, strong, weak, side if side is None or 150.0 < side[0] < 170.0 else None)
+    ok, text = tones(Low(full=(2.0, 3.0)))
+    assert ok and "1 of 4 play" in text and "too weak to show at this amplitude" in text
     ok, text = tones(Mute(full=(2.0, 3.0)))
     assert not ok and "0 of 4 play" in text
 

@@ -28,7 +28,7 @@ The three steps, all from the window's Calibrate button (`scripts/seat-shaker-ca
 
 | Step | Time | What it measures | Stored |
 | --- | --- | --- | --- |
-| Check (`--check`) | 15 s | Both sensors' rate, noise and gravity; that each ERM motor and the LRA's tones show; that the LRA controller keeps reporting, no sensor overruns, silence after every step; hiding and lights | nothing (a time stamp: a calibration needs a pass within ten minutes) |
+| Check (`--check`) | 20 s | Both sensors' rate, noise and gravity; that each ERM motor and the LRA's tones show; that the LRA controller keeps reporting, no sensor overruns, silence after every step; hiding and lights | nothing (a time stamp: a calibration needs a pass within ten minutes) |
 | Interaction (`--interact`) | about 3 min | How the rig's actuators add (amplitudes, powers, or cancel) and beat; each controller's delay from command to motion, from rest and with the motor already turning; whether the ERM's light motor fills in under an LRA tone; whether a kick-start helps each ERM motor. Every condition three times in a random order | the summing laws, the delay, the fill result, the kick per motor; the raw samples beside the log |
 | Calibration | minutes | Each ERM motor's first turn, 100 mg start and response curve, its speeds; the LRA's response per frequency and its linear limit; the transfer between the two; a crossover | all of it, per unit |
 
@@ -498,17 +498,18 @@ so does where they sit), and a figure that had to use a folded view, or one sens
 a floor under its shipped default.
 
 **The check first** (`--check`, and the window's button runs it before anything else: `--check-first`). About
-15 s, gentle, nothing stored but the time it passed (`~/.cache/seat-shaker-calibrate/check-passed`); a calibration
+20 s, gentle, nothing stored but the time it passed (`~/.cache/seat-shaker-calibrate/check-passed`); a calibration
 and an interaction pass start only within ten minutes of it (`--no-check` overrides). 2 s of rest (both sensors'
 rate, noise and gravity), the ERM pad's strong motor at 0.30, 0.45, 0.60 and its weak at 0.45, 0.70, the LRA
 controller at about 60, 120, 160 and 250 Hz at 0.4 through the path the shaker plays (the Switch: the daemon's relay at
-its 20 ms pace, not FF_RUMBLE); 0.7 s each with as long a rest. PASS or FAIL per item with the numbers, in the log:
+its 20 ms pace, not FF_RUMBLE); 0.7 s each with a 1.3 s rest (a motor's spin-down and the seat's ringing take about 0.6 s on the hardware: 31 mg at 0.1-0.4 s after the off, 10 at 0.3-0.6, under 2 at 0.6-0.9, the same for every way of switching off; silence is read 0.9 to 1.2 s after the off). PASS or FAIL per item with the numbers, in the log:
 the sensors stream (100 Hz or more, gravity within 0.7 to 1.4 g); each motor's largest step and at least one tone
 show; the LRA controller's input reports kept coming (no gap of 0.25 s in its sensor's samples, which arrive in
 those reports, nor between the last sample and the end of the check, and its output did not fail); no sensor overruns (SYN_DROPPED); silence after every step, measured;
 every node of the controllers root-only; every light off as the driver has it; and each sensor's timing against
 the commands ("Sensor timing": the median time from a command to 10 % of the motion it makes, at most 250 ms, the
-time until it is gone, and that the stretch before a command is still: a sensor whose clock is not the commands'
+time until it is gone, and that the stretch before a command is still, over the steps the sensor saw plainly (half
+its largest or more): a sensor whose clock is not the commands'
 shows the motion late or before it was asked for). The samples are timed by the kernel's own event time on
 CLOCK_MONOTONIC (`EVIOCSCLOCKID`), the clock the commands use, not by when the reading thread got to them; the
 "silent" window ends 100 ms before its hold does, for samples still on their way.
@@ -522,8 +523,8 @@ the weak motor running on through the Switch's tones). A stop alone has the same
 change of magnitude. The zero upload has none, and the stop after it finds the effect playing and sends zero at
 once. 100 ms after the off the zero is started anew and stopped again, for a tick that came later than the stop; the
 effect holds zero from the off on, so nothing else is ever replayed. On the hardware the zero alone left 7 to 16 mg
-in the last 0.3 s of a 0.7 s rest where the stop alone left none; that is measured and not explained (the kernel
-should send the same zero). `--off-ab` compares the three ways ('both', 'upload', 'stop'; `--off-method` picks one
+in the last 0.3 s of a 0.7 s rest where the stop alone seemed to leave none; the A/B then showed all three ways
+leaving the same tail (spin-down and the seat ringing), so 'both' stays, as the safest. `--off-ab` compares the three ways ('both', 'upload', 'stop'; `--off-method` picks one
 for a run) in one session, about 40 s: what is left 0.1-0.4, 0.3-0.6 and 0.6-0.9 s after the off, per sensor.
 `sudo scripts/usbmon-capture.sh 054c:05c4 60 OUT` records the bytes the pad is sent meanwhile (read-only).
 
@@ -531,7 +532,7 @@ The LRA's tones are judged as the calibration judges them: a sine of the tone's 
 against the largest such fit in pieces of the rest x `TONE_DETECT`. At 0.4 these actuators deliver a few mg off
 their resonance, under the sensors' whole noise (the second hardware run read "none showed" with 11.5 mg at 137 Hz
 on the pad's sensor and 5 mg of noise) and far over the noise at one frequency. Four tones (60, 120, 160, 250 Hz);
-most have to show. Over 100 Hz (`TRUST_HZ`) a level is relative only: the sensors' own low-pass takes it down (a
+one at least has to show (a tone that does not is said as a fact: an LRA is weak away from its resonance, 60 Hz at 0.4 read about 1 mg). Over 100 Hz (`TRUST_HZ`) a level is relative only: the sensors' own low-pass takes it down (a
 tone at 137-160 Hz that was plain to feel read 17-23 mg on the pad's sensor and 1 mg on the Switch's own), so the
 check says "plays (relative only over 100 Hz)" and never judges such a tone by its mg, and the calibration marks a
 Switch floor there `unanchored` instead of `weak`: it may only lower the shipped floor. The daemon logs each relay's totals when it ends (packets written, replaced, refused, input

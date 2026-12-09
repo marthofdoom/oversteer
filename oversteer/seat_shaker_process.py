@@ -631,8 +631,8 @@ class PadOutput:
         written until 2026-12-08: the motors ran on after every off, seen on the DualShock 4) and for a stop alone
         within a tick of the last change of magnitude (a late timer under load). The zero upload has no such gap
         (the tick plays it), and the stop after it finds the effect playing and sends zero at once: zero goes out
-        both ways. (The zero alone left a few mg in the DualShock 4's rest that the stop alone did not: measured,
-        not explained.) OFF_AGAIN after the off the zero is started anew and stopped once more, for a tick that came
+        both ways. (Compared on the DualShock 4, seat-shaker-calibrate.py --off-ab: the three ways leave the same tail,
+        the rotor's spin-down.) OFF_AGAIN after the off the zero is started anew and stopped once more, for a tick that came
         later than OFF_STOP: the effect holds zero from the off on, so nothing but zero is ever played again by it.
         OFF_METHOD picks one half alone, to compare them on a device (seat-shaker-calibrate.py --off-ab)."""
         from .seat_shaker_hd import ff_write
