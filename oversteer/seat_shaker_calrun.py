@@ -1247,14 +1247,17 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
 
     def kick_plan(motor):
         """From the spin-up just played: per target that ran, how long full drive takes to bring the pad's vibration
-        to that target's settled level (the full-drive bursts' running RMS first reaching it), less half the RMS
-        window and the latency of a motor that already turns (the step's time to 10 %): that long a kick, then the
+        to that target's settled level (the full-drive bursts' running RMS first reaching it), less the latency of a motor
+        that already turns (the step's time to 10 %, which holds the RMS window's half already): that long a kick, then the
         target. A time over the longest kick (KICK_MAX_S), or under a packet, is not tried."""
         floor, stream = noise[ekey]['a'], rig.stream(ekey)
         full = settled_of((motor, 'full'))
-        steps = [cal.step_time(stream, t[1], t[2], floor) for t in trials.get('step', ())]
-        latency = _stat(steps)[0] if steps and all(v is not None for v in steps) else 0.0
-        info = {'full': full, 'latency': latency, 'overdrive': {}}
+        steps = [cal.step_time(stream, t[1], t[2], floor) for t in trials.get('step', ())] if motor == cal.MOTORS[0] else []
+        latency, borrowed = (_stat(steps)[0] if steps and all(v is not None for v in steps) else None), False
+        if latency is None:                                      # (the step is played on the strong motor only: another motor takes its latency)
+            latency, borrowed = (spin.get(cal.MOTORS[0]) or {}).get('latency'), motor != cal.MOTORS[0]
+        latency = latency or 0.0
+        info = {'full': full, 'latency': latency, 'overdrive': {}, 'latency_borrowed': borrowed}
         overdrive = {}
         if full is not None and cal.measurable(full, floor):
             for target in KICK_TARGETS[motor]:
@@ -1264,12 +1267,12 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
                 crossed = [cal.envelope_times(stream, t[0], t[-1], level, floor, marks=(1.0,))[0].get(1.0) for t in trials[(motor, 'full')]]
                 if not crossed or any(v is None for v in crossed):
                     continue
-                seconds = round(_stat(crossed)[0] - cal.ENVELOPE_S / 2.0 - latency, 3)
+                seconds = round(_stat(crossed)[0] - latency, 3)
                 if 0.01 <= seconds <= cal.KICK_MAX_S:
                     overdrive[target] = info['overdrive'][str(target)] = seconds
         spin[motor] = info
-        out("  {} motor's spin-up: full drive reaches {} mg; a motor that turns answers in {} ms; full drive takes this long to reach the target's level (the overdrive): {}".format(
-            motor, _f(None if full is None else full * scales.get(ekey, 1.0) / cal.G * 1000.0, 0), _f(None if latency is None else 1000.0 * latency, 0),
+        out("  {} motor's spin-up: full drive reaches {} mg; a motor that turns answers in {} ms{}; full drive takes this long to reach the target's level (the overdrive): {}".format(
+            motor, _f(None if full is None else full * scales.get(ekey, 1.0) / cal.G * 1000.0, 0), _f(None if latency is None else 1000.0 * latency, 0), " (the strong motor's: this one was not stepped)" if borrowed else '',
             ', '.join('{:.2f}: {:.0f} ms'.format(float(k), 1000.0 * v) for k, v in info['overdrive'].items()) or "none"))
         kicks[motor] = kick_conditions(motor, overdrive)
         return kicks[motor]

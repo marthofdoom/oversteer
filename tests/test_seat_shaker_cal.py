@@ -1723,6 +1723,7 @@ def test_the_overdrive_is_the_full_drive_crossing_of_the_targets_level_and_not_t
     # (each time is under the longest kick, grows with the target's level, and is not rounded up to a fixed kick's)
     times = [spin['overdrive'][k] for k in sorted(spin['overdrive'])]
     assert times and times == sorted(times) and all(0.01 <= t <= cal.KICK_MAX_S for t in times) and spin['latency'] is not None
+    assert spin['latency_borrowed'] is True                             # (only the strong motor is stepped: the weak one takes its latency, and says so)
     assert {(r['target'], r['seconds']) for r in fast['rows'] if r['overdrive']} == {(float(k), v) for k, v in spin['overdrive'].items()}
     # a motor that takes longer than the longest kick to reach a level is not given an overdrive for it (nothing clamped)
     monkeypatch.setattr(cal, 'KICK_MAX_S', 0.012)
@@ -1817,8 +1818,10 @@ def test_the_interaction_is_stored_and_read_for_the_synth(tmp_path, monkeypatch)
     assert held(gap=0.03, gap_sd=0.015, running=0.03) == 0.0 and held(gap=0.03, running=0.03, running_sd=0.015) == 0.0
     kick = lambda use: cal.interaction_use({'kick': {'strong': {'use': use}}})['kick']
     assert kick({'times': {'0.6': 0.04, '0.45': 0.02}}) == [((0.45, 0.02), (0.6, 0.04)), None]         # (stored keys are text)
-    assert kick({'times': {'1.5': 0.04}}) == kick({'times': {'0.6': 2.0}}) == kick({'times': {'0.6': 0.04, '0.8': 2.0}}) == kick(None) == [None, None]
-    assert kick({'level': 0.8, 'seconds': 0.04}) == [None, None]       # (the old single kick is not read)
+    assert kick({'times': {'1.5': 0.04}}) == kick({'times': {'0.6': 2.0}}) == kick(None) == [None, None]
+    assert kick({'level': 0.8, 'seconds': 0.04}) == [None, None]
+    assert kick({'times': {'0.6': 0.04, '0.8': 2.0}}) == [((0.6, 0.04),), None]      # (an entry out of range drops itself)
+    assert kick({'times': {'x': 0.04, '0.6': 0.05}}) == [((0.6, 0.05),), None] and kick({'times': {'x': 0.04}}) == [None, None]      # (a key that is no number drops only itself)       # (the old single kick is not read)
     # a calibration stored afterwards leaves it
     cal.store({'pad': {'erm': []}})
     assert cal.interaction_of(cal.load(fresh=True), 'pad')['sum'] == entry['sum']
@@ -1878,6 +1881,13 @@ def test_the_synth_uses_the_measured_laws_delay_and_fill():
     rising = sp.Kick(((0.45, 0.06), (0.8, 0.13)))
     assert [rising.step(m, t) for m, t in ((0.0, 0.0), (0.45, 0.01), (0.8, 0.02), (0.8, 0.1), (0.8, 0.13), (0.8, 0.15))] == [0.0, 1.0, 1.0, 1.0, 1.0, 0.8]    # (the longest asked so far holds)
     assert rising.step(0.8, 0.25) == 0.8                              # (a later rise starts no kick)
+    # a magnitude that falls ends the kick at the time for the magnitude then (now, if that is past)
+    falling = sp.Kick(((0.45, 0.06), (0.8, 0.13)))
+    assert [falling.step(m, t) for m, t in ((0.0, 0.0), (0.8, 0.01), (0.45, 0.03), (0.45, 0.05), (0.45, 0.07))] == [0.0, 1.0, 1.0, 1.0, 0.45]    # (till 0.06)
+    shorter = sp.Kick(((0.45, 0.06), (0.8, 0.13)))
+    assert [shorter.step(m, t) for m, t in ((0.0, 0.0), (0.8, 0.01), (0.45, 0.08), (0.8, 0.09))] == [0.0, 1.0, 0.45, 0.8]       # (the time for 0.45 is past: no kick, not resumed)
+    dropped = sp.Kick(((0.45, 0.06), (0.8, 0.13)))
+    assert [dropped.step(m, t) for m, t in ((0.0, 0.0), (0.8, 0.01), (0.3, 0.02))] == [0.0, 1.0, 0.3]       # (under the lowest: ends now)
     assert cal.erm_fall({'motors': {'strong': {'fall_37': 0.21}, 'weak': {'fall_37': 'x'}}}) == (0.21, None) and cal.erm_fall(None) == (None, None)
     # the fill: the weak motor takes what the other controller lost, only where measured useful and while it turns
     pad = SimpleNamespace(curves=(curve, curve), speeds=None, rig={'fill': True})

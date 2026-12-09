@@ -125,7 +125,7 @@ class Kick:
     without a bump of its own: seat_shaker_cal.kick_verdict). `table`: ((target, s) ...) ascending. step(magnitude,
     now): at a start the time is read from the table at the commanded magnitude (between two targets: linear; over
     the highest: its time; under the lowest: no kick), and while the magnitude keeps rising in the first
-    KICK_MAX_S the longest time asked so far holds; nothing else changes. A start counts only after the motor was
+    KICK_MAX_S the longest time asked so far holds, and where it falls the kick ends at the time for the magnitude then; nothing else changes. A start counts only after the motor was
     off for `rest` s (its measured fall, else seat_shaker_cal.KICK_REST): before that the rotor still turns, a kick
     was never measured there and would be a bump of its own, and a magnitude that flickers about the motor's floor
     would be kicked again and again. It is applied before the duty guards, so they count it as any magnitude."""
@@ -133,7 +133,7 @@ class Kick:
     def __init__(self, table, rest=None):
         self.table = sorted((float(t), float(s)) for t, s in table)
         self.rest = _cal.KICK_REST if rest is None else rest
-        self.until, self.began, self.off_since = None, None, float('-inf')
+        self.until, self.began, self.off_since, self.last = None, None, float('-inf'), 0.0
 
     def seconds(self, magnitude):
         """The kick's time at this commanded magnitude (0: none)."""
@@ -147,6 +147,7 @@ class Kick:
     def step(self, magnitude, now):
         if magnitude <= 0.0:
             self.until = self.began = None
+            self.last = 0.0
             if self.off_since is None:
                 self.off_since = now
             return magnitude
@@ -155,7 +156,10 @@ class Kick:
                 self.began, self.until = now, now
             self.off_since = None
         if self.began is not None and now - self.began <= _cal.KICK_MAX_S + 1e-9 and (self.until is None or now < self.until - 1e-9 or self.until == self.began):
-            self.until = max(self.until if self.until is not None else self.began, self.began + self.seconds(magnitude))
+            wanted = self.began + self.seconds(magnitude)
+            # (rising: the longest asked so far holds; falling: the kick ends at the time for the magnitude now, or now)
+            self.until = max(self.until if self.until is not None else self.began, wanted) if magnitude >= self.last else wanted
+        self.last = magnitude
         if self.until is not None and now < self.until - 1e-9:
             return max(magnitude, 1.0)
         return magnitude

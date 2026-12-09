@@ -549,9 +549,15 @@ def interaction_use(entry):
             kick = ((entry.get('kick') or {}).get(name) or {}).get('use')
             times = kick.get('times') if isinstance(kick, dict) else None
             if isinstance(times, dict):
-                table = sorted((float(t), float(v)) for t, v in times.items() if number(float(t)) and number(v) and 0.0 < float(t) <= 1.0 and 0.0 < v <= KICK_MAX_S)
-                if table and len(table) == len(times):
-                    use['kick'][i] = tuple(table)
+                table = []
+                for t, v in times.items():
+                    try:                                         # (a key that is no number drops only itself)
+                        if number(v) and 0.0 < float(t) <= 1.0 and 0.0 < v <= KICK_MAX_S:
+                            table.append((float(t), float(v)))
+                    except (TypeError, ValueError):
+                        pass
+                if table:
+                    use['kick'][i] = tuple(sorted(table))
     except (TypeError, AttributeError, IndexError):
         return {'motors': 2.0, 'pair': 2.0, 'delay': 0.0, 'fill': False, 'kick': [None, None]}
     return use
