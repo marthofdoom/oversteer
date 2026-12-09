@@ -5,7 +5,7 @@ oversteer/seat_shaker_cal.py the analysis and the stored file).
     scripts/seat-shaker-calibrate.py [--empty] [--list] [--check [--interact] | --interact | --check-first | --no-check] [--pad NAME] [--no-pad] [--no-hd] [--no-store]
     scripts/seat-shaker-calibrate.py            (the default: SIT on the chair, still, feet down, hands off; check and calibration, about 6 minutes, plan printed (the interactions stay as measured chair-empty))
     scripts/seat-shaker-calibrate.py --reanalyse FILE [--store]   (a saved seated record, ~/.cache/seat-shaker-calibrate/seated-*.npz, read again; nothing played)
-    scripts/seat-shaker-calibrate.py --engine-check [--phone URL]   (a seated baseline of the shaker's engine, about 3 minutes: rpm 900 to 8000 as the Switch both sides, right, left, the pad and the mix, read on the phone; nothing stored; --reanalyse reads engine-check-*.npz again)
+    scripts/seat-shaker-calibrate.py --engine-check [--phone URL]   (a seated baseline of the shaker's engine, about 2 to 3 minutes: rpm 900 to 8000 as the Switch both sides, right, left, the pad and the mix, read on the phone; nothing stored; --reanalyse reads engine-check-*.npz again)
     scripts/seat-shaker-calibrate.py --seated   (a top-up pass: needs an empty-chair calibration (--empty) and the phone; about 2 minutes 20)
     scripts/seat-shaker-calibrate.py --replay [CAPTURE] [--replay-from S] [--replay-seconds S]   (or --replay --capture PATH --start S --seconds N)
     (a developer's third sensor with any of them: --mouse VID:PID [--mouse-cpi N], docs/dev/sensor-mouse.md)

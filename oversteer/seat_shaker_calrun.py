@@ -2966,7 +2966,7 @@ def _seated_read(got, t_rest, sweep, steps, freqs, stored, play_hd, play_erm, ou
     # made before that was stored has none: this pass's own opening rest, high-passed, stands for it)
     stored_noise = [((i or {}).get('phone_noise') or {}).get('a_hp') for i in (hd_item, erm_item)]
     stored_noise = [a for a in stored_noise if isinstance(a, (int, float)) and a > 0.0]
-    opening = cal.rms(_hp_cut(stream, t_rest + 0.2, t_rest + REST_S)) or noise['a']
+    opening = cal.rms(_hp_cut(stream, t_rest + 0.2, t_rest + REST_S - 0.3, margin=0.0)) or noise['a']      # (ends 0.3 s short: the first step's start must not read as noise)
     reference = min(stored_noise) if stored_noise else opening
     noise = dict(noise, a=opening)
     ceiling = cal.SEATED_NOISE_X * reference

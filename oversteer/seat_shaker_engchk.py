@@ -42,8 +42,9 @@ HOLD_S = 1.4                                        # s of drive (under MAX_ON)
 HD_REST_S = HOLD_S                                  # s after a Switch-only hold (the actuator rings for about 0.6 s; as long as the pad's, so every hold has the same quiet before it)
 ERM_REST_S = max(run.SEATED_ERM_OFF, HOLD_S)        # s after a hold that drives the pad: at least as long as it ran
 READ = (0.3, 0.1)                                   # s into a hold the reading starts, and s before its end it stops
-REST_HD = (0.6, 0.75)                               # s after a hold the rest's noise is read over
-REST_ERM = (0.85, 1.15)
+REST_AT = (0.85, 1.15)                              # s after a hold (every rest is 1.4 s) the rest's noise is read over
+READ_PAD = (0.8, 0.1)                               # the same for a hold that drives the pad (its motors are slow to settle): the last 0.5 s
+FILTER_HZ = 200.0                                   # Hz: over it the phone's sensor filter makes the absolute mg uncertain (ratios within one rpm are fine)
 PASSES = 110                                        # 10 ms passes the synth runs for a row (the process's pass: 10 points at 1000 Hz)
 KEEP = 50                                           # of which the last ones are averaged (the idle lope, a rhythm: a hold holds their mean)
 BLOCK = 10
@@ -82,6 +83,8 @@ class Chain:
         self.mapper.slope = self.slope
         self.ceiling = AMP_CEILING
         self.limit = lambda hz: min(amp_limit(self.mapper.limits, hz), AMP_CEILING)
+        right = cal.hd_limits(hd_item, side='right')
+        self.limit_right = lambda hz: min(amp_limit(right, hz), AMP_CEILING)
 
     def row(self, rpm, throttle):
         """{'rpm', 'throttle', 'hz' (the firing frequency), 'played' (Hz the low band plays or None), 'side' [low Hz, low amp, high Hz, high amp] or None (the
@@ -126,6 +129,7 @@ class Chain:
             low, high = (sum(s[1] for s in live) / len(live), sum(s[3] for s in live) / len(live))
             cap = self.limit(hz)
             out['cap'] = round(cap, 4)
+            out['cap_right'] = round(self.limit_right(hz), 4)
             out['played'] = run.played_hz(hz, 'low')
             out['side'] = [hz, round(min(low, cap), 4), high_hz, round(min(high, self.limit(high_hz)), 4)]
         if pads:
@@ -144,8 +148,10 @@ def build_plan(chain, rpms=RPMS):
     for i, row in enumerate(rows):
         for config in configs:
             uses_pad = config in ('pad', 'mix')
-            if (config in ('both', 'right', 'left', 'mix') and row['side'] is None) or (uses_pad and row['pad'] is None):
-                continue
+            side_on = row['side'] is not None and (row['side'][1] > 0.0 or row['side'][3] > 0.0)
+            pad_on = row['pad'] is not None and any(row['pad'])
+            if (config in ('both', 'right', 'left') and not side_on) or (config == 'pad' and not pad_on) or (config == 'mix' and not (side_on and pad_on)):
+                continue                                          # (an all-zero command is neither played nor logged; a mix of one output repeats another configuration)
             steps.append({'row': i, 'config': config, 'hold': HOLD_S, 'rest': ERM_REST_S if uses_pad else HD_REST_S})
     return {'rows': rows, 'configs': list(configs), 'steps': steps}
 
@@ -207,10 +213,10 @@ def play(rig, plan, out=print):
             if step['hold'] > HOLD_S + 1e-9 or ((strong or weak) and step['rest'] < step['hold'] - 1e-9) or (weak and weak < ss.WEAK_MIN - 1e-9):
                 raise ValueError("a step breaks the hard rules: not played")
             t_on = rig.hold(step['hold'], strong, weak, pair=pair)
+            read = READ_PAD if step['config'] in ('pad', 'mix') else READ
             t_off = rig.hold(step['rest'])
-            rest = REST_ERM if step['rest'] >= ERM_REST_S - 1e-9 else REST_HD
             played.append({'row': step['row'], 'config': step['config'], 'drive': [t_on, t_on + step['hold']],
-                           'window': [t_on + READ[0], t_on + step['hold'] - READ[1]], 'rest': [t_off + rest[0], t_off + rest[1]]})
+                           'window': [t_on + read[0], t_on + step['hold'] - read[1]], 'rest': [t_off + REST_AT[0], t_off + REST_AT[1]]})
             if n % 13 == 12:
                 out("  {} of {} holds played (rpm {:.0f})".format(n + 1, len(plan['steps']), row['rpm']))
         rig.hold(TAIL_S)
@@ -224,7 +230,7 @@ def read(got, t_rest, plan, played, out=print):
     Refuses (RuntimeError) a rest noise over cal.SEATED_NOISE_MAX_MG. A reading is the phone's high-passed RMS (cal.SEATED_HP_HZ) over the hold's window with the noise's
     power taken off, counted from cal.SEATED_SNR_MIN x the rest's noise; a hold whose rest afterwards is over the noise limit was moved on ('moved')."""
     stream = got['stream']
-    opening = cal.rms(run._hp_cut(stream, t_rest + 0.2, t_rest + LEAD_S))
+    opening = cal.rms(run._hp_cut(stream, t_rest + 0.2, t_rest + LEAD_S - 0.3, margin=0.0))      # (ends 0.3 s short: the first hold must not inflate it)
     if not opening:
         raise RuntimeError("the phone recorded no opening rest: nothing to read")
     noise_mg = 1000.0 * opening / cal.G
@@ -267,21 +273,23 @@ def report(plan, result, out=print):
     out("  {:>10} {:>7} {:>7} {:>6}  ".format('rpm', 'fire Hz', 'played', 'amp') + ' '.join('{:>6}'.format(c) for c in configs))
     for i, row in enumerate(rows):
         near = row['played'] is not None and rate and phone_module.tone_line(row['played'], rate)[1]
+        high = row['played'] is not None and row['played'] > FILTER_HZ
         out("  {:>10} {:7.1f} {:>7} {:>6}  {}{}".format(
             '{:.0f}{}'.format(row['rpm'], ' idle' if not row['throttle'] else ''), row['hz'], '-' if row['played'] is None else '{:.1f}'.format(row['played']),
             '-' if row['side'] is None else '{:.3f}'.format(row['side'][1]), ' '.join(_cell(result, (i, c)) for c in configs),
-            "  * near the phone's Nyquist or its rate: the phone's reading of a tone there is unreliable" if near else ''))
+            ("  + over {:.0f} Hz: the phone's sensor filter makes the absolute mg uncertain (ratios within the row are fine)".format(FILTER_HZ) if high else '')
+            + "  * near the phone's Nyquist or its rate: the phone's reading of a tone there is unreliable" if near else ''))
     out("Summary (per actuator amplitude is the same in both, right and left; no compensation):")
-    out("  {:>10} {:>11} {:>11}  {}".format('rpm', 'right/both', 'left/both', "right alone raised to its amplitude cap (the stored limit or AMP_CEILING), response linear"))
+    out("  {:>10} {:>11} {:>11}  {}".format('rpm', 'right/both', 'left/both', "right alone raised to its own stored limit (or AMP_CEILING): a conservative estimate, the line through zero"))
     short, made = [], []
     for i, row in enumerate(rows):
         a, b, c = (readings.get((i, k)) for k in ('both', 'right', 'left'))
         right, left = _ratio(b, a), _ratio(c, a)
         head = ''
-        if right is not None and row['side'] and row['side'][1] > 0.0 and row['cap'] and b:
-            factor = row['cap'] / row['side'][1]
+        if right is not None and row['side'] and row['side'][1] > 0.0 and row.get('cap_right') and b:
+            factor = row['cap_right'] / row['side'][1]
             best = b * factor
-            head = "cap {:.2f} over {:.3f}: x{:.2f} -> {:.1f} mg = {:.0f} % of both".format(row['cap'], row['side'][1], factor, best, 100.0 * best / a)
+            head = "cap {:.2f} over {:.3f}: x{:.2f} -> {:.1f} mg = {:.0f} % of both".format(row['cap_right'], row['side'][1], factor, best, 100.0 * best / a)
             if right < LOW_SHARE:
                 made.append((row['rpm'], best / a))
         if right is not None and right < LOW_SHARE:
@@ -291,7 +299,7 @@ def report(plan, result, out=print):
     if short:
         out("Right alone is under {:.0f} % of both at: {}".format(100.0 * LOW_SHARE, ', '.join('{:.0f} rpm ({:.0f} %)'.format(r, 100.0 * v) for r, v in short)))
         full = [r for r, share in made if share >= LOW_SHARE]
-        out("  Its amplitude headroom (to the stored limit or {:.1f}), response linear, would bring it to {:.0f} % of both or more at: {}; not at: {}".format(
+        out("  Its amplitude headroom (to its own stored limit or {:.1f}; a conservative estimate through zero) would bring it to {:.0f} % of both or more at: {}; not at: {}".format(
             plan.get('ceiling', 1.0), 100.0 * LOW_SHARE, ', '.join('{:.0f}'.format(r) for r in full) or "none",
             ', '.join('{:.0f}'.format(r) for r, _v in short if r not in full) or "none"))
     else:

@@ -96,7 +96,7 @@ def test_the_plan_is_the_synths_own_mapping_with_todays_routing_and_about_three_
     assert len(plan['rows']) == 13 and plan['rows'][-1]['throttle'] == 0.0 and plan['rows'][0]['rpm'] == 900.0 and plan['rows'][-2]['rpm'] == 8000.0
     top = plan['rows'][-2]
     assert top['hz'] == pytest.approx(8000.0 / 60.0 * 2.0) and top['side'][0] <= 300.0 and top['side'][1] > 0.0      # (the firing frequency, inside ENGINE_HZ; the Switch plays what is over the crossover)
-    assert 180.0 <= chk.plan_seconds(plan) + 5.0 <= 240.0                                       # (3 to 4 minutes, the 5 s countdown included: the test sets it to 0)
+    assert 120.0 <= chk.plan_seconds(plan) + 5.0 <= 240.0                                       # (the mix and the pad are skipped where one is zero: about 2 minutes 15)
     assert all(s['config'] in chk.CONFIGS for s in plan['steps']) and {s['config'] for s in plan['steps']} == set(chk.CONFIGS)
     rows = {r['rpm']: r for r in plan['rows'] if r['throttle']}
     assert rows[8000.0]['side'][1] > rows[2100.0]['side'][1] and rows[8000.0]['played'] > rows[2100.0]['played']
@@ -170,9 +170,9 @@ def test_the_table_reads_each_configuration_at_the_body_and_the_summary_gives_th
     amp = plan['rows'][i]['side'][1]
     assert both == pytest.approx(100.0 * (LEFT + RIGHT) * amp, rel=0.2)
     assert right / both == pytest.approx(RIGHT / (LEFT + RIGHT), abs=0.08) and left / both == pytest.approx(LEFT / (LEFT + RIGHT), abs=0.08)
-    assert result['readings'][(i, 'mix')] is not None and result['readings'][(j, 'pad')] is not None
+    assert result['readings'][(j, 'mix')] is not None and result['readings'][(j, 'pad')] is not None
     assert any(l.startswith('  {:>10} {:7.1f}'.format('7000', 7000.0 / 30.0)) for l in lines)            # (the row: rpm and the firing frequency)
-    assert 'right/both' in text and 'Right alone is under 80 % of both at' in text and 'headroom' in text and 'x' in text
+    assert 'right/both' in text and 'conservative' in text and 'Right alone is under 80 % of both at' in text and 'headroom' in text and 'x' in text
 
 
 def test_the_headroom_line_says_how_much_the_cap_could_make_up_assuming_linear():

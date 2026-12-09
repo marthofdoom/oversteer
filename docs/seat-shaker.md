@@ -912,7 +912,7 @@ at 900 rpm is nil) is not played. Not modelled: the pad's kick-start, the Switch
 
 Hard rules, held in the plan (checked before anything is played, and again at each hold): every hold at most 1.4 s (under `MAX_ON`), a rest after it of at least 1.4 s (so the pad's motors rest at
 least as long as they ran), the weak motor 0 or 0.75 to 1.0, no Switch amplitude over the stored limit or `AMP_CEILING`, silence in a `finally`. The phone is asked only to start, to
-fetch and once for the stop (each with a timeout). The plan, its length (about 3 minutes, countdown included) and the app's settings are printed at the start, then the 5 s "sit still" countdown.
+fetch and once for the stop (each with a timeout). The plan, its length (about 2 minutes 15, countdown included: a step where the pad or the Switch is zero is not played) and the app's settings are printed at the start, then the 5 s "sit still" countdown.
 
 Reading: the phone's record is aligned by the schedule alone (`seat_shaker_phone.align_schedule`, strict; a record it cannot place is refused, never read on a controller's sensor). The rest noise
 (high-passed over 10 Hz) over 4 mg refuses the run (you were not still, or the phone is loose). Each hold's level is the phone's high-passed RMS over the last second but 0.1 s, with the rest's noise power taken
