@@ -550,10 +550,11 @@ class Rig:
             self.hd.close(wait=True)
         self.erm = self.hd = None
 
-    def hold(self, seconds, strong=0.0, weak=0.0, side=None):
+    def hold(self, seconds, strong=0.0, weak=0.0, side=None, pair=None):
         """Drive for `seconds`: the ERM motors at (strong, weak), the Switch's actuators at `side` ((low Hz, amplitude,
-        high Hz, amplitude) or None: silent). Returns when it started."""
-        if (strong or weak or side) and seconds > MAX_ON:
+        high Hz, amplitude) or None: silent), or `pair` (left's side, right's side: each actuator on its own, the free-running
+        phases of the two making 'both' something other than their sum). Returns when it started."""
+        if (strong or weak or side or pair) and seconds > MAX_ON:
             raise ValueError("a test signal longer than MAX_ON")
         start = self.clock()
         if self.erm is not None:
@@ -566,7 +567,7 @@ class Rig:
             if self.erm is not None:
                 self.erm.set(strong, weak, now)              # (unchanged: nothing is written, but an off is sent again once)
             if self.hd is not None:
-                self.hd.set(side, side, now)
+                self.hd.set(*(pair or (side, side)), now)
             time.sleep(min(0.004, end - now))
 
     def hold_listening(self, plan, snapshot):
@@ -930,34 +931,39 @@ def _mic_amp(limits, hz):
     return MIC_AMP if near is None or near[1] is None else min(MIC_AMP, near[1])
 
 
+MIC_MODES = ('left', 'right', 'both')            # the Switch's actuators played alone and together (their phases are free-running: both is not their sum)
+
+
 def _mic_sweep(rig, mic, quiet, limits, out):
-    """The Switch's low band at a fixed amplitude (MIC_AMP, under the ladder's limit near that frequency) at every _mic_frequencies(), one tone of
-    MAX_ON each with HD_OFF between: the microphone's level (cal.mic_reading, from the snapshots that began cal.MIC_SETTLE_S into the tone)
-    with its SNR. Returns [{'hz', 'amp', 'window' (the part of the tone read), 'mic': cal.mic_reading}]."""
+    """The Switch's low band at a fixed amplitude (MIC_AMP, under the ladder's limit near that frequency) at every _mic_frequencies(), each of
+    MIC_MODES (left alone, right alone, both), one tone of MAX_ON each with HD_OFF between: the microphone's level (cal.mic_reading, from the
+    snapshots that began cal.MIC_SETTLE_S into the tone) with its SNR. Returns [{'hz', 'mode', 'amp', 'window' (the part of the tone read),
+    'mic': cal.mic_reading}]."""
     from .seat_shaker_hd import RESONANCE
     sweep = []
     for hz in _mic_frequencies():
         amp = round(_mic_amp(limits, hz), 3)
-        t_on, _starts, taken = rig.hold_listening([(MAX_ON, {'side': (hz, amp, RESONANCE[1], 0.0)})], mic.mic_snapshot)
-        rig.hold(HD_OFF)
-        window = (t_on + cal.MIC_SETTLE_S, t_on + MAX_ON)
-        reading = cal.mic_reading(cal.mic_inside(taken, *window), quiet, hz)
-        sweep.append({'hz': hz, 'amp': amp, 'window': window, 'mic': reading})
-        out("  sweep {:.0f} Hz at {:.2f}: microphone {} (SNR {}, {} snapshots)".format(
-            hz, amp, '-' if reading['level'] is None else '{:.3e}'.format(reading['level']), _f(reading['snr'], 1), reading['n']))
+        side = (hz, amp, RESONANCE[1], 0.0)
+        for mode in MIC_MODES:
+            pair = (side if mode != 'right' else None, side if mode != 'left' else None)
+            t_on, _starts, taken = rig.hold_listening([(MAX_ON, {'pair': pair})], mic.mic_snapshot)
+            rig.hold(HD_OFF)
+            window = (t_on + cal.MIC_SETTLE_S, t_on + MAX_ON)
+            reading = cal.mic_reading(cal.mic_inside(taken, *window), quiet, hz)
+            sweep.append({'hz': hz, 'mode': mode, 'amp': amp, 'window': window, 'mic': reading})
+            out("  sweep {:.0f} Hz {} at {:.2f}: microphone {} (SNR {}, {} snapshots)".format(
+                hz, mode, amp, '-' if reading['level'] is None else '{:.3e}'.format(reading['level']), _f(reading['snr'], 1), reading['n']))
     return sweep
 
 
-def _mic_results(sweep, phone, out):
-    """The sweep read on the phone's accelerometer too, and the table made: {'amp', 'table' [[Hz, mg at amp, source]], 'transfer', 'rows',
-    'floors' (cal.mic_floors), 'unfeelable' [Hz], 'limit_hz' (the accelerometer's range: cal.NYQUIST_USE x its rate)} or None.
-    The accelerometer's reading is refused from that rate up (nyquist) and under cal.SNR_MIN x its noise (noise); the microphone's mg are its level times
-    one ratio fitted where both read (cal.mic_transfer): over the accelerometer's range only, and only where the ratio is trusted."""
-    if not sweep or phone is None:
-        return None
+def _mic_side(items, mode, phone, out):
+    """One way of playing (`mode`)'s part of the sweep read on the phone's accelerometer too: {'amp', 'table' [[Hz, mg at amp, source]], 'transfer',
+    'rows', 'floors' (cal.mic_floors), 'unfeelable' [Hz]}. The accelerometer's reading is refused from cal.NYQUIST_USE x its rate up (nyquist) and
+    under cal.SNR_MIN x its noise (noise); the microphone's mg are its level times one ratio fitted where both read (cal.mic_transfer), per mode
+    (the microphone does not follow the seat from one actuator to the other): over the accelerometer's range only, and only where the ratio is trusted."""
     rate, stream, rest = phone['rate'], phone['stream'], phone['rest']
     points, rows = [], []
-    for item in sweep:
+    for item in items:
         hz, window = item['hz'], item['window']
         shown, refused = phone_module.tone_line(hz, rate)
         acc, why, ratio = None, None, None
@@ -975,20 +981,32 @@ def _mic_results(sweep, phone, out):
         rows.append([hz, item['amp'], item['mic']['level'], item['mic']['snr'], acc, ratio, why])
     transfer = cal.mic_transfer([(p['acc'], p['mic']) for p in points if p['acc'] and p['mic']])
     table = cal.mic_table(points, transfer, MIC_AMP)
-    limit = cal.NYQUIST_USE * (rate or 0.0)
-    floors = cal.mic_floors(table, MIC_AMP, limit)
+    floors = cal.mic_floors(table, MIC_AMP, cal.NYQUIST_USE * (rate or 0.0))
     for (hz, mg, source), row in zip(table, rows):
-        out("  response {:.0f} Hz at {:.2f}: {} mg [{}]; microphone {} SNR {}; accelerometer {} mg SNR {}{}".format(
-            hz, MIC_AMP, '-' if mg is None else '{:.0f}'.format(mg), source, '-' if row[2] is None else '{:.3e}'.format(row[2]), _f(row[3], 1),
+        out("  response {} {:.0f} Hz at {:.2f}: {} mg [{}]; microphone {} SNR {}; accelerometer {} mg SNR {}{}".format(
+            mode, hz, MIC_AMP, '-' if mg is None else '{:.0f}'.format(mg), source, '-' if row[2] is None else '{:.3e}'.format(row[2]), _f(row[3], 1),
             _f(row[4], 1), _f(row[5], 1), '' if not row[6] else ' ({})'.format(row[6])))
-    out("Microphone to mg: {}".format(
+    out("Microphone to mg, {}: {}".format(mode,
         "x{:.4g} mg per unit of level over {} frequencies, spread {:.2f} (log10)".format(transfer['ratio'], transfer['n'], transfer['spread']) if transfer['ok'] else
-        "not trusted ({} frequencies read by both, spread {}; need {} and under {}): the microphone's points stay relative".format(
+        "not trusted ({} frequencies read by both, spread {}; need {} and under {}): its points stay relative and give no floors".format(
             transfer['n'], _f(transfer['spread'], 2), cal.MIC_OVERLAP_MIN, cal.MIC_SPREAD_MAX)))
     unfeel = [hz for hz, _a, flags in floors if 'unfeelable' in flags]
     if unfeel:
-        out("Not felt even at the floor limit (under {:.0f} mg at amplitude {}): {}".format(cal.ss.FEEL_MG, MIC_AMP, ', '.join('{:.0f} Hz'.format(h) for h in unfeel)))
-    return {'amp': MIC_AMP, 'table': table, 'transfer': transfer, 'rows': rows, 'floors': floors, 'unfeelable': unfeel, 'limit_hz': limit}
+        out("Not felt even at the floor limit, {} (under {:.0f} mg at amplitude {}): {}".format(
+            mode, cal.ss.FEEL_MG, MIC_AMP, ', '.join('{:.0f} Hz'.format(h) for h in unfeel)))
+    return {'amp': MIC_AMP, 'table': table, 'transfer': transfer, 'rows': rows, 'floors': floors, 'unfeelable': unfeel}
+
+
+def _mic_results(sweep, phone, out):
+    """_mic_side per mode: {'sides': {mode: that}, 'limit_hz' (the accelerometer's range), and the keys of 'both' ('amp', 'table', 'transfer',
+    'rows', 'floors', 'unfeelable': what the shaker plays, and what the readers of the earlier keys expect)} or None."""
+    if not sweep or phone is None:
+        return None
+    sides = {mode: _mic_side([i for i in sweep if i.get('mode', 'both') == mode], mode, phone, out) for mode in MIC_MODES
+             if any(i.get('mode', 'both') == mode for i in sweep)}
+    if 'both' not in sides:
+        return None
+    return dict(sides['both'], sides=sides, limit_hz=cal.NYQUIST_USE * (phone['rate'] or 0.0))
 
 
 def _merge_floors(table, mic_floors, limit):
@@ -1255,7 +1273,10 @@ def run(rig, out=print):
         if heard:                                      # (alongside the keys above, which stay as they were)
             results['hd'].update(mic_response=[[hz, None if mg is None else round(mg, 1), source] for hz, mg, source in heard['table']],
                                  mic_response_amp=heard['amp'], mic_transfer=heard['transfer'], mic_rows=heard['rows'],
-                                 mic_unfeelable=heard['unfeelable'], mic_limit_hz=heard['limit_hz'])
+                                 mic_unfeelable=heard['unfeelable'], mic_limit_hz=heard['limit_hz'],
+                                 mic_sides={mode: {'response': [[hz, None if mg is None else round(mg, 1), source] for hz, mg, source in side['table']],
+                                                   'transfer': side['transfer'], 'rows': side['rows'], 'unfeelable': side['unfeelable'],
+                                                   'floors': side['floors']} for mode, side in heard['sides'].items()})
         if strong and strong['start'] is not None:
             full = strong['full']
             pad_true = full.get('phone') and full['phone'] * (phone and cal.scale_of(phone['noise']) or 1.0)

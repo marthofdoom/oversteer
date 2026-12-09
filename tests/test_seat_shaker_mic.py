@@ -37,7 +37,7 @@ class World:
 
     def __init__(self, seed=5, tau=0.3):
         self.rng = np.random.RandomState(seed)
-        self.tones = []                                      # (t0, t1, hz, amplitude)
+        self.tones = []                                      # (t0, t1, hz, amplitude, microphone gain, seat gain) of what is played
         self.motors = []                                     # (t0, t1, motor, drive)
         self.grid = [0.0]                                    # the motors' phase on a 1 ms grid: [phase], f, drive state
         self.f, self.phase = [0.0], [0.0]
@@ -61,10 +61,10 @@ class World:
         n = SIZE
         t = t_end - (n - 1 - np.arange(n)) / RATE_MIC
         x = self.rng.normal(0.0, 2e-5, n)
-        for t0, t1, hz, amp in self.tones:
+        for t0, t1, hz, amp, gm, _gs in self.tones:
             on = (t >= t0) & (t < t1)
             if on.any():
-                x[on] += MIC_PER_UNIT * sound(hz) * (amp / 0.9) * np.sin(2.0 * math.pi * hz * t[on])
+                x[on] += MIC_PER_UNIT * sound(hz) * (amp / 0.9) * gm * np.sin(2.0 * math.pi * hz * t[on])
         self.extend(t_end + 0.01, None)
         grid = np.arange(len(self.f)) * 0.001
         phase = np.interp(t, grid, self.phase)
@@ -85,13 +85,17 @@ class MicRig:
     def snapshot(self):
         return self.now, RATE_MIC, self.world.mic(self.now, self.weights)
 
-    def hold(self, seconds, strong=0.0, weak=0.0, side=None):
-        if (strong or weak or side) and seconds > run.MAX_ON:
+    def hold(self, seconds, strong=0.0, weak=0.0, side=None, pair=None):
+        if (strong or weak or side or pair) and seconds > run.MAX_ON:
             raise ValueError("a test signal longer than MAX_ON")
         start = self.now
         self.holds.append((seconds, strong, weak, side))
         if side:
-            self.world.tones.append((start, start + seconds, side[0], side[1]))
+            self.world.tones.append((start, start + seconds, side[0], side[1], 1.0, 1.0))
+        if pair:                                             # (the microphone and the seat follow the two actuators differently)
+            left, right = pair
+            gains = {(True, False): (0.9, 0.5), (False, True): (0.7, 2.0), (True, True): (1.0, 1.0)}[(left is not None, right is not None)]
+            self.world.tones.append((start, start + seconds, (left or right)[0], (left or right)[1], *gains))
         if strong:
             self.world.motors.append((start, start + seconds, 0, strong))
         if weak:
@@ -118,9 +122,9 @@ def phone_of(world, rig, t_rest):
     rng = np.random.RandomState(9)
     a = rng.normal(0.0, 0.002, (len(t), 3))
     a[:, 2] += 9.81
-    for t0, t1, hz, amp in world.tones:
+    for t0, t1, hz, amp, _gm, gs in world.tones:
         on = (t >= t0) & (t < t1)
-        peak = MG_PER_UNIT * sound(hz) * (amp / 0.9) * cal.G / 1000.0 * math.sqrt(2.0)
+        peak = MG_PER_UNIT * sound(hz) * (amp / 0.9) * gs * cal.G / 1000.0 * math.sqrt(2.0)
         a[on, 2] += peak * np.sin(2.0 * math.pi * hz * t[on])
     stream = cal.Stream(t, a, np.zeros((len(t), 3)))
     return {'rate': RATE_ACC, 'stream': stream, 'rest': stream.cut(*t_rest), 'noise': cal.noise_of(stream.cut(*t_rest))}
@@ -215,6 +219,10 @@ def test_the_pitch_settles_when_it_stays_within_ten_percent_of_its_end():
 
 # -- the run's parts, on the simulated seat --
 
+import functools
+
+
+@functools.lru_cache(maxsize=1)
 def sweep_world():
     world = World()
     rig = MicRig(world)
@@ -228,12 +236,14 @@ def sweep_world():
 def test_the_sweep_plays_the_low_band_at_one_amplitude_in_sixth_octaves_and_reads_the_resonance():
     world, rig, quiet, sweep, out, _rest = sweep_world()
     assert len(quiet) >= cal.MIC_MIN
+    assert {s['mode'] for s in sweep} == {'left', 'right', 'both'}
+    both = [s for s in sweep if s['mode'] == 'both']
+    sweep = both
     freqs = [s['hz'] for s in sweep]
     assert freqs == sorted(freqs) and freqs[0] == pytest.approx(40.0, rel=0.03) and freqs[-1] == pytest.approx(320.0, rel=0.03)
     assert all(b / a > run.MIC_NEAR for a, b in zip(freqs, freqs[1:])) and len(freqs) >= 19
     assert {s['amp'] for s in sweep} == {0.9}
-    driven = [(sec, side) for sec, _s, _w, side in rig.holds if side]
-    assert all(sec <= run.MAX_ON for sec, _side in driven)
+    assert all(sec <= run.MAX_ON for sec, *_r in rig.holds) and sum(sec for sec, *_r in rig.holds) < 180.0       # (three plays of every frequency: under three minutes)
     levels = {round(s['hz']): s['mic']['level'] for s in sweep}
     peak = max(sweep, key=lambda s: s['mic']['level'] or 0.0)
     assert 170.0 <= peak['hz'] <= 185.0 and peak['mic']['level'] == pytest.approx(MIC_PER_UNIT * sound(peak['hz']), rel=0.1)
@@ -273,7 +283,7 @@ def test_the_response_table_is_the_accelerometers_to_its_range_and_the_microphon
     assert [r[0] for r in merged] == sorted(r[0] for r in merged) and merged[0] == [100.0, 0.3, []]
     assert all(r[0] < heard['limit_hz'] or 'mic' in r[2] for r in merged)
     text = '\n'.join(out)
-    assert 'Microphone to mg: x' in text and 'nyquist' in text and 'Not felt even' in text
+    assert 'Microphone to mg, both: x' in text and 'nyquist' in text and 'Not felt even' in text
 
 
 def test_a_transfer_that_does_not_hold_leaves_the_microphones_points_relative():
@@ -283,7 +293,7 @@ def test_a_transfer_that_does_not_hold_leaves_the_microphones_points_relative():
     # an accelerometer that reads each tone with a different gain: no one ratio fits
     a = phone['stream'].a.copy()
     t = phone['stream'].t
-    for k, (t0, t1, hz, amp) in enumerate(world.tones):
+    for k, (t0, t1, hz, amp, _gm, _gs) in enumerate(world.tones):
         on = (t >= t0) & (t < t1)
         a[on, 2] = 9.81 + (a[on, 2] - 9.81) * (hz / 100.0) ** 1.5
     wild['stream'] = cal.Stream(t, a, np.zeros((len(t), 3)))
@@ -349,3 +359,39 @@ def test_a_run_with_a_phone_without_a_microphone_says_so_and_measures_as_before(
     assert len(said) == 1 and 'countersteer-seat-shaker.phyphox' in said[0] and 'above ~184 Hz' in said[0]
     assert not any(k.startswith('mic_') for k in results['hd']) and 'response' in results['hd'] and 'floors' in results['hd']
     assert any(l.startswith('  step low band') and 'refused' in l and 'nyquist' in l for l in lines)         # (the 200 Hz step: over 0.45 of the phone's rate)
+
+
+def test_each_actuator_is_swept_alone_and_both_and_stored_per_side_with_the_old_keys_meaning_both():
+    world, rig, quiet, sweep, out, t_rest = sweep_world()
+    n = len({s['hz'] for s in sweep})
+    assert len(sweep) == 3 * n
+    heard = run._mic_results(sweep, phone_of(world, rig, t_rest), out.append)
+    assert set(heard['sides']) == {'left', 'right', 'both'}
+    for key in ('table', 'transfer', 'rows', 'floors', 'unfeelable'):
+        assert heard[key] == heard['sides']['both'][key]                      # (the old keys are 'both')
+    ratios = {m: heard['sides'][m]['transfer']['ratio'] for m in run.MIC_MODES}
+    assert all(r is not None for r in ratios.values())
+    base = MG_PER_UNIT / MIC_PER_UNIT
+    assert ratios['both'] == pytest.approx(base, rel=0.2) and ratios['left'] == pytest.approx(base * 0.5 / 0.9, rel=0.2) \
+        and ratios['right'] == pytest.approx(base * 2.0 / 0.7, rel=0.2)             # (a ratio per side: the microphone does not follow the seat)
+    # the right actuator is stronger at the seat: its table is higher, its floors lower
+    left = {round(hz): mg for hz, mg, src in heard['sides']['left']['table'] if mg}
+    right = {round(hz): mg for hz, mg, src in heard['sides']['right']['table'] if mg}
+    assert all(right[h] > left[h] for h in left if h in right)
+    assert 'Microphone to mg, left:' in '\n'.join(out) and 'Microphone to mg, right:' in '\n'.join(out)
+
+
+def test_a_side_whose_transfer_is_refused_has_relative_points_and_no_floors_while_the_others_stay():
+    world, rig, quiet, sweep, out, t_rest = sweep_world()
+    phone = phone_of(world, rig, t_rest)
+    a = phone['stream'].a.copy()
+    t = phone['stream'].t
+    for t0, t1, hz, amp, gm, gs in world.tones:
+        if gs == 2.0:                                                         # (the right actuator's tones: a gain that runs with frequency)
+            on = (t >= t0) & (t < t1)
+            a[on, 2] = 9.81 + (a[on, 2] - 9.81) * (hz / 100.0) ** 1.5
+    heard = run._mic_results(sweep, dict(phone, stream=cal.Stream(t, a, np.zeros((len(t), 3)))), out.append)
+    assert not heard['sides']['right']['transfer']['ok'] and heard['sides']['right']['floors'] == []
+    assert any(src == 'mic_relative' for _hz, _mg, src in heard['sides']['right']['table'])
+    assert heard['sides']['left']['transfer']['ok'] and heard['sides']['both']['floors']
+    assert any('not trusted' in l and 'give no floors' in l for l in out)

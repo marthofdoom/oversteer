@@ -484,7 +484,7 @@ runs without a phone and reports its levels when one is there.
 With the microphone the run adds to what the accelerometer reads: the Switch's low band at a fixed amplitude (0.9, or its limit) from 40 to 320 Hz in sixth-octave steps (1.5 s a tone), read on the
 microphone against its own silence and, up to 0.45 of the accelerometer's rate, on the accelerometer; one constant (mg per microphone level) fitted where both
 see the tone turns the microphone's levels into mg over that, where it is trusted (three frequencies or more, spread under 0.3 in log10; otherwise the microphone's points stay relative and are flagged).
-The result is stored as `mic_response` ([[Hz, mg at the amplitude, source]]) beside the floors, which over the accelerometer's range now come from it (a frequency the Switch cannot
+Each actuator is played alone and both together (their phases are free-running, so both is not their sum, and the microphone does not follow the seat from one actuator to the other), and the transfer is fitted per side; a side whose transfer does not hold keeps relative microphone points and gives no floors. The result is stored as `mic_response` ([[Hz, mg at the amplitude, source]]) beside the floors, which over the accelerometer's range now come from it (a frequency the Switch cannot
 bring to 100 mg within the floor limit is marked `unfeelable`). The pad's motors' spin frequencies are read on the microphone too (the accelerometers of both controllers only see them folded), and a pitch step
 (strong 0.4, weak 0.7 to 1.0 and back) gives the time each pitch takes to settle (`pitch_settle_s`).
 
