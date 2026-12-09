@@ -476,17 +476,25 @@ def play(model, drive, dt=DT):
     return out
 
 
-def model_trial(model, drive, t0, rate, seconds, tail=0.5, dt=DT, frame=FRAME_S):
+def model_trial(model, drive, t0, rate, seconds, tail=0.5, dt=DT, frame=FRAME_S, seat=True):
     """What measure_trial would read of the model's own envelope for the drive requests `drive` played from t0 (frame-averaged as a recording's is, the
-    coast-down after it in): the model's prediction of a trial, to set beside the measured one (a gap is the model's or the measurement's)."""
+    coast-down after it in): the model's prediction of a trial, to set beside the measured one (a gap is the model's or the measurement's). `seat` False: what the pad's own
+    sensor would read, the speed squared with no seat map (the phone's is through it)."""
     import numpy as np
-    env = np.asarray(play(model, list(drive) + [0.0] * int(tail / dt), dt))
+    if seat:
+        env = np.asarray(play(model, list(drive) + [0.0] * int(tail / dt), dt))
+    else:
+        w, env = 0.0, []
+        for u in list(drive) + [0.0] * int(tail / dt):
+            w = model.step(w, u, dt)
+            env.append(w * w)
+        env = np.asarray(env)
     frames = np.arange(t0 - 0.1, t0 + seconds + tail, frame)
     values = []
     for f in frames:                                     # (the mean over the frame, `delay` after the drive)
         k0, k1 = int(round((f - t0 - max(model.delay, 0.0)) / dt)), int(round((f + frame - t0 - max(model.delay, 0.0)) / dt))
         values.append(0.0 if k1 <= 0 else float(env[max(k0, 0):max(k1, 1)].mean()) if k0 < len(env) else float(env[-1]))
-    return measure_trial(frames + frame / 2.0, values, model.c, t0, rate, seconds, frame=frame)
+    return measure_trial(frames + frame / 2.0, values, model.c if seat else 1.0, t0, rate, seconds, frame=frame)
 
 
 def depth_of(values):

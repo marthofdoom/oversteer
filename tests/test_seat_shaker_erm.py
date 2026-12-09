@@ -661,13 +661,13 @@ def test_the_seated_step_models_the_strong_motor_and_refuses_the_weak_one_said_a
     assert "strong: the seat's response is the seated chair's, rhythms up to drive 1.00; felt from 20 % of the vibration there" in text
     assert 'weak model: not believed (its vibration is only' in text and 'too weak' in text
     got = cal.erm_model({'erm_model': result, 'conditions': {'seated': True}, 'seated': {'motors': {'strong': {'steps': _seated(SEATED_STRONG)}}}, 'motors': _seated_motors()}, 'strong')
-    assert got.u_top == 1.0 and got.fit['felt'] == pytest.approx(0.196, abs=0.001) and set(got.rates) <= set(run.ERM_RATES) and 10.0 in got.rates
-    assert 'differ by' in text and 'not used for timing' in text       # (the phone's and the pad sensor's lateness of a pulse train disagree by more than 30 ms in this simulation at 2 to 8 Hz)
+    assert got.u_top == 1.0 and got.fit['felt'] == pytest.approx(0.196, abs=0.001) and sorted(got.rates) == list(run.ERM_RATES)
+    assert 'the pad sensor\'s is used for the lead' in text and 'the trial is not used' not in text       # (the phone's reading of a pulse train sits off the model's by tens of ms at 2 to 8 Hz; the pad sensor's does not)
     assert got.tau_down == pytest.approx(0.405, rel=0.3) and got.tau_up == pytest.approx(0.126, rel=0.4)
     assert any('on/off drive: depth' in l and 'kick pattern:' in l for l in lines)
     for rate, row in got.rates.items():
         assert 0.0 <= row['depth'] <= 1.0 and 'sim_onoff' in row and row['sim_onoff']['gap'] is not None
-    assert got.rates[10.0].get('pattern') and got.rates[10.0]['sim_kick']['on'] <= 0.05 + 1e-9
+    assert all(got.rates[r].get('pattern') for r in (4.0, 10.0)) and got.rates[10.0]['sim_kick']['on'] <= 0.05 + 1e-9
 
 
 def test_the_stored_model_step_reads_the_stored_ladder_and_stores_the_model_beside_the_rest(tmp_path, monkeypatch):
@@ -737,7 +737,7 @@ def test_an_empty_rest_window_refuses_the_fit_rather_than_skipping_the_noise_che
     assert 'no noise floor' in erm.fit_problem(m, 0.0) and erm.fit_problem(m, None) is None
 
 
-def test_the_lead_follows_the_pad_sensor_and_a_trial_the_two_disagree_on_is_not_used(stepped):
+def test_the_lead_follows_the_pad_sensor(stepped):
     rig, plant, result, lines = stepped
     text = '\n'.join(lines)
     assert 'phone' in text and 'pad sensor' in text
@@ -747,3 +747,18 @@ def test_the_lead_follows_the_pad_sensor_and_a_trial_the_two_disagree_on_is_not_
             pad = l.split('pad sensor ')[1].split(' ms')[0]
             if pad != '-':
                 assert lag == pytest.approx(float(pad), abs=1.0), l
+
+
+def test_a_trial_both_sensors_put_far_from_the_models_prediction_is_not_used(monkeypatch):
+    """A deliberately misaligned record: the model's predictions are 100 ms away from what both sensors read."""
+    real = erm.model_trial
+
+    def shifted(*a, **k):
+        got = real(*a, **k)
+        return dict(got, lag=got['lag'] + 0.1) if got else got
+    monkeypatch.setattr(erm, 'model_trial', shifted)
+    lines = []
+    result = run.erm_model_step(_rig(_seated_plant()), _seated_motors(), out=lines.append, own_seated=True)
+    text = '\n'.join(lines)
+    assert 'the alignment or the model is off, the trial is not used' in text
+    assert len((result or {}).get('strong', {}).get('rates', {})) < len(run.ERM_RATES)        # (where only one sensor's residual stays over, the pad sensor's lag is used: not every rate is lost)
