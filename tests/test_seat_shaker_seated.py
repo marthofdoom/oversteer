@@ -62,7 +62,7 @@ def done():
 
 def test_the_empty_chairs_run_stores_the_phones_noise_for_the_seated_pass_to_hold_its_rests_against():
     for item in empty_chair().values():
-        assert item['phone_noise']['a'] > 0.0 and item['phone_noise']['rate'] > 300.0
+        assert item['phone_noise']['a'] > 0.0 and 0.0 < item['phone_noise']['a_hp'] <= item['phone_noise']['a'] * 1.01 and item['phone_noise']['rate'] > 300.0
 
 
 def test_without_an_empty_chair_calibration_the_pass_refuses_and_plays_nothing():
@@ -115,7 +115,7 @@ def test_the_sweep_is_per_side_in_quarter_octaves_without_top_tones_and_the_whol
     assert 12 <= len(freqs) <= 14 and freqs[0] == pytest.approx(40.0, rel=0.04) and freqs[-1] <= 340.0 * 1.01
     assert set(got['hd']['sweep_sides']) == {'left', 'right', 'both'}
     assert len(tones) == len(freqs) * 3
-    assert sum(h[0] for h in rig.holds) <= 125.0
+    assert sum(h[0] for h in rig.holds) <= 150.0                       # (2.5 minutes)
     assert all(a <= run.SWEEP_AMP + 1e-9 for _s, _a, _w, side in rig.holds if side for a in (side[1],))
 
 
@@ -148,6 +148,7 @@ def test_every_seated_reading_is_logged_and_compared_with_the_empty_chair(done):
 def test_the_seated_entries_hold_the_floors_the_pads_steps_with_spin_and_a_curve_where_felt(done):
     _rig, _lines, (got, _notes) = done
     assert got['hd']['floors']['low'] and got['hd']['limits'] == []
+    assert [hz for hz, _a in got['hd']['floors']['low']] == [hz for hz, _a in empty_chair()['hd']['floors']['low']]
     for hz, floor in got['hd']['floors']['low']:
         assert 0.0 <= floor <= 0.7
     motors = got['erm']['motors']
@@ -263,3 +264,42 @@ def test_the_seated_curve_starts_between_two_steps_and_none_where_nothing_is_fel
     assert why is None and start == pytest.approx(0.5 + 0.1 * 20.0 / 40.0) and curve[0] == [start, ss.FEEL_MG] and curve[-1] == [1.0, 200.0]
     assert cal.seated_curve([{'m': 0.5, 'seat': 40.0}, {'m': 1.0, 'seat': 60.0}])[0] is None
     assert cal.seated_curve([{'m': 0.5, 'seat': 150.0}, {'m': 1.0, 'seat': None}])[0] is None
+
+
+def test_the_rests_are_long_enough_to_be_read_after_the_ringing_and_the_pads_rest_is_as_long_as_its_step(done):
+    rig, _lines, _got = done
+    assert run.SEATED_ERM_OFF >= run.ERM_ON and run.SEATED_REST_ERM[0] >= 0.6 and run.SEATED_REST_ERM[1] <= run.SEATED_ERM_OFF
+    assert run.SEATED_REST_TONE[0] >= 0.6 and run.SEATED_REST_TONE[1] <= run.SEATED_HD_OFF
+    tones = [after[0] for h, after in zip(rig.holds, rig.holds[1:]) if h[3]]
+    assert tones and min(tones) >= run.SEATED_HD_OFF - 1e-9
+
+
+def test_a_seated_curve_goes_on_over_a_step_that_was_not_read_where_its_neighbours_were():
+    rows = [{'m': m, 'seat': s} for m, s in ((0.5, 120.0), (0.6, None), (0.7, 160.0), (0.8, 180.0), (1.0, 200.0))]
+    curve, start, why = cal.seated_curve(rows)
+    assert why is None and curve and dict((m, v) for m, v in curve)[0.6] == pytest.approx(140.0)
+    rows[-1]['seat'] = None                                               # (the top unread: nothing above to interpolate to)
+    assert cal.seated_curve(rows)[0] is None or cal.seated_curve(rows)[2] is None
+
+
+def test_the_seated_floor_is_the_empty_floor_over_the_ratio_where_both_neighbours_were_read_else_the_empty_floor():
+    empty = [[50.0, 0.2], [70.0, 0.3], [100.0, 0.5], [200.0, 0.6]]
+    got = cal.seated_floors(empty, [[40.0, 0.5], [80.0, 0.5], [160.0, 0.5]], [40.0, 80.0, 160.0, 320.0])
+    by = {hz: (a, flags) for hz, a, flags, _r in got}
+    assert by[50.0][0] == pytest.approx(0.4) and by[70.0][0] == pytest.approx(0.6)       # (x0.5 response: twice the amplitude)
+    assert by[100.0][0] == pytest.approx(0.7) and by[100.0][1] == ['unfeelable']         # (FLOOR_MAX)
+    assert by[200.0] == (0.6, [])                                                        # (320 Hz was not read: the empty chair's)
+
+
+def test_the_entry_key_is_the_one_the_calibration_was_found_under_where_the_address_differs():
+    data = {'devices': {'054c:05c4:aa': {}, '057e:2009:bb': {}, '057e:2009:cc': {}}}
+    assert cal.entry_key(data, 0x054c, 0x05c4, '') == '054c:05c4:aa' and cal.entry_key(data, 0x054c, 0x05c4, 'zz') is None
+    assert cal.entry_key(data, 0x057e, 0x2009, '') is None and cal.entry_key(data, 0x057e, 0x2009, 'cc') == '057e:2009:cc'
+
+
+def test_the_pass_refuses_up_front_where_the_phone_does_not_start_and_plays_nothing():
+    rig = with_phone(FakeRig())
+    rig.phone.start = lambda: False
+    with pytest.raises(RuntimeError, match="did not start"):
+        run.seated(rig, stored(), out=lambda line: None)
+    assert rig.holds == []

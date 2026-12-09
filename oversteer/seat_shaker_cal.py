@@ -152,13 +152,22 @@ def key_of(vendor, product, uniq=None):
 def entry(data, vendor, product, uniq=None):
     """The stored calibration of that controller; where its address is not known (or it has none), that of the only
     stored controller of the model. None where there is none."""
-    devices = (data or {}).get('devices') or {}
-    found = devices.get(key_of(vendor, product, uniq))
-    if found is None and not uniq:
-        prefix = key_of(vendor, product)
-        same = [v for k, v in devices.items() if k.startswith(prefix)]
-        found = same[0] if len(same) == 1 else None
+    key = entry_key(data, vendor, product, uniq)
+    found = ((data or {}).get('devices') or {}).get(key) if key else None
     return found if isinstance(found, dict) else None
+
+
+def entry_key(data, vendor, product, uniq=None):
+    """The key `entry` resolves that controller to (its own, or the only stored one of its model where its address is not known), or None."""
+    devices = (data or {}).get('devices') or {}
+    key = key_of(vendor, product, uniq)
+    if key in devices:
+        return key
+    if not uniq:
+        prefix = key_of(vendor, product)
+        same = [k for k in devices if k.startswith(prefix)]
+        return same[0] if len(same) == 1 else None
+    return None
 
 
 # -- what the live path reads (each tolerant of anything in the file: a bad value is the shipped default) --
@@ -1577,7 +1586,14 @@ def seated_curve(rows):
     """A motor's seated response curve from its steps [{'m', 'seat' (mg at the seat or None)}]: as erm_motor builds the empty chair's from the
     smallest step from which every larger one is felt (at least FEEL_MG), the start between two steps. (curve points [[m, mg]] or None, the start
     or None, why not or None): None where no step is felt or the steps over it are not measured."""
-    rows = [r for r in sorted(rows, key=lambda r: r['m']) if r['m'] > 0.0]
+    rows = [dict(r) for r in sorted(rows, key=lambda r: r['m']) if r['m'] > 0.0]
+    for i, row in enumerate(rows):                       # (a step that was not read, between two that were, is interpolated: one refused step does not end the curve)
+        if not row.get('seat'):
+            low = next((r for r in reversed(rows[:i]) if r.get('seat')), None)
+            high = next((r for r in rows[i + 1:] if r.get('seat') and not r.get('filled')), None)
+            if low and high:
+                row['seat'] = low['seat'] + (high['seat'] - low['seat']) * (row['m'] - low['m']) / (high['m'] - low['m'])
+                row['filled'] = True
     reached = None
     for row in reversed(rows):
         if not row.get('seat') or row['seat'] < ss.FEEL_MG:
@@ -1595,16 +1611,24 @@ def seated_curve(rows):
     return ([list(p) for p in curve] if curve else None), start, (None if curve else "the steps do not rise")
 
 
-def seated_floors(table, amp_ref):
-    """The Switch's floors at every frequency of a seated sweep table ([[Hz, mg at `amp_ref`, source]]): the amplitude that delivers FEEL_MG (a
-    line through 0), at most FLOOR_MAX, [[Hz, floor, flags]] with 'unfeelable' where `amp_ref` is not enough; the rows without a level are left out."""
+def seated_floors(empty, ratios, grid):
+    """The Switch's seated floors: the empty chair's low-band floors ([[Hz, floor]]) divided by the seated / empty response `ratios` ([[Hz, ratio]] of the
+    both-actuators sweep, phone against phone) at that frequency, interpolated on log frequency between the two neighbouring tones of `grid` that were both
+    read; a frequency without that keeps the empty chair's floor (so refused and unseen frequencies, and the ladder's shape, stay). At most FLOOR_MAX
+    ('unfeelable' in the flags where it would be more). [[Hz, floor, flags]]."""
     from .seat_shaker_hd import FLOOR_MAX
+    have = dict((float(h), float(r)) for h, r in ratios or () if r)
+    grid = sorted(float(g) for g in grid or ())
     out = []
-    for hz, mg, _source in table:
-        if not mg:
-            continue
-        need = amp_ref * ss.FEEL_MG / mg
-        out.append([hz, round(min(need, FLOOR_MAX), 3), [] if need <= FLOOR_MAX else ['unfeelable']])
+    for hz, floor in sorted((float(h), float(f)) for h, f in empty or ()):
+        ratio = None
+        for g0, g1 in zip(grid, grid[1:]):
+            if g0 <= hz <= g1 and g0 in have and g1 in have:
+                x = math.log(hz / g0) / math.log(g1 / g0)
+                ratio = math.exp(math.log(have[g0]) + x * (math.log(have[g1]) - math.log(have[g0])))
+                break
+        need = floor / ratio if ratio else floor
+        out.append([hz, round(min(need, FLOOR_MAX), 3), [] if need <= FLOOR_MAX else ['unfeelable'], round(ratio, 3) if ratio else None])
     return out
 
 
