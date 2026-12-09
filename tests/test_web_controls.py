@@ -508,10 +508,10 @@ def test_the_delay_estimate_and_the_50_ms_mark_reach_the_page(tmp_path):
         level, flip, cut = (settings[k] for k in ('countersteer_gear_guard_level', 'countersteer_gear_flip', 'countersteer_rbr_cut'))
         assert level['note'].endswith(' ms total') and level['note_bad'] is False and flip['note'] == level['note']
         assert level['value'] == 61 and flip['value'] == 6 and (flip['min'], flip['max']) == (3, 30) and level['step'] == 1
-        assert level['mark_label'] == '50 ms' and 75 < level['mark'] < 90 and 'mark' not in flip and 'mark' not in cut
+        assert 'mark' not in level and 'mark' not in flip and 'mark' not in cut                  # the 8 ms crossing stays under 50 ms on the whole slider: no mark
         assert cut['note'].endswith(' ms total')
         rig.model.data['countersteer_gear_guard_level'] = 100
         state = rig.state()['settings']['countersteer_gear_guard_level']
-        assert state['note_bad'] is True and state['value'] == 100       # a warning: the value stays
+        assert state['note_bad'] is False and state['value'] == 100      # the crossfade's 8 ms stays under the 50 ms line even at 100 %
     finally:
         rig.stop()
