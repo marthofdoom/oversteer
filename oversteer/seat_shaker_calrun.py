@@ -539,7 +539,7 @@ class Rig:
         self.hd_cap = None                               # (Hz, amplitude) -> the amplitude under this controller's measured limit
         self.phone = None                                # a seat_shaker_phone.Phone or None (a developer's extra sensor)
         self.weak_min = 0.0                              # a seated run sets WEAK_MIN: the pad's weak motor is then never driven between 0 and it (hold and play refuse)
-        self.drive_log = []                              # [(start, end)] of everything driven, on `clock`: the phone is aligned to it (seat_shaker_phone.align_schedule)
+        self.drive_log = []                              # [(start, end, 'erm' | 'lra')] of everything driven, on `clock`: the phone is aligned to it (seat_shaker_phone.align_schedule)
         self.models = {}                                 # {'erm' | 'hd': 'vvvv:pppp'} of each sensor's controller (cal.IMU_PHONE's keys)
 
     def has(self, which):
@@ -567,7 +567,7 @@ class Rig:
         self._weak_ok(weak)
         start = self.clock()
         if strong or weak or side or pair:
-            self.drive_log.append((start, start + seconds))
+            self.drive_log.append((start, start + seconds, 'erm' if strong or weak else 'lra'))
         if self.erm is not None:
             self.erm.set(strong, weak, start)
         end = start + seconds
@@ -590,7 +590,7 @@ class Rig:
             for u in drive:
                 self._weak_ok(u)
         start = self.clock()
-        self.drive_log.append((start, start + len(drive) * dt))
+        self.drive_log.append((start, start + len(drive) * dt, 'erm'))
         for k, u in enumerate(drive):
             due = start + k * dt
             while True:
@@ -2990,7 +2990,7 @@ def _run_reanalyse(data, meta, out):
     stream = got['stream']
     rest = cal.rms(cal.highpass(phone_module.quiet_window(stream))) or got['noise']['a']
     out("  {} drives; the phone's high-passed rest {:.2f} mg:".format(len(drives), 1000.0 * rest / cal.G))
-    for i, (a, b) in enumerate(drives):
+    for i, (a, b, *_kind) in enumerate(drives):
         level = cal.rms(_hp_cut(stream, a + 0.3, b - 0.1)) if b - a > 0.6 else None
         out("  drive {:3d}: {:.1f} s at {:.1f}: {} mg, SNR {}".format(i + 1, b - a, a - drives[0][0], '-' if level is None else '{:.1f}'.format(1000.0 * level / cal.G), _f(cal.snr(level, rest), 1)))
     return {}, []
