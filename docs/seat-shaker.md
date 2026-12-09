@@ -463,30 +463,24 @@ driver's own LED writes. So:
 The calibration needs a phone running phyphox strapped to the seat (so does `--interact`, which the tool refuses without one; what it stores, the actuators' summing, timing and kick laws, is decided from the controllers' sensors and the phone is only reported in it): its accelerometer
 is the absolute reference for every level at the seat, for the pad's motors and the Switch Pro alike (and for a tactile
 transducer later); the controllers' own motion sensors stay for the health check, the timing (kernel-timed: 3 ms for the
-LRA against 140 ms for the ERM), the silence check, and anything over the phone's Nyquist (about 207 Hz, reported as a
-lower bound, folded). Without a phone the calibration refuses ("strap a phone running phyphox to the seat; see
+LRA against 140 ms for the ERM), the silence check, and the tones within 12 Hz of half the phone's rate (about 207 Hz), which the phone cannot read. Without a phone the calibration refuses ("strap a phone running phyphox to the seat; see
 docs/seat-shaker.md") and the shaker runs on the shipped best-guess defaults, which are what a calibration with a phone on the
 maintainer's rig (DualShock 4 and Switch Pro Controller) produces; uncalibrated is a best guess. The check (`--check`)
 runs without a phone and reports its levels when one is there.
 
-1. Install phyphox (1.3.0 or newer) and load Countersteer's experiment, `data/phyphox/countersteer-seat-shaker.phyphox` (installed under
-   `share/oversteer/phyphox/`): copy the file to the phone and open it with phyphox, or make a QR code of a link to the file
-   and scan it in phyphox. It records the acceleration (as fast as the phone goes) and the microphone. Then switch on
-   *Allow remote access* (the app shows `http://IP:8080`). Set the phone's screen timeout to never (or keep it awake) for the run.
-   With only the plain "Acceleration with g" experiment the calibration still runs, but the accelerometer (about 414 Hz) sees
-   nothing over about 186 Hz (0.45 of its rate): the log says so, and the Switch's response over that is not measured.
+1. Install phyphox, open the experiment "Acceleration with g", and switch on *Allow remote access* (the app shows
+   `http://IP:8080`). Set the phone's screen timeout to never (or keep it awake) for the run.
 2. Strap it flat on the bare metal of the seat frame with zip ties, screen up, not on foam or the cushion.
-   The microphone hears the actuators, so run it with the room quiet (no fan or music).
 3. Give the tool the address: `scripts/seat-shaker-calibrate.py --phone http://192.168.1.20:8080`, or store it in the app's
    settings (`seat_shaker_phone` in `seat_shaker.ini`, in the app's config folder; the settings page gets a field for it later;
    the tool reads it when `--phone` is not given).
 
-With the microphone the run adds to what the accelerometer reads: the Switch's low band at a fixed amplitude (0.9, or its limit) from 40 to 320 Hz in sixth-octave steps (1.5 s a tone), read on the
-microphone against its own silence and, up to 0.45 of the accelerometer's rate, on the accelerometer; one constant (mg per microphone level) fitted where both
-see the tone turns the microphone's levels into mg over that, where it is trusted (three frequencies or more, spread under 0.3 in log10; otherwise the microphone's points stay relative and are flagged).
-Each actuator is played alone and both together (their phases are free-running, so both is not their sum, and the microphone does not follow the seat from one actuator to the other), and the transfer is fitted per side; a side whose transfer does not hold keeps relative microphone points and gives no floors. The result is stored as `mic_response` ([[Hz, mg at the amplitude, source]]) beside the floors, which over the accelerometer's range now come from it (a frequency the Switch cannot
-bring to 100 mg within the floor limit is marked `unfeelable`). The pad's motors' spin frequencies are read on the microphone too (the accelerometers of both controllers only see them folded), and a pitch step
-(strong 0.4, weak 0.7 to 1.0 and back) gives the time each pitch takes to settle (`pitch_settle_s`).
+The phone just needs its plain accelerometer experiment ("Acceleration with g"); no custom file. Its accelerometer reads tones over its Nyquist frequency reliably (it is fitted at the tone's true frequency with the
+real sample times, and the level is continuous across half the rate), so the run also sweeps the Switch's low band at 0.9 (or its limit) from 40 to 340 Hz in sixth-octave steps (1.5 s a tone), each actuator
+alone and both together (their phases are free-running, so both is not their sum), and stores a table per side in mg (`sweep_sides`; `sweep_response` is both). A tone within 12 Hz of half the phone's rate or
+20 Hz of its rate is refused ('nyquist'). The low band's floors over half the rate come from it (a frequency the Switch cannot bring to 100 mg within the floor limit is marked `unfeelable`), and the top of the
+amplitude ladder is checked per side at the ladder's frequencies, 178 Hz and 260 Hz (the response at 1.0 against 0.9: `sweep_limits`). The pad's motors' spin frequencies are read on the phone too (the controllers' own sensors only fold them), and a pitch step
+(strong 0.4 to 1.0, weak 0.7 to 1.0, and back) gives the time each pitch takes to settle (`pitch_settle_s`).
 
 In the calibration run the phone records the whole run and is read once after the measurements, aligned to the run's clock. Every
 level at the seat (the pad's motor curve and start, the Switch's response per frequency, floors, linear limit, Switch over pad) is the
@@ -506,7 +500,8 @@ transducer can play in addition).
 The address must be on your own network: a private (10.x, 172.16-31.x, 192.168.x), link-local or loopback IP address over plain
 http; a name or a public address is refused. The tool only asks the phone to clear, start and stop the recording (`/control?cmd=...`), to return its acceleration (`/get?acc_time=...`) and for its `/config` (a
 ping between sections), every request with a timeout, through no proxy and no redirect, reading at most 64 MiB; a phone that stops answering is said once. The phone's clock is aligned to the run by cross-correlating the
-envelopes (scale 1.000 +/- 0.0005 on real data, 3 % searched; a correlation under 0.3 leaves the phone out, said). A tone from 0.45 of the phone's rate (about 186 Hz) up is refused on the accelerometer ('nyquist'); the microphone reads it where the experiment has one (`/get?mic=full&mic_rate=full`). The raw record is stored with the run's npz (`phone_t`, `phone_a`).
+envelopes (scale 1.000 +/- 0.0005 on real data, 3 % searched; a correlation under 0.3 leaves the phone out, said). A tone over
+207 Hz shows folded and its level is a lower bound. The raw record is stored with the run's npz (`phone_t`, `phone_a`).
 
 ## Calibration from the controllers' own motion sensors
 

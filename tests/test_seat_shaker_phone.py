@@ -99,10 +99,10 @@ def test_the_phones_clock_is_fitted_by_offset_and_scale():
     assert ph.align(None, reference) is None and ph.align({'t': t_p, 'a': a}, None) is None
 
 
-def test_a_tone_over_half_the_phones_rate_shows_at_its_fold_and_is_a_lower_bound():
-    assert ph.tone_line(160.0, 414.0) == (160.0, False)
-    shown, lower = ph.tone_line(250.0, 414.0)
-    assert shown == pytest.approx(164.0) and lower
+def test_a_tone_is_fitted_at_its_true_frequency_and_refused_only_near_half_the_rate_and_the_rate():
+    assert ph.tone_line(160.0, 414.0) == (160.0, False) and ph.tone_line(260.0, 414.0) == (260.0, False)       # (over Nyquist: read at its true frequency)
+    assert ph.tone_line(203.0, 414.0)[1] and ph.tone_line(212.0, 414.0)[1] and not ph.tone_line(190.0, 414.0)[1] and not ph.tone_line(220.0, 414.0)[1]
+    assert ph.tone_line(400.0, 414.0)[1] and not ph.tone_line(320.0, 414.0)[1]
     assert ph.tone_line(40.0, None) == (40.0, False)
 
 
@@ -147,7 +147,7 @@ def test_the_check_says_each_steps_reading_on_the_phone_and_a_tone_over_half_its
     assert all(ok for _name, ok, _text in items)                       # (the phone is no item of the check)
     steps = [l for l in lines if l.startswith('  phone  ')]
     assert len(steps) >= 7 and any('SNR' in l for l in steps)
-    assert any("(the fold of" in l and "a lower bound" in l for l in steps) or not any(hz > 207.0 for hz in run.CHECK_HD)
+    assert any("over its Nyquist: read at the true frequency" in l for l in steps) or not any(hz >= 207.0 for hz in run.CHECK_HD)
 
 
 def test_the_phone_decides_nothing_the_pass_stores_is_the_same_with_or_without_it():
@@ -288,38 +288,3 @@ def test_the_calibration_stores_nothing_when_the_phone_gave_no_record():
     rig.phone = ph.Phone('http://192.168.1.20:8080', opener=FakePhone(None, fail_after=0), out=lambda line: None)
     with pytest.raises(RuntimeError, match='nothing is stored'):
         run.run(rig, out=lambda line: None)
-
-
-def mic_opener(config=None, mic=None, rate=(48000.0,), fail=False):
-    def opener(url, timeout=None):
-        assert timeout and timeout > 0.0
-        if fail:
-            raise OSError("unreachable")
-        if '/config' in url:
-            return Reply(json.dumps(config).encode())
-        assert url.endswith('/get?mic=full&mic_rate=full')
-        return Reply(json.dumps({'buffer': {'mic': {'size': 16384, 'buffer': mic}, 'mic_rate': {'size': 1, 'buffer': list(rate)}}, 'status': {}}).encode())
-    return opener
-
-
-def test_the_phone_says_whether_its_experiment_has_the_microphone():
-    both = {'buffers': [{'name': n, 'size': 0} for n in ('acc_time', 'accX', 'mic', 'mic_rate')]}
-    assert ph.Phone('http://10.0.0.9:1', opener=mic_opener(both), out=lambda line: None).has_mic()
-    assert not ph.Phone('http://10.0.0.9:1', opener=mic_opener({'buffers': [{'name': 'accX'}, {'name': 'mic'}]}), out=lambda line: None).has_mic()
-    said = []
-    assert not ph.Phone('http://10.0.0.9:1', opener=mic_opener(fail=True), out=said.append).has_mic() and len(said) == 1
-    assert not ph.Phone('http://10.0.0.9:1', opener=mic_opener({'result': True}), out=lambda line: None).has_mic()
-
-
-def test_a_microphone_snapshot_is_the_host_time_the_rate_and_float32_samples_and_never_raises():
-    import time
-    samples = [0.01 * math.sin(i) for i in range(2000)]
-    phone = ph.Phone('http://10.0.0.9:1', opener=mic_opener(mic=samples), out=lambda line: None)
-    before = time.monotonic()
-    t, rate, x = phone.mic_snapshot()
-    assert before <= t <= time.monotonic() and rate == 48000.0 and x.dtype == np.float32 and len(x) == 2000 and x[10] == pytest.approx(samples[10], abs=1e-6)
-    said = []
-    for bad in (mic_opener(fail=True), mic_opener(mic=samples[:100]), mic_opener(mic=samples, rate=()), mic_opener(mic=[None] * 500), mic_opener(mic='x')):
-        p = ph.Phone('http://10.0.0.9:1', opener=bad, out=said.append)
-        assert p.mic_snapshot() is None and p.mic_snapshot() is None
-    assert len([l for l in said if 'microphone' in l]) == 2          # (said once per phone, and only for the answers that were errors)

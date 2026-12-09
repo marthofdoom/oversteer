@@ -5,13 +5,10 @@ The phyphox app serves its sensors over the LAN: GET /control?cmd=clear|start|st
 included, about 414 Hz, very low noise). The tools start it before a run and fetch it after: the phone's clock is its
 own (on real data its scale is 1.000 +/- 0.0005 against the run's), so its record is aligned to the run's clock afterwards by cross-correlating the
 envelope of the high-passed phone against the controller's motion sensor, fitting an offset and a scale. Only urllib;
-every request has a timeout; a phone that stops answering is said once and the run goes on without it. Where its experiment
-(data/phyphox/countersteer-seat-shaker.phyphox) also records the microphone, /get?mic=full&mic_rate=full answers the last
-MIC_SIZE samples (mic_snapshot): what the accelerometer's 414 Hz cannot see (over ~0.45 x its rate)."""
+every request has a timeout; a phone that stops answering is said once and the run goes on without it."""
 
 import json
 import math
-import time
 import urllib.request
 
 from . import seat_shaker_cal as cal
@@ -23,8 +20,6 @@ SCORE_MIN = 0.3                  # a correlation under this is not an alignment
 TONE_SEARCH = 0.03               # the tone fit's frequency range on the phone (its clock, after the scale fit, is good to this)
 QUIET_S = 2.0                    # s: the quietest stretch of the phone's record is its rest
 NAMES = ('acc_time', 'accX', 'accY', 'accZ')
-MIC_NAMES = ('mic', 'mic_rate')  # the experiment's buffers of the microphone (the rolling last MIC_SIZE samples, and its sample rate)
-MIC_SIZE = 16384
 
 
 MAX_READ = 64 << 20                          # bytes of an answer read at most
@@ -103,39 +98,6 @@ class Phone:
             return False
         self.out("  phone recording: {}".format(self.base))
         return True
-
-    def has_mic(self):
-        """Whether the phone's experiment has the microphone's buffers (/config lists them); False (said once) where it does not
-        answer."""
-        try:
-            config = json.loads(self._get('/config'))
-            listed = config.get('buffers') if isinstance(config, dict) else None
-            names = {b.get('name') if isinstance(b, dict) else b for b in listed or ()}
-            if not names and isinstance(config, dict) and isinstance(config.get('buffer'), dict):
-                names = set(config['buffer'])
-            return all(n in names for n in MIC_NAMES)
-        except Exception as e:
-            self._warn("its configuration could not be read ({})".format(e))
-            return False
-
-    def mic_snapshot(self):
-        """(host time on time.monotonic() at the request's end, the microphone's sample rate, its last samples as float32) or
-        None (said once): the newest sample is a little older than the time (the request's own latency)."""
-        import numpy as np
-        try:
-            body = json.loads(self._get('/get?' + '&'.join('{}=full'.format(n) for n in MIC_NAMES), timeout=max(self.timeout, 10.0)))
-            now = time.monotonic()
-            samples = np.asarray([float('nan') if v is None else float(v) for v in body['buffer']['mic']['buffer']], np.float32)
-            rates = [float(v) for v in body['buffer']['mic_rate']['buffer'] if v is not None]
-            rate = rates[-1] if rates else 0.0
-            if len(samples) < 256 or not rate > 0.0 or not np.isfinite(samples).all():
-                return None
-        except Exception as e:
-            if not getattr(self, 'mic_warned', False):
-                self.mic_warned = True
-                self.out("  phone: its microphone could not be read ({}): going on without it".format(e))
-            return None
-        return now, rate, samples
 
     def ping(self):
         """Whether it still answers (said once where not): called between the sections of a long run."""
@@ -256,10 +218,10 @@ def quiet_window(stream, seconds=QUIET_S):
 
 
 def tone_line(hz, rate):
-    """(where a tone of `hz` shows at the phone's sampling `rate`, whether it is refused): from cal.NYQUIST_USE x the rate up
-    the phone's reading is not used (its own filter, and over half the rate the fold)."""
-    shown = cal.fold(hz, rate) if rate else hz
-    return shown, bool(rate) and hz >= cal.NYQUIST_USE * rate
+    """(the frequency to fit a tone of `hz` at, whether the phone's reading of it is refused): the fit uses the true frequency and the real
+    sample times, so a tone over half the rate reads as well as one under it (the level is continuous across Nyquist); refused within
+    cal.NYQUIST_BAND of half the rate and cal.RATE_BAND of the rate (the alias lands on the tone's own line or on 0 Hz)."""
+    return hz, bool(rate) and (abs(hz - rate / 2.0) < cal.NYQUIST_BAND or abs(hz - rate) < cal.RATE_BAND)
 
 
 def attach(rig, reference, out=print):

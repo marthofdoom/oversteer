@@ -3,9 +3,8 @@
 The user-facing setup is in docs/seat-shaker.md ("The phone on the seat"); this is the developer's detail. `scripts/seat-shaker-calibrate.py --phone http://HOST:PORT` (with
 `--check`, `--replay` or `--interact`) reads a phone along as one more sensor, `phone`, next to `erm` and `hd`. Calibration requires it; the check does not. Only `http://` private-network addresses are accepted.
 
-**Setup.** Phyphox on the phone, our own experiment `data/phyphox/countersteer-seat-shaker.phyphox` (file format 1.21, phyphox 1.3.0 or newer; open it on the phone or via a QR code or `phyphox://` link): the accelerometer with
-gravity (`acc_time`, `accX`, `accY`, `accZ`, infinite) and the microphone (`mic`: a rolling buffer of the last 16384 samples at 48000 Hz, `mic_rate`). The plain
-"Acceleration with g" experiment still works (no microphone: said in the log). Switch on *Allow remote access* (the app shows `http://IP:8080`). Put the phone on the bare metal of the seat
+**Setup.** Phyphox on the phone, the "Acceleration (without g)" experiment is not wanted: take "Acceleration with g",
+and switch on *Allow remote access* (the app shows `http://IP:8080`). Put the phone on the bare metal of the seat
 frame, flat, not on the cushion.
 
 **What the tool does.** `GET /control?cmd=clear` and `start` before a pass; `stop` and `GET
@@ -22,7 +21,7 @@ no alignment and the phone is left out, said. Its rest is its quietest 2 s.
 SNR rule its level is the absolute reference for the controllers' sensors, which are relative over 100 Hz
 (`seat_shaker_cal.TRUST_HZ`): the report lists the absolute levels of the bursts it measured. The LRA sweep is also
 read on the phone alone (the tone fitted within +/-3 % of the frequency). The phone samples at about 414 Hz: a tone
-from 0.45 x its measured rate up (about 186 Hz) is refused ('nyquist', `cal.NYQUIST_USE`), said; the microphone covers it.
+over 207 Hz is fitted at its true frequency (see the end); only near half the rate or the rate is it refused.
 
 **Raw data.** The `--interact` and `--replay` npz files carry `phone_t` / `phone_a` (on the run's clock),
 `phone_raw_t` / `phone_raw_a` (as fetched) and the fit in `meta['phone']`.
@@ -30,17 +29,10 @@ from 0.45 x its measured rate up (about 186 Hz) is refused ('nyquist', `cal.NYQU
 **First numbers (2026-12-08, phone on the bare seat metal, LRA at 0.9).** 40 Hz under the noise, 60 Hz 5 mg, 80 Hz
 32 mg, 100 Hz 34 mg, 137 Hz 72 mg, 160 Hz 106 mg.
 
-**Microphone.** `Phone.has_mic()` looks for `mic` and `mic_rate` in `/config`; `Phone.mic_snapshot()` asks `/get?mic=full&mic_rate=full` and returns (host
-`time.monotonic()` at the request's end, rate, float32 samples) or None (said once). The buffer holds only 0.34 s, so a tone is read by polling during it (a thread:
-`Rig.hold_listening`; a request must never sit in the loop that refreshes the outputs). A snapshot counts when it began at least 0.3 s into the tone
-(+ 0.1 s of latency allowance) and ended before it did (`cal.mic_inside`); at least 3 per tone. A level is the narrow-band amplitude at the played frequency (Hann-windowed
-transform, best within 1.5 %), the silence's largest taken off in power, kept only over 10 x that baseline. The accelerometer's reading is refused from 0.45 x its measured rate
-(`cal.NYQUIST_USE`, 'nyquist'). The mic-to-mg ratio is one constant (a small radiator's sound goes with its acceleration), the geometric mean over the frequencies both read; stored only with
-3 or more of them and a spread of at most 0.3 (log10), else the microphone's points stay relative (`mic_relative`). Stored per Switch: `mic_response`, `mic_response_amp`, `mic_transfer`, `mic_rows`
-([Hz, amplitude, mic level, mic SNR, accelerometer mg, its SNR, why not]), `mic_unfeelable`, `mic_limit_hz`; the low band's floors over the limit are from the table. Motors: each ERM step's spin frequency
-(`cal.mic_pitch`: the lowest strong line of 15 to 120 Hz with its 2x or 3x present) replaces the sensors' `hz` (kept as `hz_imu`); `pitch_settle_s` per motor is the time a
-0.4/0.7 to 1.0 step (and back) takes to hold its pitch within 10 % (frames of 50 ms, windows of 100 ms; good to the request latency, about 0.1 s).
-
-**Measured with the PC's microphone (2026-12-08), Switch low band at 0.9, relative to 180 Hz.** 120 Hz 0.04, 140 0.11, 160 0.19, 180 1.0 (a sharp resonance near 176 Hz), 200 0.35, 220 0.22, 240 0.19, 260 0.18, 280 0.17, 300 0.10. The DualShock 4's weak motor spins 33 Hz (0.5) to 56 Hz (1.0), the strong 27 Hz (0.4) to 42 Hz (1.0); 0.7 to 1.0 on the weak one takes about 0.85 s to settle.
-
-**Per actuator.** The Switch's two actuators are free-running in phase, and the microphone does not follow the seat from one to the other (measured 2026-12-08, 0.9: seat mg at 99 Hz left 91, right 26, both 91; 140 Hz 43, 152, 134; 160 Hz 222, 270, 252; the microphone's right/left 0.76, 0.73 at the same). The sweep therefore plays each frequency left alone, right alone and both (`Rig.hold(pair=(left, right))`), and every table, mic-to-mg transfer, floor list and unfeelable list is per side: `mic_sides` = {'left' | 'right' | 'both': {'response', 'transfer', 'rows', 'unfeelable', 'floors'}}. The earlier keys (`mic_response`, `mic_transfer`, `mic_rows`, `mic_unfeelable`, the low floors) are 'both', what the shaker plays. A side whose transfer is refused (under 3 frequencies, or spread over 0.3) keeps `mic_relative` points and gives no floors, said in the log. The sweep is about 24 frequencies x 3 x 1.75 s, 2 minutes.
+**Over the phone's Nyquist frequency.** The accelerometer reads tones over half its rate (about 207 Hz at 414 Hz) reliably when each tone is fitted by least squares (sine and cosine, mean and slope) at its TRUE frequency with the real timestamps (regular to +/- 0.01 ms), scanning the played frequency x 0.97 .. 1.03 in 61 steps and taking the maximum (the Switch plays about 1.4 % low); no alias bookkeeping is needed
+(`cal.tone(..., search=cal.SWEEP_SEARCH, tries=cal.SWEEP_TRIES)`). Its noise is the same fit at that frequency at rest. Tones within `cal.NYQUIST_BAND` (12 Hz) of half the rate and `cal.RATE_BAND` (20 Hz) of the rate repeat only within 13-57 % and are refused ('nyquist').
+Measured 2026-12-08 at 0.9 (left / right mg): 160 128/154, 178 192/264, 190 87/149, 199 52/101, 217 37/64, 226 33/58, 241 39/65, 258 34/73, 281 57/91, 300 50/71, 327 62/50. The actuators are free-running in phase (seat mg at 99 Hz left 91, right 26, both 91; 140 Hz 43, 152, 134), so the sweep (`_tone_sweep`) plays each frequency left alone,
+right alone and both (`Rig.hold(pair=(left, right))`). Stored on the Switch: `sweep_sides` = {'left' | 'right' | 'both': {'response' [[Hz, mg at 0.9, 'acc' | 'acc_alias' | 'nyquist' | 'unseen']], 'rows', 'unfeelable', 'floors', 'limits'}}; `sweep_response`, `sweep_rows`, `sweep_unfeelable`, `sweep_limits`, `sweep_response_amp`, `sweep_limit_hz` are 'both'
+(the keys that were there before are unchanged; the low floors over half the rate are replaced by the sweep's). `limits` per side: at the ladder's frequencies, 178 Hz and 260 Hz, one tone at `AMP_CEILING` (1.0) against the sweep's at 0.9: more than `cal.NONLINEAR` under the line through 0 means not linear from 1.0 (limit 0.7 of it). The ladder itself now ends at 1.0 (was 0.98).
+**Motors.** Each ERM step's spin frequency is `cal.spin_hz` of the phone's window (the lowest strong line of 15 to 120 Hz with its 2x or 3x present, refined by the harmonics; all three axes) and replaces the controllers' `hz` (kept as `hz_imu`); `pitch_settle_s` per motor is the time a 0.4/0.7 to 1.0 step (and back) takes to hold its pitch within 10 %
+(frames of 50 ms, windows of 100 ms) on the phone (`_pitch_step`, `_pitch_results`). The whole sweep takes under three minutes.
