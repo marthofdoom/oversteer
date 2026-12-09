@@ -389,9 +389,9 @@ class WeakDrive:
 
 def weak_motor(other, own):
     """The pad's weak motor's final magnitude: the larger of the spin's own drive and the other content's (a pad alone plays
-    its engine's high band there: `other` is already its amplitude through the motor's own start and curve), lifted to WEAK_MIN
-    where there is any."""
-    return max(own, max(other, WEAK_MIN) if other > 0.0 else 0.0)
+    its engine's high band there: `other` is its amplitude through the motor's own start and curve), which plays only where it
+    maps to WEAK_MIN or more: under that is not felt, and not played."""
+    return max(own, other if other >= WEAK_MIN else 0.0)
 
 
 def weak_curve(curve):

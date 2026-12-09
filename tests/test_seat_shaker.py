@@ -401,7 +401,7 @@ def test_the_weak_motor_is_0_or_in_its_top_quarter_with_hysteresis():
     assert wd.step(0.24) == 0.0 and wd.step(0.30) == 0.0 and wd.step(1.0) == 1.0
     assert wd.step(1.0, 0.5) == 0.875 and wd.step(1.0, 0.0) == 0.0 and wd.step(0.35, 0.5) == 0.75   # (strength scales within the band, 0 is off)
     assert all(abs(v * ss.ErmMapper.STEPS - round(v * ss.ErmMapper.STEPS)) < 1e-9 for v in (wd.step(l / 97.0) for l in range(97)))   # (quantised)
-    assert ss.weak_motor(0.0, 0.0) == 0.0 and ss.weak_motor(0.5, 0.0) == 0.75 and ss.weak_motor(0.9, 0.0) == 0.9 and ss.weak_motor(0.5, 0.9) == 0.9
+    assert ss.weak_motor(0.0, 0.0) == 0.0 and ss.weak_motor(0.5, 0.0) == 0.0 and ss.weak_motor(0.75, 0.0) == 0.75 and ss.weak_motor(0.9, 0.0) == 0.9 and ss.weak_motor(0.5, 0.9) == 0.9
     curve = [(0.2, 0.1), (0.5, 0.4), (1.0, 1.0)]
     assert ss.weak_curve(curve)[0][0] == 0.75 and ss.weak_curve(curve)[-1] == (1.0, 1.0)
     # a hold that leaves it between 0 and 0.75 is not played: 0, the load lost once, and the guard accounts what was sent

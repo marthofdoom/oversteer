@@ -563,6 +563,7 @@ def _run_child(monkeypatch, steps, **kw):
 
 
 S = ('s', ss.frame_of(sample(rpm=6000.0, throttle=1.0, max_rpm=8000.0, cylinders=4)))
+S_PAD = ('s', ss.frame_of(sample(rpm=1500.0, throttle=1.0, max_rpm=8000.0, cylinders=4)))     # (50 Hz: a pad alone plays it on its strong motor; the 200 Hz one is weak-motor content, not played under 0.75)
 HD_ON = ('cfg', True, None, 100, 100, 'hd', None)
 
 
@@ -660,13 +661,13 @@ def test_changing_the_output_closes_the_hd_output_and_the_fallback_pad(monkeypat
     def pad_opener(path):
         pads.append(FakePad(path))
         return pads[-1]
-    _run_child(monkeypatch, [(0.3, HD_ON, S), (0.3, ('cfg', True, None, 100, 100, 'controller', None), S)],
+    _run_child(monkeypatch, [(0.3, HD_ON, S), (0.3, ('cfg', True, None, 100, 100, 'controller', None), S_PAD)],
                opener=pad_opener, hd_opener=hd_opener, hd_finder=lambda device: RAW)
     assert len(opened) == 1 and opened[0].closed and [p.path for p in pads] == ['/dev/input/event28']
     count = len(opened[0].sets)
     assert count and pads[0].uploads                                         # then the chosen pad plays instead
     pads.clear()
-    _run_child(monkeypatch, [(0.3, HD_ON, S), (0.3, ('cfg', True, None, 100, 100, 'controller', None), S)],
+    _run_child(monkeypatch, [(0.3, HD_ON, S), (0.3, ('cfg', True, None, 100, 100, 'controller', None), S_PAD)],
                opener=pad_opener, hd_opener=hd_opener, hd_finder=lambda device: NOT_RAW)
     assert [p.path for p in pads] == ['/dev/input/event7', '/dev/input/event28'] and pads[0].closed
 
@@ -781,7 +782,7 @@ def test_two_pads_never_share_a_node_and_an_unticked_one_is_closed(monkeypatch):
     both = ('cfg', True, None, 100, 100, 'controller', None, ('pad:', 'pad:other pad'))
     one = ('cfg', True, None, 100, 100, 'controller', None, ('pad:',))
     none = ('cfg', True, None, 100, 100, 'controller', None, ())
-    _run_child(monkeypatch, [(0.3, both, S), (0.3, one, S), (0.3, none, S)], opener=pad_opener)
+    _run_child(monkeypatch, [(0.3, both, S_PAD), (0.3, one, S_PAD), (0.3, none, S_PAD)], opener=pad_opener)
     assert [p.path for p in pads] == ['/dev/input/event28']                 # the first pad is the named one: opened once
     assert pads[0].closed and pads[0].writes[-1] == (ecodes.EV_FF, 3, 0)    # nothing ticked: stopped and let go
 
@@ -908,13 +909,13 @@ def test_the_default_pad_is_never_grabbed_and_only_named_pads_and_the_pro_are(mo
         return opened[path]
     found = [('/dev/input/event28', 'Driving pad'), ('/dev/input/event30', 'GuliKit')]
     default = ('cfg', True, None, 100, 100, 'controller', None)                      # the older default: 'pad:'
-    _run_child(monkeypatch, [(0.3, default, S)], opener=pad_opener, found=found)
+    _run_child(monkeypatch, [(0.3, default, S_PAD)], opener=pad_opener, found=found)
     assert list(opened) == ['/dev/input/event28'] and opened['/dev/input/event28'].uploads
     assert opened['/dev/input/event28'].grabs == 0                                   # plays unnamed (the app names it: gui.name_first_pad)
     opened.clear()
     both = ('cfg', True, None, 100, 100, 'controller', None, ('pad:', 'pad:GuliKit', 'hd'))
     fallback = dict(NOT_RAW, others=['/dev/input/event6'])
-    _run_child(monkeypatch, [(0.3, both, S)], opener=pad_opener, hd_finder=lambda device: fallback, found=found)
+    _run_child(monkeypatch, [(0.3, both, S_PAD)], opener=pad_opener, hd_finder=lambda device: fallback, found=found)
     assert opened['/dev/input/event28'].grabs == 0 and opened['/dev/input/event30'].grabs == 1     # only the named one
     assert opened['/dev/input/event7'].grabs == 1 and opened['/dev/input/event6'].grabs == 1       # the Pro and its motion node
     assert not opened['/dev/input/event6'].uploads and all(d.closed for d in opened.values())
@@ -1011,7 +1012,7 @@ def test_the_engines_firing_frequency_goes_to_the_controller_that_reproduces_it(
 
 
 def test_the_child_plays_the_pair_by_frequency_and_a_pad_alone_the_full_mix(monkeypatch):
-    def run(outputs):
+    def run(outputs, message=S):
         pads, opened = [], []
 
         def opener(path):
@@ -1021,7 +1022,7 @@ def test_the_child_plays_the_pair_by_frequency_and_a_pad_alone_the_full_mix(monk
         def hd_opener(candidate, o):
             opened.append(FakeHd(candidate))
             return opened[-1]
-        _run_child(monkeypatch, [(0.6, ('cfg', True, None, 100, 100, 'controller', None, outputs), S)], opener=opener,
+        _run_child(monkeypatch, [(0.6, ('cfg', True, None, 100, 100, 'controller', None, outputs), message)], opener=opener,
                    hd_opener=hd_opener, hd_finder=lambda d: RAW)
         return pads, opened
     pads, opened = run(('pad:', 'hd'))
@@ -1029,7 +1030,9 @@ def test_the_child_plays_the_pair_by_frequency_and_a_pad_alone_the_full_mix(monk
     assert all(u[2] == 0 for u in uploads)                  # the weak (fast) motor is the Switch's content
     assert any(s[0] is not None for o in opened for s in o.sets)         # and the Switch controller plays the 200 Hz engine
     pads, opened = run(('pad:',))
-    assert any(u[2] > 0 for p in pads for u in p.uploads)                # alone the pad plays the full mix
+    assert all(u[2] == 0 or u[2] >= 0.74 * 65535 for p in pads for u in p.uploads)    # alone, the 200 Hz engine on the weak motor plays only where it maps to 0.75 or more
+    pads, opened = run(('pad:',), S_PAD)
+    assert any(u[1] > 0 for p in pads for u in p.uploads)                # and its 50 Hz one on the strong motor
 
 
 # -- the crossover setting --

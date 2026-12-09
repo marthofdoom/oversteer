@@ -136,7 +136,7 @@ telemetry:
   flat trace is not modulated). Steady where a game sends none.
 
 The weak motor is 0 or 0.75..1.0 on every route: other content on it (a pad alone's engine high band) is mapped through the
-motor's own start and curve once and lifted to 0.75 where it is under, the sharing between a pad's motors starts it only at 0.75
+motor's own start and curve once and dropped where that is under 0.75 (not felt), the sharing between a pad's motors starts it only at 0.75
 (`weak_curve`), and a hold by its guard that would leave it under that is 0 (`share_load(weak_min=)`, so the guard accounts what is
 really sent) and the load goes to the strong motor and the Switch. The weak guard (`DutyGuard(minimum=)`) stays off once dropped until
 its heat is back under the limit x 0.9, so a motor asked for all the time cycles on and off, never between. The strength slider

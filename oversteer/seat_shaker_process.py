@@ -1396,6 +1396,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 elif candidate['event']:               # no raw access: the same controller as an ordinary rumble pad
                     try:
                         pads['hd'] = PadOutput(candidate['event'], opener, hold=True, others=candidate.get('others'))
+                        pads['hd'].guards = (ss.DutyGuard(), ss.DutyGuard())     # (not an ERM: no weak minimum)
                         reasons.pop('hd', None)
                         hd_logged = _warn_limited(hd_logged, "{}: no HD rumble, {}; playing its ordinary rumble"
                                                   .format(candidate['name'], candidate['reason']), now)
