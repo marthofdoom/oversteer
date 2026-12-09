@@ -40,7 +40,7 @@ BAND_REACH = 0.9                 # the share of that it must reach for a frequen
 BAND_STEPS = 200                 # the frequencies checked along the band (log spaced)
 BAND_MIN_RATIO = 1.1             # a band narrower than this (hi / lo) is no band: the engine keeps its true pitch there
 KNEE = 1.1                       # the identity region is [lo x KNEE, hi / KNEE]; the knees' compression is spent in the KNEE beyond each end
-ORDER_FIT = 1.3                  # an engine order plays when its redline frequency is at most hi x this (the knee then compresses the last of it)
+ORDER_GAIN = 0.10                # a lower engine order is taken only when it plays this much more of the rpm range 1:1 than the firing order (the highest within it of the best)
 EVENT_RELEASE_S = 0.05           # s over which the engine takes back the room an event leaves (the smoothed peak's release; its attack is instant)
 SOFT_KNEE = 0.8                  # the share of an actuator's limit up to which an amplitude is played as asked; above it a tanh arrives at the limit
 HD_SIDE_DUTY = 0.5               # the mean square amplitude of one actuator over DutyGuard.TAU from which its guard holds it (no published figure for these
@@ -103,15 +103,28 @@ def reach_band(response, cap, split, target=TARGET_BAND):
     return (lo, grid[hi]) if grid[hi] / lo >= BAND_MIN_RATIO else None
 
 
-def engine_order(cylinders, hz_top, hi, fit=ORDER_FIT):
-    """The multiplier on the firing frequency of the engine order that is played (chosen once per car): 1 (the firing order, cylinders / 2 per revolution) where its redline
-    frequency `hz_top` is at most hi x `fit`, else the highest real sub-order (k / 2 per revolution, k = cylinders - 1 down to 1) that fits: k / cylinders. 1 where no range is known."""
-    if not (hz_top > 0.0 and cylinders >= 1):
+def identity_span(order, hz_idle, hz_top, lo, hi, pad=True, knee=KNEE):
+    """The share of the rpm range (idle to redline, the firing frequencies `hz_idle`..`hz_top` of the true engine; rpm is proportional) the engine order `order` plays 1:1
+    across pad and Switch together: where the order's own frequency is under hi / knee (the Switch's identity region ends there), and, with a pad (it plays the order's true
+    pitch wherever the crossover gives it the content, never clamped), from the bottom; without one over lo x knee too. Uniform in rpm: the law levels the engine to one felt
+    level at every rpm, so a felt weight would be the same everywhere."""
+    if not (hz_top > hz_idle > 0.0 and order > 0.0):
+        return 0.0
+    f0 = hz_idle if pad else max(hz_idle, lo * knee / order)
+    f1 = min(hz_top, hi / knee / order)
+    return max(f1 - f0, 0.0) / (hz_top - hz_idle)
+
+
+def engine_order(cylinders, hz_idle, hz_top, lo, hi, pad=True, gain=ORDER_GAIN):
+    """The multiplier on the firing frequency of the engine order played by BOTH actuators (chosen once per car): the true firing order (1) unless a lower real order (k / 2 per
+    revolution, k = cylinders - 1 down to 1, so k / cylinders) plays at least `gain` more of the rpm range 1:1 (identity_span); then the highest order within `gain` of the
+    best span. 1 where no range is known."""
+    if not (hz_top > hz_idle > 0.0 and cylinders >= 1):
         return 1.0
-    for k in range(int(cylinders), 0, -1):
-        if hz_top * k / cylinders <= hi * fit:
-            return k / cylinders
-    return 1.0 / cylinders
+    orders = [k / cylinders for k in range(int(cylinders), 0, -1)]
+    spans = [identity_span(o, hz_idle, hz_top, lo, hi, pad) for o in orders]
+    best = max(spans)
+    return next(o for o, sp in zip(orders, spans) if sp >= best - gain)
 
 
 def _knee_scale(span, drop):
@@ -195,20 +208,26 @@ class EngineLaw:
         """mg at the body per unit of amplitude of `mode` at `hz` (the 'both' response where this mode has none)."""
         return loglog(self.responses.get(mode) or self.responses['both'], hz)
 
-    def played_hz(self, hz, hz_idle, hz_top, order=1.0):
-        """The tone the Switch plays for the firing frequency `hz` of an engine from `hz_idle` to `hz_top` (see the module text) with the engine order `order` (a multiplier
-        on the firing frequency, engine_order): the order's own frequency where it is in the band, the knees' compression outside."""
+    def played_hz(self, hz, hz_idle, hz_top):
+        """The tone the Switch plays for the played engine frequency `hz` (the synth's: the chosen order's, for both outputs) of an engine from `hz_idle` to `hz_top` (see the
+        module text): the frequency itself where it is in the band, the knees' compression outside (it only affects the Switch's share: the pad plays `hz` as it is)."""
         lo, hi = self.band
         if not (hz_idle > 0.0 and hz_top > hz_idle * 1.05):
-            return min(max(hz * order, lo), hi)
-        return pitch_law(hz * order, hz_idle * order, hz_top * order, lo, hi)
+            return min(max(hz, lo), hi)
+        return pitch_law(hz, hz_idle, hz_top, lo, hi)
 
-    def order_for(self, cylinders, hz_top, key=None):
-        """The engine order to play (engine_order), chosen once per `key` (the car) and kept."""
+    def order_for(self, cylinders, hz_idle, hz_top, key=None, pad=True, log=None):
+        """The engine order to play (engine_order) from the true firing range, chosen once per `key` (the car) and kept; logged once (`log`) with the span it plays 1:1."""
         if key not in self._order:
-            self._order[key] = engine_order(cylinders, hz_top, self.band[1])
+            lo, hi = self.band
+            order = engine_order(cylinders, hz_idle, hz_top, lo, hi, pad)
+            self._order[key] = order
             if len(self._order) > 64:
                 self._order.pop(next(iter(self._order)))
+            if log is not None:
+                log.info("Seat shaker: engine order %.3g x the firing order (%.3g per revolution) for this car (%d cylinders, %.0f to %.0f Hz firing), %.0f %% of its rpm range played "
+                         "1:1 across the pad and the Switch (the firing order alone: %.0f %%)", order, order * cylinders / 2.0, cylinders, hz_idle, hz_top,
+                         100.0 * identity_span(order, hz_idle, hz_top, lo, hi, pad), 100.0 * identity_span(1.0, hz_idle, hz_top, lo, hi, pad))
         return self._order[key]
 
     def mode_at(self, hz):

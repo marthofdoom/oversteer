@@ -992,7 +992,8 @@ class Synth:
         self._shapes = {}                  # (car, cylinders, rated power bin) -> its seat_shaker_engine.TorqueShape (kept across cars: a car met again keeps its curve)
         self.firing = None                 # the engine's firing intervals over its cycle (clean_firing); even where the game sends none
         self.cylinders, self.car_serial = CYLINDERS_DEFAULT, 0     # the engine's cylinders, and a count that rises with each car (the Switch's engine order is chosen once per car)
-        self.hz_range = (0.0, 0.0)         # the firing frequency at the idle and at the redline now (Hz): what the Switch's pitch law maps between
+        self.order, self.order_hook = 1.0, None       # the engine order played (a multiplier on the firing frequency, for every output: chosen once per car by order_hook(cylinders, idle Hz, redline Hz, car_serial) once the range is known)
+        self.hz_range = (0.0, 0.0)         # the (played) firing frequency at the idle and at the redline now (Hz): what the Switch's pitch law maps between
         self._reset_car()
         self.line = _Shifts()
         self._gear = None
@@ -1036,6 +1037,7 @@ class Synth:
     def _reset_car(self):
         """What was learnt about the last car (its radius, torque, rpm range, limiter) does not carry to another."""
         self.car_serial = vars(self).get('car_serial', 0) + 1
+        self.order = 1.0                      # (the next car's order is chosen once its range is known)
         self._radius = [None] * 4
         self._segments = _Segments()
         self._tyre_radius = None
@@ -1163,9 +1165,12 @@ class Synth:
             load = throttle * shape.shape(rpm, idle, top)
         self.firing = clean_firing(getattr(s, 'firing', None), cylinders)
         self.cylinders = cylinders
-        self.hz_range = (idle / 60.0 * cylinders / 2.0, (top or 8000.0) / 60.0 * cylinders / 2.0)
+        fire = (idle / 60.0 * cylinders / 2.0, (top or 8000.0) / 60.0 * cylinders / 2.0)
+        if self.order_hook is not None and top:
+            self.order = self.order_hook(cylinders, fire[0], fire[1], self.car_serial) or 1.0
+        self.hz_range = (fire[0] * self.order, fire[1] * self.order)
         self.idleness = _sat(1.0 - (rpm - idle) / (0.35 * idle)) if rpm < 1.35 * idle else 0.0
-        t['hz'] = rpm / 60.0 * cylinders / 2.0
+        t['hz'] = rpm / 60.0 * cylinders / 2.0 * self.order
         t['engine'] = engine_part(self.idleness, frac, load)
         self.limiter = bool(limit and rpm >= 0.985 * limit and throttle > 0.8)
         gear = getattr(s, 'gear', None)
@@ -1236,7 +1241,7 @@ class Synth:
             if throttle > 0.9:                                  # (a weaker engine: a whole window at full throttle that never came within POWER_STEP of the rating)
                 from .seat_shaker_engine import POWER_STEP
                 w = self._power_window = self._power_window or [self._clock, 0.0, 0, 0.0]
-                hz = rpm / 60.0 * self.cylinders / 2.0
+                hz = rpm / 60.0 * self.cylinders / 2.0 * self.order
                 w[1], w[2], w[3] = max(w[1], self.power['engine']), w[2] + 1, max(w[3], hz)
                 if self._clock - w[0] >= POWER_WINDOW_S:
                     # (only a window that reached up the rev range says anything: under it the power peak may simply not have been visited)

@@ -1413,6 +1413,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         hd_mapper.cap = _cal.demand_cap('hd', item) if item else 1.0
                         hd_mapper.law = engine_law(item, split=split_now) if item else None
                         hd_guards = hd_side_guards(hd_mapper.law is not None)
+                        law = hd_mapper.law
+                        synth.order_hook = (lambda cyl, idle, top, car: law.order_for(cyl, idle, top, car, pad=bool(pads), log=logging)) if law is not None else None    # (one order per car for both outputs)
                         if hd_watch is not None:
                             hd_watch.close()
                         fd = motion_opener(candidate['event']) if motion_opener else getattr(hd, 'motion_fd', lambda: None)()

@@ -687,8 +687,7 @@ class HdMapper:
                 * (minor_fade(fade) if fade < 0.5 else 1.0))
 
     def engine_tone(self, parts, route='full', split=SPLIT_HZ):
-        """(the tone the engine law plays, the Switch's share of the engine at it): the engine order's own frequency in the band (EngineLaw.played_hz, the order chosen once per car:
-        Synth.parts 'car_serial', 'cylinders'), and, beside a pad (route 'high'), the crossover's share at the firing frequency held to what the Switch reaches there
+        """(the tone the engine law plays, the Switch's share of the engine at it): the engine order's own frequency in the band (EngineLaw.played_hz; the synth already plays the order chosen once per car, EngineLaw.order_for, for both outputs), and, beside a pad (route 'high'), the crossover's share at the firing frequency held to what the Switch reaches there
         (EngineLaw.reach): the pad keeps what it cannot deliver. None where the engine is silent."""
         law = self.law
         terms = self._terms(parts)
@@ -697,8 +696,7 @@ class HdMapper:
         lo, hi = law.band
         hz_idle, hz_top = parts.get('hz_idle') or 0.0, parts.get('hz_top') or 0.0
         if hz_idle > 0.0 and hz_top > 0.0:
-            order = law.order_for(int(parts.get('cylinders') or 4), hz_top, parts.get('car_serial'))
-            hz = law.played_hz(terms[1], hz_idle, hz_top, order)
+            hz = law.played_hz(terms[1], hz_idle, hz_top)
         else:
             hz = min(max(terms[0], lo), hi)
         share = min(lr_weights(terms[1], split)[1], law.reach(hz)) if route == 'high' else 1.0

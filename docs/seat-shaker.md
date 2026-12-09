@@ -45,9 +45,14 @@ not clear, it plays as before):
   perceptual window (about 25-50 ms) best effort, so the synth's attack is 4 ms (`ATTACK_S`), an event's first pulse is always on, RBR's
   segment window does not hold a rise back (`_Segments.FAST_CONFIRM`), and the pad keeps its kick. `--engine-check` ends with two pad-onset steps
   (from rest, and while turning at the engine's level) and prints ms to 10 % and 63 % of the step read on the phone.
-  Engine law (2026-12-09): pitch is the engine order's own frequency in the band (1:1 between 1.1 x lo and hi / 1.1, exponential slope-1 knees to idle
-  and redline; the order is chosen once per car and logged), the band is cut per frequency by the right actuator's reach, and the Switch's share
-  of the engine follows that reach with the pad keeping the rest (`pad_boost`). Events play on each actuator's high channel, the engine on its low
+  Engine law (2026-12-09): ONE engine order per car, used by the synth for every output (`Synth.order`, so the pad and the Switch play the same pitch and
+  the pad<->Switch handover is continuous): the true firing order unless a lower real order (k / 2 per revolution) plays at least `ORDER_GAIN` (10 points) more of the
+  rpm range 1:1 across pad and Switch together (`identity_span`: where the order's own frequency is under hi / 1.1; a pad plays its true pitch wherever the
+  crossover gives it the content, never clamped), the highest within that of the best; logged per car. `--engine-orders` prints the choice: 4 cylinders to 7000 rpm
+  0.75, to 8500 rpm 0.5; 6 to 7500 0.5; V8 to 7000 0.375, to 8000 0.25; V10/V12 to 9000 0.2 / 0.167. The Switch's tone is that frequency in the band (1:1 between
+  1.1 x lo and hi / 1.1, exponential slope-1 knees to idle and redline: the lower knee only shapes the Switch's leftover share), the band is cut per frequency by the
+  right actuator's reach, and the Switch's share of the engine follows that reach with the pad keeping the rest (`pad_boost`). Events play on each actuator's high
+  channel, the engine on its low
   channel at what the ceiling leaves (low + high <= `AMP_CEILING`), following the event's peak with a 50 ms release; there is no side fade.
 - **The fill.** Where the ERM's weak motor was measured to add level under an LRA tone without taking the tone over
   (the seat gets 1.1 x or more beyond the spread, the tone's own size within 15 %, the strongest line still the

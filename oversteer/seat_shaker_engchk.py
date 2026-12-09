@@ -115,6 +115,8 @@ class Chain:
         from .seat_shaker_process import _laws
         synth = ss.Synth()
         synth.set_levels(self.settings['engine'] / 100.0, self.settings['traction'] / 100.0)
+        if self.law is not None:
+            synth.order_hook = lambda cyl, idle, top, car: self.law.order_for(cyl, idle, top, car, pad=self.pad is not None)
         frame = engine_frame(rpm, throttle)
         pad, xo = self.pad, None
         clunk_high = pad is not None and not getattr(pad, 'clunk', True)         # (measured: too short for that pad's motor)

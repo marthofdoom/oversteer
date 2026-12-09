@@ -470,7 +470,6 @@ class HdRelay:
                         wrote = clock()
                 except OSError:
                     pass
-            self.done = True
             # (how it went, for the journal: a relay that wrote nothing, or was sent nothing, is seen here)
             logging.info("seat shaker: the relay to %s ended after %.0f s: %d packets written, %d replaced by a newer one, "
                          "%d refused, %d input reports read%s", self.node, clock() - self.started, self.sent, self.late,
@@ -480,6 +479,7 @@ class HdRelay:
                     close()
                 except OSError:
                     pass
+            self.done = True                            # (after the closes: whoever sees it done finds the shaker's end already refusing writes; set before them it raced the journal line above)
             if self.hung and self.on_hang is not None:
                 try:
                     self.on_hang(self)

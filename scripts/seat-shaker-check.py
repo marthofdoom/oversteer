@@ -33,6 +33,7 @@ import ffb_benchmark  # noqa: E402
 import ffb_tools as tools  # noqa: E402
 from oversteer import seat_shaker as ss  # noqa: E402
 from oversteer import seat_shaker_cal  # noqa: E402
+from oversteer import seat_shaker_engine  # noqa: E402
 from oversteer import seat_shaker_hd as sh  # noqa: E402
 from oversteer import seat_shaker_process as sp  # noqa: E402
 
@@ -435,6 +436,29 @@ def engine_sweep(rig, out, cylinders=None, redline=None):
         out('  law: band %.0f to %.0f Hz; the pad plays what is under the crossover, the Switch what is over it (the sum is the power of both where they overlap)' % law.band)
 
 
+ORDER_CASES = ((4, 7000.0), (4, 8500.0), (6, 7500.0), (8, 7000.0), (8, 8000.0), (10, 9000.0), (12, 9000.0))
+
+
+def engine_orders(rig, out, idle=900.0):
+    """The engine order chosen per car (seat_shaker_engine.engine_order: one for the pad and the Switch) and the share of its rpm range played 1:1, for the usual engines."""
+    from oversteer import seat_shaker_engchk as chk
+    settings = {'engine': 100, 'traction': 100, 'crossover': rig.split, 'strengths': {}, 'outputs': ('pad:', 'hd')}
+    pad = types.SimpleNamespace(curves=rig.curves, starts=rig.starts, feel=rig.feel, knee=None, xmax=1.0, top=rig.top, clunk=True, rig={}, speeds=rig.speeds)
+    law = chk.Chain(settings, pad, rig.hd_item).law
+    if law is None:
+        out('engine orders: no usable law')
+        return
+    lo, hi = law.band
+    out('engine orders, band %.0f to %.0f Hz (idle %.0f rpm): cylinders, redline -> order x firing (per revolution), share of the rpm range 1:1 with a pad (the firing order alone)' % (lo, hi, idle))
+    for cyl, top in ORDER_CASES:
+        fire = (idle / 60.0 * cyl / 2.0, top / 60.0 * cyl / 2.0)
+        order = seat_shaker_engine.engine_order(cyl, fire[0], fire[1], lo, hi, True)
+        out('  %2d cylinders %5.0f rpm: order %.3g (%.3g per revolution), %3.0f %% 1:1 (firing order %3.0f %%; Switch alone: %3.0f %%)'
+            % (cyl, top, order, order * cyl / 2.0, 100.0 * seat_shaker_engine.identity_span(order, *fire, lo, hi, True),
+               100.0 * seat_shaker_engine.identity_span(1.0, *fire, lo, hi, True),
+               100.0 * seat_shaker_engine.identity_span(seat_shaker_engine.engine_order(cyl, fire[0], fire[1], lo, hi, False), *fire, lo, hi, False)))
+
+
 def run(path, engine, traction, out, listing=False, fast=False, rig=None, engine_bands=False):
     meta, samples = ffb_benchmark._walk(path)
     synth, mapper = ss.Synth(), ss.ErmMapper()
@@ -660,18 +684,21 @@ def main():
     p.add_argument('--engine-bands', action='store_true', help="per capture, the engine's felt level (mm/s at the body) per rpm band on the pad and on the Switch before and after the engine law, at the calibrated crossover (needs the stored calibration of the Switch)")
     p.add_argument('--cylinders', type=int, default=None, help='--engine-sweep: the engine synthetic engine\'s cylinders (default 4)')
     p.add_argument('--redline', type=float, default=None, help='--engine-sweep: its redline in rpm (default 8500)')
+    p.add_argument('--engine-orders', action='store_true', help='the engine order chosen per car and the share of its rpm range played 1:1, for common engines')
     p.add_argument('--engine-sweep', action='store_true', help="no capture: the same table for a synthetic engine (4 cylinders, idle 900, redline 8500, full throttle) from 900 to 8000 rpm, and what the right actuator alone plays (an event on the left)")
     p.add_argument('--plausible', action='store_true', help='the protection with the stand-in calibration even where one is stored')
     p.add_argument('--weak-full', type=float, default=WEAK_FULL, help="the stand-in's weak motor at full, as a share of the strong one's (default: from the 2026-12-08 bursts)")
     args = p.parse_args()
-    if not args.captures and not args.engine_sweep:
-        p.error('name a capture, or --engine-sweep')
+    if not args.captures and not args.engine_sweep and not args.engine_orders:
+        p.error('name a capture, --engine-sweep or --engine-orders')
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     with open(LOG, 'w') as log:
         def out(line):
             print(line)
             log.write(line + '\n')
         pooled, evs = {}, {}
+        if args.engine_orders:
+            engine_orders(calibrated(args.plausible, args.weak_full), out)
         if args.engine_sweep:
             engine_sweep(calibrated(args.plausible, args.weak_full), out, args.cylinders, args.redline)
         for c in args.captures:
