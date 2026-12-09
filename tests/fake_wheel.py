@@ -137,6 +137,7 @@ class FakeController:
     apply_countersteer_texture = Gui.apply_countersteer_texture
     apply_countersteer_strength = Gui.apply_countersteer_strength
     apply_countersteer_mapping = Gui.apply_countersteer_mapping
+    apply_countersteer_limit = Gui.apply_countersteer_limit
     apply_countersteer_forza_model = Gui.apply_countersteer_forza_model
     apply_countersteer_forza_spring = Gui.apply_countersteer_forza_spring
     apply_countersteer_rbr_spring = Gui.apply_countersteer_rbr_spring

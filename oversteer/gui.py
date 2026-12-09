@@ -894,6 +894,7 @@ class Gui:
         self.apply_countersteer_rbr_spring()
         self.apply_countersteer_rbr_source()
         self.apply_countersteer_knee()
+        self.apply_countersteer_limit()
         self.apply_countersteer_rbr_cut()
         self.apply_countersteer_caster_floor()
         self.apply_countersteer_engine_feel()
@@ -931,6 +932,11 @@ class Gui:
     def apply_countersteer_rbr_source(self):
         """RBR's force, derived from the physics or NGP's (profile INI only) to the engine."""
         self.ffb_engine.set_rbr_source(self.model.get_countersteer_rbr_source())
+
+    def apply_countersteer_limit(self):
+        """What the 1:1 mapping matches (hands or wheel) and the wheel's usable limit override (0: from the stored calibration) to the engine."""
+        self.ffb_engine.set_match(self.model.get_countersteer_match())
+        self.ffb_engine.set_usable_limit(self.model.get_countersteer_limit() / 100.0)
 
     def apply_countersteer_knee(self):
         """The "1:1 up to" share of the wheel's peak (FFB tab, under the Countersteer switch) to the engine."""
@@ -1293,8 +1299,15 @@ class Gui:
             car_src = _("profile")
         else:
             car_src = _("Forza default") if values.get('game') == 'forza-fh' else _("default")
-        return _("Hand force: rim {rim:.0f} mm ({rim_src}), car wheel {car:.0f} mm ({car_src}), x {rho:.2f}").format(
+        text = _("Hand force: rim {rim:.0f} mm ({rim_src}), car wheel {car:.0f} mm ({car_src}), x {rho:.2f}").format(
             rim=values['rim_mm'], rim_src=rim_src, car=values['car_wheel_mm'], car_src=car_src, rho=values['rho'])
+        if values.get('mapping') == 'real':
+            src = {'override': _("set by you"), 'calibration': _("from the calibration")}.get(values.get('limit_src'), _("default"))
+            text += "\n" + _("Usable limit {limit:.0f} % of the peak ({src}): 1:1 up to {knee:.2f} Nm, eased into the limit above").format(
+                limit=100.0 * values['limit'], src=src, knee=values['knee_nm'])
+            if values.get('one_to_one') is not None:
+                text += "\n" + _("Played exactly 1:1: {share:.0f} % of the last drive").format(share=100.0 * values['one_to_one'])
+        return text
 
     def _position_source(self, device):
         """For the engine: a callable giving the wheel's ABS_X (0..65535) now, None when it can't be read (see

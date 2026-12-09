@@ -1235,6 +1235,12 @@ class GtkUi:
                                  "quarters of the wheel's range. Lower: a stronger squeeze of the heavy moments, more "
                                  "headroom; higher: more of the car's real weight, less room at the top. 30 to 60 %, "
                                  "50 % by default. Saved with the profile.")
+    COUNTERSTEER_MATCH_TOOLTIP = ("Off (default): the force at your hands matches a real car's, so the car's torque is scaled by your "
+                                  "rim over the car's wheel (a smaller rim carries less torque for the same force). On: the torque "
+                                  "at the wheel matches the car's, which a small rim reaches its limit sooner with. Saved with the profile.")
+    COUNTERSTEER_LIMIT_TOOLTIP = ("The share of the wheel's peak torque that counts as its usable limit: the steering torque is played "
+                                  "exactly 1:1 up to 82 % of it and eased into it above. 0: measured from the wheel calibration "
+                                  "(shown in the Hand force lines); a value from 70 to 92 overrides it.")
     COUNTERSTEER_RBR_CUT_TOOLTIP = ("RBR's own force is used below this frequency; faster vibration comes from the Texture "
                                     "settings instead.")
     COUNTERSTEER_ENGINE_FEEL_TOOLTIP = ("How strongly the engine's revs come through the wheel. Over 100 % is stronger than today's level; "
@@ -1431,6 +1437,17 @@ class GtkUi:
         self.countersteer_car_wheel_mm = car
         self._dependent_rows.append(self._setting_row(
             _("Car's steering wheel diameter (mm)"), None, _(self.COUNTERSTEER_RIM_TOOLTIP), (car,)))
+        steering.add(self._dependent_rows[-1])
+        row, self.countersteer_match = self._switch_row(
+            _("Match torque at the wheel"), _(self.COUNTERSTEER_MATCH_TOOLTIP),
+            lambda state: self.controller.model.set_countersteer_match('wheel' if state else 'hands'))
+        self._dependent_rows.append(row)
+        steering.add(row)
+        limit = Gtk.SpinButton.new_with_range(0, 92, 1)
+        limit.connect('value-changed', lambda w: self.controller.model.set_countersteer_limit(w.get_value_as_int()))
+        self.countersteer_limit = limit
+        self._dependent_rows.append(self._setting_row(
+            _("Usable limit override (%)"), None, _(self.COUNTERSTEER_LIMIT_TOOLTIP), (limit,)))
         steering.add(self._dependent_rows[-1])
         self.countersteer_hand_force = self._status_label()
         self._dependent_rows.append(self._setting_row(
@@ -1638,6 +1655,16 @@ class GtkUi:
             return
         if int(self.countersteer_knee.get_value()) != int(value):
             self.countersteer_knee.set_value(int(value))
+
+    def set_countersteer_limit(self, match, limit):
+        """The "Match torque at the wheel" switch (match: 'hands' or 'wheel') and the usable limit override, % (0: automatic); None where the
+        driver has no replace mode."""
+        if not hasattr(self, 'countersteer_match') or match is None or limit is None:
+            return
+        if self.countersteer_match.get_active() != (match == 'wheel'):
+            self.countersteer_match.set_active(match == 'wheel')
+        if self.countersteer_limit.get_value_as_int() != int(limit):
+            self.countersteer_limit.set_value(int(limit))
 
     def set_countersteer_rbr_cut(self, value):
         """The "RBR force cut" corner, 15..120 Hz (None where the driver has no replace mode)."""

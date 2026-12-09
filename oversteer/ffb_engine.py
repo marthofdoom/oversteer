@@ -155,7 +155,9 @@ OVERALL_RBR_CUT = 30                     # "RBR force cut" default (Hz): the low
 RBR_CUT_OFF = 120                        # ... and the top of its range: no filter
 OVERALL_ENGINE_FEEL = 100                # "Engine feel" default (profile key countersteer_engine_feel, %): the engine hum as a share of ffb_texture's EngineHum.CAP, 0 = off
 OVERALL_CASTER_FLOOR = 100               # "Caster in slides" default (profile key countersteer_caster_floor, %): 0 = off
-OVERALL_MAPPING = 'knee'                 # steering mapping default (profile INI only): 'knee' (1:1 up to a knee) or 'classic' (the uniform impedance scale)
+OVERALL_MAPPING = 'real'                 # steering mapping default (profile INI only): 'real' (1:1 to a knee at 82 % of the wheel's usable limit, eased into it above, the same for every car), 'knee' (the older 1:1 to a share of the peak, per-car compression above) or 'classic' (the uniform impedance scale)
+OVERALL_MATCH = 'hands'                  # what 'real' matches: 'hands' (the force at the hands, rho) or 'wheel' (the torque at the wheel, rho 1)
+MATCHES = ('hands', 'wheel')
 OVERALL_FORZA_MODEL = True              # Forza Horizon through the ACR chain (profile INI only: countersteer_forza_model); False: ForzaLightness
 OVERALL_FORZA_SPRING = True             # Forza's driver-side aligning spring (profile INI only: countersteer_forza_spring)
 OVERALL_RBR_SPRING = True               # RBR's driver-side aligning spring, as ACR's (profile INI only: countersteer_rbr_spring); False: column damping and friction only
@@ -610,8 +612,15 @@ class RackForce:
     car_wheel_mm = wheel_torque.CAR_WHEEL_MM   # mm: the car's steering wheel (the profile INI's countersteer_car_wheel_mm)
     strength = 1.0                       # the overall steering strength (the engine's), applied inside rim_share
     knee = wheel_torque.KNEE             # share of the wheel's peak played 1:1 in Nm (the engine's, "1:1 up to")
-    mapping = OVERALL_MAPPING            # the steering mapping (the engine's, the profile INI's countersteer_mapping):
-                                         # 'knee' = 1:1 up to a knee; 'classic' = the uniform impedance scale (share =
+    limit = None                         # the wheel's usable limit as a share of its peak: from the stored calibration or the user's
+                                         # override (wheel_torque.usable_limit), None: TOP. The 'real' mapping's knee is 82 % of it
+    match = OVERALL_MATCH                # 'hands': the car's torque times rho (force at the hands); 'wheel': the torque at the wheel (rho 1)
+    one_s = 0.0                          # seconds of this drive played exactly 1:1 (share of torque / peak, no easing) ...
+    eased_s = 0.0                        # ... and eased into the limit above the knee (the 'real' mapping; reset with the hand force)
+    last_exact = None                    # force()'s last sample was played 1:1 (None: not the 'real' mapping)
+    mapping = OVERALL_MAPPING            # the steering mapping (the engine's, the profile INI's countersteer_mapping): 'real' = 1:1 to a knee
+                                         # at 82 % of the usable limit, tanh above; 'knee' = 1:1 up to a share of the peak, per-car
+                                         # compression above; 'classic' = the uniform impedance scale (share =
                                          # CLASSIC_SCALE x strength x torque / peak, clamped at the budget, no hydraulic
                                          # top end, damping at the same scale)
     pull_on = OVERALL_PULL               # "Drive pull": the scrub couple of the drive's left/right split in the force ...
@@ -1124,7 +1133,7 @@ class RackForce:
         else:
             rho = self.rho()
             torque = self.last_torque if self.last_torque is not None else 0.0
-            share = rho * wheel_torque.rim_share_slope(torque * rho, self.wheel_peak, self.strength, self.top_torque() * rho, self.knee) * self.strength / peak
+            share = rho * self.hand_slope(torque * rho, self.top_torque() * rho) * self.strength / peak
         return self.road_scrub(), FULL * share * slope / ratio
 
     def rim_torque(self, sample, trail=None, scrub=None, ratio=None, assist=None):
@@ -1215,7 +1224,24 @@ class RackForce:
     def rho(self):
         """The hand-force scale of a car's torque on this wheel: rim diameter / the car's wheel diameter (0.797 for 279 /
         350 mm). The hand feels torque / radius, so 1:1 in hand force plays the car's torque times rho (knee mapping)."""
-        return (self.rim_mm() / self.car_wheel_mm)
+        return 1.0 if self.match == 'wheel' else self.rim_mm() / self.car_wheel_mm
+
+    def real(self):
+        """The 'real' (1:1) steering mapping is on."""
+        return self.mapping == 'real'
+
+    def hand_share(self, torque_h, x_top):
+        """The share of full scale for a torque at the hands (Nm, signed, rho applied), under the active non-classic mapping: 'real' (the
+        same for every car) or 'knee' (x_top: the car's top, in hand force)."""
+        if self.real():
+            return wheel_torque.real_share(torque_h, self.wheel_peak, self.strength, self.limit)
+        return wheel_torque.rim_share(torque_h, self.wheel_peak, self.strength, x_top, self.knee)
+
+    def hand_slope(self, torque_h, x_top):
+        """d share / d a of hand_share at this torque (a = strength x |T| / peak)."""
+        if self.real():
+            return wheel_torque.real_share_slope(torque_h, self.wheel_peak, self.strength, self.limit)
+        return wheel_torque.rim_share_slope(torque_h, self.wheel_peak, self.strength, x_top, self.knee)
 
     def damping_scale(self):
         """The column damping's scale: the impedance scale in the classic mapping (a total), the "Column damping" share
@@ -1266,7 +1292,8 @@ class RackForce:
         else:
             rho = self.rho()
             x_top = self.top_torque(ratio, assist) * rho         # the car's top, in hand force at this rim
-            share = wheel_torque.rim_share(torque * rho, self.wheel_peak, self.strength, x_top, self.knee)
+            share = self.hand_share(torque * rho, x_top)
+            self._note_exact(torque * rho, share)
         if self.align_on:
             split = self.align(sample)
             if split is not None:
@@ -1277,8 +1304,7 @@ class RackForce:
                 if classic:
                     k_fs = scale * split['k'] * self.strength / peak
                 else:
-                    k_fs = split['k'] * rho * wheel_torque.rim_share_slope(torque * rho, self.wheel_peak, self.strength,
-                                                                           x_top, self.knee) * self.strength / peak
+                    k_fs = split['k'] * rho * self.hand_slope(torque * rho, x_top) * self.strength / peak
                 # never the only force: near zero slip the spring was 77-105 % of the total and ext_force about 0, a clean
                 # force locked to the wheel's position; held to a share of the total there, ext_force carries the rest
                 tau = min(wheel_torque.TOP, max(self.ALIGN_SHARE_MAX * abs(share), self.ALIGN_TAU_MIN))
@@ -1313,6 +1339,25 @@ class RackForce:
             limit = min(limit, limit + ramp * (FULL * REVERSE_MAX - limit))
         return min(max(FULL * share, -limit), limit)
 
+    def _note_exact(self, torque_h, share):
+        """Whether this sample was played exactly 1:1 (the 'real' mapping: under its knee), and the seconds of each kind (one_s, eased_s)."""
+        if not self.real():
+            self.last_exact = None
+            return
+        peak = self.wheel_peak or wheel_torque.DEFAULT_PEAK_NM
+        exact = abs(share) >= self.strength * abs(torque_h) / peak - 1e-12
+        last, self._exact_at = getattr(self, '_exact_at', None), self._now
+        self.last_exact = exact
+        if last is not None and 0.0 < self._now - last < 0.5:
+            if exact:
+                self.one_s += self._now - last
+            else:
+                self.eased_s += self._now - last
+
+    def one_to_one_share(self):
+        """The share of this drive's counted time played exactly 1:1 (0..1), None before any."""
+        total = self.one_s + self.eased_s
+        return self.one_s / total if total > 0.0 else None
 
     def _kicked(self, sample, share, ratio, assist):
         """The steering share plus Kickback's pulse (ffb_kick)."""
@@ -3220,7 +3265,9 @@ class FfbEngine:
         self._rbr_cut_req = None         # the "RBR force cut" corner (Hz) from the GUI
         self._engine_feel_req = None     # the "Engine feel" share (%) from the GUI
         self._caster_req = None          # the "Caster in slides" share (%) from the GUI
-        self._mapping_req = None         # the steering mapping ('classic' or 'knee') from the GUI
+        self._mapping_req = None         # the steering mapping ('real', 'knee' or 'classic') from the GUI
+        self._match_req = None           # what the 'real' mapping matches ('hands' or 'wheel') from the GUI
+        self._limit_req = None           # the user's override of the wheel's usable limit (share of its peak); None: from the stored calibration
         self._pull_req = None            # "Drive pull": (on, level %) from the GUI
         self._kick_req = None            # "Kickback": (on, level %) from the GUI
         self._gear_req = None            # "Gear guard": (on, level %, wheel drive type) from the GUI
@@ -3337,6 +3384,7 @@ class FfbEngine:
         self._taken_skipped = 0          # self.skipped at the take-over (the release log says how many since)
         self._hand = ffb_handforce.HandForce()   # this drive's hand force in N (logged at the hand-back)
         self._hand_t = None              # the last sample time counted in it
+        self._one_last = None            # the share of the previous drive played exactly 1:1 (the 'real' mapping), None before one
         self._hand_last = ''             # the previous drive's summary (the next take-over's line says it)
         self._lag = 0.0                  # s the engine was behind the newest sample when it took it
         self._verdict = Verdict('none', 'no-telemetry', None, 0.0, None)
@@ -3445,10 +3493,30 @@ class FfbEngine:
         self._wake.set()
 
     def set_mapping(self, value):
-        """The steering mapping (profile INI only): 'knee' (1:1 in Nm up to the knee, compressed above, hydraulic top
-        end) or 'classic' (the uniform impedance scale, the feel before the knee)."""
-        self._mapping_req = 'classic' if value == 'classic' else 'knee'
+        """The steering mapping (profile INI only): 'real' (the default: 1:1 to a knee at 82 % of the wheel's usable limit, eased into it above,
+        the same for every car), 'knee' (1:1 in Nm up to the knee share of the peak, a per-car compression above) or 'classic' (the uniform
+        impedance scale, the feel before the knee)."""
+        self._mapping_req = value if value in ('classic', 'knee') else 'real'
         self._wake.set()
+
+    def set_match(self, value):
+        """What the 'real' mapping matches: 'hands' (the force at the hands: the car's torque times rho, the default) or 'wheel' (the torque
+        at the wheel, rho 1)."""
+        self._match_req = value if value in MATCHES else OVERALL_MATCH
+        self._wake.set()
+
+    def set_usable_limit(self, share):
+        """The user's override of the wheel's usable limit as a share of its peak, None (or 0): the stored calibration's (usable_limit)."""
+        self._limit_req = wheel_torque.usable_limit(share) if share else None
+        self._wake.set()
+
+    def usable_limit(self):
+        """(the limit the steering force is played to, as a share of the wheel's peak; where it came from: 'override', 'calibration' or
+        'default'). The calibration's is read off its torque curve (wheel_torque.limit_from_result), the default is TOP."""
+        if self._limit_req is not None:
+            return self._limit_req, 'override'
+        auto = wheel_torque.limit_from_result(self._wheel_req) if self._wheel_req else None
+        return (auto, 'calibration') if auto is not None else (None, 'default')
 
     def set_forza_model(self, on):
         """Forza Horizon (profile INI only, countersteer_forza_model): True plays Countersteer's own force through the ACR
@@ -3532,7 +3600,9 @@ class FfbEngine:
         car_set = req is not None and req != wheel_torque.CAR_WHEEL_MM
         return {'rim_mm': rack.rim_mm(), 'rim_src': 'profile' if rack.rim_user else 'table' if rack.wheel_rim else 'default',
                 'car_wheel_mm': rack.car_wheel_mm, 'car_src': 'profile' if car_set else 'default', 'rho': rack.rho(),
-                'game': game}
+                'game': game, 'mapping': rack.mapping, 'match': rack.match, 'limit': wheel_torque.usable_limit(rack.limit), 'limit_src': self.usable_limit()[1],
+                'knee_nm': wheel_torque.real_knee_nm(rack.wheel_peak, rack.limit),
+                'one_to_one': rack.one_to_one_share() if rack.one_to_one_share() is not None else self._one_last}
 
     def details(self):
         """What the FFB tab's read-only lines show besides the status (gui.countersteer_details), as plain values: the
@@ -3825,6 +3895,13 @@ class FfbEngine:
         if self._mapping_req is not None:
             for rack in (self.model, self.rbr_rack, self.forza_rack):
                 rack.mapping = self._mapping_req
+        if self._match_req is not None:
+            for rack in (self.model, self.rbr_rack, self.forza_rack):
+                rack.match = self._match_req
+        limit = self.usable_limit()[0]
+        for rack in (self.model, self.rbr_rack, self.forza_rack):
+            if rack.limit != limit:
+                rack.limit = limit
         if self._pull_req is not None:
             for rack in (self.model, self.rbr_rack, self.forza_rack):
                 rack.pull_on, rack.pull_level = self._pull_req[0], self._pull_req[1] / 100.0
@@ -4367,10 +4444,26 @@ class FfbEngine:
         return '%s, a big force reversal %s%s' % ('%.0f %%' % self._gear_level if self._gear_on else 'off', ffb_delay.text(ms),
                                                   ' (over the %.0f ms soft limit)' % ffb_delay.DELAY_SOFT_MS if ffb_delay.over_soft(ms) else '')
 
+    def _one_take(self):
+        """The share of the drive played exactly 1:1 (all racks, None where none was counted); the counts start over and the share is kept as
+        the last drive's (`_one_last`, the FFB tab shows it)."""
+        racks = (self.model, self.rbr_rack, self.forza_rack)
+        one, eased = sum(r.one_s for r in racks), sum(r.eased_s for r in racks)
+        for r in racks:
+            r.one_s = r.eased_s = 0.0
+            r._exact_at = None
+        share = one / (one + eased) if one + eased > 0.0 else None
+        if share is not None:
+            self._one_last = share
+        return share
+
     def _hand_report(self):
         """' ; hand force ...' for the drive just ended (once: the summary starts over), '' when nothing was counted."""
         text = self._hand.take()
         self._hand_t = None
+        share = self._one_take()
+        if share is not None:
+            text += ('; ' if text else '') + 'played exactly 1:1 %.0f %% of the time' % (100.0 * share)
         if text:
             self._hand_last = text
             return '; ' + text
@@ -5077,6 +5170,7 @@ class FfbEngine:
         self._hold_f, self._hold_at, self._taken_skipped = 1.0, None, self.skipped
         self._hand.reset()
         self._hand_t = None
+        self._one_take()
         self._read_gains()
         if self._mode == 'rbr':
             k = self.rbr_rack

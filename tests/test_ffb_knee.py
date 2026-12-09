@@ -104,3 +104,97 @@ def test_the_top_torque_follows_the_class():
     assert rack.top_torque() == 2.0
     cp.set_power_class('off')
     assert rack.top_torque() != 2.0 and rack.top_torque() != 7.0                    # unassisted: its own p99-based top
+
+
+# --- the 1:1 mapping ('real': wheel_torque.real_share) ---
+
+def test_real_is_exactly_1_to_1_up_to_82_percent_of_the_usable_limit_and_tanh_above():
+    peak = 3.08
+    k = wt.real_knee_nm(peak)
+    assert k == pytest.approx(0.82 * 0.92 * peak)
+    for x in (0.0, 0.5, 1.5, 2.3, k):
+        assert wt.real_share(x, peak) == pytest.approx(x / peak, abs=1e-12)
+        assert wt.real_share(-x, peak) == pytest.approx(-x / peak, abs=1e-12)
+    top = 0.92
+    span = top - 0.82 * top
+    for x in (2.5, 2.83, 3.0, 15.0):
+        a = x / peak
+        assert wt.real_share(x, peak) == pytest.approx(0.82 * top + span * math.tanh((a - 0.82 * top) / span))
+        assert wt.real_share(x, peak) <= top                                            # (a float saturates far out)
+    assert wt.real_share(4.0, peak) < top
+    assert wt.real_share(1e6, peak) * peak == pytest.approx(2.83, abs=0.01)           # asymptote: 0.92 x peak
+    assert wt.real_share(2.83, peak) * peak == pytest.approx(2.71, abs=0.01)
+
+
+def test_real_is_the_same_for_every_car_monotone_with_a_continuous_slope_and_no_hard_clip():
+    peak = 3.08
+    k = wt.real_knee_nm(peak)
+    xs = [i * 0.01 for i in range(0, 600)]
+    shares = [wt.real_share(x, peak) for x in xs]
+    assert all(b > a for a, b in zip(shares, shares[1:]))                              # strictly: no flat top
+    eps = 1e-6
+    assert (wt.real_share(k + eps, peak) - wt.real_share(k - eps, peak)) / (2 * eps) * peak == pytest.approx(1.0, rel=1e-3)
+    for x in (0.4, 1.9, 2.6, 3.4):
+        h = 1e-5
+        d = (wt.real_share(x + h, peak) - wt.real_share(x - h, peak)) / (2 * h) * peak
+        assert wt.real_share_slope(x, peak) == pytest.approx(d, rel=1e-3)
+    assert wt.real_share_slope(1.0, peak) == 1.0 and wt.real_share_slope(20.0, peak) < 1e-6
+
+
+def test_real_follows_the_usable_limit_and_the_strength_acts_before_the_mapping():
+    assert wt.usable_limit(None) == wt.TOP and wt.usable_limit(0.5) == wt.LIMIT_FLOOR and wt.usable_limit(2.0) == wt.TOP
+    assert wt.real_knee_nm(3.08, 0.8) == pytest.approx(0.82 * 0.8 * 3.08)
+    assert wt.real_share(4.0, 3.08, 1.0, 0.8) < 0.8
+    assert wt.real_share(1.0, 3.08, 0.5) == pytest.approx(0.5 / 3.08)
+
+
+def test_the_usable_limit_is_read_off_the_calibrations_torque_curve():
+    knots = [0.0, 0.06, 0.1, 0.25, 0.4, 0.6, 0.8, 0.9, 1.0]
+    stored = {'knots': knots, 'curve': [0.0, 0.0006, 0.0444, 0.2453, 0.5504, 0.6696, 0.8546, 0.9396, 1.0]}
+    assert wt.limit_from_result(stored) == pytest.approx(0.92, abs=0.011)
+    early = {'knots': [0.0, 0.2, 0.4, 0.6, 0.8, 1.0], 'curve': [0.0, 0.2, 0.4, 0.6, 0.65, 0.7]}      # saturates past 0.6
+    assert 0.7 <= wt.limit_from_result(early) < 0.92
+    assert wt.limit_from_result({}) is None and wt.limit_from_result({'knots': [0, 1], 'curve': [0, 1]}) is None
+    assert wt.pathway_of({'pathway': 'gear'}) == 'gear' and wt.pathway_of({'pathway': 'x'}) is None and wt.pathway_of(None) is None
+
+
+def _rack(**kw):
+    rack = fe.RackForce()
+    rack.wheel_peak = 3.08
+    for k, v in kw.items():
+        setattr(rack, k, v)
+    return rack
+
+
+def test_the_rack_plays_the_real_mapping_by_default_with_rho_or_at_the_wheel_and_counts_the_exact_time():
+    rack = _rack()
+    assert rack.mapping == 'real' and rack.rho() == pytest.approx(279.0 / 350.0)
+    rack.match = 'wheel'
+    assert rack.rho() == 1.0
+    rack = _rack()
+    rack._now = 0.0
+    for torque_h, t in ((1.0, 0.01), (1.5, 0.02), (9.0, 0.03), (9.0, 0.04)):
+        rack._now = t
+        share = rack.hand_share(torque_h, None)
+        rack._note_exact(torque_h, share)
+    assert rack.one_s == pytest.approx(0.01) and rack.eased_s == pytest.approx(0.02)
+    assert rack.one_to_one_share() == pytest.approx(1.0 / 3.0)
+    rack.mapping = 'knee'
+    assert rack.hand_share(2.0, 5.0) == wt.rim_share(2.0, 3.08, 1.0, 5.0, rack.knee)
+
+
+def test_the_engine_takes_the_limit_from_the_calibration_unless_overridden():
+    engine = fe.FfbEngine()
+    assert engine.usable_limit() == (None, 'default')
+    engine.set_wheel_result({'knots': [0.0, 0.2, 0.4, 0.6, 0.8, 1.0], 'curve': [0.0, 0.2, 0.4, 0.6, 0.65, 0.7], 'pathway': 'gear'})
+    lim, src = engine.usable_limit()
+    assert src == 'calibration' and 0.7 <= lim < 0.92
+    engine._requests(0.0)
+    assert engine.model.limit == lim
+    engine.set_usable_limit(0.8)
+    assert engine.usable_limit() == (0.8, 'override')
+    engine.set_usable_limit(0.0)
+    assert engine.usable_limit()[1] == 'calibration'
+    engine.set_match('wheel')
+    engine._requests(0.0)
+    assert engine.model.match == 'wheel' and engine.model.rho() == 1.0

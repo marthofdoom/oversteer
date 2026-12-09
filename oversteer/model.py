@@ -7,7 +7,9 @@ from . import wheel_torque
 
 STRENGTH_MIN = 0                     # Countersteer's overall steering strength, %
 STRENGTH_MAX = 130
-MAPPINGS = ('knee', 'classic')       # steering mapping (profile INI only): 1:1 up to a knee and compressed above (default), or the uniform impedance scale
+MAPPINGS = ('real', 'knee', 'classic')   # steering mapping (profile INI only): 1:1 to a knee at 82 % of the wheel's usable limit, eased above (default), the older per-car knee, or the uniform impedance scale
+MATCHES = ('hands', 'wheel')     # what the real mapping matches: the force at the hands (default) or the torque at the wheel
+LIMIT_MIN, LIMIT_MAX = 70, 92    # the usable-limit override, % of the wheel's peak (0: from the stored calibration)
 GEAR_FLIP_RANGE = (3, 30)            # "Gear flip point", % of full scale (ffb_gear.GEAR_FLIP_RANGE)
 # Keys of older profiles, dropped without a word at the next save. countersteer_column_damping meant a total with the wheel's
 # own damping included (0 was off, 5-15 took damping out); countersteer_column_added, on top of the wheel's own, replaces it
@@ -89,6 +91,8 @@ class Model:
         'countersteer_caster_floor': None,
         'countersteer_engine_feel': None,
         'countersteer_mapping': None,
+        'countersteer_match': None,
+        'countersteer_limit': None,
         'countersteer_forza_model': None,
         'countersteer_forza_spring': None,
         'countersteer_rbr_spring': None,
@@ -176,6 +180,8 @@ class Model:
         'countersteer_caster_floor': 'integer',
         'countersteer_engine_feel': 'integer',
         'countersteer_mapping': 'string',
+        'countersteer_match': 'string',
+        'countersteer_limit': 'integer',
         'countersteer_forza_model': 'boolean',
         'countersteer_forza_spring': 'boolean',
         'countersteer_rbr_spring': 'boolean',
@@ -344,7 +350,7 @@ class Model:
     def _texture_defaults(cls, supported, usb_id=None, drive_override=None):
         from .ffb_addon import STRENGTH
         from .ffb_rbr import LINEARITY
-        from .ffb_engine import OVERALL_STRENGTH as OVERALL, OVERALL_KNEE, OVERALL_MAPPING, OVERALL_PULL, OVERALL_PULL_LEVEL, \
+        from .ffb_engine import OVERALL_STRENGTH as OVERALL, OVERALL_KNEE, OVERALL_MAPPING, OVERALL_MATCH, OVERALL_PULL, OVERALL_PULL_LEVEL, \
             OVERALL_COLUMN_DAMPING, OVERALL_FORZA_MODEL, OVERALL_FORZA_SPRING, OVERALL_RBR_SPRING, OVERALL_RBR_SOURCE, OVERALL_RBR_CUT, OVERALL_CASTER_FLOOR, OVERALL_ENGINE_FEEL
         from .ffb_kick import OVERALL_KICK, OVERALL_KICK_LEVEL
         from .ffb_texture import LEVEL
@@ -357,6 +363,8 @@ class Model:
                 'countersteer_caster_floor': OVERALL_CASTER_FLOOR if supported else None,
                 'countersteer_engine_feel': OVERALL_ENGINE_FEEL if supported else None,
                 'countersteer_mapping': OVERALL_MAPPING if supported else None,
+                'countersteer_match': OVERALL_MATCH if supported else None,
+                'countersteer_limit': 0 if supported else None,      # 0: from the stored calibration
                 'countersteer_forza_model': OVERALL_FORZA_MODEL if supported else None,
                 'countersteer_forza_spring': OVERALL_FORZA_SPRING if supported else None,
                 'countersteer_rbr_spring': OVERALL_RBR_SPRING if supported else None,
@@ -581,6 +589,10 @@ class Model:
             data['countersteer_gear_flip'] = min(max(data['countersteer_gear_flip'], GEAR_FLIP_RANGE[0]), GEAR_FLIP_RANGE[1])
         if data['countersteer_mapping'] is not None and data['countersteer_mapping'] not in MAPPINGS:
             data['countersteer_mapping'] = MAPPINGS[0]
+        if data['countersteer_match'] is not None and data['countersteer_match'] not in MATCHES:
+            data['countersteer_match'] = MATCHES[0]
+        if data['countersteer_limit'] is not None:
+            data['countersteer_limit'] = 0 if data['countersteer_limit'] <= 0 else min(max(data['countersteer_limit'], LIMIT_MIN), LIMIT_MAX)
 
         self.data = data
         self.save_reference_values()
@@ -899,8 +911,8 @@ class Model:
         return OVERALL_ENGINE_FEEL if value is None else value
 
     def set_countersteer_mapping(self, value):
-        """The steering mapping (profile INI only, no control): 'knee' (1:1 up to the knee, compressed above, the default) or
-        'classic' (the uniform impedance scale)."""
+        """The steering mapping (profile INI only, no control): 'real' (1:1 to a knee at 82 % of the wheel's usable limit, eased above, the
+        default), 'knee' (1:1 up to a share of the peak, a per-car compression above) or 'classic' (the uniform impedance scale)."""
         value = value if value in MAPPINGS else MAPPINGS[0]
         if self.set_if_changed('countersteer_mapping', value) and self.ui is not None:
             self.ui.controller.apply_countersteer_mapping()
@@ -909,6 +921,27 @@ class Model:
         from .ffb_engine import OVERALL_MAPPING
         value = self.data.get('countersteer_mapping')
         return value if value in MAPPINGS else OVERALL_MAPPING
+
+    def set_countersteer_match(self, value):
+        """What the real mapping matches: 'hands' (the force at the hands, default) or 'wheel' (the torque at the wheel)."""
+        value = value if value in MATCHES else MATCHES[0]
+        if self.set_if_changed('countersteer_match', value) and self.ui is not None:
+            self.ui.controller.apply_countersteer_limit()
+
+    def get_countersteer_match(self):
+        from .ffb_engine import OVERALL_MATCH
+        value = self.data.get('countersteer_match')
+        return value if value in MATCHES else OVERALL_MATCH
+
+    def set_countersteer_limit(self, value):
+        """The wheel's usable limit override, LIMIT_MIN..LIMIT_MAX % of its peak; 0: from the stored wheel calibration."""
+        value = 0 if int(value) <= 0 else min(max(int(value), LIMIT_MIN), LIMIT_MAX)
+        if self.set_if_changed('countersteer_limit', value) and self.ui is not None:
+            self.ui.controller.apply_countersteer_limit()
+
+    def get_countersteer_limit(self):
+        value = self.data.get('countersteer_limit')
+        return 0 if value is None else value
 
     def set_countersteer_forza_model(self, value):
         """Forza Horizon (profile INI only, no control): True plays Countersteer's own force through the ACR chain, False keeps the
@@ -1680,6 +1713,7 @@ class Model:
         self.ui.set_countersteer_ffb(data['countersteer_ffb'])
         self.ui.set_countersteer_strength(data['countersteer_strength'])
         self.ui.set_countersteer_knee(data['countersteer_knee'])
+        self.ui.set_countersteer_limit(data['countersteer_match'], data['countersteer_limit'])
         self.ui.set_countersteer_rbr_cut(data['countersteer_rbr_cut'])
         self.ui.set_countersteer_caster_floor(data['countersteer_caster_floor'])
         self.ui.set_countersteer_engine_feel(data['countersteer_engine_feel'])

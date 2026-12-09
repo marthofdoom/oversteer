@@ -558,10 +558,10 @@ def test_the_model_clamps_the_column_added_setting_to_0_100_and_defaults_it_to_1
     assert model.get_countersteer_column_added() == 0
 
 
-def test_the_engine_setter_switches_the_mapping_and_the_profile_defaults_are_knee_with_the_drive_pull_and_kick_on_at_100():
+def test_the_engine_setter_switches_the_mapping_and_the_profile_defaults_are_real_with_the_drive_pull_and_kick_on_at_100():
     from oversteer.model import Model
     engine = fe.FfbEngine()
-    assert engine.model.mapping == 'knee' and engine.model.pull_on is True and engine.model.pull_level == 1.0
+    assert engine.model.mapping == 'real' and engine.model.pull_on is True and engine.model.pull_level == 1.0
     assert engine.model.kick_on is True and engine.model.kick_level == 1.0
     engine.set_mapping('classic')                    # the profile INI's countersteer_mapping = classic
     engine._requests(0.0)
@@ -569,14 +569,18 @@ def test_the_engine_setter_switches_the_mapping_and_the_profile_defaults_are_kne
     engine.set_mapping('knee')
     engine._requests(0.0)
     assert engine.model.mapping == 'knee'
+    engine.set_mapping('real')
+    engine._requests(0.0)
+    assert engine.model.mapping == 'real'
     engine.set_drive_pull(True, 50)
     engine._requests(0.0)
     assert engine.model.pull_on and engine.model.pull_level == 0.5
     data = Model._texture_defaults(True)
-    assert data['countersteer_mapping'] == 'knee' and data['countersteer_drive_pull'] is True
+    assert data['countersteer_mapping'] == 'real' and data['countersteer_match'] == 'hands' and data['countersteer_limit'] == 0
+    assert data['countersteer_drive_pull'] is True
     assert data['countersteer_drive_pull_level'] == 100
     assert data['countersteer_kick'] is True and data['countersteer_kick_level'] == 100
-    assert fe.OVERALL_MAPPING == 'knee' and fe.OVERALL_PULL is True and fe.OVERALL_PULL_LEVEL == 100
+    assert fe.OVERALL_MAPPING == 'real' and fe.OVERALL_PULL is True and fe.OVERALL_PULL_LEVEL == 100
     m = Model.__new__(Model)                         # a profile with the kick on and no level: the level default applies
     m.data = {'countersteer_kick': True}
     assert m.get_countersteer_kick() is True and m.get_countersteer_kick_level() == 100
@@ -731,8 +735,10 @@ def test_the_hand_force_line_names_forza_s_default_and_never_claims_detection():
     gui.ffb_engine = fe.FfbEngine()
     gui.ffb_engine.usb_id = '046d:c24f'
     text = gui.countersteer_hand_force()
-    assert text == "Hand force: rim 279 mm (wheel table), car wheel 350 mm (default), x 0.80"
+    lines = text.split("\n")
+    assert lines[0] == "Hand force: rim 279 mm (wheel table), car wheel 350 mm (default), x 0.80"
+    assert lines[1] == "Usable limit 92 % of the peak (default): 1:1 up to 2.32 Nm, eased into the limit above"
     gui.ffb_engine._verdict = gui.ffb_engine._verdict._replace(game='forza-fh')
     assert gui.ffb_engine.forza_rack.car_wheel_mm == fe.FORZA_CAR_WHEEL_MM
-    assert gui.countersteer_hand_force() == "Hand force: rim 279 mm (wheel table), car wheel 375 mm (Forza default), x 0.74"
+    assert gui.countersteer_hand_force().split("\n")[0] == "Hand force: rim 279 mm (wheel table), car wheel 375 mm (Forza default), x 0.74"
     assert 'detected' not in text

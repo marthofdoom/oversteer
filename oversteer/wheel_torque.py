@@ -1,6 +1,7 @@
 """The peak torque (Nm at the rim) of the wheels Countersteer FFB may play on, keyed by USB id (wheel_ids), for the
-physical target in ffb_engine.RackForce: the driver's torque at the rim of a real car, played 1:1 in Nm up to the
-KNEE share of the wheel's peak and compressed above it (rim_share), so the car's top torque lands at STEER_BUDGET.
+physical target in ffb_engine.RackForce: the driver's torque at the rim of a real car, played 1:1 in Nm up to a knee at
+REAL_KNEE (82 %) of the wheel's usable limit and eased into that limit above it, the same for every car (real_share);
+the older mapping (rim_share: 1:1 to the KNEE share of the peak, a per-car log compression above it) stays as 'knee'.
 
 Only a wheel on the new-lg4ff driver takes ext_force, so only those are `usable`; the rest are listed for later.
 A wheel not here (or not usable) gets None, and the target then assumes the 3.08 Nm class (DEFAULT_PEAK_NM: the
@@ -21,6 +22,8 @@ TOP = 0.92                               # share the compression lands the car's
                                          # texture's 0.08 cap, so texture never clips; JND steps above the knee 7.9 against 5.3
                                          # at 0.75, no derating on marth's captures (~/.cache/ffb-compress); STEER_BUDGET is
                                          # the classic mapping's clamp only
+REAL_KNEE = 0.82                         # share of the wheel's usable limit played exactly 1:1 (real_share)
+LIMIT_FLOOR = 0.70                       # the usable limit (share of the peak) a stored calibration may lower TOP to, no further
 C_U0 = 0.25                              # the compression's early-bend width in the log domain, as a share of ln(TOP / knee)
 
 
@@ -180,3 +183,79 @@ def rim_share_slope(torque_nm, peak_nm=None, strength=1.0, x_top=None, knee=KNEE
     if share >= TOP:
         return 0.0
     return (gamma + (1.0 - gamma) * math.exp(-u / u0)) * share / a
+
+
+def usable_limit(limit=None):
+    """The wheel's usable limit as a share of its peak: `limit` (from the stored calibration, or the user's override)
+    clamped to LIMIT_FLOOR..TOP, TOP (the hanging-weight measure on the G29, 0.92) without one."""
+    if limit is None or isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit):
+        return TOP
+    return min(max(float(limit), LIMIT_FLOOR), TOP)
+
+
+def real_knee_nm(peak_nm=None, limit=None):
+    """The torque (Nm at the hands' rim) up to which real_share plays 1:1: REAL_KNEE of the usable limit."""
+    return REAL_KNEE * usable_limit(limit) * (peak_nm or DEFAULT_PEAK_NM)
+
+
+def real_share(torque_nm, peak_nm=None, strength=1.0, limit=None):
+    """The torque at the hands (Nm, signed) as a share of the wheel's full scale (signed), "1:1 mode": exactly
+    strength x T / peak up to the knee k = REAL_KNEE x usable limit, above it k + span tanh((a - k) / span) with
+    span = limit - k, so the slope is continuous (1) at the knee and the share approaches the limit and never reaches
+    it. Independent of the car: no p99, no hydraulic top end, no hard clip anywhere."""
+    peak = peak_nm or DEFAULT_PEAK_NM
+    top = usable_limit(limit)
+    k = REAL_KNEE * top
+    span = top - k
+    a = strength * abs(torque_nm) / peak
+    share = a if a <= k else k + span * math.tanh((a - k) / span)
+    return math.copysign(share, torque_nm)
+
+
+def real_share_slope(torque_nm, peak_nm=None, strength=1.0, limit=None):
+    """d share / d a of real_share at this torque: 1 up to the knee, 1 / cosh^2 above it."""
+    peak = peak_nm or DEFAULT_PEAK_NM
+    top = usable_limit(limit)
+    k = REAL_KNEE * top
+    span = top - k
+    a = strength * abs(torque_nm) / peak
+    return 1.0 if a <= k else 1.0 / math.cosh((a - k) / span) ** 2
+
+
+SLOPE_FALL = 0.70                        # the usable limit is where the torque curve's local slope falls under this share of its mid-range median
+
+
+def limit_from_result(result):
+    """The wheel's usable limit (share of its peak) from a stored calibration result's torque curve (`knots`: the command, `curve`: the
+    relative torque, 1 at full command): where the local slope, read at the midpoints of the knot segments, falls under SLOPE_FALL of its
+    median over the 0.3..0.8 command range (linear between midpoints), clamped by usable_limit. None without a usable curve."""
+    try:
+        knots = [float(k) for k in result['knots']]
+        curve = [float(v) for v in result['curve']]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if len(knots) != len(curve) or len(knots) < 5 or not all(math.isfinite(v) for v in knots + curve) or knots != sorted(knots):
+        return None
+    mids, slopes = [], []
+    for i in range(len(knots) - 1):
+        dk = knots[i + 1] - knots[i]
+        if dk > 0.0:
+            mids.append(0.5 * (knots[i] + knots[i + 1]))
+            slopes.append((curve[i + 1] - curve[i]) / dk)
+    mid = sorted(v for m, v in zip(mids, slopes) if 0.3 <= m <= 0.8)
+    if not mid or mid[len(mid) // 2] <= 0.0:
+        return None
+    limit = SLOPE_FALL * mid[len(mid) // 2]
+    for i in range(len(mids)):
+        if mids[i] > 0.8 and slopes[i] < limit:
+            if i == 0 or slopes[i - 1] <= slopes[i]:
+                return usable_limit(mids[i])
+            frac = (slopes[i - 1] - limit) / (slopes[i - 1] - slopes[i])
+            return usable_limit(mids[i - 1] + frac * (mids[i] - mids[i - 1]))
+    return TOP
+
+
+def pathway_of(result):
+    """The measurement pathway of a stored calibration result ('gear', 'belt', 'direct'), None where there is none."""
+    value = result.get('pathway') if isinstance(result, dict) else None
+    return value if value in DRIVE_TYPES else None
