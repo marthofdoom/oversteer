@@ -1886,6 +1886,8 @@ def test_the_synth_uses_the_measured_laws_delay_and_fill():
     assert [falling.step(m, t) for m, t in ((0.0, 0.0), (0.8, 0.01), (0.45, 0.03), (0.45, 0.05), (0.45, 0.07))] == [0.0, 1.0, 1.0, 1.0, 0.45]    # (till 0.06)
     shorter = sp.Kick(((0.45, 0.06), (0.8, 0.13)))
     assert [shorter.step(m, t) for m, t in ((0.0, 0.0), (0.8, 0.01), (0.45, 0.08), (0.8, 0.09))] == [0.0, 1.0, 0.45, 0.8]       # (the time for 0.45 is past: no kick, not resumed)
+    again = sp.Kick(((0.45, 0.06), (0.8, 0.13)))
+    assert [again.step(m, t) for m, t in ((0.0, 0.0), (0.8, 0.01), (0.3, 0.02), (0.8, 0.03), (0.8, 0.04))] == [0.0, 1.0, 0.3, 0.8, 0.8]       # (a kick that ended is not re-armed by a rise)
     dropped = sp.Kick(((0.45, 0.06), (0.8, 0.13)))
     assert [dropped.step(m, t) for m, t in ((0.0, 0.0), (0.8, 0.01), (0.3, 0.02))] == [0.0, 1.0, 0.3]       # (under the lowest: ends now)
     assert cal.erm_fall({'motors': {'strong': {'fall_37': 0.21}, 'weak': {'fall_37': 'x'}}}) == (0.21, None) and cal.erm_fall(None) == (None, None)

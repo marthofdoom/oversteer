@@ -133,7 +133,7 @@ class Kick:
     def __init__(self, table, rest=None):
         self.table = sorted((float(t), float(s)) for t, s in table)
         self.rest = _cal.KICK_REST if rest is None else rest
-        self.until, self.began, self.off_since, self.last = None, None, float('-inf'), 0.0
+        self.until, self.began, self.off_since, self.last, self.kicked = None, None, float('-inf'), 0.0, False
 
     def seconds(self, magnitude):
         """The kick's time at this commanded magnitude (0: none)."""
@@ -147,7 +147,7 @@ class Kick:
     def step(self, magnitude, now):
         if magnitude <= 0.0:
             self.until = self.began = None
-            self.last = 0.0
+            self.last, self.kicked = 0.0, False
             if self.off_since is None:
                 self.off_since = now
             return magnitude
@@ -155,13 +155,17 @@ class Kick:
             if now - self.off_since >= self.rest - 1e-9:
                 self.began, self.until = now, now
             self.off_since = None
-        if self.began is not None and now - self.began <= _cal.KICK_MAX_S + 1e-9 and (self.until is None or now < self.until - 1e-9 or self.until == self.began):
+        if self.began is not None and now - self.began <= _cal.KICK_MAX_S + 1e-9:
             wanted = self.began + self.seconds(magnitude)
             # (rising: the longest asked so far holds; falling: the kick ends at the time for the magnitude now, or now)
-            self.until = max(self.until if self.until is not None else self.began, wanted) if magnitude >= self.last else wanted
+            self.until = max(self.until, wanted) if magnitude >= self.last else wanted
         self.last = magnitude
         if self.until is not None and now < self.until - 1e-9:
+            self.kicked = True
             return max(magnitude, 1.0)
+        if self.kicked:                                      # (a kick that has ended is not begun again: the rotor turns)
+            self.began = self.until = None
+            self.kicked = False
         return magnitude
 
 
