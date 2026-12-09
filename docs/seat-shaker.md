@@ -45,15 +45,25 @@ not clear, it plays as before):
   perceptual window (about 25-50 ms) best effort, so the synth's attack is 4 ms (`ATTACK_S`), an event's first pulse is always on, RBR's
   segment window does not hold a rise back (`_Segments.FAST_CONFIRM`), and the pad keeps its kick. `--engine-check` ends with two pad-onset steps
   (from rest, and while turning at the engine's level) and prints ms to 10 % and 63 % of the step read on the phone.
-  Engine law (2026-12-09): ONE engine order per car, used by the synth for every output (`Synth.order`, so the pad and the Switch play the same pitch and
-  the pad<->Switch handover is continuous): the true firing order unless a lower real order (k / 2 per revolution) plays at least `ORDER_GAIN` (10 points) more of the
-  rpm range 1:1 across pad and Switch together (`identity_span`: where the order's own frequency is under hi / 1.1; a pad plays its true pitch wherever the
-  crossover gives it the content, never clamped), the highest within that of the best; logged per car. `--engine-orders` prints the choice: 4 cylinders to 7000 rpm
-  0.75, to 8500 rpm 0.5; 6 to 7500 0.5; V8 to 7000 0.375, to 8000 0.25; V10/V12 to 9000 0.2 / 0.167. The Switch's tone is that frequency in the band (1:1 between
-  1.1 x lo and hi / 1.1, exponential slope-1 knees to idle and redline: the lower knee only shapes the Switch's leftover share), the band is cut per frequency by the
-  right actuator's reach, and the Switch's share of the engine follows that reach with the pad keeping the rest (`pad_boost`). Events play on each actuator's high
-  channel, the engine on its low
-  channel at what the ceiling leaves (low + high <= `AMP_CEILING`), following the event's peak with a 50 ms release; there is no side fade.
+  Engine law (2026-12-09): ONE engine order per car (`EngineLaw.order_for`, the cache kept across the Switch's closes and reopens), chosen only once the car's range is
+  KNOWN (the game's `max_rpm`, latched: ACR sends it in about half its packets; or a learnt limiter), never from the highest rpm seen so far (that made two replays of one
+  RBR drive choose 1.0 and 0.75 by where each started); until then order 1, then the pitch moves to it over about 1 s (the car's first update with its range snaps). The true
+  firing order unless a lower real order (k / 2 per revolution) plays at least `ORDER_GAIN` (10 points) more of the rpm range 1:1 across pad and Switch together
+  (`identity_span`), the highest within that of the best; logged per car. `--engine-orders` prints the choice. The order sets PITCH only: the pad's wave plays the true
+  firing frequency up to `PAD_PITCH_KNEE` (90 Hz) and over it the order compresses it to land the redline on `PAD_PITCH_TOP` (inside the pad's low path: `pad_pitch`), and the
+  pad's LEVEL is the felt law's (`HdMapper.pad_engine_gain`: the crossover's low share at the TRUE firing frequency, or sqrt(1 - reach^2) where the Switch cannot reach the level at
+  its tone, over the low path's weight at the wave's frequency): the same at every rpm whatever the order, and what the Switch cannot reach stays with the pad. The Switch plays
+  sqrt(target^2 - delivered^2) (the pad's delivered amplitude from the magnitude it was sent: `delivered_amplitude`, `HdMapper.pad_ratio`), within its reach; a pad under its floor
+  leaves it the whole share. The Switch's tone is the order's frequency in the band (1:1 between 1.1 x lo and hi / 1.1, exponential slope-1 knees), the band cut per frequency by
+  the right actuator's reach. Events play on each actuator's high channel, the engine on its low channel (low + high <= `AMP_CEILING` on every path, `take_load` too). A weak
+  event takes only the room the engine leaves and never mutes it; a strong one takes over by its strength, the engine keeping `ENGINE_KEEP` of its amplitude as a felt floor, giving
+  way over `EVENT_ATTACK_S` while the event plays from its first pass (whole: the FLOOR..2 x FLOOR ramp is for a strength that crosses the floor mid-event); there is no side fade.
+- **The limiter** is felt: a game's limit (or, where none is known, the rpm pinned within 0.5 % of the highest seen with the throttle over 0.9 for 0.15 s) cuts the SENT amplitude
+  to `LIMIT_GATE` for 45 % of each 11 Hz cycle: on both Switch actuators after the felt mapping and the soft cap (`parts['limit_gate']`), and on the pad's strong-motor magnitude, never in
+  the 40 ms power smoother. Checked on ACR 260 to 265 s (both actuators 0.67 to 0.10) and RBR 146.5 s (0.94 to 0.14).
+- **ABS** for a game that sends no `abs_active` (FH6 and RBR; ACR sends it): derived (`Synth._abs_derived`) from the brake over 0.5, the speed over 3 m/s and the braked wheels' slip
+  reversing its direction four times within 0.5 s around the peak (a packet rate of 60 folds a 15 to 25 Hz cycle: sign and size flip packet to packet), held 0.15 s; the `abs` part
+  plays at the lock cycle's rate where one is measured, else at its own 14 Hz.
 - **The fill.** Where the ERM's weak motor was measured to add level under an LRA tone without taking the tone over
   (the seat gets 1.1 x or more beyond the spread, the tone's own size within 15 %, the strongest line still the
   LRA's in every repeat), it may make up what the LRA's protection takes off its low band (`hand_back` -> `_fill`),

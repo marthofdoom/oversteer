@@ -209,6 +209,7 @@ class EngineBands:
         if self.law is not None:
             self.law.slope = rig.slope or self.law.own_slope
             self.new.law = self.solo.law = self.law
+            self.synth.order_hook = lambda cyl, idle, top, car: self.law.order_for(cyl, idle, top, car, pad=True)       # (the shaker's one order per car, for the pad and the Switch)
         self.rows = {}                                  # band -> {'pad': [], 'old': [], 'right': [], 'left': [], 'new': [], 'hz_old': [], 'hz_new': []}
         self.pending = 0
 
@@ -220,15 +221,19 @@ class EngineBands:
         if self.pending < self.PASS:
             return
         n, self.pending = self.pending, 0
-        amplitudes = ss.route_magnitudes(ss.pad_feed(synth, self.xo, n, rig.split, 'low'), 'low')
+        parts = synth.parts
+        gain = self.new.pad_engine_gain(parts, 'high', rig.split) if self.law is not None and parts.get('hz') else None       # (the engine's level into the pad: the felt law's, whatever the order)
+        amplitudes = ss.route_magnitudes(ss.pad_feed(synth, self.xo, n, rig.split, 'low', False, gain), 'low')
         parts = synth.parts
         wanted = [ss.ErmMapper.magnitude(a, self.on[i], rig.starts[i], rig.curves[i], rig.slope, rig.feel) for i, a in enumerate(amplitudes)]
         self.on[:] = [v > 0.0 for v in wanted]
+        if self.law is not None:                       # what the pad delivers of what it was asked, for the Switch's share
+            self.new.pad_ratio = (ss.delivered_amplitude(wanted[0], rig.starts[0], rig.curves[0], rig.slope, rig.feel) / amplitudes[0]) if amplitudes[0] > 0.0 else 0.0
         if (frame.throttle or 0.0) < ENGINE_MIN_THROTTLE or not frame.rpm or synth.target['engine'] <= 0.0:
             return
         band = int(frame.rpm // ENGINE_RPM_BAND)
         row = self.rows.setdefault(band, {k: [] for k in ('pad', 'old', 'right', 'left', 'new', 'hz_old', 'hz_new', 'mg_old', 'mg_new')})
-        old = self.old.bands(parts, t, 'high', rig.split)[0]
+        old = self.old.bands(dict(parts, hz=parts.get('hz_fire') or parts['hz']), t, 'high', rig.split)[0]      # (the old chain: the engine at its own firing frequency, both actuators the same)
         left, right = self.new.bands(parts, t, 'high', rig.split) if self.law is not None else (old, old)
         row['pad'].append(pad_felt(rig, wanted[0]))
         for key, (a, b) in (('old', (old, old)), ('new', (left, right))):

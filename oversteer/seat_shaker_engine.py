@@ -41,7 +41,8 @@ BAND_STEPS = 200                 # the frequencies checked along the band (log s
 BAND_MIN_RATIO = 1.1             # a band narrower than this (hi / lo) is no band: the engine keeps its true pitch there
 KNEE = 1.1                       # the identity region is [lo x KNEE, hi / KNEE]; the knees' compression is spent in the KNEE beyond each end
 ORDER_GAIN = 0.10                # a lower engine order is taken only when it plays this much more of the rpm range 1:1 than the firing order (the highest within it of the best)
-EVENT_RELEASE_S = 0.05           # s over which the engine takes back the room an event leaves (the smoothed peak's release; its attack is instant)
+EVENT_ATTACK_S = 0.015          # s over which the engine gives way to an event's strength (the event itself plays at once)
+EVENT_RELEASE_S = 0.05           # s over which the engine takes back the room an event leaves (the yield's release; its attack is EVENT_ATTACK_S)
 SOFT_KNEE = 0.8                  # the share of an actuator's limit up to which an amplitude is played as asked; above it a tanh arrives at the limit
 HD_SIDE_DUTY = 0.5               # the mean square amplitude of one actuator over DutyGuard.TAU from which its guard holds it (no published figure for these
                                  # actuators: the vibration motors' 50 % duty rule, seat_shaker.DutyGuard)
@@ -250,16 +251,20 @@ class EngineLaw:
 
 
 class PeakFollower:
-    """A level followed with an instant attack and a release of EVENT_RELEASE_S: `step(now, x)` returns max(x, the last value decayed). The room an event takes from the
-    engine follows its peak, not its pulses (a pulse off between two on would otherwise give the room back and take it again)."""
+    """A level followed with an attack of EVENT_ATTACK_S and a release of EVENT_RELEASE_S: `step(now, x)` returns the level moved toward x (a rise by the attack's first-order
+    step, a fall by the release's). The room an event takes from the engine follows its peak, not its pulses (a pulse off between two on would otherwise give the room back and take it
+    again), and the engine gives way over a few ms, not in one packet. `attack` 0: instant."""
 
-    def __init__(self, release=EVENT_RELEASE_S):
-        self.release, self.value, self._last = release, 0.0, None
+    def __init__(self, release=EVENT_RELEASE_S, attack=EVENT_ATTACK_S):
+        self.release, self.attack, self.value, self._last = release, attack, 0.0, None
 
     def step(self, now, x):
         dt = 0.0 if self._last is None else min(max(now - self._last, 0.0), 0.1)
         self._last = now
-        self.value = max(x, self.value * math.exp(-dt / self.release)) if self.release > 0.0 else x
+        if x > self.value:
+            self.value = x if self.attack <= 0.0 else self.value + (x - self.value) * (1.0 - math.exp(-dt / self.attack))
+        else:
+            self.value = max(x, self.value * math.exp(-dt / self.release)) if self.release > 0.0 else x
         return self.value
 
 

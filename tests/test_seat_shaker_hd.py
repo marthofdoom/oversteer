@@ -1447,3 +1447,11 @@ def test_silence_is_sent_once_more_after_a_gap_and_a_new_tone_cancels_it(tmp_pat
     out.set(side, side, t + 6.0 + 2 * step)
     assert out.tail_at is None and out.zeros == hd.ZERO_PACKETS
     out.close(wait=True)
+
+
+def test_take_load_never_takes_the_two_channels_over_the_ceiling():
+    ratios = [[100.0, 0.5], [200.0, 0.5]]
+    side, left = hd.take_load((160.0, 0.3, 320.0, 0.6), 2.0, ratios, 160.0)
+    assert side[1] + side[3] <= hd.AMP_CEILING + 1e-9 and left > 0.0                      # (the room is what the ceiling leaves over the high channel)
+    side, left = hd.take_load((160.0, 0.3, 320.0, 0.0), 2.0, ratios, 160.0)
+    assert side[1] + side[3] <= hd.AMP_CEILING + 1e-9

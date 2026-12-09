@@ -133,8 +133,8 @@ class Chain:
                 synth.update(frame)                                   # (a packet every 100 ms: a game sends faster; the targets are the same)
             now = k * BLOCK / ss.RATE
             if pad is not None:
-                boost = self.mapper.pad_boost(synth.parts, self.hd_route, self.split) if self.law is not None else 1.0
-                amplitudes = ss.pad_feed(synth, xo, BLOCK, self.split, self.pad_route, clunk_high, boost)
+                gain = self.mapper.pad_engine_gain(synth.parts, self.hd_route, self.split) if self.law is not None else None
+                amplitudes = ss.pad_feed(synth, xo, BLOCK, self.split, self.pad_route, clunk_high, gain)
             else:
                 synth.render(BLOCK)
             pair = self.mapper.bands(synth.parts, now, self.hd_route, self.split, self.hd_scale)
@@ -147,6 +147,8 @@ class Chain:
                 on[:] = [v > 0.0 for v in m]
                 curves = (pad.curves[0], ss.weak_curve(pad.curves[1]))
                 m, _info = ss.share_load(m, guards, curves, BLOCK / ss.RATE, law=_laws(pad)[0], weak_min=ss.WEAK_MIN)
+                ratio = ss.delivered_amplitude(m[0], pad.starts[0], pad.curves[0], self.slope, pad.feel, pad.knee, pad.xmax) / (a[0] * self.pad_scale) if a[0] * self.pad_scale > 0.0 else 0.0
+                self.mapper.pad_ratio = self.solo.pad_ratio = ratio                 # (what the pad delivers of what it was asked: the Switch plays the rest)
                 if k >= PASSES - KEEP:
                     pads.append(tuple(m))
             if k >= PASSES - KEEP:

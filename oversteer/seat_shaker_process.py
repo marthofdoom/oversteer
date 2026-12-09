@@ -1209,6 +1209,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     renderer = None                                   # the audio output's synth (48 kHz), made when audio is first used
     pads, failed = {}, {}                              # output id -> PadOutput ('hd': its fallback); -> when it failed
     hd, hd_mapper, hd_event, hd_logged = None, None, None, ('', 0.0)     # the Switch Pro Controller's raw output
+    order_cache = {}                                                       # car -> its engine order, kept across the Switch's closes and reopens (one order per car)
     hd_refused, hd_checked = {}, 0.0                   # raw node -> when its open failed; the fallback's last recheck
     audio, audio_for, audio_failed_at, audio_opened_at = None, None, 0.0, 0.0
     audio_delay, audio_unavailable, audio_logged = AUDIO_RETRY[0], False, ('', 0.0)
@@ -1382,8 +1383,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 clunk_high = not all(p.clunk for i, p in pads.items() if i != 'hd')     # (measured: too short for that pad's motor)
                 if hd_mapper is not None:
                     hd_mapper.clunk_high = clunk_high
-                boost = hd_mapper.pad_boost(synth.parts, hd_route, split_now) if hd is not None and hd_mapper is not None else 1.0   # (what the Switch cannot reach of the engine stays with the pad)
-                amplitudes = ss.pad_feed(synth, xo_mapper, n, split_now, erm_route, clunk_high, boost)    # (each part at its own frequency's share and fade)
+                gain = hd_mapper.pad_engine_gain(synth.parts, hd_route, split_now) if hd is not None and hd_mapper is not None else None   # (the engine's level into the pad is the felt law's, and what the Switch cannot reach of it stays with the pad)
+                amplitudes = ss.pad_feed(synth, xo_mapper, n, split_now, erm_route, clunk_high, gain)    # (each part at its own frequency's share and fade)
             else:
                 amplitudes = mapper.feed(synth.render(n))
             if use_hd and hd is None and now - (hd_checked if 'hd' in pads else failed.get('hd', -1e9)) > 2.0:
@@ -1414,6 +1415,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         hd_mapper.law = engine_law(item, split=split_now) if item else None
                         hd_guards = hd_side_guards(hd_mapper.law is not None)
                         law = hd_mapper.law
+                        if law is not None:
+                            law._order = order_cache
                         synth.order_hook = (lambda cyl, idle, top, car: law.order_for(cyl, idle, top, car, pad=bool(pads), log=logging)) if law is not None else None    # (one order per car for both outputs)
                         if hd_watch is not None:
                             hd_watch.close()
@@ -1455,7 +1458,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     hd_watch.close()
                     hd_watch = None
                 hd.close()
-                hd = None
+                hd, synth.order_hook = None, None           # (the pad's pitch goes back to the true one, by a move, not a step)
             for pid in pad_ids:
                 if pid in pads or now - failed.get(pid, -1e9) <= 2.0:
                     continue
@@ -1522,6 +1525,12 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         m[1] = ss.weak_motor(m[1], weak_drive.setdefault(pid, ss.WeakDrive()).step(synth.cue['spin'], scale))
                     m = [k.step(v, now) if k else v for k, v in zip(getattr(pad, 'kicks', None) or (None, None), m)]
                     on[:] = [v > 0.0 for v in m]
+                    if pid != 'hd':                      # what the pad delivers of the engine it was asked for, for the Switch's share (HdMapper.pad_ratio); the limiter's cut gates the magnitude sent
+                        if hd_mapper is not None and a[0] * scale > 0.0:
+                            hd_mapper.pad_ratio = ss.delivered_amplitude(m[0], pad.starts[0], pad.curves[0], slope, pad.feel, pad.knee, pad.xmax) / (a[0] * scale)
+                        elif hd_mapper is not None:
+                            hd_mapper.pad_ratio = 0.0
+                        m[0] *= synth.parts.get('limit_gate', 1.0)
                     if back > 0.0 and pad.transfer and pad.curves[0]:
                         m, back = hand_back(m, pad, back, side[0]), 0.0
                     # protection: what a motor's guard holds back goes to the other motor (share_load)
@@ -1577,7 +1586,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         hd_watch.close()
                         hd_watch = None
                     hd.close()
-                    hd, failed['hd'] = None, now
+                    hd, failed['hd'], synth.order_hook = None, now, None
                     reasons['hd'] = "Lost: {}.".format(e.strerror or e)
             if trace is not None:
                 trace.row(now, dict(synth.parts), split_now, sent, side if hd is not None else None, hd_scale)

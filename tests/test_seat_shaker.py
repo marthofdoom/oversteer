@@ -2214,3 +2214,39 @@ def test_felt_units_weigh_a_vibration_by_velocity_over_the_corner():
     assert ss.engine_play_hz(600.0) == 300.0 and ss.engine_play_hz(0.0) == ss.ENGINE_HZ_DEFAULT and ss.engine_play_hz(20.0) == 41.0
     # ENGINE_FULL is the engine part at full load, from the same expression _engine plays
     assert ss.ENGINE_FULL == pytest.approx(ss.engine_part(0.0, 1.0, 1.0))
+
+
+def test_segments_a_rate_read_from_the_two_newest_intervals_has_the_wider_error_so_a_coasting_wheel_is_not_read_as_spin():
+    seg = ss._Segments()
+    out, pos, step = _turn(seg, 600, [1 / 12.0] * 4)
+    steady = list(seg.error)
+    errors = []
+    for _ in range(3):                                               # a wheel that speeds up to three times its rate: the newest two intervals lead the window
+        for _ in range(6):
+            step += 1
+            for i in range(4):
+                pos[i] += 0.25 * ss._Segments.SIGN[i]
+            seg.feed(tuple(int(math.floor(p)) % 8 for p in pos), step)
+        errors.append(list(seg.error))
+    assert max(e[0] for e in errors) > 5.0 * steady[0]                # (good to two intervals, not to the window: the error is the wider)
+
+
+def test_the_extra_seated_sweep_rows_are_placed_outside_the_phones_nyquist_band_from_its_measured_rate():
+    from oversteer import seat_shaker_calrun as run
+    from oversteer import seat_shaker_cal as cal
+    for rate in (380.0, 412.0, 500.0):
+        rows = run._nyquist_rows(rate)
+        assert rows[0] <= rate / 2.0 - cal.NYQUIST_BAND and rows[1] >= rate / 2.0 + cal.NYQUIST_BAND
+        freqs = run._seated_frequencies(rate)
+        assert all(abs(f - rate / 2.0) >= cal.NYQUIST_BAND for f in freqs)                 # (none is refused by the phone's reading)
+        assert any(f < rate / 2.0 - cal.NYQUIST_BAND for f in freqs) and any(f > rate / 2.0 + cal.NYQUIST_BAND for f in freqs)
+    assert run._nyquist_rows(None) == run.NYQUIST_ROWS_DEFAULT
+
+
+def test_the_delivered_amplitude_inverts_the_motors_mapping_and_is_over_the_asked_where_the_start_lifts_it():
+    for asked in (0.3, 0.5, 0.9):
+        m = ss.ErmMapper.magnitude(asked, True, 0.4)
+        assert ss.delivered_amplitude(m, 0.4) == pytest.approx(asked, abs=0.08)
+    assert ss.delivered_amplitude(0.0, 0.4) == 0.0
+    lifted = ss.ErmMapper.magnitude(0.06, True, 0.4)                                        # (a small ask is lifted to the start)
+    assert ss.delivered_amplitude(lifted, 0.4) <= 0.06 + 0.02 or lifted == 0.0

@@ -2753,7 +2753,7 @@ def check_passed(now=None):
 
 # -- the seated pass (--seated): the empty chair's readings again with a driver on the seat, stored beside them (cal.store_seated) --
 
-SEATED_GRID = tuple(40.0 * 2.0 ** (i / 4.0) for i in range(13)) + (200.0, 213.0, 340.0)      # 40 .. 340 Hz in 1/4 octaves, and 200 and 213 Hz (190 is the grid's 190.3): the engine's top band reads over the phone's Nyquist (the empty run's 1/6 octave and its ladder's own frequencies are not added)
+SEATED_GRID = tuple(40.0 * 2.0 ** (i / 4.0) for i in range(13)) + (340.0,)      # 40 .. 340 Hz in 1/4 octaves (the empty run's 1/6 octave and its ladder's own frequencies are not added); the engine's top band reads over the phone's Nyquist: two rows placed from the phone's measured rate (_nyquist_rows)
 SEATED_WEAK_MIN = 0.75               # the weak motor is played only at 0 or from here to 1.0 (never between)
 SEATED_WEAK = (0.75, 0.8, 0.9, 1.0)  # its steps where the empty chair's run stored none in that range (and the seated run's ladder)
 SEATED_FINE_AT = 0.5                 # the strong motor's fine steps run under this where nothing else says where it starts (the seated run: the controllers' own sensors are damped; rig.seated_start, the last seated calibration's start, comes first)
@@ -2764,11 +2764,23 @@ SEATED_REST_TONE = (0.6, 0.75)       # s after the tone that its rest's noise is
 SEATED_MARGIN = 0.3                  # s either side of a window that the high-pass reads (the ends of a short piece ring)
 
 
+NYQUIST_ROWS_DEFAULT = (200.0, 213.0)             # the rows over the engine's top where the phone's rate is not known (a 412 Hz phone would refuse both)
+
+
+def _nyquist_rows(rate=None):
+    """The two extra rows of the seated sweep that read the Switch's response around the phone's Nyquist (the engine's top band is there): just under rate / 2 - NYQUIST_BAND and just over
+    rate / 2 + NYQUIST_BAND, the nearest the phone's reading is not refused (phone_module.tone_line); NYQUIST_ROWS_DEFAULT with no rate."""
+    if not rate:
+        return NYQUIST_ROWS_DEFAULT
+    nyquist = rate / 2.0
+    return (nyquist - cal.NYQUIST_BAND - 1.0, nyquist + cal.NYQUIST_BAND + 1.0)
+
+
 def _seated_frequencies(rate=None):
-    """The Switch frequencies the seated sweep plays, played_hz, rising: SEATED_GRID with those within SWEEP_NEAR of the one before left out and
+    """The Switch frequencies the seated sweep plays, played_hz, rising: SEATED_GRID and the two rows around the phone's Nyquist (_nyquist_rows), those within SWEEP_NEAR of the one before left out and
     (with the phone's measured `rate`) those it would refuse (phone_module.tone_line)."""
     out = []
-    for hz in sorted({played_hz(h, 'low') for h in SEATED_GRID}):
+    for hz in sorted({played_hz(h, 'low') for h in SEATED_GRID + _nyquist_rows(rate)}):
         if (not out or hz > out[-1] * SWEEP_NEAR) and not (rate and phone_module.tone_line(hz, rate)[1]):
             out.append(hz)
     return out

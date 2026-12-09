@@ -89,19 +89,116 @@ def test_the_engine_order_is_the_firing_order_unless_a_lower_one_plays_clearly_m
     assert f[1] / f[0] == pytest.approx(150.0 / 140.0, rel=1e-6) and f[2] / f[1] == pytest.approx(160.0 / 150.0, rel=1e-6)     # pitch proportional to rpm over the identity region
 
 
-def test_the_synth_plays_the_chosen_order_for_every_output_and_one_order_per_car():
-    synth = ss.Synth()
-    synth.order_hook = lambda cyl, idle, top, car: 0.5
+def _car_frame(rpm, max_rpm=8000.0, throttle=1.0, car='x/1', **more):
     f = ss.Frame()
-    f.rpm, f.max_rpm, f.idle_rpm, f.throttle, f.gear, f.car, f.game, f.cylinders, f.running = 6000.0, 8000.0, 900.0, 1.0, 3, 'x/1', 'x', 4, True
+    f.rpm, f.max_rpm, f.idle_rpm, f.throttle, f.gear, f.car, f.game, f.cylinders, f.running = rpm, max_rpm, 900.0, throttle, 3, car, 'x', 4, True
+    for k, v in more.items():
+        setattr(f, k, v)
+    return f
+
+
+def test_the_order_is_chosen_only_from_a_known_range_and_the_pitch_moves_to_it_never_by_a_step():
+    asked = []
+    synth = ss.Synth()
+    synth.order_hook = lambda cyl, idle, top, car: asked.append((idle, top)) or 0.5
+    synth.update(_car_frame(6000.0, max_rpm=None))                                   # (no max_rpm sent, no limit learnt: the range is partial)
+    assert asked == [] and synth.order == 1.0 and synth.target['hz'] == pytest.approx(200.0)
+    synth.update(_car_frame(6000.0, max_rpm=8000.0))                                 # (the car's first update with its range: it snaps)
+    assert len(asked) == 1 and asked[0][1] == pytest.approx(8000.0 / 30.0) and synth.order == 0.5
+    synth.update(_car_frame(6000.0, max_rpm=None))                                   # (ACR sends it in half its packets: latched, the range stays known)
+    assert synth.order == 0.5 and synth.hz_range[1] == pytest.approx(8000.0 / 30.0)
+    # the pad plays the true pitch up to its knee and the order compresses what is over it, inside its pass
+    assert ss.pad_pitch(60.0, 0.5, 267.0) == 60.0 and ss.pad_pitch(267.0, 0.5, 267.0) == pytest.approx(ss.PAD_PITCH_TOP) and ss.pad_pitch(200.0, 1.0, 267.0) == 200.0
+    seen = [ss.pad_pitch(f, 0.5, 267.0) for f in range(10, 400, 5)]
+    assert all(b >= a for a, b in zip(seen, seen[1:])) and max(abs(b - a) for a, b in zip(seen, seen[1:])) <= 5.0 + 1e-9
+    # a later car is chosen again; the hook closing returns the pitch to 1 by a move (rendered time), not a step
+    synth.order_hook = None
+    synth.update(_car_frame(6000.0, max_rpm=8000.0))
+    assert synth.order == 0.5 and synth._order_to == 1.0                              # (nothing moved yet: no time has passed)
+    for _ in range(12):
+        synth.render(100)
+        synth.update(_car_frame(6000.0, max_rpm=8000.0))
+    assert 0.5 < synth.order < 1.0
+    for _ in range(60):
+        synth.render(100)
+        synth.update(_car_frame(6000.0, max_rpm=8000.0))
+    assert synth.order == 1.0
+
+
+def test_the_pad_level_does_not_depend_on_the_order_and_the_switch_gets_what_the_pad_does_not_deliver_as_power():
+    m = mapper()
+    for order in (1.0, 0.5, 0.25):
+        for rpm in (900.0, 2000.0):                                                   # (where the pad plays the true pitch: the level is the crossover's, as it was)
+            p = dict(parts(rpm, engine=0.4), order=order, hz_fire=rpm * 4 / 120.0)
+            p['hz'] = ss.pad_pitch(p['hz_fire'], order, p['hz_top'])
+            low, high = ss.lr_weights(p['hz_fire'], 137.0)
+            gain = m.pad_engine_gain(p, 'high', 137.0)
+            assert gain * ss.lr_weights(p['hz'], 137.0)[0] == pytest.approx(low * (ss.minor_fade(low) if low < 0.5 else 1.0), rel=0.04)
+    p = dict(parts(8000.0, engine=0.4), order=0.5, hz_fire=8000.0 * 4 / 120.0)         # a weak tone for the Switch: the pad keeps what it cannot reach as power
+    p['hz'] = ss.pad_pitch(p['hz_fire'], 0.5, p['hz_top'])
+    tone, _share = m.engine_tone(p, 'high', 137.0)
+    m.pad_engine_gain(p, 'high', 137.0)
+    assert m.pad_frac == pytest.approx(math.sqrt(max(1.0 - m.law.reach(tone) ** 2, 0.0)), rel=1e-6) or m.pad_frac >= ss.lr_weights(p['hz_fire'], 137.0)[0]
+    base = m.bands(p, 0.0, 'high', 137.0)[1]
+    m.pad_ratio = 0.0                                                                   # a pad under its floor: the Switch holds the whole share
+    off = m.bands(p, 0.0, 'high', 137.0)[1]
+    m.pad_ratio = 1.0                                                                   # a pad that delivers what it was asked
+    on = m.bands(p, 0.0, 'high', 137.0)[1]
+    assert off[1] >= on[1] and off[1] >= base[1] * 0.99
+
+
+def test_the_limiter_gates_what_is_sent_on_the_switch_and_the_synth_sees_a_pinned_rpm_as_the_limiter():
+    m = mapper()
+    p = dict(parts(7000.0, engine=0.3), limit_gate=1.0)
+    full = m.bands(p, 0.0, 'full')[1][1]
+    cut = m.bands(dict(p, limit_gate=ss.LIMIT_GATE), 0.01, 'full')[1][1]
+    assert cut == pytest.approx(full * ss.LIMIT_GATE, rel=1e-6)
+    synth = ss.Synth()
+    synth.idle_time = lambda: now
+    for now, rpm in [(0.0, 6000.0), (0.05, 7000.0), (0.1, 7900.0), (0.15, 7990.0), (0.25, 7995.0)]:
+        synth.update(_car_frame(rpm, max_rpm=None))
+        synth.render(50)
+    assert not synth.limiter                                                            # (a peak is not yet the limiter: pinned for LIMIT_PIN_S needed)
+    for now in (0.3, 0.35, 0.4):
+        synth.update(_car_frame(7998.0, max_rpm=None))
+    assert synth.limiter                                                                # (pinned at the highest seen with the throttle open: no limit needed to be learnt)
+    synth.update(_car_frame(5000.0, max_rpm=None))
+    assert not synth.limiter
+    gates = []
+    synth.limiter = True
+    synth.target.update(engine=0.5, hz=100.0, fire=100.0)
+    for _ in range(40):
+        synth.render(5)
+        gates.append(synth.parts['limit_gate'])
+    assert set(gates) == {1.0, ss.LIMIT_GATE}                                           # (it cycles: the sent amplitude pulses)
+
+
+def test_abs_is_derived_where_a_game_sends_none_from_the_braked_wheels_slip_reversing():
+    def run(slips, brake=1.0, speed=40.0, step=0.016):
+        synth = ss.Synth()
+        t = [0.0]
+        synth.idle_time = lambda: t[0]
+        on = []
+        for lock in slips:
+            f = _car_frame(3000.0, throttle=0.0)
+            f.brake, f.speed = brake, speed
+            synth._abs_derived(brake, speed, lock) if False else None
+            t[0] += step
+            on.append(synth._abs_derived(brake, speed, lock))
+        return on
+    folded = [4.0, 6.5, 3.0, 5.5, 2.5, 7.0, 3.5, 6.0, 3.0, 6.5, 2.8, 5.0]                # (the slip's size flips from packet to packet: a cycle folded by the packet rate)
+    assert run(folded)[-1] is True
+    assert not any(run([4.0, 4.1, 4.2, 4.1, 4.3, 4.2, 4.3, 4.2, 4.4, 4.3, 4.4, 4.3]))     # a steady lock: no reversal, that is the lock's part not ABS
+    assert not any(run(folded, brake=0.2)) and not any(run(folded, speed=1.0))             # not braking hard, or not moving
+    synth = ss.Synth()
+    synth.idle_time = lambda: 0.0
+    f = _car_frame(3000.0, throttle=0.0)
+    f.abs_active, f.brake, f.speed = True, 1.0, 30.0
     synth.update(f)
-    assert synth.target['hz'] == pytest.approx(100.0)                                        # 6000 rpm, 4 cylinders: 200 Hz firing, half of it
-    assert synth.hz_range == pytest.approx((15.0, 133.333), rel=1e-3)
-    synth.render(100)
-    assert synth.parts['hz'] > 0.0 and synth.parts['hz_top'] == pytest.approx(133.333, rel=1e-3)
-    plain = ss.Synth()
-    plain.update(f)
-    assert plain.target['hz'] == pytest.approx(200.0)                                        # (no Switch law: the firing order)
+    assert synth.target['abs'] == 0.5                                                     # (a game that sends abs_active: as it was)
+    f.abs_active = False
+    synth.update(f)
+    assert synth.target['abs'] == 0.0
 
 
 def test_equal_intended_level_feels_the_same_at_every_pitch():
@@ -159,10 +256,11 @@ def test_a_strong_event_the_left_can_make_up_plays_on_the_left_high_channel_at_t
     felt = m._felt(hd.RESONANCE[0], 0.5) * m.law.gain('both', 160.0)                  # the event's mg at the body (both actuators at its amplitude)
     left, right = _steady(m, event)
     assert left[2] == hd.RESONANCE[0] and right[3] == 0.0                              # on the left's high channel; the right adds nothing (the left reaches it)
-    assert left[3] * m.law.gain('left', 160.0) == pytest.approx(felt)
+    want = min(felt / m.law.gain('left', 160.0), m.law.cap('left', 160.0))
+    assert left[3] == pytest.approx(min(want, hd.AMP_CEILING - left[1])) and left[3] >= 0.85 * want      # the event plays within the room the engine's felt floor leaves
     assert left[0] == right[0] == base[0]                                              # the engine keeps its tone and its (low) channel
     assert left[1] + left[3] <= hd.AMP_CEILING + 1e-9 and right[1] + right[3] <= hd.AMP_CEILING + 1e-9      # the two channels together stay under the ceiling
-    assert left[1] < base[1] and right[1] == pytest.approx(base[1] * 1.0, rel=0.5)     # the engine yields what the event takes, the left's first
+    assert left[1] < base[1] and left[1] >= hd.ENGINE_KEEP * base[1] - 1e-9            # the engine yields what the event takes, never under its felt floor
 
 
 def test_a_strong_event_the_left_cannot_make_up_gets_the_rest_from_the_right_as_power_and_the_felt_level_is_kept():
@@ -171,8 +269,9 @@ def test_a_strong_event_the_left_cannot_make_up_gets_the_rest_from_the_right_as_
     felt = m._felt(hd.RESONANCE[0], 0.8) * m.law.gain('both', 160.0)
     left, right = _steady(m, event)
     gl, gr = m.law.gain('left', 160.0), m.law.gain('right', 160.0)
-    assert left[3] == pytest.approx(min(hd.AMP_CEILING, m.law.cap('left', 160.0)))     # the left at its limit
-    assert math.hypot(gl * left[3], gr * right[3]) == pytest.approx(felt, rel=0.01)    # and the right the rest: the felt level is the old chain's
+    assert left[3] == pytest.approx(min(hd.AMP_CEILING - left[1], m.law.cap('left', 160.0)))     # the left at its limit, or at the room the engine's felt floor leaves
+    assert math.hypot(gl * left[3], gr * right[3]) >= 0.85 * felt                      # and the right the rest: the felt level is near the old chain's
+    assert left[1] >= hd.ENGINE_KEEP * m.bands(parts(7000.0), 0.0, 'full')[0][1] - 1e-9 and right[1] > 0.0       # (the engine stays felt on both)
     assert right[2] == hd.RESONANCE[0] and left[1] + left[3] <= hd.AMP_CEILING + 1e-9 and right[1] + right[3] <= hd.AMP_CEILING + 1e-9
 
 
@@ -249,10 +348,11 @@ def test_beside_a_pad_the_switchs_share_follows_its_reach_and_the_pad_keeps_the_
     tone, share = m.engine_tone(p, 'high', 137.0)
     lr = ss.lr_weights(p['hz'], 137.0)[1]
     assert share == pytest.approx(min(lr, m.law.reach(tone))) and share < lr              # the Switch cannot deliver the crossover's share at this weak tone
-    assert m.pad_boost(p, 'high', 137.0) == pytest.approx((1.0 - share) / (1.0 - lr)) and m.pad_boost(p, 'high', 137.0) > 1.0
+    gain = m.pad_engine_gain(p, 'high', 137.0)
+    assert gain is not None and m.pad_frac == pytest.approx(max(ss.lr_weights(p['hz'], 137.0)[0], math.sqrt(1.0 - m.law.reach(tone) ** 2)))     # the pad keeps what the Switch cannot reach, as power
     top = parts(7600.0, engine=0.4)
-    assert m.engine_tone(top, 'high', 137.0)[1] == pytest.approx(ss.lr_weights(top['hz'], 137.0)[1]) and m.pad_boost(top, 'high', 137.0) == 1.0     # where it reaches, the crossover's
-    assert m.pad_boost(p, 'full', 137.0) == 1.0 and m.engine_tone(p, 'full', 137.0)[1] == 1.0
+    assert m.engine_tone(top, 'high', 137.0)[1] == pytest.approx(ss.lr_weights(top['hz'], 137.0)[1])      # where it reaches, the crossover's
+    assert m.pad_engine_gain(p, 'full', 137.0) is None and m.engine_tone(p, 'full', 137.0)[1] == 1.0
 
 
 def test_the_engine_on_the_right_alone_keeps_its_amplitude_under_the_rights_limit():
@@ -292,9 +392,15 @@ def test_the_felt_level_follows_the_intended_level_across_rpm_on_the_switch():
 
 def test_the_peak_follower_attacks_at_once_and_releases_over_its_time():
     f = eng.PeakFollower()
-    assert f.step(0.0, 0.8) == 0.8 and f.step(0.01, 0.9) == 0.9                         # the attack is instant
-    seen = [f.step(0.01 + 0.005 * k, 0.0) for k in range(1, 41)]
-    assert all(b <= a for a, b in zip(seen, seen[1:])) and seen[9] == pytest.approx(0.9 * math.exp(-1.0), rel=0.02)       # 50 ms: down to 1 / e
+    f.step(0.0, 0.9)
+    rise = [f.step(0.005 * k, 0.9) for k in range(1, 11)]
+    assert all(b >= a for a, b in zip(rise, rise[1:])) and rise[2] == pytest.approx(0.9 * (1.0 - math.exp(-0.015 / eng.EVENT_ATTACK_S)), rel=0.02) and rise[-1] < 0.9      # a rise over EVENT_ATTACK_S, not a step
+    assert eng.PeakFollower(attack=0.0).step(0.0, 0.8) == 0.8                          # (attack 0: instant)
+    for k in range(1, 40):
+        f.step(0.05 + 0.005 * k, 0.9)
+    top = f.step(0.3, 0.9)
+    seen = [f.step(0.3 + 0.005 * k, 0.0) for k in range(1, 41)]
+    assert all(b <= a for a, b in zip(seen, seen[1:])) and seen[9] == pytest.approx(top * math.exp(-1.0), rel=0.02)       # 50 ms: down to 1 / e
     assert f.step(1.0, 0.2) == pytest.approx(0.2, abs=1e-3)                            # (gone: the new level)
 
 
@@ -534,3 +640,44 @@ def test_the_loop_plays_the_engine_law_on_both_actuators_with_a_stored_sweep_and
         assert all(lo - 1.0 <= hz <= hi for hz in tones) and max(tones) > min(tones) + 5.0       # in the band, and the pitch rose from 3000 to 6000 rpm
     finally:
         cal.use(None)
+
+
+def test_a_weak_event_takes_only_the_room_the_engine_leaves_and_never_mutes_it():
+    m = mapper()
+    engine = parts(7000.0, engine=0.9)
+    base = m.bands(engine, 0.0, 'full')[1]
+    for strength in (0.05, 0.12, 0.25):                                              # slides and road: under STRONG
+        for kind in ('slide', 'road'):
+            m = mapper()
+            m._rand = lambda: 0.1
+            left, right = _steady(m, dict(engine, **{kind: strength}), passes=30)
+            for side in (left, right):
+                assert side[1] == pytest.approx(base[1], rel=1e-6)                   # the engine is untouched by a weak event
+                assert side[1] + side[3] <= hd.AMP_CEILING + 1e-9                     # and the event plays in what room it leaves
+    m = mapper()
+    m._rand = lambda: 0.1
+    left, right = _steady(m, dict(engine, spin=0.9, v_spinning=0.0), passes=60)       # a strong one takes over by its strength, the engine keeps its felt floor
+    assert left[1] >= hd.ENGINE_KEEP * base[1] - 1e-9 and right[1] >= hd.ENGINE_KEEP * base[1] - 1e-9 and left[3] > 0.0
+
+
+def test_the_engine_gives_way_to_an_event_over_a_few_passes_and_the_event_plays_from_its_first_pass():
+    m = mapper()
+    m._rand = lambda: 0.1
+    engine = parts(7000.0, engine=0.9)
+    base = m.bands(engine, 0.0, 'full')[1][1]
+    seen = []
+    for k in range(1, 16):
+        left, _right = m.bands(dict(engine, spin=0.9, v_spinning=0.0), 0.005 * k, 'full')
+        seen.append((left[1], left[3]))
+    assert seen[0][1] > 0.0                                                            # the event is there on its first pass (with the room that is)
+    lows = [a for a, _ in seen]
+    assert lows[0] >= base * 0.8 and all(b <= a + 1e-9 for a, b in zip(lows, lows[1:])) and lows[-1] < lows[0]      # the engine's yield attacks over a few passes, not in one packet
+    highs = [b for _, b in seen]
+    assert all(b >= a - 1e-9 for a, b in zip(highs, highs[1:]))                       # and the event grows into the room
+
+
+def test_an_events_first_pulse_is_whole_even_just_over_the_floor():
+    m = mapper()
+    m._rand = lambda: 0.9
+    first = m.bands(dict(parts(7000.0), slide=hd.FLOOR * 1.05), 0.0, 'full')
+    assert first[0] is not None and first[0][3] > 0.0                                  # (not zeroed by the ramp that is for strength crossing the floor mid-event)
