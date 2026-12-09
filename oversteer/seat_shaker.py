@@ -162,7 +162,7 @@ def curve_magnitude(curve, amplitude, slope=None, feel=None, share=None, xmax=No
     the motor delivers at its start (one that is over the threshold from its first turn)."""
     want = max((feel or curve[0][1]) * feel_curve(amplitude, curve_top(curve, feel), slope, share, xmax), curve[0][1])
     if want >= curve[-1][1] * (1.0 - 1e-9):
-        return curve[-1][0]
+        return next(m for m, r in curve if r >= curve[-1][1] * (1.0 - 1e-9))     # (the lowest magnitude that reaches the top: the same felt level, less heat)
     for (m0, r0), (m1, r1) in zip(curve, curve[1:]):
         if want <= r1:
             return m0 + (m1 - m0) * (want - r0) / (r1 - r0) if r1 > r0 else m0
@@ -378,15 +378,20 @@ class WeakDrive:
     def __init__(self):
         self.on = False
 
-    def step(self, level):
+    def step(self, level, strength=1.0):
+        """`strength`: the output's, which scales the drive within WEAK_MIN..1.0 (0: off); the level's threshold is not scaled."""
         self.on = level >= WEAK_ON or (self.on and level >= WEAK_OFF)
-        return WEAK_MIN + (1.0 - WEAK_MIN) * _sat((level - WEAK_ON) / (1.0 - WEAK_ON)) if self.on else 0.0
+        if not self.on or strength <= 0.0:
+            return 0.0
+        drive = WEAK_MIN + (1.0 - WEAK_MIN) * _sat((level - WEAK_ON) / (1.0 - WEAK_ON)) * min(strength, 1.0)
+        return round(drive * ErmMapper.STEPS) / ErmMapper.STEPS
 
 
 def weak_motor(other, own):
     """The pad's weak motor's final magnitude: the larger of the spin's own drive and the other content's (a pad alone plays
-    its engine's high band there), which is put into the motor's top quarter (WEAK_MIN up to 1.0) where there is any."""
-    return max(own, WEAK_MIN + (1.0 - WEAK_MIN) * other if other > 0.0 else 0.0)
+    its engine's high band there: `other` is already its amplitude through the motor's own start and curve), lifted to WEAK_MIN
+    where there is any."""
+    return max(own, max(other, WEAK_MIN) if other > 0.0 else 0.0)
 
 
 def weak_curve(curve):
@@ -394,19 +399,6 @@ def weak_curve(curve):
     if not curve:
         return curve
     return [(WEAK_MIN, curve_response(curve, WEAK_MIN))] + [p for p in curve if p[0] > WEAK_MIN]
-
-
-def snap_weak(out, info, curve, law=2.0):
-    """A weak magnitude left between 0 and WEAK_MIN (a guard's hold, a share) is not played: 0, and what it delivered is
-    lost (info) for another output to take."""
-    if 0.0 < out[1] < WEAK_MIN:
-        if curve:
-            info['lost'] += curve_response(curve, out[1]) ** law
-        else:
-            info['blind'] = True
-        info['engaged'] = True
-        out = (out[0], 0.0)
-    return out, info
 
 
 def pad_level(x, kind='spin'):
@@ -1106,7 +1098,7 @@ class Synth:
     def _hop_rhythm(self, s):
         """The sliding axle's vertical rhythm (the stick-slip and hop under a slide), as a signed z (-3..3; 0 at the band's
         own rms, which has a floor in physical units, HOP_FLOOR, so a flat trace is no rhythm): the sum of the leading axle's
-        two wheels' band-passed (HOP_BAND: what the strong motor renders) load (tyre_load, N: ACR, RBR, Forza), else
+        two wheels' band-passed (HOP_BAND: what the strong motor renders) load (tyre_load, N: ACR and RBR send it), else
         suspension velocity (susp_vel, m/s), travel (susp, m) or travel share (susp_norm). The axle is the one with the larger
         slip angle (all four wheels where the game sends none: RBR). Every wheel's filters run on every pass. None where the
         game sends none of the channels (the slide stays steady). Several updates between two renders (the live shaker's)
@@ -1119,6 +1111,8 @@ class Synth:
         else:
             h['have'] = False
             return None
+        if h.get('name') != name:
+            h['have'], h['name'] = False, name                       # (another channel: other units, the filters start over)
         dt = self._clock - h['last']
         if h['have'] and dt <= 0.0:
             return h['z']
@@ -1634,22 +1628,31 @@ class DutyGuard:
     BAND = 0.1
     TAU = 30.0
 
-    def __init__(self, limit=LIMIT, tau=TAU):
-        self.limit, self.tau = limit, tau
+    def __init__(self, limit=LIMIT, tau=TAU, minimum=0.0):
+        """`minimum`: a motor that cannot play under this magnitude (the pad's weak motor, WEAK_MIN): where the ceiling falls under it
+        the motor is off (ceiling 0) until the heat is back under LIMIT x (1 - BAND), so it cycles, never chattering below its start."""
+        self.limit, self.tau, self.minimum = limit, tau, minimum
+        self._off = False
         self.heat = 0.0
         self.engaged = False            # the level asked for was held down on the last pass
         self.passes = self.held = 0     # passes with a level asked for, and those where it was held down
 
-    def ceiling(self):
+    def _raw(self):
         low = self.limit * (1.0 - self.BAND)
         if self.heat <= low:
             return 1.0
         floor = math.sqrt(self.limit)
         return 1.0 - (1.0 - floor) * min((self.heat - low) / (self.limit - low), 1.0)
 
+    def ceiling(self):
+        raw = self._raw()
+        return 0.0 if self.minimum and (self._off or raw < self.minimum) else raw
+
     def account(self, asked, delivered, dt):
         """What was delivered for the level asked for (share_load decides it), `dt` s since the last call."""
         self.heat += (delivered * delivered - self.heat) * (1.0 - math.exp(-max(dt, 0.0) / self.tau))
+        if self.minimum:
+            self._off = self._off and self.heat > self.limit * (1.0 - self.BAND) or self._raw() < self.minimum
         self.engaged = delivered < asked
         if asked > 0.0:
             self.passes += 1
@@ -1666,7 +1669,7 @@ def add_by(a, b, law=2.0):
     return (max(a, 0.0) ** law + max(b, 0.0) ** law) ** (1.0 / law)
 
 
-def share_load(levels, guards, curves, dt, steps=32, law=2.0):
+def share_load(levels, guards, curves, dt, steps=32, law=2.0, weak_min=0.0):
     """A pad's two motors' magnitudes ((strong, weak), after all mapping) through their DutyGuards, the load shared:
     what a guard takes off one motor is given to the other where both have a measured response curve (`curves`:
     clean_curve or None each, in the same units: the pad's own sensor), so that the vibration delivered is the same.
@@ -1676,9 +1679,13 @@ def share_load(levels, guards, curves, dt, steps=32, law=2.0):
     started where the missing vibration is at least what it delivers at its start (nothing is added). Returns
     (magnitudes, info): info['engaged'] a guard held a motor, info['wanted'] the vibration asked for and
     info['lost'] what is still missing after the sharing (both to the power `law`, in the curves' units: the caller may
-    hand the rest to another output), info['blind'] a held motor has no curve (its loss cannot be made up)."""
+    hand the rest to another output), info['blind'] a held motor has no curve (its loss cannot be made up). `weak_min`: the
+    weak motor plays 0 or this and more: a hold that leaves it between is 0, and what it asked for is lost (once), so the guard
+    accounts what is really sent."""
     ceilings = [g.ceiling() for g in guards]
     out = [int(min(l, c) * steps) / steps if l > c else l for l, c in zip(levels, ceilings)]
+    if weak_min and 0.0 < out[1] < weak_min:
+        out[1] = 0.0
     engaged = [o < l for o, l in zip(out, levels)]
     lost, blind = 0.0, False
     wanted = sum(curve_response(c, l) ** law for c, l in zip(curves, levels) if c)

@@ -131,13 +131,17 @@ telemetry:
 - **Lock** (strong motor): the level follows the locked wheel's slip itself (the lock units, as the spin's cadence does). The
   measured lock cycle (`motion['lock_rate']`, 4 to 25 Hz) is too fast for an ERM to render: the Switch keeps it.
 - **Slide** (strong motor): the sliding axle's load hop (stick-slip) dips the level by up to `HOP_DEPTH` where the axle is
-  unloaded: the leading axle's two wheels' `tyre_load` (ACR, RBR, Forza), else `susp_vel`, `susp`, `susp_norm`, band-passed 0.5 to
+  unloaded: the leading axle's two wheels' `tyre_load` (ACR, RBR), else `susp_vel`, `susp`, `susp_norm`, band-passed 0.5 to
   3 Hz (`HOP_BAND`), over the band's rms with a floor in physical units (`HOP_FLOOR`, from the slides' own p5 in the captures: a
   flat trace is not modulated). Steady where a game sends none.
 
-The weak motor is 0 or 0.75..1.0 on every route: other content on it (a pad alone's engine high band) is put into that range, the sharing
-between a pad's motors starts it only at 0.75 (`weak_curve`), and a hold by its guard that leaves it under that is not played
-(`snap_weak`): the loss goes to the Switch. The pad alone (route 'full') uses the same path (`pad_feed`, `full_gains`).
+The weak motor is 0 or 0.75..1.0 on every route: other content on it (a pad alone's engine high band) is mapped through the
+motor's own start and curve once and lifted to 0.75 where it is under, the sharing between a pad's motors starts it only at 0.75
+(`weak_curve`), and a hold by its guard that would leave it under that is 0 (`share_load(weak_min=)`, so the guard accounts what is
+really sent) and the load goes to the strong motor and the Switch. The weak guard (`DutyGuard(minimum=)`) stays off once dropped until
+its heat is back under the limit x 0.9, so a motor asked for all the time cycles on and off, never between. The strength slider
+scales a spin's weak drive within 0.75..1.0 (0: off). The pad alone (route 'full') uses the same path (`pad_feed`, `full_gains`); its
+engine's high band is on the weak motor at 0.75 or more, so with a pad alone the weak guard cycles often in a long drive.
 
 ## Gear changes and throttle reversals
 

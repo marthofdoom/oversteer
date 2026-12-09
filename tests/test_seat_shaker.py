@@ -399,12 +399,36 @@ def test_the_weak_motor_is_0_or_in_its_top_quarter_with_hysteresis():
     wd = ss.WeakDrive()
     assert wd.step(0.2) == 0.0 and wd.step(0.35) == 0.75 and wd.step(0.30) == 0.75 and wd.step(0.26) == 0.75   # (on stays down to 0.25)
     assert wd.step(0.24) == 0.0 and wd.step(0.30) == 0.0 and wd.step(1.0) == 1.0
-    assert ss.weak_motor(0.0, 0.0) == 0.0 and ss.weak_motor(0.5, 0.0) == 0.875 and ss.weak_motor(0.5, 0.9) == 0.9     # (other content is put into the top quarter)
+    assert wd.step(1.0, 0.5) == 0.875 and wd.step(1.0, 0.0) == 0.0 and wd.step(0.35, 0.5) == 0.75   # (strength scales within the band, 0 is off)
+    assert all(abs(v * ss.ErmMapper.STEPS - round(v * ss.ErmMapper.STEPS)) < 1e-9 for v in (wd.step(l / 97.0) for l in range(97)))   # (quantised)
+    assert ss.weak_motor(0.0, 0.0) == 0.0 and ss.weak_motor(0.5, 0.0) == 0.75 and ss.weak_motor(0.9, 0.0) == 0.9 and ss.weak_motor(0.5, 0.9) == 0.9
     curve = [(0.2, 0.1), (0.5, 0.4), (1.0, 1.0)]
     assert ss.weak_curve(curve)[0][0] == 0.75 and ss.weak_curve(curve)[-1] == (1.0, 1.0)
-    out, info = ss.snap_weak((0.4, 0.6875), {'lost': 0.0, 'engaged': False, 'blind': False}, curve)
-    assert out == (0.4, 0.0) and info['engaged'] and info['lost'] > 0.0
-    assert ss.snap_weak((0.4, 0.8), {'lost': 0.0}, curve)[0] == (0.4, 0.8)
+    # a hold that leaves it between 0 and 0.75 is not played: 0, the load lost once, and the guard accounts what was sent
+    guards = (ss.DutyGuard(), ss.DutyGuard())
+    guards[1].heat = 0.5
+    m, info = ss.share_load((0.0, 0.8), guards, (None, curve), 0.01, weak_min=ss.WEAK_MIN)
+    assert m == (0.0, 0.0) and info['engaged'] and info['lost'] > 0.0 and guards[1].heat < 0.5
+    assert ss.share_load((0.0, 0.8), (ss.DutyGuard(), ss.DutyGuard()), (None, curve), 0.01, weak_min=ss.WEAK_MIN)[0] == (0.0, 0.8)
+
+
+def test_the_weak_motor_asked_for_all_the_time_cycles_and_is_never_locked_off_nor_between_0_and_0_75():
+    guards = (ss.DutyGuard(), ss.DutyGuard(minimum=ss.WEAK_MIN))
+    curve = [(0.75, 100.0), (1.0, 400.0)]
+    played, states = [], []
+    for i in range(30000):                                                  # 300 s at 100 Hz
+        m, info = ss.share_load((0.0, 0.8), guards, (None, curve), 0.01, weak_min=ss.WEAK_MIN)
+        played.append(m[1])
+        states.append(m[1] > 0.0)
+    assert all(v == 0.0 or v >= 0.75 for v in played)
+    assert states[:100] == [True] * 100 and not all(states[5000:]) and any(states[20000:])      # off for a while, and back on: cycling
+    assert sum(states) > 0.3 * len(states)                                  # (not off for good)
+
+
+def test_curve_magnitude_at_the_top_is_the_lowest_magnitude_that_reaches_it():
+    curve = ((0.348, 100.0), (0.5, 281.0), (0.6, 431.0), (0.7, 431.0), (1.0, 431.0))
+    assert ss.curve_magnitude(curve, 1.0, 10.0, 100.0, None, 1.0) == 0.6
+    assert ss.curve_magnitude(((0.3, 100.0), (1.0, 400.0)), 1.0, 10.0, 100.0, None, 1.0) == 1.0     # a curve still rising: its end
 
 
 def test_a_spin_leads_over_a_slide_and_the_plain_parts_give_way():

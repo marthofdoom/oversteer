@@ -1456,8 +1456,8 @@ def test_the_shaker_shares_a_hot_motors_load_and_watches_the_switch(monkeypatch,
                                    slip_ratio=(0, 0, 3.0, 3.0), slip_kind='normalised')))        # wheelspin at 52 Hz: the pad's band, hard
 
     class Hot(ss.DutyGuard):
-        def __init__(self):                           # (a limit the half-second of this test reaches: its ceiling is 0.45)
-            super().__init__(limit=0.2)
+        def __init__(self, **kw):                     # (a limit the half-second of this test reaches: its ceiling is 0.45)
+            super().__init__(limit=0.2, **kw)
             self.heat = self.limit
     monkeypatch.setattr(ss, 'DutyGuard', Hot)
     monkeypatch.setattr(sp.PadOutput, '_ids', lambda self, path: (0x054c, 0x05c4))

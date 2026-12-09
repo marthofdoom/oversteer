@@ -620,7 +620,7 @@ class PadOutput:
         self.xmax = _cal.demand_cap('erm_strong', item) if any(self.curves) else 1.0       # (where its curve ends at its max: the top of the demand)
         self.knee = _cal.erm_knee(item)                      # the calibration's linear share for this pad's motors (None: the shipped one; ss.knee_share)
         self.clunk = _cal.clunk_on_erm(item)                 # whether its strong motor can play the gear change's clunk
-        self.guards = (ss.DutyGuard(), ss.DutyGuard())       # each motor's protection against sustained high output
+        self.guards = (ss.DutyGuard(), ss.DutyGuard(minimum=ss.WEAK_MIN))       # each motor's protection against sustained high output
 
     def _ids(self, path):
         """(vendor, product) of the device: its evdev info (the broker's descriptor reads it too), else sysfs, else None."""
@@ -1466,7 +1466,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
                     m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i], slope, pad.feel, pad.knee, pad.xmax) for i in (0, 1)]
                     if pid != 'hd':                      # the weak motor: 0 or 0.75..1.0 (its top quarter); a spin's own drive by its level, whatever the strength but 0
-                        m[1] = ss.weak_motor(m[1], weak_drive.setdefault(pid, ss.WeakDrive()).step(synth.pad['spin']) if scale > 0.0 else 0.0)
+                        m[1] = ss.weak_motor(m[1], weak_drive.setdefault(pid, ss.WeakDrive()).step(synth.pad['spin'], scale))
                     m = [k.step(v, now) if k else v for k, v in zip(getattr(pad, 'kicks', None) or (None, None), m)]
                     cold = cold or (pid != 'hd' and m[0] > 0.0 and not on[0])      # (its strong motor starts from off)
                     on[:] = [v > 0.0 for v in m]
@@ -1474,9 +1474,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         m, back = hand_back(m, pad, back, side[0]), 0.0
                     # protection: what a motor's guard holds back goes to the other motor (share_load)
                     curves = (pad.curves[0], ss.weak_curve(pad.curves[1])) if pid != 'hd' else pad.curves     # (the weak motor starts at 0.75 for the sharing)
-                    m, info = ss.share_load(m, pad.guards, curves, n / ss.RATE, law=_laws(pad)[0])
-                    if pid != 'hd':                      # (a hold or a share left it between 0 and 0.75: not played, the load goes to the Switch)
-                        m, info = ss.snap_weak(m, info, pad.curves[1], _laws(pad)[0])
+                    m, info = ss.share_load(m, pad.guards, curves, n / ss.RATE, law=_laws(pad)[0], weak_min=ss.WEAK_MIN if pid != 'hd' else 0.0)
                     if info['engaged']:
                         shares[pid] = (pad, info)
                     pad.set(m[0], m[1], now)
