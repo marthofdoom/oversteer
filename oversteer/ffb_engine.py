@@ -2317,8 +2317,8 @@ class ForzaRack(RackForce):
     - Torque (`_front`): m (b/L) (a_y + DI a rdot) through -(0.027 + tp), tp the axle law (ffb_forza.axle_trail): the no-slip
       value from the grip measured at the slip limit (ffb_forza.LimitGrip, trail_tp0; TP0 until it has a sample) times the fade
       with the grip in use r / mu (r = Fy_f over m b/L g) and with the slip over FORZA_SLIP_PEAK, m the car's mass (MassLearner: live all the time, slewed to the estimate; the stored value
-      of the car and tune (ffb_carprops.STORE) or 1400 kg until it has one; a changed TuneFingerprint drops the stored one), rdot the yaw rate's central difference over the game's clock (known one
-      packet late: the difference is centred on the packet before the newest). A puddle under both fronts halves tp; one
+      of the car and tune (ffb_carprops.STORE) or 1400 kg until it has one; a changed TuneFingerprint drops the stored one), rdot the yaw rate's backward difference over the game's clock carried to the newest packet by its own
+      change (YAW_PREDICT; the central difference it replaced was centred a whole packet back). A puddle under both fronts halves tp; one
       under a single front adds Drive pull's couple, scrub x PULL_FRACTION m_f g / 2 (only while Drive pull is on, as the
       scrub passed in is 0 otherwise).
     - Constants: the ratio is the wheel's half range over the road wheels' lock (ForzaLock, live, slewed; the stored lock or ALIGN_LOCK
@@ -2340,6 +2340,14 @@ class ForzaRack(RackForce):
     MOVING_ON = MIN_SPEED                # m/s to start ...
     MOVING_OFF = 0.3                     # ... and to stay
     YAW_GAP = 0.1                        # s: yaw-rate samples further apart than this give no rdot
+    YAW_PREDICT = 0.5                    # the share of the backward difference's half-packet lead that rdot carries to the newest packet (_track_yaw)
+    YAW_LAG_S = 0.11                     # s: the lag of the game's yaw rate behind its force (FH6, measured: see _yaw_lead), modelled first order
+    LEAD_MEM_S = 20.0                    # s: the lead gain's regression memory
+    LEAD_CORR = 0.5                      # the correlation under which the steer channel's lead is not used
+    LEAD_ALIVE = 1e-6                    # the mean squares under which the regression says nothing
+    LEAD_G_MAX = 0.0                     # 1/s: the most |G| (lock / wheelbase: 0.75 rad / 2.7 m is 0.28). 0: OFF. Replayed on 20261105-204107 it moved the played
+                                         # force no earlier against the game's (both -18 ms) and added 70 % to the force's 15 Hz+ noise (0.043 against 0.025 FS rms), so
+                                         # the yaw term keeps the game's lag until a channel that is clean enough turns up (the rear slip angle is not sent)
     KICK_FRACTION = 0.3                  # of m_f g / 2: the synthetic step of Fx_FL - Fx_FR at a one-sided onset
     PULL_FRACTION = 0.15                 # of m_f g / 2: a one-sided puddle's sustained drag difference
     TRIGGER_HOLD = 0.1                   # s: an event not taken by Kickback in this long is dropped
@@ -2378,7 +2386,8 @@ class ForzaRack(RackForce):
         self._impact, self._imp_mode, self._imp_cap = ffb_forza.ImpactGate(ramp=True), ffb_forza.ImpactGate.OK, math.inf
         self._tyre, self._tyre_fy, self._xf, self._xf_at, self._pkt = ffb_forza.SlipLead(), None, 0.0, None, 1.0 / 60.0   # (the tyres' own Fy_f for the impacts, its share played)
         self._fy_last = [0.0, 0.0]                      # (the last good Fy_f of _front and of the lead)
-        self.rdot = self.rdot_tyre = 0.0
+        self.rdot = self.rdot_tyre = self.rdot_lead = 0.0
+        self._k_prev, self._kd_lag, self._lead_xy, self._lead_xx, self._lead_yy = None, 0.0, 0.0, 0.0, 0.0   # (the steer channel's lead on the yaw acceleration: _yaw_lead)
         self._rdot_lp = None                            # (the yaw acceleration through the tyres' relaxation lag: [game time, value])
         self._sides = (0, 0)                            # the one-sided rumble / puddle now (+1 FL, -1 FR)
         self._trigger = None                            # (time, step of Fx_FL - Fx_FR)
@@ -2668,30 +2677,66 @@ class ForzaRack(RackForce):
         g = sample.game_time if ffb_forza.finite(sample.game_time) else t
         lp = self._rdot_lp
         if lp is None or g < lp[0]:
-            self._rdot_lp = lp = [g, self.rdot]
+            self._rdot_lp = lp = [g, self.rdot_lead]
         elif self._imp_mode != ffb_forza.ImpactGate.OK:
             lp[0] = g
         else:
             a = 1.0 - math.exp(-min(g - lp[0], self.YAW_GAP) / ffb_forza.relaxation_s(sample.speed))
-            self._rdot_lp = lp = [g, lp[1] + a * (self.rdot - lp[1])]
+            self._rdot_lp = lp = [g, lp[1] + a * (self.rdot_lead - lp[1])]
         return lp[1]
 
     def _track_yaw(self, t, sample):
         r = sample.yaw_rate
         if not ffb_forza.finite(r):
             self._yaw.clear()
-            self.rdot = 0.0
+            self.rdot = self.rdot_lead = 0.0
             self._rdot_lp = None
             return
         self._yaw.append((sample.game_time if ffb_forza.finite(sample.game_time) else t, r))
         if len(self._yaw) < 3:
-            self.rdot = 0.0
+            self.rdot = self.rdot_lead = 0.0
             return
-        (t0, r0), (_t1, _r1), (t2, r2) = self._yaw
-        if 0.0 < t2 - t0 <= 2.0 * self.YAW_GAP:
-            self.rdot = (r2 - r0) / (t2 - t0)     # centred on the middle packet
+        (t0, r0), (t1, r1), (t2, r2) = self._yaw
+        dt1, dt2 = t1 - t0, t2 - t1
+        if 0.0 < dt1 <= self.YAW_GAP and 0.0 < dt2 <= self.YAW_GAP:
+            # The backward difference of the last two packets is centred half a packet back; the central difference over three was a whole
+            # one back. YAW_PREDICT carries the backward one forward to the newest packet along the change of the two backward ones (1: all the way).
+            d2, d1 = (r2 - r1) / dt2, (r1 - r0) / dt1
+            self.rdot = d2 + self.YAW_PREDICT * (d2 - d1) * dt2 / (dt1 + dt2)
         else:
             self.rdot = 0.0
+        self.rdot_lead = self._yaw_lead(t2, sample)
+
+    def _yaw_lead(self, g, sample):
+        """rdot with the game's own lag on the yaw rate taken out where a faster channel says the car is being steered. FH6's packet carries
+        the yaw rate about 110 ms late (YAW_LAG_S, a scan of every field against the game's force: docs/telemetry-channels.md lists yaw_rate,
+        steer and slip_angle for forza-fh; steer and the front slip angle are the 17 ms channels). The steering drives a yaw acceleration of
+        G d(v steer)/dt (the bicycle model's, G = lock / wheelbase, learnt per car here: rdot against the same through the game's lag, a
+        regression over LEAD_MEM_S that counts only above a correlation of LEAD_CORR and is 0 until then); the game's yaw acceleration has
+        seen that change through its lag, ours sees it now: rdot + G (kd - lag(kd)). What steering does not make (a slide, the road) is
+        left as the game sends it, late: nothing faster exists in the packet for it (the rear slip angle is not sent). Without steer or
+        speed, or after a gap: the measured rdot."""
+        steer, v = getattr(sample, 'steer', None), sample.speed
+        if not (ffb_forza.finite(steer) and ffb_forza.finite(v)):
+            self._k_prev = None
+            return self.rdot
+        k, prev, self._k_prev = v * steer, self._k_prev, (g, v * steer)
+        if prev is None or not 0.0 < g - prev[0] <= self.YAW_GAP:
+            return self.rdot
+        dt = g - prev[0]
+        kd = (k - prev[1]) / dt
+        self._kd_lag += (1.0 - math.exp(-dt / self.YAW_LAG_S)) * (kd - self._kd_lag)
+        if self._imp_mode == ffb_forza.ImpactGate.OK:
+            w = 1.0 - math.exp(-dt / self.LEAD_MEM_S)
+            self._lead_xy += w * (self._kd_lag * self.rdot - self._lead_xy)
+            self._lead_xx += w * (self._kd_lag * self._kd_lag - self._lead_xx)
+            self._lead_yy += w * (self.rdot * self.rdot - self._lead_yy)
+        if self._lead_xx <= self.LEAD_ALIVE or self._lead_yy <= self.LEAD_ALIVE:
+            return self.rdot
+        if abs(self._lead_xy) < self.LEAD_CORR * math.sqrt(self._lead_xx * self._lead_yy):
+            return self.rdot
+        gain = min(max(self._lead_xy / self._lead_xx, -self.LEAD_G_MAX), self.LEAD_G_MAX)
+        return self.rdot + gain * (kd - self._kd_lag)
 
     def _lagged_slip(self, sample, slip):
         """The mean front slip angle as the tyre sees it: through its relaxation lag sigma / V (ffb_forza.relaxation_s), once per sample. A slip

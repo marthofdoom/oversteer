@@ -1186,8 +1186,10 @@ class OutputFilter:
     RATE_TAU = 0.5                       # s: the rate the corner follows is smoothed over this
     RATE_EVERY = 0.25                    # s between rate updates
     RATE_REF = 60.0                      # packets/s at which the slew is SLEW_FS per SLEW_S
-    SLEW_FS = 0.15                       # of full scale ...
+    SLEW_FS = 0.3                        # of full scale ...
     SLEW_S = 0.010                       # ... per this long at RATE_REF
+    ATTACK = 1.5                         # the corner is this many times higher while a stage's input is larger in magnitude than its output (a
+                                         # rising force is not smoothed as a falling one: the staircase's rises come at once, its releases ease)
     ZETA_TAU = 0.6436                    # omega_c tau of a critically damped pair of lags (-3 dB where omega tau = 0.6436)
     GAP = 0.1                            # s between passes past which it starts again at the input
     FULL = 32767.0
@@ -1244,8 +1246,9 @@ class OutputFilter:
             return self._out
         tau = self.ZETA_TAU / (2.0 * math.pi * self.corner())
         a = 1.0 - math.exp(-dt / tau)
-        self._y1 += a * (x - self._y1)
-        self._y2 += a * (self._y1 - self._y2)
+        fast = 1.0 - math.exp(-dt * self.ATTACK / tau)
+        self._y1 += (fast if abs(x) > abs(self._y1) else a) * (x - self._y1)
+        self._y2 += (fast if abs(self._y1) > abs(self._y2) else a) * (self._y1 - self._y2)
         limit = self.slew() * dt
         self._out += min(max(self._y2 - self._out, -limit), limit)
         return self._out

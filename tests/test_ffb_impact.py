@@ -190,12 +190,12 @@ def test_forza_yaw_acceleration_follows_the_tyres_lag_not_a_single_sample():
     rack = fe.ForzaRack()
     rack.reset('forza-fh/4259')
     assert _yawing(rack, 0.0, dt, 30, lambda i: 0.0)[-1] == 0.0
-    jit = _yawing(rack, 30 * dt, dt, 1, lambda i: 0.02)[0]                # one sample of yaw rate +0.02 rad/s: raw rdot 0.02 / (2 dt) = 0.6 rad/s^2
-    assert rack.rdot == pytest.approx(0.6)
-    assert jit == pytest.approx(a * 0.6)                                  # one lag step of it, not all of it
+    jit = _yawing(rack, 30 * dt, dt, 1, lambda i: 0.02)[0]                # one sample of yaw rate +0.02 rad/s: backward difference 0.02 / dt = 1.2 rad/s^2,
+    assert rack.rdot == pytest.approx(1.5)                                # carried half way to the newest packet by its change (YAW_PREDICT 0.5): 1.2 + 0.5 x 1.2 x 0.5
+    assert jit == pytest.approx(a * 1.5)                                  # one lag step of it, not all of it
     after = _yawing(rack, 31 * dt, dt, 2, lambda i: 0.0)
-    assert after[0] == pytest.approx(jit * (1.0 - a))                    # (raw 0 after it: the lag decays)
-    assert after[1] == pytest.approx(after[0] * (1.0 - a) - a * 0.6)      # (the central difference then reads -0.6: the lag takes a share of that too)
+    assert after[0] == pytest.approx(jit * (1.0 - a) - a * 1.8)           # (the next raw is -1.2 + 0.5 x (-2.4) x 0.5 = -1.8: the lag takes a share of it)
+    assert after[1] == pytest.approx(after[0] * (1.0 - a) + a * 0.3)      # (and then +0.3)
 
 
 def _slalom(n=600, speed=30.0):

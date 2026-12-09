@@ -62,6 +62,58 @@ def test_the_rack_works_the_torque_from_the_samples_and_the_yaw_acceleration():
     assert rack._front(s2, None, None) is None
 
 
+def test_rdot_is_the_backward_difference_carried_to_the_newest_packet():
+    # r = b t^2: the true yaw acceleration at the newest packet is 2 b t. The backward difference is centred half a packet back and the
+    # central difference over three packets a whole one; the predicted one is exact for a parabola.
+    b, dt = 3.0, 1.0 / 59.0
+    for predict, lag_packets in ((1.0, 0.0), (0.0, 0.5)):
+        rack = fe.ForzaRack()
+        rack.reset(CAR)
+        rack.YAW_PREDICT = predict
+        for i in range(10):
+            t = i * dt
+            rack.feed(t, fsample(t, ay=4.0, yaw=b * t * t, dt='awd'), None)
+        assert rack.rdot == pytest.approx(2.0 * b * (9 - lag_packets) * dt, rel=1e-9)
+    central = (b * (9 * dt) ** 2 - b * (7 * dt) ** 2) / (2 * dt)             # the old one: the value one packet back
+    assert central == pytest.approx(2.0 * b * 8 * dt, rel=1e-9)
+    rack = fe.ForzaRack()
+    rack.reset(CAR)
+    for i, t in enumerate((0.0, 0.017, 0.5)):                                  # a gap over YAW_GAP gives none
+        rack.feed(t, fsample(t, ay=4.0, yaw=0.1 * i, dt='awd'), None)
+    assert rack.rdot == 0.0
+
+
+def test_the_steer_channel_takes_the_games_yaw_lag_out_of_the_yaw_acceleration_where_it_correlates():
+    gain, dt = 0.3, 1.0 / 59.0
+    rack = fe.ForzaRack()
+    rack.reset(CAR)
+    rack.LEAD_G_MAX = 0.6                                                     # (shipped off: see the constant)
+    err_lead = err_meas = n = 0.0
+    r_game, true_prev = 0.0, 0.0
+    for i in range(1, 59 * 40):
+        t = i * dt
+        steer = 0.5 * math.sin(2 * math.pi * 0.35 * t) + 0.2 * math.sin(2 * math.pi * 0.9 * t + 1.0)
+        r_true = gain * 25.0 * steer                                          # v steer / L: steering makes the yaw
+        r_game += (1.0 - math.exp(-dt / rack.YAW_LAG_S)) * (r_true - r_game)   # ... and the packet's is that, through the game's lag
+        rack.feed(t, fsample(t, ay=4.0, yaw=r_game, steer=steer, dt='awd'), None)
+        rdot_true = (r_true - true_prev) / dt if i > 1 else 0.0
+        true_prev = r_true
+        if t > 20.0:
+            err_lead += (rack.rdot_lead - rdot_true) ** 2
+            err_meas += (rack.rdot - rdot_true) ** 2
+            n += 1
+    assert err_lead < 0.35 * err_meas                                        # the lead removes most of the lag's error
+    # without a correlation (the yaw does not follow the steering) the lead stays the measured rdot
+    rack = fe.ForzaRack()
+    rack.reset(CAR)
+    rack.LEAD_G_MAX = 0.6
+    rnd = random.Random(5)
+    for i in range(1, 59 * 40):
+        t = i * dt
+        rack.feed(t, fsample(t, ay=4.0, yaw=rnd.gauss(0, 0.3), steer=math.sin(2 * math.pi * 0.5 * t), dt='awd'), None)
+    assert rack.rdot_lead == pytest.approx(rack.rdot, abs=1e-9)
+
+
 def test_the_trail_fades_with_the_slip_over_its_peak():
     h = fz.TP_S_HALF
     assert fz.trail(0.0) == pytest.approx(fz.TP0)
@@ -564,15 +616,16 @@ def t_cross(ts, ys, level, after=0.1):
     return next(t for t, y in zip(ts, ys) if t >= after and y >= level) - after
 
 
-def test_the_filter_step_has_no_overshoot_and_about_20_ms_of_lag_at_60():
+def test_the_filter_step_has_no_overshoot_and_a_fast_attack_at_60():
     step = 0.1 * FULL
     flt, ts, ys = run_filter(60.0, step, seconds=0.5)
     assert max(ys) <= step + 1e-6                                  # no overshoot
     assert all(b >= a - 1e-9 for a, b in zip(ys, ys[1:]))          # monotone
     assert flt.corner() == pytest.approx(24.0, abs=0.5)
-    # critically damped at a 20 Hz corner: 90 % after about 20 ms (plus the packet's own wait)
-    assert 0.015 < t_cross(ts, ys, 0.9 * step) - 0.0 < 0.030
-    # a ramp is followed 2 tau behind (10 ms) plus the packets' half interval (8 ms): about 18 ms in all
+    # critically damped at a 24 Hz corner (20 ms to 90 % before 2026-12-09), the corner 1.5 x while the force rises: 90 % in about 10 ms
+    assert t_cross(ts, ys, 0.9 * step) < 0.012
+    assert t_cross(ts, ys, 0.5 * step) < 0.006
+    # a rising ramp is followed 2 tau / 2 behind (5 ms) plus the packets' half interval (8 ms): about 14 ms in all (18 with the symmetric filter)
     flt = fz.OutputFilter()
     lag = []
     t, next_packet, last = 0.0, 0.0, 0.0
@@ -585,14 +638,33 @@ def test_the_filter_step_has_no_overshoot_and_about_20_ms_of_lag_at_60():
         if t > 0.5:
             lag.append(t - y / (0.5 * FULL))
         t = round(t + 0.001, 6)
-    assert sum(lag) / len(lag) == pytest.approx(0.0187, abs=0.004)
+    assert sum(lag) / len(lag) == pytest.approx(0.0145, abs=0.003)
 
 
-def test_the_filter_slews_a_big_step_at_015_full_scale_per_10_ms():
-    flt, ts, ys = run_filter(60.0, 0.8 * FULL, seconds=0.35)
+def test_a_release_eases_slower_than_the_rise_that_came_with_it():
+    step = 0.1 * FULL
+    flt = fz.OutputFilter()
+    t, next_packet, level, down, up = 0.0, 0.0, 0.0, None, None
+    ys = []
+    while t < 0.5:
+        if t >= next_packet:
+            flt.packet(t)
+            level = step if 0.1 <= t < 0.3 else 0.0
+            next_packet += 1.0 / 60.0
+        ys.append((t, flt.step(t, level)))
+        t = round(t + 0.001, 6)
+    up = next(t for t, y in ys if t >= 0.1 and y >= 0.9 * step) - 0.1
+    down = next(t for t, y in ys if t >= 0.3 and y <= 0.1 * step) - 0.3
+    assert down > 1.4 * up                                          # the release keeps the corner of the symmetric filter
+
+
+def test_the_filter_slews_a_big_step_at_03_full_scale_per_10_ms():
+    flt, ts, ys = run_filter(60.0, 1.0 * FULL, seconds=0.35)
     top = max(abs(b - a) / 0.001 for a, b in zip(ys, ys[1:]))
-    assert top <= 0.15 * FULL / 0.010 * 1.001
-    assert top > 0.14 * FULL / 0.010                                # and it does bind on a step this big
+    assert top <= 0.3 * FULL / 0.010 * 1.001
+    assert top > 0.27 * FULL / 0.010                                # and it does bind on a full-scale step (it was 0.15: 67 ms for one, now 33)
+    flt, ts, ys = run_filter(60.0, 0.5 * FULL, seconds=0.35)
+    assert t_cross(ts, ys, 0.9 * 0.5 * FULL) < 0.020                # a 50 % step reaches 90 % in about 15 ms (30 ms with the old limit)
 
 
 def warmed(hz, seconds=4.0):
@@ -622,7 +694,7 @@ def test_the_corner_and_slew_follow_the_packet_rate_60_and_120():
         assert flt.rate == pytest.approx(hz, rel=0.03)
     assert f60.corner() == pytest.approx(24.0, rel=0.04) and f120.corner() == pytest.approx(48.0, rel=0.04)
     assert f120.slew() == pytest.approx(2.0 * f60.slew(), rel=0.05)
-    assert f60.slew() == pytest.approx(0.15 * FULL / 0.010, rel=0.04)
+    assert f60.slew() == pytest.approx(0.3 * FULL / 0.010, rel=0.04)
     # the same step answers about twice as fast at 120/s
     _, ts1, ys1 = run_filter(60.0, 0.1 * FULL)
     _, ts2, ys2 = run_filter(120.0, 0.1 * FULL, flt=f120)
@@ -660,7 +732,7 @@ def test_the_filter_takes_out_the_buzz_between_the_60_hz_steps():
         freqs = np.fft.rfftfreq(len(x), 0.001)
         sel = (freqs >= 30.0) & (freqs <= 120.0)
         return float(np.sqrt(np.sum(spectrum[sel] ** 2)))
-    assert band(out) < 0.33 * band(raw)
+    assert band(out) < 0.50 * band(raw)           # 0.31 with the symmetric filter; the fast attack lets some of the rises through
 
 
 # -- the texture --
