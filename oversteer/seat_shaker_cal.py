@@ -171,9 +171,49 @@ def _motor(item, index):
     return motor if isinstance(motor, dict) else {}
 
 
+# The seated pass (seat_shaker_calrun.seated, `--seated`) is stored beside the empty-chair calibration, never over it: item['seated'].
+# Precedence for the readers: what is FELT (the Switch's floors per frequency, the pad's response curve and its linear share) comes from
+# the seated reading where there is one, since the seat answers differently with a driver on it; what PROTECTS (the Switch's amplitude
+# limits: the lower of the two per frequency; a motor's start: never under the one the empty chair measured, it is the motor's own
+# turning threshold) keeps the empty chair's and takes anything stricter the seated pass found. A file without 'seated' reads as before.
+
+def _seated(item):
+    seated = (item or {}).get('seated') if isinstance(item, dict) else None
+    return seated if isinstance(seated, dict) else {}
+
+
+def _seated_motor(item, index):
+    motor = (_seated(item).get('motors') or {}).get(MOTORS[index]) if isinstance(_seated(item).get('motors'), dict) else None
+    return motor if isinstance(motor, dict) else {}
+
+
+def _felt_curve(item, index):
+    """One motor's response curve for the live path: the seated one where there is one, from no lower a magnitude than the empty chair's
+    start (the motor does not turn under it: points under it are cut and the curve begins there at its level interpolated), else the empty one."""
+    empty = ss.clean_curve(_motor(item, index).get('curve'))
+    seated = ss.clean_curve(_seated_motor(item, index).get('curve'))
+    if not seated:
+        return empty
+    start = empty[0][0] if empty else None
+    if start is None:
+        try:
+            value = float(_motor(item, index).get('start'))
+            start = value if 0.0 < value <= 1.0 else None
+        except (TypeError, ValueError):
+            start = None
+    if start is None or seated[0][0] >= start - 1e-9:
+        return seated
+    kept = [p for p in seated if p[0] > start + 1e-9]
+    before = [p for p in seated if p[0] <= start + 1e-9]
+    if not kept:
+        return empty
+    level = before[-1][1] + (kept[0][1] - before[-1][1]) * (start - before[-1][0]) / (kept[0][0] - before[-1][0]) if len(before) else kept[0][1]
+    return ss.clean_curve([(start, level)] + kept) or empty
+
+
 def erm_curves(item):
-    """(strong, weak): each motor's response curve for seat_shaker.curve_magnitude, or None."""
-    return tuple(ss.clean_curve(_motor(item, i).get('curve')) for i in (0, 1))
+    """(strong, weak): each motor's response curve for seat_shaker.curve_magnitude, or None (the seated one where there is one: _felt_curve)."""
+    return tuple(_felt_curve(item, i) for i in (0, 1))
 
 
 # The demand: what the telemetry asks of each output at its 99th percentile BEFORE any ceiling, cap or curve, from shipped real
@@ -243,12 +283,15 @@ def hd_knees(item):
 
 
 def erm_knee(item):
-    """The linear share stored for a pad's motors (item['knee']['share']), None where there is none (the shipped one)."""
-    try:
-        share = float(((item or {}).get('knee') or {}).get('share'))
-    except (TypeError, ValueError):
-        return None
-    return share if ss.KNEE_SHARES[0] <= share <= ss.KNEE_SHARES[1] else None
+    """The linear share stored for a pad's motors (item['knee']['share'], the seated pass's where there is one), None where there is none (the shipped one)."""
+    for knee in ((_seated(item).get('knee') if isinstance(_seated(item).get('knee'), dict) else None), (item or {}).get('knee')):
+        try:
+            share = float((knee or {}).get('share'))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if ss.KNEE_SHARES[0] <= share <= ss.KNEE_SHARES[1]:
+            return share
+    return None
 
 
 def erm_starts(item):
@@ -261,16 +304,23 @@ def erm_starts(item):
 
 
 def hd_floors(item):
-    """{band: ((Hz, floor), ...)} of a Switch controller, for seat_shaker_hd.HdMapper(floors=); {} where not measured."""
+    """{band: ((Hz, floor), ...)} of a Switch controller, for seat_shaker_hd.HdMapper(floors=); {} where not measured. A seated pass's low
+    band (item['seated']['floors']) replaces the empty chair's where it is fit to use; the high band is the empty chair's."""
     from .seat_shaker_hd import clean_floors
-    return clean_floors((item or {}).get('floors'))
+    out = clean_floors((item or {}).get('floors'))
+    try:
+        seated = clean_floors({'low': _seated(item).get('floors', {}).get('low')})
+    except AttributeError:
+        seated = {}
+    out.update(seated)
+    return out
 
 
 def hd_limits(item, side=None):
     """A Switch controller's measured amplitude limits ([[Hz, limit or None]]) for seat_shaker_hd.HdMapper(limits=);
     () where not measured. The sweep's per-side check of the ladder's top ('sweep_sides': {left, right, both: {'limits': [[Hz, limit, onset,
     mg]]}}) is in it too: with `side`, that side's rows; without, the lowest limit at each frequency over every side (what both actuators
-    playing together must stay under). Files without the sweep read as before."""
+    playing together must stay under). The seated pass's limits count too, the lower of the two (see _seated). Files without the sweep or the seated pass read as before."""
     from .seat_shaker_hd import clean_limits
     try:
         rows = {}
@@ -280,9 +330,13 @@ def hd_limits(item, side=None):
         return ()
     ladder = dict(rows)
     try:
-        sides = (item or {}).get('sweep_sides') or {}
-        for name in ((side,) if side else tuple(sides)):
-            for row in (sides.get(name) or {}).get('limits') or ():
+        # (protection: the empty chair's limits, and the seated pass's where lower: its flat 'limits' and its sweep_sides' own)
+        for part in (item or {}, _seated(item)):
+            sides = part.get('sweep_sides') or {}
+            flat = part.get('limits') or () if part is not item else ()
+            for name in ((side,) if side else tuple(sides)):
+                flat = tuple(flat) + tuple((sides.get(name) or {}).get('limits') or ())
+            for row in flat:
                 hz, limit = row[0], row[1]
                 if limit is not None and (rows.get(hz) is None or limit < rows[hz]):
                     rows[hz] = limit
@@ -1494,6 +1548,79 @@ def acc_floors(table, amp_ref, limit_hz):
         need = amp_ref * ss.FEEL_MG / mg
         out.append([hz, round(min(need, FLOOR_MAX), 3), ['phone'] if need <= FLOOR_MAX else ['phone', 'unfeelable']])
     return out
+
+
+# -- the seated pass (docs/seat-shaker.md, "Seated"): the same readings with a driver on the seat, stored beside the empty chair's --
+
+SEATED_HP_HZ = 10.0              # Hz: a person's own movements (breathing, shifting, the pulse) are under this; what is read is over it
+SEATED_NOISE_X = 3.0             # x the empty chair's phone noise: a rest noisier than this is "sit still", its readings are refused
+
+
+def highpass(stream, cutoff=SEATED_HP_HZ):
+    """`stream` with what is under `cutoff` Hz taken off (a FFT ramp from half the cutoff to the cutoff; the samples taken as even in time,
+    the phone's are within 0.01 ms). Read a window with margin around it and cut it again: the ends of a short piece ring."""
+    import numpy as np
+    rate = sample_rate(stream)
+    if rate is None or len(stream) < 16:
+        return stream
+
+    def cleaned(x):
+        x = np.asarray(x, float)
+        spectrum = np.fft.rfft(x - x.mean(axis=0), axis=0)
+        freq = np.fft.rfftfreq(len(x), 1.0 / rate)
+        gain = np.clip((freq - cutoff / 2.0) / (cutoff / 2.0), 0.0, 1.0)
+        return np.fft.irfft(spectrum * gain[:, None], n=len(x), axis=0)
+    return Stream(stream.t, cleaned(stream.a), cleaned(stream.g))
+
+
+def seated_curve(rows):
+    """A motor's seated response curve from its steps [{'m', 'seat' (mg at the seat or None)}]: as erm_motor builds the empty chair's from the
+    smallest step from which every larger one is felt (at least FEEL_MG), the start between two steps. (curve points [[m, mg]] or None, the start
+    or None, why not or None): None where no step is felt or the steps over it are not measured."""
+    rows = [r for r in sorted(rows, key=lambda r: r['m']) if r['m'] > 0.0]
+    reached = None
+    for row in reversed(rows):
+        if not row.get('seat') or row['seat'] < ss.FEEL_MG:
+            break
+        reached = row['m']
+    if reached is None:
+        return None, None, "no step from a magnitude up to the top reaches {:.0f} mg at the seat".format(ss.FEEL_MG)
+    at = next(r for r in rows if r['m'] == reached)
+    below = [r for r in rows if r['m'] < reached and r.get('seat')]
+    start = reached
+    if below and at['seat'] > below[-1]['seat'] and below[-1]['seat'] < ss.FEEL_MG:
+        start = round(below[-1]['m'] + (reached - below[-1]['m']) * (ss.FEEL_MG - below[-1]['seat']) / (at['seat'] - below[-1]['seat']), 3)
+    points = ([(start, ss.FEEL_MG)] if start < reached else []) + [(r['m'], r['seat']) for r in rows if r['m'] >= reached and r.get('seat')]
+    curve = ss.clean_curve(points)
+    return ([list(p) for p in curve] if curve else None), start, (None if curve else "the steps do not rise")
+
+
+def seated_floors(table, amp_ref):
+    """The Switch's floors at every frequency of a seated sweep table ([[Hz, mg at `amp_ref`, source]]): the amplitude that delivers FEEL_MG (a
+    line through 0), at most FLOOR_MAX, [[Hz, floor, flags]] with 'unfeelable' where `amp_ref` is not enough; the rows without a level are left out."""
+    from .seat_shaker_hd import FLOOR_MAX
+    out = []
+    for hz, mg, _source in table:
+        if not mg:
+            continue
+        need = amp_ref * ss.FEEL_MG / mg
+        out.append([hz, round(min(need, FLOOR_MAX), 3), [] if need <= FLOOR_MAX else ['unfeelable']])
+    return out
+
+
+def store_seated(seated, now=None):
+    """Add a seated pass to the stored calibration: `seated` {controller key: its 'seated' entry}. The stored entry of each controller is kept
+    as it is (its history, wear, date, every empty-chair key) with 'seated' set; returns the data. A controller without a stored calibration
+    is a ValueError (the pass refuses before that)."""
+    data = dict(load(fresh=True))
+    data['devices'] = dict(data.get('devices') or {})
+    date = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now))
+    for key, item in seated.items():
+        if not isinstance(data['devices'].get(key), dict):
+            raise ValueError("no empty-chair calibration of {}".format(key))
+        data['devices'][key] = dict(data['devices'][key], seated=dict(item, date=date))
+    save(data)
+    return data
 
 
 def pitch_of(x, rate, low=SPIN_RANGE[0], high=SPIN_RANGE[1]):

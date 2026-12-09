@@ -3,6 +3,7 @@
 oversteer/seat_shaker_cal.py the analysis and the stored file).
 
     scripts/seat-shaker-calibrate.py [--list] [--check [--interact] | --interact | --check-first | --no-check] [--pad NAME] [--no-pad] [--no-hd] [--no-store]
+    scripts/seat-shaker-calibrate.py --seated   (once SEATED: needs the empty-chair calibration and the phone; about 2 minutes)
     scripts/seat-shaker-calibrate.py --replay [CAPTURE] [--replay-from S] [--replay-seconds S]   (or --replay --capture PATH --start S --seconds N)
     (a developer's third sensor with any of them: --mouse VID:PID [--mouse-cpi N], docs/dev/sensor-mouse.md)
 
@@ -26,6 +27,11 @@ played alone and together, and a kick-start per motor: whether the pad's two mot
 motor's speed, and a split between them add in amplitude, in power or cancel, any beat, each one's delay from the
 command to motion, and whether the pad's light motor fills in under a Switch tone. Verdicts in the log; the summing
 law, the delay and the fill are stored for the shaker (not with --no-store).
+
+--seated: the same readings with a driver on the seat, started only once seated (sit still): the Switch's per-side sweep in 1/4 octaves
+from 40 to 340 Hz and the pad's ladder (the weak motor only from 0.75), at the levels a drive plays, about 2 minutes, read on the phone. It refuses
+without the empty-chair calibration of these controllers. Stored under 'seated' beside the empty chair's keys, which stay; the shaker then maps what
+is felt by it and keeps the lower of the two limits. Every reading is logged with its ratio to the empty chair's.
 
 Chair EMPTY, seat shaker switched off in the app, no game running. About three minutes: each motor in short bursts with
 rests, then the Switch Pro's actuators. --list only says which controllers and sensors would be used (sysfs: nothing is

@@ -778,6 +778,39 @@ its depth and its lateness; per rate the lead and the gain are learnt from them,
 and a lost controller (EPIPE/ENODEV) silences the motors and goes to the run's restart. Stored under `erm_model` of the pad's entry per motor: rise, fall, delay, full vibration, the speed
 table, per rate the lead, gain, measured depth and error, the depth the simulation reaches and the plain drive's (`seat_shaker_cal.erm_model(item, motor)` reads it; the synth does not use
 it yet). Old keys are untouched.
+## The seated pass (`--seated`)
+
+The calibration above measures the empty chair. With a driver on the seat the seat answers differently (mass and damping), so a second,
+separate pass measures it seated: `scripts/seat-shaker-calibrate.py --seated`, started only once you sit down, with the phone strapped to
+the seat as before and the shaker switched off in the app. It needs the empty-chair calibration of these controllers first (it stops and says
+so without one) and the phone (its address as for the calibration). It needs no passed check and does not combine with --check, --interact or --replay. Sit still and quiet
+while it runs; a few seconds of silence come first.
+
+How long: about two minutes of drive and rest (108 s of holds on the test rig, a few more on the real one for the opening silence). What it plays, never
+harder than the empty chair's ladder and sweep were and never above the stored limits:
+- The Switch's low band, each actuator alone and both, in 1/4 octaves from 40 to 340 Hz (14 frequencies, minus those the phone would refuse near half
+  its rate), 1.5 s a tone at the sweep's amplitude 0.9 (under a measured limit), 0.25 s of rest between. The empty run's 1/6-octave grid, the
+  ladder's own frequencies and the 1.0 top tones are not repeated: the limits stay the empty chair's.
+- The pad's ladder: each motor at the magnitudes the empty run played (from one step under the motor's first turn), 1.0 s on and 1.0 s off, one
+  motor at a time. The weak motor is played only at 0 or from 0.75 to 1.0, never between.
+
+They are read on the phone as in the main run (the fit at the true frequency, the refusal near half its rate and its rate; the pad's levels with
+everything under 10 Hz taken off, so breathing and shifting do not count). Every reading is in the log like the empty run's, and each is
+compared with the empty chair's at the same frequency (the Switch, per way of playing) or magnitude (the pad): `seated / empty ... x0.80` and a
+median per way of playing and motor, so how much sitting changes things can be read off the log. A reading is refused, and the pass stops without storing
+if over half are, where the rests around it are louder than 3 x the phone's noise on the empty chair ("sit still"; a calibration made before the seated pass
+did not store that noise: the pass's own opening rest then stands for it).
+
+What it is stored as: beside the empty chair's keys, which are never changed, under `seated` of each controller in
+`seat-shaker-calibration.json` (the Switch: `sweep_sides` per way of playing with its table, rows and the seated/empty ratios, `floors`, `limits`
+(none: it plays no top tone), the noise; the pad: per motor its `steps` with the seat level and the spin frequency, `curve`, `start`, `full`, and the
+strong motor's `knee`). A new empty-chair calibration replaces the controller's entry, seated pass included: run `--seated` again after it.
+
+What it changes when the shaker plays (`seat_shaker_cal.py`): what is felt is mapped by the seated reading where there is one, the empty chair's
+otherwise (an older file reads exactly as before): the Switch's low-band floors per frequency, the pad's response curves and its linear share (and
+so the strongest felt drive of the strong motor). What protects stays the empty chair's, with anything stricter the seated pass found: the Switch's limits are
+the lower of the two per frequency, and a motor never starts under the empty chair's start (its own turning threshold; a seated curve that begins
+lower is cut there). The Switch's two bands' linear shares keep the empty run's.
 
 ## Protection against hours of high output
 
