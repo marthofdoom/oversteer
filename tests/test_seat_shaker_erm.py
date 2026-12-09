@@ -22,6 +22,12 @@ def model(**kw):
     return erm.ErmModel(**kw)
 
 
+# a mount that resonates near 31 Hz (a measured pad): the seat level against the drive 0.4 .. 1.0 rises to a peak at 0.6 and falls to 0.7 of it at full
+G_RES = [(0.4, 0.633), (0.5, 0.688), (0.6, 0.72), (0.7, 0.816), (0.8, 0.897), (1.0, 1.0)]
+S_RES = [(0.4, 0.04), (0.55, 0.15), (0.633, 0.29), (0.688, 0.62), (0.72, 1.0), (0.816, 0.873), (0.897, 0.684), (1.0, 0.708)]
+RESONANT = dict(tau_up=0.12, tau_down=0.09, g=G_RES, floor=0.4, delay=0.08, c=3.0, s=S_RES, u_top=0.6)
+
+
 def test_the_fit_recovers_the_taus_the_delay_and_the_full_vibration_from_noisy_steps():
     truth = model(**STRONG)
     rng = np.random.RandomState(4)
@@ -225,7 +231,7 @@ class ModelRig:
             late = t - self.plant[name].delay
             w = np.interp(late, ts, ws[i])
             phase = np.interp(late, ts, ps[i])
-            size = self.plant[name].c * w * w
+            size = self.plant[name].c * self.plant[name].level_array(w)
             a[:, 0] += size * np.cos(phase)
             a[:, 1] += size * np.sin(phase)
         self.t.extend(t)
@@ -270,12 +276,12 @@ class RigPhone(FakePhone):
 
 
 def ladder(plant):
-    """The calibration's motor entries as the ladder gives them: each step's drive and spin frequency."""
+    """The calibration's motor entries as the ladder gives them: each step's drive, its spin frequency and its level at the seat (the phone's)."""
     out = {}
-    for name, kw, index in (('strong', STRONG, 0), ('weak', WEAK, 1)):
+    for index, name in enumerate(('strong', 'weak')):
         m = plant[name]
-        steps = [{'m': u, 'hz': m.speed(u) * ModelRig.FULL_HZ[index], 'hz_imu': None} for u, _s in kw['g']]
-        out[name] = {'start': kw['floor'], 'steps': steps}
+        steps = [{'m': u, 'hz': m.speed(u) * ModelRig.FULL_HZ[index], 'hz_imu': None, 'phone_net': 1000.0 * m.envelope(m.speed(u))} for u, _v in m.g]
+        out[name] = {'start': m.floor, 'steps': steps}
     return out
 
 
@@ -430,3 +436,120 @@ def test_a_ladder_without_phone_spins_gives_no_model_and_an_oserror_goes_on_with
     with pytest.raises(OSError):
         run.erm_model_step(rig, ladder(plant), out=lambda line: None)
     assert rig.silenced >= 1
+
+
+def test_the_ladder_gives_the_output_map_up_to_the_peak_of_the_seats_response():
+    plant = {'strong': model(**RESONANT), 'weak': model(**WEAK)}
+    mapped = erm.ladder_map(ladder(plant)['strong']['steps'], 0.4)
+    assert mapped['u_top'] == 0.6 and max(v for _w, v in mapped['s']) == 1.0 and mapped['s'][-1][1] == pytest.approx(0.708, abs=0.01)
+    rising = erm.ErmModel(0.1, 0.1, mapped['g'], 0.4, s=mapped['s'], u_top=mapped['u_top'])
+    assert rising.w_top == pytest.approx(0.72, abs=0.01) and rising.speed_for(1.0) == pytest.approx(rising.w_top)
+    assert rising.level(rising.speed_for(0.5)) == pytest.approx(0.5, abs=0.02)
+    # a mount that does not resonate: the peak is at full drive
+    assert erm.ladder_map(ladder(plant)['weak']['steps'], 0.75)['u_top'] == 1.0
+    # no level on the phone, or a peak at the floor: no model
+    steps = ladder(plant)['strong']['steps']
+    assert erm.ladder_map([dict(s, phone_net=None) for s in steps], 0.4) is None
+    assert erm.ladder_map([dict(s, phone_net=1000.0 / (1.0 + s['m'])) for s in steps], 0.4) is None
+
+
+def test_a_resonant_motor_is_fitted_through_its_output_map_and_the_squared_speed_would_not_fit():
+    truth = model(**RESONANT)
+    rng = np.random.RandomState(8)
+    sequences = []
+    for k, holds in enumerate(run._erm_sequences(0, 0.4)):
+        t0 = 10.0 + 8.0 * k
+        log, t = [], t0
+        for u, d in holds:
+            log.append((t, u))
+            t += d
+        log.append((t, 0.0))
+        frames = np.arange(t0 - 0.1, t + sum(d for _u, d in holds), erm.FRAME_S) + erm.FRAME_S / 2.0
+        env = truth.c * truth.level_array(erm._speeds(truth, log, frames, truth.tau_up, truth.tau_down, truth.delay))
+        sequences.append({'holds': log, 'frames': (frames, env * (1.0 + 0.03 * rng.randn(len(frames))))})
+    got = erm.fit_steps(sequences, model(tau_up=0.1, tau_down=0.1, g=G_RES, floor=0.4, s=S_RES, u_top=0.6))
+    assert erm.fit_problem(got) is None
+    assert got.tau_up == pytest.approx(truth.tau_up, rel=0.15) and got.tau_down == pytest.approx(truth.tau_down, rel=0.15) and got.c == pytest.approx(3.0, rel=0.1)
+    plain = erm.fit_steps(sequences, model(tau_up=0.1, tau_down=0.1, g=G_RES, floor=0.4))
+    assert erm.fit_problem(plain) is not None            # (c x w^2 puts the most at full drive: it does not describe this seat)
+    assert erm.ErmModel.from_dict(got.to_dict()).u_top == 0.6 and erm.ErmModel.from_dict(got.to_dict()).s == [tuple(p) for p in got.s]
+
+
+@pytest.mark.parametrize('rate', (2.0, 4.0, 6.0, 8.0, 12.0))
+def test_a_rhythm_never_drives_past_the_drive_of_the_peak_and_still_beats_the_plain_drive(rate):
+    m = model(**RESONANT)
+    drive = erm.plan(m, erm.rhythm(rate), 1.4)
+    assert max(drive) == pytest.approx(0.6) and all(u <= 0.6 + 1e-9 for u in drive)
+    assert max(erm.play(m, drive)) <= 1.02 * m.c                # (the vibration at the peak is the most a rhythm asks)
+    if rate <= 8.0:
+        assert erm.achievable_depth(m, rate, 0.3, 1.0) > erm.achievable_depth(m, rate, 0.3, 1.0, plain=True) + 0.03
+
+
+def test_one_update_moves_the_lead_by_at_most_50_ms():
+    lead, gain = erm.ilc_update(0.0, 2.0, {'depth': 0.5, 'lag': 0.27})
+    assert lead == pytest.approx(0.05)
+    assert erm.ilc_update(0.1, 2.0, {'depth': 0.5, 'lag': -0.2})[0] == pytest.approx(0.05)
+
+
+def test_the_run_on_a_resonant_pad_learns_within_the_peak_and_the_model_says_what_it_predicts():
+    plant = {'strong': model(**RESONANT), 'weak': model(**dict(WEAK, delay=0.07))}
+    rig = _rig(plant)
+    lines = []
+    result = run.erm_model_step(rig, ladder(plant), out=lines.append)
+    assert result is not None, '\n'.join(lines)
+    got = cal.erm_model({'erm_model': result}, 'strong')
+    assert got.u_top == pytest.approx(0.6) and got.tau_up == pytest.approx(0.12, rel=0.3) and got.rates
+    assert max(max(d) for i, d in rig.plays if i == 0) <= 0.6 + 1e-9
+    assert any('model ' in l and 'pad sensor' in l and 'alignment' in l for l in lines)
+    for rate, row in got.rates.items():
+        assert abs(row['depth'] - row['sim_depth']) < 0.2, (rate, row)
+
+
+# -- the seated pass: a driver damps the empty mount's resonance --
+
+SEATED_STRONG = [(0.3, 6, 24.0), (0.4, 10, 27.2), (0.5, 14, 29.5), (0.6, 20, 30.9), (0.7, 27, 35.0), (0.8, 34, 38.5), (0.9, 44, 40.9), (1.0, 53, 42.9)]
+SEATED_WEAK = [(0.75, 6, 46.0), (0.875, 9, 51.2), (1.0, 13, 55.7)]
+
+
+def _seated(rows):
+    return [{'m': m, 'seat': float(mg), 'hz': hz, 'snr': 50.0, 'why': None} for m, mg, hz in rows]
+
+
+def test_the_seated_pass_gives_a_map_that_rises_to_full_drive():
+    strong, weak = erm.seated_map(_seated(SEATED_STRONG), 0.4), erm.seated_map(_seated(SEATED_WEAK), 0.75)
+    assert strong['u_top'] == 1.0 and weak['u_top'] == 1.0 and strong['peak_seat'] == 53.0
+    assert strong['s'][-1] == (1.0, 1.0) and all(b[1] > a[1] for a, b in zip(strong['s'], strong['s'][1:]))
+    assert erm.seated_map(_seated(SEATED_STRONG[:-1]), 0.4) is None                       # (no full drive read)
+    assert erm.seated_map(_seated(SEATED_STRONG)[:1] + [dict(s, seat=None) for s in _seated(SEATED_STRONG)[1:]], 0.4) is None
+    assert erm.seated_map(None, 0.4) is None and erm.seated_map([{'m': 1.0}], 0.4) is None
+
+
+def test_the_ladder_map_takes_the_seated_response_where_there_is_one_and_the_empty_chairs_otherwise():
+    plant = {'strong': model(**RESONANT), 'weak': model(**WEAK)}
+    steps = ladder(plant)['strong']['steps']
+    assert erm.ladder_map(steps, 0.4)['u_top'] == 0.6 and erm.ladder_map(steps, 0.4)['source'] == 'empty'
+    seated = erm.ladder_map(steps, 0.4, _seated(SEATED_STRONG))
+    assert seated['u_top'] == 1.0 and seated['source'] == 'seated' and seated['g'] == erm.ladder_map(steps, 0.4)['g']
+    assert erm.ladder_map(steps, 0.4, _seated(SEATED_STRONG[:3]))['source'] == 'empty'     # (an unusable seated pass: the empty chair's)
+    lines = []
+    flat = {'strong': model(**dict(RESONANT, s=erm.seated_map(_seated(SEATED_STRONG), 0.4)['s'], u_top=1.0)), 'weak': plant['weak']}      # (a pad the seated map describes)
+    plant_rig = _rig(flat)
+    run.erm_model_step(plant_rig, ladder(flat), out=lines.append, seated={'strong': _seated(SEATED_STRONG)})
+    assert any('strong: the seat\'s response is the seated chair\'s, rhythms up to drive 1.00' in l for l in lines)
+    assert max(max(d) for i, d in plant_rig.plays if i == 0) > 0.6 + 1e-6               # (the cap is the seated map's: it rises to full)
+
+
+def test_the_reader_uses_the_seated_map_where_the_file_has_one_and_stays_tolerant_of_both():
+    empty = model(**RESONANT)
+    item = {'erm_model': {'strong': empty.to_dict()},
+            'motors': {'strong': {'steps': [{'m': m, 'seat': 1000.0 * empty.envelope(empty.speed(m))} for m in (0.4, 0.5, 0.6, 0.7, 0.8, 1.0)]}}}
+    assert cal.erm_model(item, 'strong').u_top == 0.6
+    seated = dict(item, seated={'motors': {'strong': {'steps': _seated(SEATED_STRONG)}}})
+    got = cal.erm_model(seated, 'strong')
+    assert got.u_top == 1.0 and got.fit['map'] == 'seated' and got.tau_up == empty.tau_up and got.g == empty.g
+    # the envelope at its peak is the seated level at full drive in the record's units: the empty step's 1000 x envelope there is its seat level
+    assert got.c == pytest.approx(0.053, rel=1e-6)
+    assert max(erm.plan(got, erm.rhythm(2.0), 1.4)) > 0.6 + 1e-6
+    for broken in ('x', {'motors': 'x'}, {'motors': {'strong': {'steps': 'x'}}}, {'motors': {'strong': {'steps': [{'m': 1.0}]}}}, {'motors': {'strong': None}}):
+        assert cal.erm_model(dict(item, seated=broken), 'strong').u_top == 0.6
+    assert cal.erm_model(dict(seated, motors={}), 'strong').u_top == 0.6                 # (no empty step to scale by: the empty chair's model)

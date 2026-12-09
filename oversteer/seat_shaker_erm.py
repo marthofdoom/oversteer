@@ -8,6 +8,11 @@ under `floor` (the drive the motor starts from rest at: its measured start; the 
 a command reaches the motion `delay` s later (nominal: the pad's latency with, mixed in, each recording's alignment error of the phone, about 10 ms;
 the learnt lead corrects what is left per rhythm).
 
+That is for a mount that does not resonate; on a seat that does (a measured pad: more vibration at 0.6 drive than at 1.0), the vibration is a measured
+function of the speed, S(w), a table from the ladder (the phone's level at each drive against that step's spin frequency over the full drive's): the
+dynamics are of the speed and S is only what the phone sees of it, and a rhythm is never driven above the drive of S's peak (`u_top`: beyond it more
+drive gives less vibration and more heat); the target envelope (0..1) is the share of the vibration at that peak.
+
 ErmModel is that system, fit_steps() fits it to recorded steps, ErmInverse is the online inverse (the drive that brings the
 speed to a target envelope: more than the steady drive to rise faster, nothing to coast down faster; the extra bounded to
 OVERDRIVE_S per rise), plan() runs it over a known rhythm, achievable_depth() says what depth that reaches on a model, and
@@ -26,10 +31,11 @@ DIP = 0.5                        # a speed asked between 0 and the floor's: unde
 DT = 0.005                       # s: the shaker's pass period (5-10 ms)
 HORIZON = 0.04                   # s: the time the inverse takes to bring the speed to the target at gain 1 (gain 2: 20 ms, ...)
 GAIN_RANGE, LEAD_RANGE = (0.25, 8.0), (-0.05, 0.2)
+LEAD_STEP = 0.05                 # s: the most one update moves the lead (a lateness is a noisy reading: it cannot swing it 0 -> 200 ms)
 GAIN_START = 2.0                 # the learning starts from this gain (the simulation's depth at 1 is well short of what 2 reaches)
 TAU_RANGE = (0.02, 1.0)          # s: what a fit may find
 DELAY_MAX = 0.15
-FIT_RMS_MAX = 0.1                # a fit over this error (share of the full speed) is not believed
+FIT_RMS_MAX = 0.1                # a fit over this error (share of the envelope at full vibration) is not believed
 FRAME_S = 0.02                   # s: an envelope frame (the Hilbert envelope averaged over it)
 SPIN_RANGE = (15.0, 120.0)       # Hz: where a motor's phone-read spin line is believed
 RISING = 0.97                    # a speed table never falls by more than this share as the drive rises (as seat_shaker_cal.erm_speeds)
@@ -53,35 +59,75 @@ def _lerp(x, xs, ys):
 
 
 class ErmModel:
-    """tau_up, tau_down (s), delay (s), c (the envelope at full drive), floor (drive), g ((drive, speed share) ascending ending at (1.0, 1.0)),
-    rates ({Hz: {'lead', 'gain', ...}}: what the learning found per rhythm rate; carried, not used here)."""
+    """tau_up, tau_down (s), delay (s), c (the envelope at the peak of S, the most a rhythm asks), floor (drive), g ((drive, speed share) ascending ending
+    at (1.0, 1.0)), s (the output map: ((speed share, vibration share of the peak's) ascending, or None: the speed squared), u_top (the highest
+    drive a rhythm uses: S's peak; 1 without a map), rates ({Hz: {'lead', 'gain', ...}}: what the learning found per rhythm rate; carried, not used here)."""
 
-    def __init__(self, tau_up, tau_down, g, floor, delay=0.0, c=1.0, rates=None, fit=None, motor='strong'):
-        """ValueError where the table is not a speed table (drive 0..1 rising, speed 0..1 not falling by more than RISING, ending at (1, 1))
-        or the floor is out of range (the weak motor's under WEAK_FLOOR): nothing is clipped to fit."""
-        g = [(float(u), float(s)) for u, s in g]
-        if len(g) < 2 or any(not (0.0 <= u <= 1.0 and 0.0 <= s <= 1.0 + 1e-6) for u, s in g) or any(b[0] <= a[0] for a, b in zip(g, g[1:])):
+    def __init__(self, tau_up, tau_down, g, floor, delay=0.0, c=1.0, rates=None, fit=None, motor='strong', s=None, u_top=1.0):
+        """ValueError where the table is not a speed table (drive 0..1 rising, speed 0..1 not falling by more than RISING, ending at (1, 1)),
+        the output map is not a map, or the floor or u_top is out of range (the weak motor's floor under WEAK_FLOOR): nothing is clipped to fit."""
+        g = [(float(u), float(v)) for u, v in g]
+        if len(g) < 2 or any(not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0 + 1e-6) for u, v in g) or any(b[0] <= a[0] for a, b in zip(g, g[1:])):
             raise ValueError("not a speed table")
         if any(b[1] < RISING * a[1] for a, b in zip(g, g[1:])) or abs(g[-1][0] - 1.0) > 1e-6 or abs(g[-1][1] - 1.0) > 1e-6:
             raise ValueError("a speed table rises with the drive and ends at (1, 1)")
-        if not 0.0 < floor <= 1.0 or (motor == 'weak' and floor < WEAK_FLOOR - 1e-9):
-            raise ValueError("the floor is out of range")
+        if not 0.0 < floor <= 1.0 or (motor == 'weak' and floor < WEAK_FLOOR - 1e-9) or not floor <= u_top <= 1.0 + 1e-9:
+            raise ValueError("the floor or the top drive is out of range")
         top, self.g = 0.0, []
-        for u, s in g:                                   # (a dip within RISING is flat: the speed never falls with the drive)
-            top = max(top, s)
+        for u, v in g:                                   # (a dip within RISING is flat: the speed never falls with the drive)
+            top = max(top, v)
             self.g.append((u, min(top, 1.0)))
+        if s is not None:
+            s = [(float(w), float(v)) for w, v in s]
+            if len(s) < 2 or any(not (0.0 < w <= 1.0 + 1e-6 and v >= 0.0 and math.isfinite(v)) for w, v in s) or any(b[0] <= a[0] for a, b in zip(s, s[1:])):
+                raise ValueError("not an output map")
+        self.s = s
         self.motor = motor
         self.tau_up, self.tau_down, self.delay, self.c = float(tau_up), float(tau_down), float(delay), float(c)
-        self.floor = float(floor)
+        self.floor, self.u_top = float(floor), min(float(u_top), 1.0)
         self.rates = dict(rates or {})
         self.fit = dict(fit or {})
         self._us, self._ss = [p[0] for p in self.g], [p[1] for p in self.g]
         self._at_floor = self._steady(self.floor, True)
         # the inverse of g over [floor, 1]
-        self._inv_s = [self._at_floor] + [s for u, s in self.g if u > self.floor + 1e-9]
-        self._inv_u = [self.floor] + [u for u, s in self.g if u > self.floor + 1e-9]
+        self._inv_s = [self._at_floor] + [v for u, v in self.g if u > self.floor + 1e-9]
+        self._inv_u = [self.floor] + [u for u, v in self.g if u > self.floor + 1e-9]
         for i in range(1, len(self._inv_s)):             # (strictly rising for the interpolation)
             self._inv_s[i] = max(self._inv_s[i], self._inv_s[i - 1] + 1e-9)
+        self.w_top = self._steady(self.u_top, True)      # the speed a rhythm may reach
+        # the rising part of the map up to there, for the inverse: vibration share -> speed
+        if self.s is None:
+            self._top_level, self._map_x, self._map_y = 1.0, None, None
+        else:
+            part = [(0.0, 0.0)] + [(w, v) for w, v in self.s if w < self.w_top - 1e-9] + [(self.w_top, self.level(self.w_top))]
+            for i in range(1, len(part)):
+                part[i] = (part[i][0], max(part[i][1], part[i - 1][1] + 1e-9))
+            self._top_level = part[-1][1]
+            self._map_x, self._map_y = [v for _w, v in part], [w for w, _v in part]
+
+    def level(self, w):
+        """The vibration share the speed `w` makes (of the peak's with a map; w squared without one)."""
+        if self.s is None:
+            return w * w
+        w0, v0 = self.s[0]
+        if w < w0:
+            return v0 * (w / w0) ** 2
+        return _lerp(w, [p[0] for p in self.s], [p[1] for p in self.s])
+
+    def level_array(self, w):
+        import numpy as np
+        w = np.asarray(w, float)
+        if self.s is None:
+            return w * w
+        xs, ys = np.asarray([p[0] for p in self.s]), np.asarray([p[1] for p in self.s])
+        return np.where(w < xs[0], ys[0] * (w / xs[0]) ** 2, np.interp(w, xs, ys))
+
+    def speed_for(self, a):
+        """The speed that makes envelope share `a` (0..1 of the vibration at the top of the rhythms' range), on the rising part of the map."""
+        a = min(max(a, 0.0), 1.0)
+        if self._map_x is None:
+            return math.sqrt(a)
+        return _lerp(a * self._top_level, self._map_x, self._map_y)
 
     def _steady(self, u, above=False):
         if not above and u < self.floor - 1e-9:
@@ -106,11 +152,11 @@ class ErmModel:
         return g + (w - g) * math.exp(-dt / tau)
 
     def envelope(self, w):
-        return self.c * w * w
+        return self.c * self.level(w)
 
     def to_dict(self):
         return {'motor': self.motor, 'tau_up': self.tau_up, 'tau_down': self.tau_down, 'delay': self.delay, 'c': self.c, 'floor': self.floor,
-                'g': [[u, s] for u, s in self.g], 'rates': {str(k): v for k, v in self.rates.items()}, 'fit': self.fit}
+                'g': [[u, v] for u, v in self.g], 's': None if self.s is None else [[w, v] for w, v in self.s], 'u_top': self.u_top, 'rates': {str(k): v for k, v in self.rates.items()}, 'fit': self.fit}
 
     @classmethod
     def from_dict(cls, d):
@@ -135,7 +181,15 @@ class ErmModel:
                         and LEAD_RANGE[0] <= v['lead'] <= LEAD_RANGE[1] and GAIN_RANGE[0] <= v['gain'] <= GAIN_RANGE[1]):
                     return None
                 rates[float(k)] = v
-            return cls(tau_up, tau_down, g, floor, delay, c, rates, d.get('fit') if isinstance(d.get('fit'), dict) else None, motor)
+            s = d.get('s')
+            if s is not None:
+                s = [(w, v) for w, v in s]
+                if not all(number(w) and number(v) for w, v in s):
+                    return None
+            u_top = d.get('u_top', 1.0)
+            if not number(u_top):
+                return None
+            return cls(tau_up, tau_down, g, floor, delay, c, rates, d.get('fit') if isinstance(d.get('fit'), dict) else None, motor, s, u_top)
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
 
@@ -154,6 +208,77 @@ def ladder_g(steps, floor):
     if any(b < RISING * a for a, b in zip(values, values[1:])):
         return None
     return [(float(s['m']), v / values[-1]) for s, v in zip(rows, values)]
+
+
+def _rising_map(rows, level, floor, full):
+    """(pairs, peak row) of an output map from `rows` (each with 'm', 'hz', and its level under key `level`), `full`'s spin the unit: from `floor` up
+    while the level rises (a dip of RISING is flat; the first fall ends it); None where fewer than two drivable steps rise. The peak is the step
+    of the most vibration in that run: beyond it more drive gives less vibration."""
+    drivable = [s for s in rows if s['m'] >= floor - 1e-9]
+    if len(drivable) < 2:
+        return None
+    last = 0
+    while last + 1 < len(drivable) and drivable[last + 1][level] >= RISING * drivable[last][level]:
+        last += 1
+    peak = max(drivable[:last + 1], key=lambda s: s[level])
+    if last < 1 or peak['m'] <= floor + 1e-9:
+        return None
+    pairs = sorted({(float(s['hz']) / float(full['hz']), float(s[level]) / float(peak[level])) for s in rows})
+    return pairs, peak
+
+
+def _read_rows(steps, level):
+    return sorted((s for s in steps if isinstance(s, dict) and s.get('m') and s.get('hz') and s.get(level) and SPIN_RANGE[0] <= s['hz'] <= SPIN_RANGE[1]),
+                  key=lambda s: s['m'])
+
+
+def seated_map(steps, floor):
+    """{'s', 'u_top', 'peak_m', 'peak_seat'} of the output map from a seated pass's steps ({'m', 'seat' (mg), 'hz', ...}: the phone's readings with a
+    driver on the seat, where the mount's resonance is damped), or None (not usable: no full drive read, or no rise)."""
+    rows = _read_rows(steps or (), 'seat')
+    full = next((s for s in rows if s['m'] >= 1.0 - 1e-9), None)
+    got = _rising_map(rows, 'seat', floor, full) if full is not None else None
+    if got is None:
+        return None
+    pairs, peak = got
+    return {'s': pairs, 'u_top': float(peak['m']), 'peak_m': float(peak['m']), 'peak_seat': float(peak['seat'])}
+
+
+def ladder_map(steps, floor, seated=None):
+    """{'g': the speed table (ladder_g), 's': the output map, 'u_top': the drive of its peak, 'source': 'seated' or 'empty'} from the ladder's steps, or
+    None (no model). The map pairs each phone-read step's seat level with its spin over the full drive's, as a share of the level at the peak of the part
+    a rhythm may use. It is the seated pass's (`seated`: its steps) where there is a usable one: with a driver on it the seat's response is
+    what the shaker plays into; otherwise the empty chair's ('phone_net'), whose mount resonance shows as a peak below full drive."""
+    g = ladder_g(steps, floor)
+    if g is None:
+        return None
+    mapped = seated_map(seated, floor) if seated else None
+    if mapped is not None:
+        return {'g': g, 's': mapped['s'], 'u_top': mapped['u_top'], 'source': 'seated'}
+    rows = _read_rows((s for s in steps if 'hz_imu' in s), 'phone_net')
+    full = next((s for s in rows if s['m'] >= 1.0 - 1e-9), None)
+    got = _rising_map(rows, 'phone_net', floor, full) if full is not None else None
+    if got is None:
+        return None
+    return {'g': g, 's': got[0], 'u_top': float(got[1]['m']), 'source': 'empty'}
+
+
+def with_seated(model, empty_steps, seated):
+    """`model` with its output map and top drive from a seated pass's steps (seated_map), or `model` itself where that cannot be: no usable seated
+    map, no empty-chair step at the seated peak to scale by (c is in the empty record's units: the seated peak's level over the empty chair's at that
+    drive, times the empty envelope there), or the table is not one of this model's."""
+    mapped = seated_map(seated, model.floor)
+    if mapped is None:
+        return model
+    empty = next((s for s in empty_steps or () if isinstance(s, dict) and s.get('seat') and abs(float(s.get('m', -1)) - mapped['peak_m']) < 1e-6), None)
+    if empty is None:
+        return model
+    try:
+        c = model.c * model.level(model.speed(mapped['peak_m'])) * mapped['peak_seat'] / float(empty['seat'])
+        return ErmModel(model.tau_up, model.tau_down, model.g, model.floor, model.delay, c, model.rates, dict(model.fit, map='seated'), model.motor,
+                        mapped['s'], mapped['u_top'])
+    except (ValueError, ZeroDivisionError):
+        return model
 
 
 # -- the fit --
@@ -199,28 +324,29 @@ def _speeds(model, holds, t, tau_up, tau_down, delay):
 
 def fit_steps(sequences, model):
     """`model`'s taus, delay and c fitted to recorded steps: `sequences` [{'holds': [(t, drive)] (the last one the rest, drive 0),
-    'frames': (t, envelope)}], each from a rest. `model` gives g and floor. Returns an ErmModel (its 'fit': {'rms': the root-mean-square
-    error in speed as a share of the full speed, 'n': frames}) or None where there is nothing to fit."""
+    'frames': (t, envelope)}], each from a rest. `model` gives g, floor and the output map (the envelope is c x its level at the speed; the
+    speed squared without a map). Returns an ErmModel (its 'fit': {'rms': the root-mean-square error in shares of the envelope at full
+    vibration c, 'n': frames}) or None where there is nothing to fit."""
     import numpy as np
     data = []
     for s in sequences:
         t, env = (np.asarray(x, float) for x in s['frames'])
         if len(t) >= 6:
-            data.append((s['holds'], t, np.sqrt(np.maximum(env, 0.0))))
+            data.append((s['holds'], t, env))
     if not data or not any(max(h[1] for h in holds) > 0.0 for holds, _t, _y in data):
         return None
 
     def cost(p):
         tu, td, d = math.exp(p[0]), math.exp(p[1]), p[2]
         num = den = 0.0
-        ws = []
+        shapes = []
         for holds, t, y in data:
-            w = _speeds(model, holds, t, tu, td, d)
-            ws.append(w)
-            num += float((w * y).sum())
-            den += float((w * w).sum())
+            x = model.level_array(_speeds(model, holds, t, tu, td, d))
+            shapes.append(x)
+            num += float((x * y).sum())
+            den += float((x * x).sum())
         k = num / den if den > 0.0 else 0.0
-        return sum(float(((k * w - y) ** 2).sum()) for w, (_h, _t, y) in zip(ws, data)), k
+        return sum(float(((k * x - y) ** 2).sum()) for x, (_h, _t, y) in zip(shapes, data)), k
     lo = [math.log(TAU_RANGE[0]), math.log(TAU_RANGE[0]), 0.0]
     hi = [math.log(TAU_RANGE[1]), math.log(TAU_RANGE[1]), DELAY_MAX]
     best = None
@@ -240,7 +366,7 @@ def fit_steps(sequences, model):
     if not k > 0.0:
         return None
     rms = math.sqrt(c / n) / k
-    return ErmModel(math.exp(lu), math.exp(ld), model.g, model.floor, d, k * k, model.rates, {'rms': round(rms, 4), 'n': n}, model.motor)
+    return ErmModel(math.exp(lu), math.exp(ld), model.g, model.floor, d, k, model.rates, {'rms': round(rms, 4), 'n': n}, model.motor, model.s, model.u_top)
 
 
 def fit_problem(model):
@@ -252,7 +378,7 @@ def fit_problem(model):
         if v <= TAU_RANGE[0] * 1.05 or v >= TAU_RANGE[1] / 1.05:
             return "{} {:.3f} s is at the end of what is searched".format(name, v)
     if model.fit.get('rms', 1.0) > FIT_RMS_MAX:
-        return "the error is {:.0f} % of the full speed".format(100.0 * model.fit['rms'])
+        return "the error is {:.0f} % of the full vibration".format(100.0 * model.fit['rms'])
     return None
 
 
@@ -276,7 +402,7 @@ class ErmInverse:
 
     def step(self, target):
         m = self.model
-        wt = math.sqrt(min(max(target, 0.0), 1.0))
+        wt = m.speed_for(target)
         tau = m.tau_up if wt > self.w else m.tau_down
         e = math.exp(-self.h / tau)
         need = (wt - self.w * e) / (1.0 - e)             # the steady speed that brings the speed to the target in h
@@ -286,7 +412,7 @@ class ErmInverse:
         elif need < g_floor:                             # (a speed no steady drive holds: the nearer of 0 and the floor's)
             u = m.floor if need >= DIP * g_floor else 0.0
         else:
-            u = 1.0 if need >= 1.0 else m.drive(need)
+            u = m.u_top if need >= m.w_top else m.drive(need)
         limit = m.drive(wt) if wt >= g_floor else m.floor   # what the target asks as a steady drive
         if u > limit + 1e-9:
             if self.credit > 0.0:
@@ -304,7 +430,7 @@ class ErmInverse:
 
 def plain_drive(model, target):
     """The drive without the inverse: the steady drive of the target's speed (0 or the floor where no steady drive holds it)."""
-    wt = math.sqrt(min(max(target, 0.0), 1.0))
+    wt = model.speed_for(target)
     g_floor = model.speed(model.floor)
     if wt >= g_floor:
         return model.drive(wt)
@@ -330,12 +456,25 @@ def plan(model, target, seconds, dt=DT, lead=0.0, gain=GAIN_START):
 
 
 def play(model, drive, dt=DT):
-    """The model's envelope (c x speed squared) for the drive requests, per `dt` (the command's delay is not in it)."""
+    """The model's envelope (c x the output map of the speed) for the drive requests, per `dt` (the command's delay is not in it)."""
     w, out = 0.0, []
     for u in drive:
         w = model.step(w, u, dt)
         out.append(model.envelope(w))
     return out
+
+
+def model_trial(model, drive, t0, rate, seconds, tail=0.5, dt=DT, frame=FRAME_S):
+    """What measure_trial would read of the model's own envelope for the drive requests `drive` played from t0 (frame-averaged as a recording's is, the
+    coast-down after it in): the model's prediction of a trial, to set beside the measured one (a gap is the model's or the measurement's)."""
+    import numpy as np
+    env = np.asarray(play(model, list(drive) + [0.0] * int(tail / dt), dt))
+    frames = np.arange(t0 - 0.1, t0 + seconds + tail, frame)
+    values = []
+    for f in frames:                                     # (the mean over the frame, `delay` after the drive)
+        k0, k1 = int(round((f - t0 - model.delay) / dt)), int(round((f + frame - t0 - model.delay) / dt))
+        values.append(0.0 if k1 <= 0 else float(env[max(k0, 0):max(k1, 1)].mean()) if k0 < len(env) else float(env[-1]))
+    return measure_trial(frames + frame / 2.0, values, model.c, t0, rate, seconds, frame=frame)
 
 
 def depth_of(values):
@@ -392,5 +531,5 @@ def ilc_update(lead, gain, trial, low=TARGET_LOW, high=TARGET_HIGH):
     the trial's was (more gain: a harder drive)."""
     wanted = 1.0 - low / high
     ratio = min(max(wanted / max(trial['depth'], 0.05), 0.6), 1.6)
-    return (min(max(lead + trial['lag'], LEAD_RANGE[0]), LEAD_RANGE[1]),
+    return (min(max(lead + min(max(trial['lag'], -LEAD_STEP), LEAD_STEP), LEAD_RANGE[0]), LEAD_RANGE[1]),
             min(max(gain * ratio, GAIN_RANGE[0]), GAIN_RANGE[1]))

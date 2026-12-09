@@ -2118,7 +2118,8 @@ def ladder(rig, out=print):
 # (the calibration's own plays bypass the shaker's duty guard: the duty is kept by the schedule, a rest as long as each drive ran, 50 % at most)
 ERM_LEAD_S, ERM_START_S = 0.5, 1.0   # s of rest before the first drive of a phone recording (the noise window); s at most waited for the phone to report samples
 ERM_RATES, ERM_RHYTHM_S = (2.0, 4.0, 6.0, 8.0), 1.4          # Hz of the rhythms the learning tries; s of each (under MAX_ON; a rest as long follows)
-ERM_ITERATIONS, ERM_GAIN_MIN = 3, 1.05                       # recordings of the learning at most; a rate stops once its depth gains less than 5 %
+ERM_ITERATIONS, ERM_GAIN_MIN = 4, 1.05                       # recordings of the learning at most; a rate stops once its depth gains less than 5 %
+ERM_SCORE_MIN = 0.7              # an alignment of the phone's record under this correlation is not trusted for timing: the pad's own sensor's lateness is used
 
 
 def _erm_sequences(index, floor):
@@ -2150,7 +2151,8 @@ def _erm_sequence(rig, index, holds):
 def _erm_record(rig, play, out):
     """`play()` between the start and the end of a phone recording (after the phone reports samples, then ERM_LEAD_S of rest); returns the frames (t, envelope)
     of the Hilbert envelope of the band-passed record on the run's clock with the rest's noise taken off, or None (said): the phone's record is aligned to
-    the run's clock by the pad's sensor; a phone under seat_shaker_erm.PHONE_RATE_MIN refuses."""
+    the run's clock by the pad's sensor; a phone under seat_shaker_erm.PHONE_RATE_MIN refuses. Returns {'t', 'env' (the phone's), 'score' (the alignment's
+    correlation), 'imu': (t, env) of the pad's own sensor over the same stretch or None}."""
     phone = getattr(rig, 'phone', None)
     if phone is None or not phone.start():
         return None
@@ -2182,12 +2184,16 @@ def _erm_record(rig, play, out):
         return None
     rest = env[(t >= t0) & (t < t0 + ERM_LEAD_S)]
     floor = float(math.sqrt((rest ** 2).mean())) if len(rest) else 0.0
-    return t, [math.sqrt(max(e * e - floor * floor, 0.0)) for e in env]
+    imu = rig.stream('erm')
+    own = erm.band_envelope(imu.t, imu.a, t0 - 0.2, t1 + 1.0) if imu is not None and len(imu) > 64 else (None, None)
+    return {'t': t, 'env': [math.sqrt(max(e * e - floor * floor, 0.0)) for e in env], 'score': (got.get('fit') or {}).get('score'),
+            'imu': own if own[0] is not None else None}
 
 
 def _erm_frames(frames, t0, t1):
+    """The frames (t, envelope) of a record's phone envelope, or of a pair given, from t0 to t1."""
     import numpy as np
-    t, env = np.asarray(frames[0]), np.asarray(frames[1])
+    t, env = (np.asarray(frames['t']), np.asarray(frames['env'])) if isinstance(frames, dict) else (np.asarray(frames[0]), np.asarray(frames[1]))
     keep = (t >= t0) & (t < t1)
     return t[keep], env[keep]
 
@@ -2211,8 +2217,8 @@ def _erm_fit(rig, protos, out):
         m = erm.fit_steps(sequences, proto)
         why = erm.fit_problem(m)
         out("  {} model: {}".format(name, "not believed ({})".format(why) if why else
-                                    "rise {} s, fall {} s, delay {} s (nominal), full vibration {} mg, error {:.1f} % of full speed".format(
-                                        _f(m.tau_up), _f(m.tau_down), _f(m.delay), _f(m.c / cal.G * 1000.0, 0), 100.0 * m.fit['rms'])))
+                                    "rise {} s, fall {} s, delay {} s (nominal), vibration at the top {} mg (drive up to {:.2f}), error {:.1f} % of it".format(
+                                        _f(m.tau_up), _f(m.tau_down), _f(m.delay), _f(m.c / cal.G * 1000.0, 0), m.u_top, 100.0 * m.fit['rms'])))
         fitted[name] = None if why else m
     return fitted
 
@@ -2227,13 +2233,14 @@ def _erm_learn(rig, models, out):
         active = [k for k, s in state.items() if not s['done']]
         if not active:
             break
-        started = {}
+        started, drives = {}, {}
 
         def play():
             for name, rate in active:
                 s = state[(name, rate)]
                 drive = erm.plan(models[name], erm.rhythm(rate), ERM_RHYTHM_S, lead=s['lead'], gain=s['gain'])
                 try:
+                    drives[(name, rate)] = drive
                     started[(name, rate)] = rig.play(cal.MOTORS.index(name), drive, erm.DT)
                     on = rig.clock() - started[(name, rate)]
                 finally:
@@ -2252,9 +2259,23 @@ def _erm_learn(rig, models, out):
             if trial is None:
                 s['done'] = True
                 continue
+            # what the model says of the drive that was played (the gap is the model's or the measurement's), and the pad's own sensor's lateness
+            model_says = erm.model_trial(models[name], drives[key], t0, rate, ERM_RHYTHM_S)
+            imu_lag = None
+            if got.get('imu') is not None:
+                it, ie = _erm_frames(got['imu'], t0 - 0.1, t0 + ERM_RHYTHM_S + 0.3)
+                top = float(sorted(ie)[int(0.95 * len(ie))]) if len(ie) else 0.0
+                own = erm.measure_trial(it, ie, top, t0, rate, ERM_RHYTHM_S) if top > 0.0 else None
+                imu_lag = own['lag'] if own else None
+            score = got.get('score')
+            trial['phone_lag'] = trial['lag']
+            if imu_lag is not None and (score is None or score < ERM_SCORE_MIN):
+                trial['lag'] = imu_lag                   # (the phone's alignment is the doubtful part: the pad's sensor is on the run's clock)
             s['tries'].append((s['lead'], s['gain'], trial))
-            out("  {} {:.0f} Hz, try {}: depth {:.2f} (lead {:+.0f} ms, gain {:.2f}), {:.0f} ms late, error {:.2f}".format(
-                name, rate, iteration + 1, trial['depth'], 1000.0 * s['lead'], s['gain'], 1000.0 * trial['lag'], trial['err']))
+            out("  {} {:.0f} Hz, try {}: depth {:.2f} (model {}), lag {:.0f} ms (phone {:.0f}, pad sensor {}, model {}), alignment {}; lead {:+.0f} ms, gain {:.2f}, error {:.2f}".format(
+                name, rate, iteration + 1, trial['depth'], _f(model_says and model_says['depth'], 2), 1000.0 * trial['lag'], 1000.0 * trial['phone_lag'],
+                '-' if imu_lag is None else '{:.0f} ms'.format(1000.0 * imu_lag), '-' if not model_says else '{:.0f} ms'.format(1000.0 * model_says['lag']),
+                _f(score, 2), 1000.0 * s['lead'], s['gain'], trial['err']))
             if len(s['tries']) > 1 and trial['depth'] < s['tries'][-2][2]['depth'] * ERM_GAIN_MIN:
                 s['done'] = True
             else:
@@ -2268,9 +2289,9 @@ def _erm_learn(rig, models, out):
     return found
 
 
-def erm_model_step(rig, motors, out=print):
+def erm_model_step(rig, motors, out=print, seated=None):
     """The ERM motors' model and rhythm corrections ('erm_model' of the pad's entry) from the ladder's `motors` ({name: seat_shaker_cal.erm_motor}),
-    with the phone and the chair empty: {name: model dict (seat_shaker_erm.ErmModel.to_dict, the per-rate corrections in 'rates')} or None (said).
+    with the phone and the chair empty (`seated`: {name: a seated pass's steps}, whose seat response then is the map): {name: model dict (seat_shaker_erm.ErmModel.to_dict, the per-rate corrections in 'rates')} or None (said).
     About 90 s; call it once the run's own phone record has been read (it starts the phone afresh). The motors are silent after it, whatever raises;
     an OSError (the controller re-enumerating) goes on to the caller's restart, anything else is said and nothing is stored."""
     from . import seat_shaker_erm as erm
@@ -2280,12 +2301,13 @@ def erm_model_step(rig, motors, out=print):
             index = cal.MOTORS.index(name)
             start = motor.get('start')
             floor = max(start, erm.WEAK_FLOOR) if (start is not None and index == 1) else start
-            g = erm.ladder_g(motor.get('steps') or (), floor) if floor else None
-            if g is None:
-                out("  {}: the ladder has no speed table read on the phone that rises with the drive: no model".format(name))
+            mapped = erm.ladder_map(motor.get('steps') or (), floor, (seated or {}).get(name)) if floor else None
+            if mapped is None:
+                out("  {}: the ladder has no speed table read on the phone that rises with the drive, or no rising part of the seat's response: no model".format(name))
                 continue
             try:
-                protos[name] = erm.ErmModel(0.1, 0.1, g, floor, motor=name)
+                protos[name] = erm.ErmModel(0.1, 0.1, mapped['g'], floor, motor=name, s=mapped['s'], u_top=mapped['u_top'])
+                out("  {}: the seat's response is the {} chair's, rhythms up to drive {:.2f}".format(name, 'seated' if mapped['source'] == 'seated' else 'empty', mapped['u_top']))
             except ValueError as e:
                 out("  {}: the speed table is refused ({}): no model".format(name, e))
         if not protos:

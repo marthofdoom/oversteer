@@ -365,14 +365,23 @@ def erm_speeds(item):
 
 def erm_model(item, motor):
     """A motor's stored dynamic model (calibration's 'erm_model': seat_shaker_erm.ErmModel with its per-rate corrections in `.rates`), or None
-    where it was not measured or is not whole. `motor`: 'strong', 'weak' or its index. For the synth, later."""
+    where it was not measured or is not whole. `motor`: 'strong', 'weak' or its index. Where the pad has a usable seated pass (item['seated']['motors'][name]
+    ['steps']) the model's output map and top drive are the seated ones (a driver damps the empty mount's resonance; the empty chair's peak would cap
+    the drive too low); a file without one reads as the empty chair's. For the synth, later."""
     name = MOTORS[motor] if isinstance(motor, int) and motor in (0, 1) else motor
     entry = ((item or {}).get('erm_model') or {}).get(name) if isinstance(item, dict) and isinstance((item or {}).get('erm_model'), dict) else None
     if not isinstance(entry, dict):
         return None
-    from .seat_shaker_erm import ErmModel
+    from .seat_shaker_erm import ErmModel, with_seated
     model = ErmModel.from_dict(entry)
-    return model if model is not None and model.motor == name else None
+    if model is None or model.motor != name:
+        return None
+    try:
+        seated = ((item.get('seated') or {}).get('motors') or {}).get(name) or {}
+        empty = ((item.get('motors') or {}).get(name) or {}).get('steps')
+        return with_seated(model, empty, seated.get('steps'))
+    except (AttributeError, TypeError, KeyError):
+        return model
 
 
 def clunk_on_erm(item):

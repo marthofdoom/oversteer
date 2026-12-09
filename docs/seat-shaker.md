@@ -766,14 +766,17 @@ show it.
 After the ladder, once the run's own phone record has been read, with the chair empty, the calibration records each ERM motor's dynamics (`seat_shaker_erm.py`,
 `seat_shaker_calrun.erm_model_step`; it starts the phone afresh for each recording, waits until the phone reports samples, refuses a phone under 150 Hz).
 A motor's speed follows the drive with a rise time constant and a fall one (the pad can only drive 0 to 1: a fall is a coast-down); the vibration is the speed
-squared; a command reaches the motion a delay later (nominal: it carries the phone's alignment error of about 10 ms; the learnt lead corrects what is left per rhythm).
+squared on a mount that does not resonate, and on one that does (a measured pad: more vibration at 0.6 drive than at 1.0) a measured
+map S of the speed, from the ladder's steps (the phone's level at each drive against that step's spin frequency over the full drive's); the dynamics are the speed's, S is what the phone sees
+of it, and a rhythm never drives above the drive of S's peak (beyond it more drive gives less vibration and more heat). With a driver on the seat the mount's resonance is damped (a measured pad: seated, the strong motor's level rises with the drive to full, 6 to 53 mg): where the pad's file has a seated pass (`item['seated']`) S and the peak are the seated ones (`seat_shaker_cal.erm_model` applies them on reading, whichever pass came first; the empty chair's otherwise); the target is a share of the vibration at that peak;
+a command reaches the motion a delay later (nominal: it carries the phone's alignment error of about 10 ms; the learnt lead corrects what is left per rhythm).
 **Speed table**: only from the ladder's spin frequencies read on the phone, 15 to 120 Hz, rising with the drive; otherwise no model for that motor (nothing is guessed from levels).
 **Steps** (one phone recording, about 16 s): from rest to full and back, a middle level to full, full to the middle level (the weak motor's middle is 0.75; it is only ever driven at
 0 or 0.75 to 1); the phone's accelerometer, band-passed 15 to 100 Hz, gives the Hilbert envelope per 20 ms, and the rise and fall times, the delay and the full-drive vibration
-are fitted; a fit with a time constant on the end of what is searched, or an error over 10 % of the full speed, is not stored. **Rhythms** (up to three recordings, about 20 s each):
+are fitted; a fit with a time constant on the end of what is searched, or an error over 10 % of the full speed, is not stored. **Rhythms** (up to four recordings, about 20 s each):
 envelope sines between 0.3 and 1.0 of the full vibration at 2, 4, 6 and 8 Hz, 1.4 s each, played through the inverse (more than the steady drive to rise faster, nothing to coast down
 faster, an overdrive never longer than 0.2 s per rise); each trial is read by a lock-in at the rhythm's rate over whole cycles of the drive only (the coast-down is left out), giving
-its depth and its lateness; per rate the lead and the gain are learnt from them, stopping once the depth gains under 5 %, and the try with the smallest error is kept. About 90 s in all.
+its depth and its lateness (the log says beside them what the model predicts for the drive that was played, the lateness on the pad's own sensor, and the phone's alignment: under a correlation of 0.7 the pad's sensor's lateness is the one used; one update moves a lead by 50 ms at most); per rate the lead and the gain are learnt from them, stopping once the depth gains under 5 %, and the try with the smallest error is kept. About 90 to 110 s in all.
 **Safety**: the calibration's plays bypass the shaker's duty guard; the duty is kept by the schedule (no drive over 1.5 s in a row by the clock, a rest as long as it really ran: 50 % at most),
 and a lost controller (EPIPE/ENODEV) silences the motors and goes to the run's restart. Stored under `erm_model` of the pad's entry per motor: rise, fall, delay, full vibration, the speed
 table, per rate the lead, gain, measured depth and error, the depth the simulation reaches and the plain drive's (`seat_shaker_cal.erm_model(item, motor)` reads it; the synth does not use
