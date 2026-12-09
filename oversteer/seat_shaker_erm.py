@@ -185,8 +185,8 @@ class ErmModel:
                 if not (isinstance(v, dict) and number(v.get('lead')) and number(v.get('gain')) and float(k) > 0.0
                         and LEAD_RANGE[0] <= v['lead'] <= LEAD_RANGE[1] and GAIN_RANGE[0] <= v['gain'] <= GAIN_RANGE[1]):
                     return None
-                if v.get('pattern') is not None and not (number(v['pattern']) and 0.0 < v['pattern'] <= OVERDRIVE_S + 1e-9):
-                    return None
+                if v.get('pattern') is not None and not (number(v['pattern']) and REARM_S - 1e-9 <= v['pattern'] <= min(OVERDRIVE_S, 0.5 / float(k)) + 1e-9):
+                    return None                       # (pattern_drive's bound: a kick of REARM_S to the overdrive limit, no longer than the rest of the beat)
                 rates[float(k)] = v
             s = d.get('s')
             if s is not None:

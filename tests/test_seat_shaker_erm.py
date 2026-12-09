@@ -686,6 +686,15 @@ def test_the_stored_model_step_reads_the_stored_ladder_and_stores_the_model_besi
         cal.store_erm_model('missing', result)
 
 
+def test_a_stored_pattern_outside_the_kick_bounds_is_refused():
+    base = model(tau_up=0.1, tau_down=0.1, g=G_STRONG, floor=0.4).to_dict()
+    row = lambda pattern: dict(base, rates={'10.0': {'lead': 0.0, 'gain': 1.0, 'pattern': pattern}})
+    assert erm.ErmModel.from_dict(row(0.04)) is not None and erm.ErmModel.from_dict(row(None)) is not None
+    for bad in (0.01, 0.0, 0.06, 0.2, float('nan')):                      # (under REARM_S, over the beat's half at 10 Hz (50 ms), over the kick's limit)
+        assert erm.ErmModel.from_dict(row(bad)) is None, bad
+    assert erm.ErmModel.from_dict(dict(base, rates={'2.0': {'lead': 0.0, 'gain': 1.0, 'pattern': erm.OVERDRIVE_S}})) is not None
+
+
 # -- review fixes: --erm-model's rig and refusals, the kick's bound, the lead's source --
 
 def _erm_main(tmp_path, monkeypatch, item):
