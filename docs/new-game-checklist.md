@@ -5,6 +5,10 @@ deviation gets corrected. Check each of these from a recorded drive when adding 
 run `scripts/ffb-parity.py` before and after every FFB change. Compare absolute levels at one mapping, not only ratios
 to the game's own grip, and refresh the reference drive whenever the chain changes.
 
+## Channels
+- Regenerate `docs/telemetry-channels.md` (`scripts/telemetry-channels.py`) with the new game's recording and review the
+  matrix: every channel the game sends is used or has a stated reason, none is called absent from a partial look.
+
 ## Steering input
 - Speed sensitivity or "speed fade": wheel position against the game's reported steering, in bands of speed. The ratio
   must be flat. RBR's Speed fade took it from 100 % stopped to 70 % at 35 m/s.

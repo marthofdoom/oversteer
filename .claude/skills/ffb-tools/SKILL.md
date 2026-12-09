@@ -5,6 +5,7 @@ description: Countersteer FFB and seat-shaker analysis scripts (ffb-match, sim-m
 
 # FFB analysis tools
 
+- What each game really sends (every Sample field per game over whole captures, cross-game matrix; check before sourcing any force or signal): `nice -n 15 scripts/telemetry-channels.py [--per-game N | --all] [--stride N]` writes `docs/telemetry-channels.md`; log `~/.cache/telemetry-channels/latest.log`.
 - Same-situation force, two sets of recordings: `scripts/ffb-match.py A --vs B`.
 - Today's force code over recorded physics, same situations: `scripts/ffb-sim-match.py A --vs B [--class-a NAME] [--peak NM]`; log `~/.cache/ffb-sim-match/latest.log`.
 - Force against what causes it (front lateral force and normalised slip, effective trail, `--set NAME=VALUE` to try a constant): `scripts/ffb-force-curve.py A --vs B`; log `~/.cache/ffb-force-curve/latest.log`.

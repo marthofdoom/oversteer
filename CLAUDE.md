@@ -15,6 +15,10 @@
 ## Conventions
 - Absolute times are `m:ss.s` everywhere including coach text (`oversteer/timefmt.py`); differences are signed
   seconds (`telemetry_view.signed`).
+- Before deciding how any force, vibration, rhythm or coach signal is sourced, check what every game sends in
+  `docs/telemetry-channels.md` (`scripts/telemetry-channels.py` regenerates it from real captures; rerun when a decoder
+  changes). Never call a channel absent from memory or from part of a capture. Use the direct channel where a game sends
+  it, derive it where it doesn't, and state per game in a comment which channel drives it and the fallback.
 - PBs are never deleted: PB runs, traces and history survive pruning, retention, re-analysis, merge and forget.
 - No user setup required for game support: no env vars, config files or Flatpak overrides; ship recognition
   tables built from real data. `OVERSTEER_RBR_DIR` is a development aid only.
