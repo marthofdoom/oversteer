@@ -266,19 +266,12 @@ def test_the_phone_table_scales_the_switch_and_floors_become_anchored():
     point = cal.anchor_point({'gain': {'erm': 0.5, 'hd': 0.08}, 'detect': {}}, 160.0, {'erm': '054c:05c4', 'hd': '057e:2009'}, {'erm': 1.2, 'hd': 1.0})
     assert point['true']['hd'] == pytest.approx(0.08 * 28.96) and point['true']['erm'] == pytest.approx(0.5 * 1.2 * 1.11, rel=0.01)
     assert point['gain'] == {'erm': 0.5, 'hd': 0.08}                                     # (the raw gain is kept)
-    floors = cal.hd_floors_from({'low': [(160.0, point)], 'high': []}, {'hd': 1.0}, {'erm': 250.0, 'hd': 200.0}, feel=cal.ss.feel_mg)
+    floors = cal.hd_floors_from({'low': [(160.0, point)], 'high': []}, {'hd': 1.0}, {'erm': 250.0, 'hd': 200.0}, feel=None)
     row = floors['low'][0]
     assert 'anchored' in row[2] and 'unanchored' not in row[2]
-    # the threshold at 160 Hz against 0.08 x 28.96 = 2.32 m/s2 per unit (never under the detection clear)
-    assert row[1] >= min(cal.ss.feel_mg(160.0) / 1000.0 * cal.G / (0.08 * 28.96), hd.FLOOR_MAX) * 0.98
+    # the threshold (flat 100 mg) against 0.08 x 28.96 = 2.32 m/s2 per unit (never under the detection clear)
+    assert row[1] >= min(cal.ss.FEEL_MG / 1000.0 * cal.G / (0.08 * 28.96), hd.FLOOR_MAX) * 0.98
     assert row[1] < 0.3
-
-
-def test_the_feel_threshold_falls_with_frequency():
-    f = cal.ss.feel_mg
-    assert f(30.0) == f(80.0) == cal.ss.FEEL_MG and f(250.0) == f(400.0) == min(cal.ss.FEEL_SKIN_MG, cal.ss.FEEL_MG)
-    values = [f(hz) for hz in (80, 100, 137, 160, 200, 250)]
-    assert values == sorted(values, reverse=True) and f(250.0) <= f(160.0) <= f(80.0)
 
 
 def test_envelope_times_and_the_clunk():
@@ -519,7 +512,7 @@ def test_report_reads(chair):
     text = '\n'.join(lines)
     for part in ("Strong motor: delivers 10 mg at the seat (the feel threshold) at 0.5", "first turns at 0.400", "Weak motor: delivers",
                  "Gear-change clunk", "Switch low band floors",
-                 "Crossover: ", "Strengths: pad 100 %, Switch 100 %", "Feel threshold by frequency"):
+                 "Crossover: ", "Strengths: pad 100 %, Switch 100 %"):
         assert part in text, part
 
 
@@ -1387,6 +1380,13 @@ class _ExitRig:
         self.imus['hd'].close()
 
 
+def _stored_phone(monkeypatch):
+    """The app's stored phone address, and a phone that never answers (no network in a test): a calibration needs one."""
+    monkeypatch.setattr(run, 'shaker_settings', lambda _dir: {'phone': 'http://192.168.1.20:8080'})
+    monkeypatch.setattr(run.phone_module, 'Phone', lambda url, out=print: SimpleNamespace(
+        start=lambda: False, ping=lambda: False, finish=lambda: None, base=url))
+
+
 @pytest.mark.parametrize('how, code', [('ctrl-c', 130), ('sigterm', 130), ('lost', 1), ('busy', 2)])
 def test_every_way_out_of_the_run_silences_the_motors_and_stores_nothing(monkeypatch, tmp_path, how, code):
     import signal
@@ -1406,6 +1406,7 @@ def test_every_way_out_of_the_run_silences_the_motors_and_stores_nothing(monkeyp
     monkeypatch.setattr(run, 'LOG', str(tmp_path / 'latest.log'))
     monkeypatch.setattr(run, 'find', lambda *a: {'erm': target, 'hd': None})
     monkeypatch.setattr(run, 'shaker_running', lambda: False)
+    _stored_phone(monkeypatch)
     monkeypatch.setattr(run, 'open_rig', lambda found, **_kw: rig)
     monkeypatch.setattr(run, 'CHECK_STAMP', str(tmp_path / 'check-passed'))
     before = signal.getsignal(signal.SIGTERM)
@@ -1957,6 +1958,7 @@ def test_main_runs_the_check_alone_and_the_interaction_only_after_it(tmp_path, m
     monkeypatch.setattr(run, 'find', lambda *a: {'erm': target('pad', (0x045e, 0x0b12, 'aa')), 'hd': target('hd', (0x057e, 0x2009, 'bb'))})
     monkeypatch.setattr(run, 'shaker_running', lambda: False)
     monkeypatch.setattr(run, 'open_rig', lambda found, **_kw: Rig())
+    _stored_phone(monkeypatch)
     state = [((True, "every node root-only"), (False, "lit with the shaker off: hd player-1"))]
     monkeypatch.setattr(run, '_sysfs_state', lambda found: state[0])
     monkeypatch.setattr(run, 'INTERACT_REPEATS', 1)
@@ -2364,3 +2366,46 @@ def test_the_dev_mouse_script_installs_a_read_acl_for_one_mouse_interface_only()
         done = subprocess.run(['sh', path, '1532:006b'], capture_output=True, text=True)
         assert done.returncode == 1 and 'run as root' in done.stdout
     assert subprocess.run(['sh', path, 'mouse'], capture_output=True, text=True).returncode == 2
+
+
+def test_the_linear_share_is_chosen_from_capability_over_demand_and_the_curve_is_continuous():
+    assert ss.knee_share(300.0, 200.0) == 1.0                      # it delivers the demand linearly: 1:1 all the way
+    assert ss.knee_share(150.0, 200.0) == pytest.approx(0.75)
+    assert ss.knee_share(20.0, 200.0) == 0.5                       # never under half
+    assert ss.knee_share(None, 200.0) is None and ss.knee_share(100.0, 0) is None and ss.knee_share(100.0, None) is None
+    entry = cal.knee_entry('erm', 150.0, 300.0, demand=200.0)
+    assert entry['share'] == pytest.approx(0.75) and 'compressed' in entry['why'] and entry['max'] == 300.0
+    assert cal.knee_entry('erm', 150.0, 300.0)['share'] is None and 'shipped' in cal.knee_entry('erm', 150.0, 300.0)['why']
+    assert cal.erm_knee({'knee': entry}) == pytest.approx(0.75) and cal.erm_knee({'knee': {'share': 0.2}}) is None and cal.erm_knee({}) is None
+    top, slope = 6.0, ss.feel_slope(6.0)
+    for share in (0.5, 0.75, 1.0):
+        xs = [i / 400.0 for i in range(401)]
+        ys = [ss.feel_curve(x, top, slope, share) for x in xs]
+        assert ys == sorted(ys) and ys[0] == 1.0 and ys[-1] == pytest.approx(top)              # monotonic, from 1 to the most
+        step = [(b - a) / (xs[1] - xs[0]) for a, b in zip(ys, ys[1:])]
+        assert max(abs(b - a) for a, b in zip(step, step[1:])) < 0.15 * slope + 1e-9 or share == 1.0      # no jump in slope at the knee
+        assert all(abs(b - a) < 0.1 * (top - 1.0) for a, b in zip(ys, ys[1:]))                 # none in value
+    low, high = ss.feel_curve(0.5, top, slope, 0.5), ss.feel_curve(0.5, top, slope, 1.0)
+    assert high >= low                                             # a larger share is more 1:1: the curve stays on the line longer
+    assert ss.feel_curve(0.3, top, slope, None) == ss.feel_curve(0.3, top, slope, ss.KNEE)
+
+
+def test_pair_result_stores_each_outputs_bands_as_lists():
+    pair = cal.pair_result({'erm': 0.5, 'hd': 0.15}, 42.0, [(80.0, {'gain': {'hd': 0.4, 'erm': 0.12}, 'seen_from': 0.3}), (160.0, {'gain': {'hd': 4.0, 'erm': 1.2}, 'seen_from': 0.2})],
+                           {'erm': 250.0, 'hd': 200.0})
+    assert pair['bands'] == {'erm': [[0.0, 80.0]], 'hd': [[80.0, 160.0]]}
+
+
+def test_calibration_refuses_without_a_phone_but_the_check_does_not_need_one(tmp_path, monkeypatch):
+    rig = _ExitRig(lambda: None)
+    target = {'name': 'Pad', 'event': '/dev/input/event17', 'imu': '/dev/input/event24', 'ids': (0x054c, 0x05c4, 'aa'), 'key': 'k'}
+    monkeypatch.setattr(run, 'LOG', str(tmp_path / 'latest.log'))
+    monkeypatch.setattr(run, 'find', lambda *a: {'erm': target, 'hd': None})
+    monkeypatch.setattr(run, 'shaker_running', lambda: False)
+    monkeypatch.setattr(run, 'open_rig', lambda found, **_kw: rig)
+    monkeypatch.setattr(run, 'CHECK_STAMP', str(tmp_path / 'check-passed'))
+    monkeypatch.setattr(run, 'shaker_settings', lambda _dir: {'phone': ''})
+    (tmp_path / 'check-passed').write_text('x')
+    assert run.main(['--no-check']) == 2 and rig.calls == []
+    text = (tmp_path / 'latest.log').read_text()
+    assert 'strap a phone running phyphox' in text and 'docs/seat-shaker.md' in text and 'shipped best-guess defaults' in text

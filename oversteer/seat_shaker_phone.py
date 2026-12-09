@@ -22,11 +22,33 @@ QUIET_S = 2.0                    # s: the quietest stretch of the phone's record
 NAMES = ('acc_time', 'accX', 'accY', 'accZ')
 
 
+ALLOWED = ('/control?cmd=clear', '/control?cmd=start', '/control?cmd=stop', '/config', '/get?')       # what is ever asked of the phone
+
+
 def check_url(base):
-    """`base` as 'http://HOST:PORT' (phyphox serves plain http; nothing else is opened, no file: or ftp: URL); ValueError else."""
-    if not isinstance(base, str) or not base.lower().startswith('http://') or len(base) < 9:
+    """`base` as 'http://HOST:PORT' (phyphox serves plain http) with HOST an address on this network: an IP literal that
+    is private (10/8, 172.16/12, 192.168/16, fc00::/7), link-local or loopback, or 'localhost'; a name (it could point
+    anywhere), a public address, another scheme or a path raise ValueError."""
+    import ipaddress
+    from urllib.parse import urlsplit
+    if not isinstance(base, str):
         raise ValueError("the phone's address must be http://HOST:PORT")
-    return base
+    try:
+        parts = urlsplit(base.strip())
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        raise ValueError("the phone's address must be http://HOST:PORT")
+    if parts.scheme != 'http' or not host or parts.path.strip('/') or parts.query or parts.fragment or parts.username:
+        raise ValueError("the phone's address must be http://HOST:PORT")
+    if host != 'localhost':
+        try:
+            ip = ipaddress.ip_address(host.split('%')[0])
+        except ValueError:
+            raise ValueError("the phone's address must be an IP address on this network (like http://192.168.1.20:8080)")
+        local6 = ip.version == 6 and (ip.is_loopback or ip.is_link_local or ip in ipaddress.ip_network('fc00::/7'))
+        if not (local6 if ip.version == 6 else (ip.is_private or ip.is_loopback or ip.is_link_local)) or ip.is_global or ip.is_multicast or ip.is_unspecified:
+            raise ValueError("the phone must be on this network: {} is not a private, link-local or loopback address".format(host))
+    return base.strip()
 
 
 class Phone:
@@ -41,6 +63,8 @@ class Phone:
         self.warned = False
 
     def _get(self, path, timeout=None):
+        if not path.startswith(ALLOWED):
+            raise ValueError("not an endpoint this tool uses: {}".format(path))
         with self.opener(self.base + path, timeout=timeout or self.timeout) as reply:
             return reply.read()
 
@@ -57,7 +81,7 @@ class Phone:
         except Exception as e:                          # (http.client's IncompleteRead and BadStatusLine are no OSError)
             self._warn("did not answer ({})".format(e))
             return False
-        self.out("  phone (developer's sensor) recording: {}".format(self.base))
+        self.out("  phone recording: {}".format(self.base))
         return True
 
     def ping(self):

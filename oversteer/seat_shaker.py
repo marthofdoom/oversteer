@@ -71,29 +71,8 @@ def erm_start(ids, motor, measured=None):
 # The slope is the rig's strongest actuator's (feel_slope of its top): its knee is at the amplitude KNEE_AT. A
 # weaker actuator has the same line and its knee earlier; one too strong to reach its knee by amplitude 1 plays the
 # line alone. An actuator that never reaches the threshold plays its most.
-FEEL_MG = 100.0                  # mg (3-axis RMS at the seat): the least that is felt (the user's figure, 2026-12-08)
-FEEL_LOW_HZ = 80.0               # Hz up to which FEEL_MG holds (whole-body vibration: the figure above is from the pad's 30-45 Hz)
-FEEL_SKIN_HZ = 250.0             # Hz where the skin's Pacinian channel is most sensitive (Verrillo 1963; Bolanowski et al. 1988: threshold
-                                 # displacement falling about 12 dB/octave toward a minimum near 250 Hz)
-FEEL_SKIN_MG = 20.0              # mg: the least the threshold gets (the Pacinian threshold converted to acceleration is low and flat from
-                                 # about 100 Hz, tens of mg; the floor is a choice: the user feels the Switch at 160 Hz at 40-100 mg as
-                                 # "very noticeable", 2026-12-08)
-
-
-def feel_mg(hz):
-    """The least vibration felt at `hz`, mg at the seat: FEEL_MG up to FEEL_LOW_HZ, then falling in dB with the octave to
-    FEEL_SKIN_MG at FEEL_SKIN_HZ (the Pacinian threshold curve's trend: Verrillo 1963, Bolanowski 1988), held there
-    over it. Straight in log frequency between the two (a choice: the sources give the trend and the minimum, not
-    this rig's skin). The motors' (24 to 42 Hz) is FEEL_MG."""
-    if hz is None or hz <= FEEL_LOW_HZ:
-        return FEEL_MG
-    skin = min(FEEL_SKIN_MG, FEEL_MG)                  # (never over the low-frequency figure: a lower FEEL_MG is a test's)
-    if hz >= FEEL_SKIN_HZ:
-        return skin
-    share = math.log(hz / FEEL_LOW_HZ) / math.log(FEEL_SKIN_HZ / FEEL_LOW_HZ)
-    return FEEL_MG * (skin / FEEL_MG) ** share
-
-
+FEEL_MG = 100.0                  # mg (3-axis RMS at the seat): the least that is felt (the user's figure, 2026-12-08); flat over
+                                 # frequency: Verrillo's Pacinian curve converted to acceleration is about flat from 40 to 250 Hz
 KNEE = 0.75                      # the share of an actuator's range above the threshold that is the straight line's
 KNEE_AT = 0.67                  # the amplitude at which the rig's strongest actuator reaches its knee
 
@@ -104,13 +83,27 @@ def feel_slope(top):
     return KNEE * (top - 1.0) / KNEE_AT if top and top > 1.0 else None
 
 
+KNEE_SHARES = (0.5, 1.0)         # the share of the range played 1:1 is never under half (a calibration chooses within it: knee_share)
+
+
+def knee_share(capability, demand):
+    """The share of an output's range above the threshold that is played 1:1 with the telemetry: the highest level it
+    delivers while still linear (`capability`, mg at the seat, from the phone) over the level the telemetry asks for at its
+    p99 (`demand`, mg), clamped to KNEE_SHARES. 1.0: the output can deliver the demand linearly, no compression; under it the
+    bottom `share` of the range is 1:1 and the rest is compressed into the headroom up to the output's most. None where
+    either is unknown (the shipped KNEE then)."""
+    if not (capability and demand and capability > 0 and demand > 0):
+        return None
+    return min(max(capability / demand, KNEE_SHARES[0]), KNEE_SHARES[1])
+
+
 @functools.lru_cache(maxsize=512)
-def _knee(top, slope):
+def _knee(top, slope, share=KNEE):
     """(amplitude at the knee, level there, c of the logarithm or None where the line alone fits under `top`)."""
-    level = 1.0 + KNEE * (top - 1.0)
+    level = 1.0 + share * (top - 1.0)
     at = (level - 1.0) / slope
     rest, span = top - level, slope * (1.0 - at)
-    if at >= 1.0 or span <= rest * (1.0 + 1e-9):
+    if at >= 1.0 or rest <= 0.0 or span <= rest * (1.0 + 1e-9):
         return at, level, None
     low, high = 1e-9 * rest, rest
     while high * math.log1p(span / high) < rest:        # c ln(1 + span / c) rises with c, to span
@@ -121,15 +114,16 @@ def _knee(top, slope):
     return at, level, 0.5 * (low + high)
 
 
-def feel_curve(amplitude, top, slope=None):
+def feel_curve(amplitude, top, slope=None, share=None):
     """What `amplitude` (0..1) delivers on an actuator whose most is `top`, both in thresholds (the text above):
     1 at 0, `top` at 1 at the most. `slope`: the rig's (feel_slope of its strongest actuator); None: this actuator's
-    own."""
+    own. `share`: the linear share the calibration chose for this output (knee_share; None: KNEE). Monotonic, and
+    continuous in value and slope at the knee (the logarithm leaves it with the line's slope and ends at `top`)."""
     if not top > 1.0:
         return top
     slope = slope or feel_slope(top)
     x = min(max(amplitude, 0.0), 1.0)
-    at, level, c = _knee(round(top, 4), round(slope, 4))
+    at, level, c = _knee(round(top, 4), round(slope, 4), round(share if share else KNEE, 4))
     if c is not None and x >= 1.0:
         return top
     if c is None or x <= at:
@@ -143,12 +137,12 @@ def curve_top(curve, feel=None):
     return curve[-1][1] / (feel or curve[0][1])
 
 
-def curve_magnitude(curve, amplitude, slope=None, feel=None):
+def curve_magnitude(curve, amplitude, slope=None, feel=None, share=None):
     """The magnitude at which a motor delivers `amplitude` (0..1) through the response curve above (feel_curve), from
     its measured response `curve`: ((magnitude, response), ...) from its start to 1.0, both rising. The response
     asked for is the threshold x feel_curve(amplitude) (`feel`, `slope`: curve_top, feel_curve), never under what
     the motor delivers at its start (one that is over the threshold from its first turn)."""
-    want = max((feel or curve[0][1]) * feel_curve(amplitude, curve_top(curve, feel), slope), curve[0][1])
+    want = max((feel or curve[0][1]) * feel_curve(amplitude, curve_top(curve, feel), slope, share), curve[0][1])
     if want >= curve[-1][1] * (1.0 - 1e-9):
         return curve[-1][0]
     for (m0, r0), (m1, r1) in zip(curve, curve[1:]):
@@ -1376,15 +1370,15 @@ class ErmMapper:
         return min(math.sqrt(2.0 * p[0]), 1.0), min(math.sqrt(2.0 * p[1]), 1.0)
 
     @classmethod
-    def magnitude(cls, amplitude, on=False, start=ERM_START, curve=None, slope=None, feel=None):
+    def magnitude(cls, amplitude, on=False, start=ERM_START, curve=None, slope=None, feel=None, share=None):
         """One band's amplitude to the motor's magnitude 0..1: off below ERM_FLOOR (`on`: a motor already running goes
         off only below HYSTERESIS of it), else `start` (the device's, ERM_START by default) up to 1, quantised.
         `curve`: the motor's measured response (clean_curve), through which the amplitude is delivered by the shared
-        response curve (curve_magnitude; `slope`: the rig's line, `feel`: the threshold in the curve's units) instead of as equal steps of magnitude; its first
+        response curve (curve_magnitude; `slope`: the rig's line, `feel`: the threshold in the curve's units, `share`: the calibration's linear share) instead of as equal steps of magnitude; its first
         point is the start."""
         if amplitude < ERM_FLOOR * (cls.HYSTERESIS if on else 1.0):
             return 0.0
-        m = curve_magnitude(curve, amplitude, slope, feel) if curve else start + (1.0 - start) * min(amplitude, 1.0)
+        m = curve_magnitude(curve, amplitude, slope, feel, share) if curve else start + (1.0 - start) * min(amplitude, 1.0)
         return round(m * cls.STEPS) / cls.STEPS
 
     def magnitudes(self, strong, weak, starts=(ERM_START, ERM_START)):

@@ -1,8 +1,7 @@
 # A phone as a vibration sensor (developer note)
 
-Dev only: not in the user docs or the changelog. `scripts/seat-shaker-calibrate.py --phone http://HOST:PORT` (with
-`--check`, `--replay` or `--interact`) reads a phone along as one more sensor, `phone`, next to `erm` and `hd`. It is
-reported only: no stored value and no decision of a pass (the laws, the fill, the kick table) uses it. Only `http://` addresses are accepted.
+The user-facing setup is in docs/seat-shaker.md ("The phone on the seat"); this is the developer's detail. `scripts/seat-shaker-calibrate.py --phone http://HOST:PORT` (with
+`--check`, `--replay` or `--interact`) reads a phone along as one more sensor, `phone`, next to `erm` and `hd`. Calibration requires it; the check does not. Only `http://` private-network addresses are accepted.
 
 **Setup.** Phyphox on the phone, the "Acceleration (without g)" experiment is not wanted: take "Acceleration with g",
 and switch on *Allow remote access* (the app shows `http://IP:8080`). Put the phone on the bare metal of the seat

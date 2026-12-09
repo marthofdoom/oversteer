@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Seat shaker (off by default)
+- Calibration needs a phone running phyphox strapped to the seat (the absolute reference for every level; the controllers' own sensors keep the check, timing and silence). The address (private-network IP, plain http) is given with `--phone` or stored in the app's settings (`seat_shaker_phone`); without one calibration refuses and the shaker runs on shipped best-guess defaults. The Switch Pro's crossover now comes from where it is measurable over the strong motor's range, neither controller is turned down to the other's ceiling, and a silence is repeated once after a short gap. See "The phone on the seat" in docs/seat-shaker.md.
 - Engine and traction rumble from telemetry for any game: through a controller's rumble motors, or as a sound for a tactile transducer (bass shaker) on any sound output, with advice on which transducer suits the seat.
 - Switch Pro controllers play HD rumble: engine pitch on the low band and traction as pulses around the actuators' resonance, with the lock cycle felt on braking.
 - Several outputs at once: a checkbox per output found, each opened (and lost) on its own; older single-output settings still read.

@@ -458,6 +458,30 @@ driver's own LED writes. So:
   again within two seconds and writes its lights for the state it is in (lit only while a game plays): the driver
   lights player 1 when it binds, and the gate writes a node's lights afresh whenever it is opened anew.
 
+## The phone on the seat: calibration needs one
+
+The calibration (and `--interact`'s stored results) needs a phone running phyphox strapped to the seat: its accelerometer
+is the absolute reference for every level at the seat, for the pad's motors and the Switch Pro alike (and for a tactile
+transducer later); the controllers' own motion sensors stay for the health check, the timing (kernel-timed: 3 ms for the
+LRA against 140 ms for the ERM), the silence check, and anything over the phone's Nyquist (about 207 Hz, reported as a
+lower bound, folded). Without a phone the calibration refuses ("strap a phone running phyphox to the seat; see
+docs/seat-shaker.md") and the shaker runs on the shipped best-guess defaults, which are what a calibration with a phone on the
+maintainer's rig (DualShock 4 and Switch Pro Controller) produces; uncalibrated is a best guess. The check (`--check`)
+runs without a phone and reports its levels when one is there.
+
+1. Install phyphox, open the experiment "Acceleration with g", and switch on *Allow remote access* (the app shows
+   `http://IP:8080`). Set the phone's screen timeout to never (or keep it awake) for the run.
+2. Strap it flat on the bare metal of the seat frame with zip ties, screen up, not on foam or the cushion.
+3. Give the tool the address: `scripts/seat-shaker-calibrate.py --phone http://192.168.1.20:8080`, or store it in the app's
+   settings (`seat_shaker_phone` in `seat_shaker.ini`, in the app's config folder; the settings page gets a field for it later;
+   the tool reads it when `--phone` is not given).
+
+The address must be on your own network: a private (10.x, 172.16-31.x, 192.168.x), link-local or loopback IP address over plain
+http; a name or a public address is refused. The tool only asks the phone to clear, start, stop and return its acceleration, every
+request with a timeout; a phone that stops answering is said once. The phone's clock is aligned to the run by cross-correlating the
+envelopes (scale 1.000 +/- 0.0005 on real data, 3 % searched; a correlation under 0.3 leaves the phone out, said). A tone over
+207 Hz shows folded and its level is a lower bound. The raw record is stored with the run's npz (`phone_t`, `phone_a`).
+
 ## Calibration from the controllers' own motion sensors
 
 "Calibrate shaker (chair empty)" on the seat shaker page, or `scripts/seat-shaker-calibrate.py` (log:

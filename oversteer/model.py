@@ -108,6 +108,7 @@ class Model:
         'seat_shaker_left_level': None,
         'seat_shaker_crossover': None,
         'seat_shaker_strengths': None,
+        'seat_shaker_phone': None,
         'seat_shaker_right_zone': None,
         'seat_shaker_right_level': None,
         'countersteer_gear_guard': None,
@@ -193,6 +194,7 @@ class Model:
         'seat_shaker_left_level': 'integer',
         'seat_shaker_crossover': 'integer',
         'seat_shaker_strengths': 'string',
+        'seat_shaker_phone': 'string',
         'seat_shaker_right_zone': 'string',
         'seat_shaker_right_level': 'integer',
         'countersteer_gear_guard': 'boolean',
@@ -1063,7 +1065,7 @@ class Model:
     SHAKER_KEYS = ('seat_shaker', 'seat_shaker_device', 'seat_shaker_engine', 'seat_shaker_traction', 'seat_shaker_output',
                    'seat_shaker_audio_device', 'seat_shaker_outputs', 'seat_shaker_left_zone', 'seat_shaker_left_level',
                    'seat_shaker_right_zone', 'seat_shaker_right_level', 'seat_shaker_crossover',
-                   'seat_shaker_strengths')
+                   'seat_shaker_strengths', 'seat_shaker_phone')
     SHAKER_CROSSOVER = (80, 40, 200)      # Hz: default, lowest, highest (seat_shaker.SPLIT_HZ: the Linkwitz-Riley split between a pad and the Switch controller)
     SHAKER_ZONES = ('both', 'seat', 'pedals', 'off')      # what an audio channel plays (seat_shaker.ZONES, the mono mix, nothing)
     SHAKER_OUTPUTS = ('controller', 'audio', 'hd')
@@ -1084,7 +1086,7 @@ class Model:
                                  'seat_shaker_traction': int(section.get('seat_shaker_traction', cls.SHAKER_LEVEL)),
                                  'seat_shaker_output': section.get('seat_shaker_output', 'controller'),
                                  'seat_shaker_audio_device': section.get('seat_shaker_audio_device', '')}
-            for key in ('seat_shaker_outputs', 'seat_shaker_strengths'):
+            for key in ('seat_shaker_outputs', 'seat_shaker_strengths', 'seat_shaker_phone'):
                 if key in section:
                     cls.shaker_global[key] = section[key]
             for key in ('seat_shaker_left_zone', 'seat_shaker_right_zone'):
@@ -1277,6 +1279,26 @@ class Model:
         default, low, high = self.SHAKER_CROSSOVER
         if self._set_shaker('seat_shaker_crossover', min(max(int(value), low), high)) and self.ui is not None:
             self.ui.controller.apply_seat_shaker()
+
+    def set_seat_shaker_phone(self, value):
+        """The address of the phone running phyphox that is strapped to the seat for the calibration ('http://192.168.1.20:8080';
+        a private, link-local or loopback address only, see seat_shaker_phone.check_url); '' clears it. Stored in the app's
+        seat_shaker.ini (key seat_shaker_phone) and read by scripts/seat-shaker-calibrate.py when --phone is not given."""
+        from . import seat_shaker_phone
+        value = (value or '').strip()
+        if value:
+            value = seat_shaker_phone.check_url(value)           # (ValueError: not stored)
+        if self._set_shaker('seat_shaker_phone', value) and self.ui is not None:
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker_phone(self):
+        """The stored phone address ('' where none, or one that is no longer valid)."""
+        from . import seat_shaker_phone
+        value = self._shaker_value('seat_shaker_phone') or ''
+        try:
+            return seat_shaker_phone.check_url(value) if value else ''
+        except ValueError:
+            return ''
 
     def get_seat_shaker_crossover(self):
         default, low, high = self.SHAKER_CROSSOVER

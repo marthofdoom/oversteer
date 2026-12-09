@@ -176,6 +176,38 @@ def erm_curves(item):
     return tuple(ss.clean_curve(_motor(item, i).get('curve')) for i in (0, 1))
 
 
+# The demand: the delivered level (mg at the seat) the telemetry asks for at its 99th percentile, per output, from shipped real
+# captures (RBR and ACR through the replay path's synth at strengths 100 %), computed once by a dev script and shipped here.
+# TODO: not computed yet (None): the calibration then keeps the shipped linear share (seat_shaker.KNEE) and says so.
+DEMAND_P99_MG = {'erm': None, 'hd': None}
+
+
+def knee_entry(kind, capability, maximum, demand=None):
+    """The chosen linear share of an output's response curve and why: {'share', 'capability' (the highest level it delivers while
+    still linear, mg at the seat, from the phone), 'demand' (p99, mg), 'max' (its most under the 1.0 cap and the duty guard),
+    'why'}. The share is clamp(capability / demand, 0.5, 1): 1.0 where the output delivers the demand linearly (1:1 all the
+    way), else the bottom share of the demand plays 1:1 and the rest is compressed into the headroom up to `max`; the shipped
+    share (None) where the demand or the capability is unknown."""
+    demand = demand if demand else DEMAND_P99_MG.get(kind)
+    share = ss.knee_share(capability, demand)
+    if share is None:
+        why = "the demand at the 99th percentile is not known yet: the shipped share {:.2f} stays".format(ss.KNEE)
+    else:
+        why = "{} delivers {:.0f} mg linearly (most {}) against a demand of {:.0f} mg: {}".format(
+            kind, capability, '-' if not maximum else '{:.0f} mg'.format(maximum), demand,
+            "1:1 all the way" if share >= 1.0 else "the bottom {:.0f} % of the demand 1:1, the rest compressed into the headroom".format(100.0 * share))
+    return {'share': share, 'capability': capability, 'demand': demand, 'max': maximum, 'why': why}
+
+
+def erm_knee(item):
+    """The linear share stored for a pad's motors (item['knee']['share']), None where there is none (the shipped one)."""
+    try:
+        share = float(((item or {}).get('knee') or {}).get('share'))
+    except (TypeError, ValueError):
+        return None
+    return share if ss.KNEE_SHARES[0] <= share <= ss.KNEE_SHARES[1] else None
+
+
 def erm_starts(item):
     """(strong, weak): each motor's measured start (None where it was not measured), for seat_shaker.erm_start."""
     out = []
@@ -1081,7 +1113,7 @@ def hd_floors_from(points, reference, rates, erm_hz=None, feel=None):
     sensor only, can only lower the shipped floor (flag 'aliased'). With no reference: the amplitude that clears the
     noise (flag 'detect'). A frequency nothing showed at keeps the shipped floor (flag 'unseen'). `erm_hz`: unused
     with a reference that is not a motor's (kept for a caller that compares with one). `feel`: Hz -> the threshold in mg
-    at that frequency (seat_shaker.feel_mg); the reference is scaled by it. A point with 'true' (anchor_point: the phone
+    at that frequency (None: the flat seat_shaker.FEEL_MG); the reference is scaled by it. A point with 'true' (anchor_point: the phone
     table covers its sensors there) is compared in true levels whatever TRUST_HZ: flag 'anchored', never 'unanchored'."""
     from .seat_shaker_hd import FLOOR_MAX, feel_floor
     out = {}
@@ -1153,7 +1185,7 @@ SEEN_AT = 0.5                    # the Switch counts as measurable at a frequenc
 
 def pair_result(erm_full, erm_hz, hd_low, rates, scales=None, feel=None):
     """A pad with a Switch controller: `erm_full` {sensor: the strong motor at 1.0}, `erm_hz` its speed there,
-    `hd_low` [(Hz, hd_point)] of the low band, `scales` the sensors' gravity scales, `feel` seat_shaker.feel_mg.
+    `hd_low` [(Hz, hd_point)] of the low band, `scales` the sensors' gravity scales, `feel` Hz -> threshold mg (None: flat).
     Returns {'crossover', 'crossover_how', 'why', 'ratios': [[Hz, Switch at full over the pad at full, whether from a
     folded view]], 'full_mg': [[Hz, the Switch at full amplitude, mg at the seat, phone-true]] (where anchored),
     'strengths': {'erm': 100, 'hd': 100, 'ratio'}, 'flags'}.
@@ -1201,7 +1233,16 @@ def pair_result(erm_full, erm_hz, hd_low, rates, scales=None, feel=None):
     strengths = {'erm': 100, 'hd': 100}
     if above_it:
         strengths['ratio'] = round(math.exp(sum(math.log(r) for r in above_it) / len(above_it)), 3)      # (the Switch over the pad: said, not set)
-    return {'crossover': None if hz is None else int(round(hz)), 'crossover_how': how, 'why': why, 'ratios': rows,
+    # The outputs' usable bands, one entry per output ({output: [[low Hz, high Hz], ...]}; nothing here assumes two outputs or
+    # exclusive bands). TODO: the routing (seat_shaker_process, the Linkwitz-Riley split at the crossover) still splits two ways;
+    # sharing overlapping bands by each output's response and the powers-add law is a later round, and a full-band output
+    # (a tactile transducer) then joins as one more entry that overlaps the others.
+    top_hz = max((f for f, _p in hd_low), default=None)
+    bands = {}
+    if hz is not None:
+        bands['erm'] = [[0.0, float(hz)]]
+        bands['hd'] = [[float(hz), float(top_hz or hz)]]
+    return {'crossover': None if hz is None else int(round(hz)), 'crossover_how': how, 'why': why, 'ratios': rows, 'bands': bands,
             'full_mg': [[f, round(mg, 1)] for f, mg in full_mg], 'strengths': strengths, 'flags': flags}
 
 

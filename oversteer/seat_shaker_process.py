@@ -617,6 +617,7 @@ class PadOutput:
         # `top` is this pad's stronger motor's most in thresholds (rig_slope takes the rig's strongest)
         self.feel = ss.FEEL_MG if any(self.curves) else None
         self.top = max([ss.curve_top(c, self.feel) for c in self.curves if c], default=0.0)
+        self.knee = _cal.erm_knee(item)                      # the calibration's linear share for this pad's motors (None: the shipped one; ss.knee_share)
         self.clunk = _cal.clunk_on_erm(item)                 # whether its strong motor can play the gear change's clunk
         self.guards = (ss.DutyGuard(), ss.DutyGuard())       # each motor's protection against sustained high output
 
@@ -1462,7 +1463,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 try:
                     a = ss.route_magnitudes(amplitudes, hd_route if pid == 'hd' else erm_route)   # ('hd': the Switch as a plain pad)
                     scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
-                    m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i], slope, pad.feel) for i in (0, 1)]
+                    m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i], slope, pad.feel, pad.knee) for i in (0, 1)]
                     m = [k.step(v, now) if k else v for k, v in zip(getattr(pad, 'kicks', None) or (None, None), m)]
                     cold = cold or (pid != 'hd' and m[0] > 0.0 and not on[0])      # (its strong motor starts from off)
                     on[:] = [v > 0.0 for v in m]

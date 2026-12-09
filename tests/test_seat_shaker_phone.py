@@ -66,11 +66,11 @@ def test_the_phone_is_started_and_its_record_fetched_with_timeouts():
 
 def test_a_phone_that_stops_answering_is_said_once_and_the_run_goes_on():
     said = []
-    phone = ph.Phone('http://x:1', opener=FakePhone(lambda: None, fail_after=2), out=said.append)
+    phone = ph.Phone('http://10.0.0.9:1', opener=FakePhone(lambda: None, fail_after=2), out=said.append)
     assert phone.start() and not phone.ping() and not phone.ping() and phone.finish() is None
     assert len([l for l in said if 'phone' in l]) == 2 and sum('stopped answering' in l for l in said) == 1      # (said once, apart from the start's line)
     dead = []
-    assert not ph.Phone('http://x:1', opener=FakePhone(lambda: None, fail_after=0), out=dead.append).start() and len(dead) == 1
+    assert not ph.Phone('http://10.0.0.9:1', opener=FakePhone(lambda: None, fail_after=0), out=dead.append).start() and len(dead) == 1
 
 
 def bursts(seconds, rate, schedule, seed=1):
@@ -119,7 +119,7 @@ def test_the_interaction_pass_reads_the_phone_as_a_sensor_and_saves_its_raw_reco
 
     def record():
         return phone_record(rig.stream('erm'), offset=rig.stream('erm').t[0] + 2.0)
-    rig.phone = ph.Phone('http://phone:8080', opener=FakePhone(record), out=lambda line: None)
+    rig.phone = ph.Phone('http://192.168.1.20:8080', opener=FakePhone(record), out=lambda line: None)
     lines = []
     found = run.interact(rig, lines.append, record=str(tmp_path / 'raw.npz'), seed=7)
     text = '\n'.join(lines)
@@ -133,14 +133,14 @@ def test_the_interaction_pass_reads_the_phone_as_a_sensor_and_saves_its_raw_reco
     assert found['sum']['motors'][0] == 'power'                                    # (the pass's laws are read as before)
     # without an answer: the pass goes on without it
     quiet = FakeRig(tau=(0.16, 0.12), full=(2.0, 3.0))
-    quiet.phone = ph.Phone('http://phone:8080', opener=FakePhone(None, fail_after=0), out=lambda line: None)
+    quiet.phone = ph.Phone('http://192.168.1.20:8080', opener=FakePhone(None, fail_after=0), out=lambda line: None)
     again = run.interact(quiet, lambda line: None, repeats=1, seed=7)
     assert again['sum']['motors'][0] == 'power'
 
 
 def test_the_check_says_each_steps_reading_on_the_phone_and_a_tone_over_half_its_rate_as_a_fold():
     rig = FakeRig(top_hz=(40.0, 170.0))
-    rig.phone = ph.Phone('http://phone:8080', opener=FakePhone(lambda: phone_record(rig.stream('erm'), offset=rig.stream('erm').t[0] + 2.0)),
+    rig.phone = ph.Phone('http://192.168.1.20:8080', opener=FakePhone(lambda: phone_record(rig.stream('erm'), offset=rig.stream('erm').t[0] + 2.0)),
                          out=lambda line: None)
     lines = []
     items = run.check(rig, lines.append)
@@ -154,7 +154,7 @@ def test_the_phone_decides_nothing_the_pass_stores_is_the_same_with_or_without_i
     def alone(phone):
         rig = FakeRig(tau=(0.16, 0.12), full=(2.0, 3.0))
         if phone:
-            rig.phone = ph.Phone('http://phone:8080', opener=FakePhone(lambda: phone_record(rig.stream('erm'), offset=rig.stream('erm').t[0] + 2.0)),
+            rig.phone = ph.Phone('http://192.168.1.20:8080', opener=FakePhone(lambda: phone_record(rig.stream('erm'), offset=rig.stream('erm').t[0] + 2.0)),
                                  out=lambda line: None)
         return run.interact(rig, lambda line: None, repeats=2, seed=11)
     without, with_phone = alone(False), alone(True)
@@ -174,15 +174,15 @@ class Truncated(FakePhone):
 
 def test_a_phone_raising_incompleteread_or_a_bad_record_only_warns_and_the_pass_is_still_recorded(tmp_path, monkeypatch):
     said = []
-    phone = ph.Phone('http://phone:8080', opener=Truncated(lambda: None), out=said.append)
+    phone = ph.Phone('http://192.168.1.20:8080', opener=Truncated(lambda: None), out=said.append)
     assert phone.start() and phone.finish() is None and any('could not be fetched' in l for l in said)
     rig = FakeRig(tau=(0.16, 0.12), full=(2.0, 3.0))
-    rig.phone = ph.Phone('http://phone:8080', opener=Truncated(lambda: None), out=lambda line: None)
+    rig.phone = ph.Phone('http://192.168.1.20:8080', opener=Truncated(lambda: None), out=lambda line: None)
     found = run.interact(rig, lambda line: None, record=str(tmp_path / 'a.npz'), repeats=1, seed=5)
     assert found['sum'] and (tmp_path / 'a.npz').exists() and 'phone_t' not in np.load(str(tmp_path / 'a.npz'))
     # a record that cannot be aligned (the alignment itself raises): the same
     other = FakeRig(tau=(0.16, 0.12), full=(2.0, 3.0))
-    other.phone = ph.Phone('http://phone:8080', opener=FakePhone(lambda: phone_record(other.stream('erm'))), out=lambda line: None)
+    other.phone = ph.Phone('http://192.168.1.20:8080', opener=FakePhone(lambda: phone_record(other.stream('erm'))), out=lambda line: None)
     monkeypatch.setattr(ph, 'align', lambda *_a: 1 / 0)
     lines = []
     again = run.interact(other, lines.append, record=str(tmp_path / 'b.npz'), repeats=1, seed=5)
@@ -193,7 +193,7 @@ def test_one_mask_keeps_the_phones_rows_whole_and_only_http_addresses_are_opened
     t = np.arange(0.0, 2.0, 1.0 / RATE)
     body = {'buffer': {n: {'buffer': list(map(float, v))} for n, v in dict(acc_time=t, accX=t * 0, accY=t * 0, accZ=t * 0 + 9.8).items()}}
     body['buffer']['accX']['buffer'][10] = None                 # (one column has a hole: that row goes from all four)
-    phone = ph.Phone('http://p:1', opener=lambda url, timeout=None: Reply(json.dumps(body).encode()), out=lambda line: None)
+    phone = ph.Phone('http://10.0.0.9:1', opener=lambda url, timeout=None: Reply(json.dumps(body).encode()), out=lambda line: None)
     data = phone.finish()
     assert len(data['t']) == len(t) - 1 and data['t'][10] == pytest.approx(t[11]) and data['a'][10, 2] == 9.8
     for bad in ('file:///etc/passwd', 'ftp://x', 'https://x:1', '192.168.1.5:8080', ''):
@@ -201,3 +201,37 @@ def test_one_mask_keeps_the_phones_rows_whole_and_only_http_addresses_are_opened
             ph.Phone(bad)
     with pytest.raises(SystemExit):
         run.main(['--phone', 'file:///etc/passwd', '--list'])
+
+
+def test_the_address_must_be_on_this_network_and_only_the_known_endpoints_are_asked():
+    for good in ('http://192.168.1.20:8080', 'http://10.1.2.3:8080/', 'http://172.16.0.5:80', 'http://169.254.1.1:8080', 'http://127.0.0.1:8080',
+                 'http://localhost:8080', 'http://[fe80::1]:8080', 'http://[::1]:8080'):
+        assert ph.check_url(good)
+    for bad in ('http://8.8.8.8:8080', 'http://phone.example.com:8080', 'http://example.com', 'http://0.0.0.0:80', 'http://192.168.1.2:8080/x',
+                'http://user@192.168.1.2:8080', 'http://[2001:db8::1]:8080', 'https://192.168.1.2', 'http://224.0.0.1:80', None, 5):
+        with pytest.raises(ValueError):
+            ph.check_url(bad)
+    seen = []
+    phone = ph.Phone('http://192.168.1.20:8080', opener=lambda url, timeout=None: seen.append(url) or (_ for _ in ()).throw(OSError('x')),
+                     out=lambda line: None)
+    phone.start()
+    with pytest.raises(ValueError):
+        phone._get('/export?format=0')
+    assert seen and all(u.split(':8080')[1].startswith(ph.ALLOWED) for u in seen)
+
+
+def test_the_stored_phone_address_is_read_and_calibration_refuses_without_a_phone(tmp_path):
+    from oversteer.model import Model
+    store = tmp_path / 'seat_shaker.ini'
+    Model.load_shaker_store(str(store))
+    model = Model()
+    model.set_seat_shaker_phone('http://192.168.1.20:8080')
+    assert model.get_seat_shaker_phone() == 'http://192.168.1.20:8080'
+    with pytest.raises(ValueError):
+        model.set_seat_shaker_phone('http://8.8.8.8')
+    Model.load_shaker_store(str(store))
+    assert Model().get_seat_shaker_phone() == 'http://192.168.1.20:8080'
+    assert run.shaker_settings(str(tmp_path))['phone'] == 'http://192.168.1.20:8080'
+    model.set_seat_shaker_phone('')
+    assert model.get_seat_shaker_phone() == ''
+    Model.shaker_store, Model.shaker_global = None, {}

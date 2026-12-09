@@ -835,7 +835,9 @@ def run(rig, out=print):
         out("ERM motors: each step {:.1f} s on, {:.1f} s off".format(ERM_ON, ERM_OFF))
         motors = {cal.MOTORS[i]: _erm_motor(rig, i, noise, rates, out) for i in (0, 1)}
         strong = motors['strong']
-        results['erm'] = {'kind': 'erm', 'imu': noise.get('erm'), 'motors': motors,
+        knee = cal.knee_entry('erm', strong['full'].get('seat'), strong['full'].get('seat'))       # (the motor is linear by its curve: its most is its capability)
+        out("Response curve's linear share, pad: {} {}".format('-' if knee['share'] is None else '{:.2f}'.format(knee['share']), knee['why']))
+        results['erm'] = {'kind': 'erm', 'imu': noise.get('erm'), 'motors': motors, 'knee': knee,
                           'clunk': cal.clunk_view(strong.get('clunk_share'), strong.get('rise_63'), strong.get('fall_37')),
                           'coupling': {name: cal.coupling(m['full'].get('own'), m['full'].get('far')) for name, m in motors.items()}}
     if rig.has('hd'):
@@ -849,7 +851,7 @@ def run(rig, out=print):
         reference = cal.feel_reference({which: cal.scale_of(n) for which, n in noise.items()})
         strong = (results.get('erm') or {}).get('motors', {}).get('strong')
         points = {band: [(hz, point) for hz, point, _l, _o in rows] for band, rows in bands.items()}
-        floors = cal.hd_floors_from(points, reference, rates, feel=cal.ss.feel_mg)
+        floors = cal.hd_floors_from(points, reference, rates)
         results['hd'] = {'kind': 'hd', 'imu': noise.get('hd'),
                          'floors': {band: [[hz, a] for hz, a, _f in table] for band, table in floors.items()},
                          'floor_notes': {band: [[hz, flags] for hz, _a, flags in table if flags] for band, table in floors.items()},
@@ -862,7 +864,7 @@ def run(rig, out=print):
         if strong and strong['start'] is not None:
             pair = cal.pair_result({'erm': strong['full'].get('own'), 'hd': strong['full'].get('far')},
                                    strong['full'].get('hz'), points['low'], rates,
-                                   {which: cal.scale_of(n) for which, n in noise.items()}, cal.ss.feel_mg)
+                                   {which: cal.scale_of(n) for which, n in noise.items()})
     return results, pair, notes
 
 
@@ -1673,14 +1675,15 @@ def ladder(rig, out=print):
 def shaker_settings(config_dir):
     """The seat shaker's settings as the app last had them (its app-wide store, seat_shaker.ini in `config_dir`, read
     through the model's own getters), for the process: {'device', 'engine', 'traction', 'output', 'outputs' (the
-    pads and the Switch only: no sound output is played here), 'crossover', 'strengths'}."""
+    pads and the Switch only: no sound output is played here), 'crossover', 'strengths', 'phone' (the stored phone address,
+    '' where none)}."""
     from .model import Model
     Model.load_shaker_store(os.path.join(config_dir, 'seat_shaker.ini'))
     model = Model()
     outputs = tuple(o for o in model.get_seat_shaker_outputs() if o != 'audio')
     return {'device': model.get_seat_shaker_device(), 'engine': model.get_seat_shaker_engine(), 'traction': model.get_seat_shaker_traction(),
             'output': model.get_seat_shaker_output(), 'outputs': outputs, 'crossover': model.get_seat_shaker_crossover(),
-            'strengths': model.get_seat_shaker_output_strengths()}
+            'strengths': model.get_seat_shaker_output_strengths(), 'phone': model.get_seat_shaker_phone()}
 
 
 def pick_stretch(samples, seconds=REPLAY_S, start=None):
@@ -1977,9 +1980,6 @@ def report(results, pair, notes, out=print):
             notes_of = dict(map(tuple, ((hz, ' '.join(flags)) for hz, flags in hd['floor_notes'][band])))
             out("Switch {} band floors (the amplitude for the feel threshold): ".format(band) + '  '.join(
                 '{:.0f} Hz {:.2f}{}'.format(hz, a, ' ({})'.format(notes_of[hz]) if hz in notes_of else '') for hz, a in hd['floors'][band]))
-        out("Feel threshold by frequency (mg at the seat: {:.0f} up to {:.0f} Hz, then falling toward the skin's Pacinian minimum of {:.0f} mg at {:.0f} Hz; seat_shaker.feel_mg): ".format(
-            cal.ss.FEEL_MG, cal.ss.FEEL_LOW_HZ, cal.ss.FEEL_SKIN_MG, cal.ss.FEEL_SKIN_HZ) + '  '.join(
-            '{:.0f} Hz {:.0f}'.format(hz, cal.ss.feel_mg(hz)) for hz, _point, _ladder in hd['ladder']['low']))
         out("Switch amplitude limits (x{} of where the response stopped being linear): ".format(_margin()) + ('  '.join(
             '{:.0f} Hz {:.2f}'.format(hz, limit) for hz, limit, _onset in hd['limits'] if limit is not None)
             or "none needed: linear up to the top at every frequency"))
@@ -2158,6 +2158,14 @@ def main(argv=None, tools=None):
         if not any(t and t['imu'] for t in found.values()):
             out("Neither controller has a motion sensor node: nothing can be measured.")
             return 2
+        phone_url = args.phone
+        if not phone_url:
+            try:
+                phone_url = shaker_settings(tools.config_dir() if tools is not None else os.path.join(os.path.expanduser('~'), '.config', 'oversteer'))['phone'] or None
+            except Exception:                                # (no stored setting readable: as without one)
+                phone_url = None
+            if phone_url:
+                out("Phone: {} (the address stored in the app's seat_shaker.ini, key seat_shaker_phone)".format(phone_url))
         if shaker_running():
             out("The seat shaker is running: switch it off in the app first (the calibration plays the controllers itself).")
             return 2
@@ -2199,6 +2207,12 @@ def main(argv=None, tools=None):
             out("Stopped: no check passed in the last {:.0f} minutes. Run it first (--check, or --check-first to go on "
                 "by itself), or --no-check to calibrate anyway.".format(CHECK_VALID / 60.0))
             return 3
+        stores = not (args.no_store or args.check and not args.interact and not args.check_first or args.replay is not None or args.off_ab)
+        if stores and not phone_url:
+            out("Calibration needs a phone: strap a phone running phyphox to the seat (flat on the bare seat, screen up), and give its "
+                "address with --phone http://HOST:PORT or in the app's settings; see docs/seat-shaker.md. Until then the shaker runs on "
+                "the shipped best-guess defaults.")
+            return 2
         rig, kept = None, None                           # (what a stop leaves stored)
 
         def terminated(_signum, _frame):                 # (SIGTERM, the app's stop: the cleanup below runs as for Ctrl-C)
@@ -2215,8 +2229,8 @@ def main(argv=None, tools=None):
             if not any(r is not None for r in rig.imus.values()):
                 out("No motion sensor could be opened (see above): nothing can be measured.")
                 return 2
-            if args.phone:
-                rig.phone = phone_module.Phone(args.phone, out=out)
+            if phone_url:
+                rig.phone = phone_module.Phone(phone_url, out=out)
             if args.off_method and rig.erm is not None:
                 rig.erm.OFF_METHOD = args.off_method
                 out("The pad's motors are switched off by: {}".format(args.off_method))
