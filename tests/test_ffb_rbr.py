@@ -1584,6 +1584,14 @@ def test_derived_torque_fades_out_within_50_ms_when_the_fronts_are_unloaded_and_
     assert rows[-1][1] == 0.0 and abs(rows[round(0.055 * 236)][1]) < 1e-9
     rows = run_derived(rack, 0.1, start=0.3)
     assert rows[-1][1] == pytest.approx(full, rel=0.02) and rows[0][1] != rows[-1][1]
+    # the way back in is the tyre's (10 ms), not the way out's 50 ms: a landing's force is there 12 ms after the load returns
+    rack = derived_rack()
+    run_derived(rack, 0.2)
+    full = rack.derived
+    run_derived(rack, 0.1, start=0.2, load=0.05 * fe.RbrRack.FLOOR_MASS * fz.front_share('awd') * fz.G)
+    rows = run_derived(rack, 0.1, start=0.3)
+    by_t = {round(t - 0.3, 3): v for t, v, _ in rows}
+    assert abs(by_t[min(by_t, key=lambda k: abs(k - 0.012))]) > 0.9 * abs(full)
 
 
 def test_derived_torque_fades_on_stale_or_missing_telemetry_and_does_not_hold():

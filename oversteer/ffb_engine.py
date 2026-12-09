@@ -1685,7 +1685,9 @@ class RbrRack(RackForce):
     DERIVED_LIMIT_TAU = 0.5              # s: the played grip and peak slip slew toward the envelope's (see _grip_trail): a recompute's largest column step (12 Nm in one sample) spreads to 0.05 Nm per sample, far under the natural p99 of 1.5-2 Nm; a surface change is followed within 1.5 s
     DERIVED_PEAK_TAU = 8.0               # s: the played peak slip's: its estimate is a crossing on a flat, noisy top (gravel: 0.08-0.30 rad from one 2 s recompute to the next), the pool is 300 s long
     DERIVED_R_TAU = 0.05                 # s: Fy_f / Fz's smoothing
-    DERIVED_AY_HZ = 30.0                 # Hz, second order: a_y's low-pass (ffb_forza.LowPass)
+    DERIVED_AY_HZ = 30.0                 # Hz, second order: a_y's low-pass (ffb_forza.LowPass). Kept (2026-12-09 review): RBR sends no slip angle or tyre force to
+                                         # lead it with, its a_y noise (scripts/ffb-noise-match.py) sets the corner, 30 Hz is the largest that fits 15 ms (7.6 ms to 50 %,
+                                         # 14 ms to 90 %); the noise measure did not tell it from a first-order 40 Hz
     DERIVED_RDOT_HZ = None               # Hz: the yaw acceleration is unfiltered
     # Slip and spring shape, from RBR 20261104-143327 (speed over 10 m/s, _slip bins: median |a_y| 4.0 m/s^2 at .08-.1 rad, 6.1 at
     # .15-.2, 6.8 at .3-.5): the normalised slip is 1 where the lateral acceleration has all but stopped growing; the kingpin torque
@@ -1695,7 +1697,8 @@ class RbrRack(RackForce):
     DERIVED_PK = 0.04                    # rad: the saturating shape's knee (ALIGN_PK's role)
     DERIVED_SPEED = (0.5, 1.0)           # x ALIGN_SPEED: the derived torque fades in over this speed
     DERIVED_UNLOADED = 0.10              # share of the fronts' static load (m b/L g) under which they are in the air ...
-    DERIVED_UNLOADED_S = 0.05            # ... and the torque fades out within this long (and back in)
+    DERIVED_UNLOADED_S = 0.05            # ... and the torque fades out within this long ...
+    DERIVED_LOADED_S = 0.010             # ... and back in within this (a real tyre builds force in about sigma / V, 13 ms at 30 m/s: the landing's force is not made to wait 50 ms)
     DERIVED_ALIGN_K0 = 4800.0            # Nm/rad: the derived kingpin torque per _sat shape until learnt
     DERIVED_SPRING_PAST = 0.2            # rad of front slip past which the spring's slope floor falls away
     DERIVED_SLOPE_MIN = 0.01              # the spring's k keeps this share of the small-signal slope past the derived shape's peak
@@ -2103,8 +2106,7 @@ class RbrRack(RackForce):
         if load is not None and len(load) > 1 and ffb_forza.finite(load[0]) and ffb_forza.finite(load[1]):
             loaded = load[0] + load[1] >= self.DERIVED_UNLOADED * mass * bl * ffb_forza.G
         ok = rdot is not None and accel is not None and len(accel) > 1 and ffb_forza.finite(accel[1]) and ffb_forza.finite(speed)
-        step = dt / self.DERIVED_UNLOADED_S
-        self._gate = min(self._gate + step, 1.0) if ok and loaded else max(self._gate - step, 0.0)
+        self._gate = min(self._gate + dt / self.DERIVED_LOADED_S, 1.0) if ok and loaded else max(self._gate - dt / self.DERIVED_UNLOADED_S, 0.0)
         mode = self._impact_check(t, sample, mass, bl, rdot) if ok else ffb_forza.ImpactGate.OK
         if ok:
             if mode != ffb_forza.ImpactGate.HOLD:      # (an impact sample's Newton reading is not a tyre force: the last good Fy_f stands, the low-passes do not take it)
