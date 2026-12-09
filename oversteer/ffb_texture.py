@@ -75,7 +75,9 @@ DC_HZ = 4.0                              # Hz: the sum's DC blocker (after every
 LIMIT_RELEASE = 0.3                      # s: the limiter's peak follower lets go over this
 ONSET = 0.3                              # s: it ramps in after a start or a gap
 SLEW = 0.3                               # s: the level and the switches move 0 -> 1 in this
-GAP = 0.05                               # s between samples past which the filters start again
+GAP = 0.05                               # s between samples: the longest step the filters take (a longer gap up to GAP_HOLD counts as one step of this)
+GAP_HOLD = 0.25                          # s between samples past which everything starts again (a frame hitch or a rate dip is shorter: the texture holds its state
+                                         # and carries on; it used to start again after 50 ms: 0.3 s ramp-in on a 0.3 s level, about 0.4 s of silence)
 G = 9.80665                              # m/s^2
 MIN_SPEED = 2.0                          # m/s: no texture standing (it ramps with speed up to 2x this)
 
@@ -763,9 +765,12 @@ class Texture:
             if dt is not None and dt <= 0.0 and self._since is not None:
                 self._last = last
                 return self._out         # the same instant again: the value stands (no drop to 0)
-            self.reset()
-            self._last = self._since = t
-            return 0.0
+            if dt is not None and dt <= GAP_HOLD and self._since is not None:
+                dt = GAP                 # a short gap: hold the state and carry on from the sample that ended it
+            else:
+                self.reset()
+                self._last = self._since = t
+                return 0.0
         step = dt / SLEW
         self._level += min(max(self.level - self._level, -step), step)
         for name in PARTS:

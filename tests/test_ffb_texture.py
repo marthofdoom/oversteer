@@ -377,6 +377,21 @@ def test_it_ramps_in_after_a_start_or_a_gap_and_slews_with_the_level():
     assert all(v == 0.0 for v in down[int(1.1 * ft.SLEW * HZ):])
 
 
+def test_a_frame_hitch_or_rate_dip_keeps_the_texture_playing_instead_of_going_silent_for_0_4_s():
+    samples = rough(4.0, amp=0.02)
+    tx = texture(1.0, road=True)
+    drive(tx, samples[:int(2 * HZ)])
+    before = max(abs(v) for v in drive(tx, samples[int(2 * HZ):int(2.5 * HZ)], t0=2 * HZ * DT))
+    assert before > 0.0
+    hitch = ft.GAP + 0.03                                          # 80 ms: over the 50 ms the filters took before, under GAP_HOLD
+    resume = int(2.5 * HZ)
+    after = drive(tx, samples[resume:resume + int(0.4 * HZ)], t0=2.5 * HZ * DT + hitch)
+    assert max(abs(v) for v in after[:int(0.05 * HZ)]) > 0.3 * before          # at once, not ramped in over 0.3 s from nothing
+    # a real stall (over GAP_HOLD) still starts again from nothing
+    stalled = drive(tx, samples[resume + int(0.4 * HZ):resume + int(0.5 * HZ)], t0=3.0 + ft.GAP_HOLD + 0.1)
+    assert max(abs(v) for v in stalled[:int(0.05 * HZ)]) < 0.3 * before
+
+
 def test_everything_together_has_no_dc():
     tx = texture(1.0, road=True, impact=True, lock=True)
     samples = rough(5.0, amp=0.01) + rolling(1.0) + locking(1.0) + landing() + rough(5.0, seed=3, amp=0.01)
