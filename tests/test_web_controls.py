@@ -507,7 +507,7 @@ def test_the_delay_estimate_and_the_50_ms_mark_reach_the_page(tmp_path):
         settings = rig.state()['settings']
         level, flip, cut = (settings[k] for k in ('countersteer_gear_guard_level', 'countersteer_gear_flip', 'countersteer_rbr_cut'))
         assert level['note'].endswith(' ms total') and level['note_bad'] is False and flip['note'] == level['note']
-        assert level['value'] == 61 and flip['value'] == 15 and (flip['min'], flip['max']) == (3, 30) and level['step'] == 1
+        assert level['value'] == 61 and flip['value'] == 6 and (flip['min'], flip['max']) == (3, 30) and level['step'] == 1
         assert level['mark_label'] == '50 ms' and 75 < level['mark'] < 90 and 'mark' not in flip and 'mark' not in cut
         assert cut['note'].endswith(' ms total')
         rig.model.data['countersteer_gear_guard_level'] = 100
