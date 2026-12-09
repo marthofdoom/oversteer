@@ -2284,7 +2284,7 @@ def _erm_sequence(rig, index, holds):
 def _erm_record(rig, play, out, taus=None, delay=0.0):
     """`play()` between the start and the end of a phone recording (after the phone reports samples, then ERM_LEAD_S of rest); returns the frames (t, envelope)
     of the Hilbert envelope of the band-passed record on the run's clock with the rest's noise taken off, or None (said): the phone's record is aligned to
-    the run's clock by the pad's sensor; a phone under seat_shaker_erm.PHONE_RATE_MIN refuses. Returns {'t', 'env' (the phone's), 'noise' (its envelope at rest, the
+    the run's clock by the pad's sensor; a phone under seat_shaker_erm.PHONE_RATE_MIN refuses. Returns {'t', 'env' (the phone's), 'imu_noise' (the pad sensor's rest floor, taken off its envelope), 'noise' (its envelope at rest, the
     fit's noise floor), 'score' (the alignment's correlation), 'imu': (t, env) of the pad's own sensor over the same stretch or None}."""
     phone = getattr(rig, 'phone', None)
     if phone is None or not phone.start():
@@ -2319,8 +2319,14 @@ def _erm_record(rig, play, out, taus=None, delay=0.0):
     floor = float(math.sqrt((rest ** 2).mean())) if len(rest) else 0.0
     imu = rig.stream('erm')
     own = erm.band_envelope(imu.t, imu.a, t0 - 0.2, t1 + 1.0) if imu is not None and len(imu) > 64 else (None, None)
+    imu, imu_floor = None, 0.0
+    if own[0] is not None:                               # (the pad's sensor: its rest floor from the same stretch the phone's came from, taken off the same way)
+        it, ie = own
+        rest_imu = ie[(it >= t0) & (it < t0 + ERM_LEAD_S)]
+        imu_floor = float(math.sqrt((rest_imu ** 2).mean())) if len(rest_imu) else 0.0
+        imu = (it, [math.sqrt(max(e * e - imu_floor * imu_floor, 0.0)) for e in ie])
     return {'t': t, 'env': [math.sqrt(max(e * e - floor * floor, 0.0)) for e in env], 'score': (got.get('fit') or {}).get('score'), 'noise': floor,
-            'imu': own if own[0] is not None else None}
+            'imu': imu, 'imu_noise': imu_floor}
 
 
 def _erm_frames(frames, t0, t1):
@@ -2355,7 +2361,7 @@ def _erm_fit(rig, protos, out):
             pad = erm.ErmModel(proto.tau_up, proto.tau_down, proto.g, proto.floor, proto.delay, proto.c, proto.rates, None, proto.motor, None, proto.u_top)
             seq_pad = [{'holds': log, 'frames': _erm_frames(got['imu'], log[0][0] - 0.1, end)} for log, end in logs[name]]
             mp = erm.fit_steps(seq_pad, pad)
-            if mp is not None and erm.fit_problem(mp) is None and erm.DELAY_MIN * 0.98 < mp.delay < erm.DELAY_MAX * 0.98:
+            if mp is not None and erm.fit_problem(mp, got.get('imu_noise') or 0.0) is None and 0.0 <= mp.delay < erm.DELAY_MAX * 0.98:
                 delay, absolute = mp.delay, True
         m = erm.fit_steps(sequences, proto)
         why = erm.fit_problem(m, got.get('noise') or 0.0)

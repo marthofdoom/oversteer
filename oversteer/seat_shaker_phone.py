@@ -231,7 +231,7 @@ CONTRAST_MIN = 1.5               # and the phone's high-passed level in the driv
 SCHEDULE_EDGE_S = 6.0            # s of the model either side of the first and last step
 
 
-SCHEDULE_TAUS = {'erm': (0.13, 0.4), 'lra': (0.005, 0.005)}   # s (rise, fall) of the vibration's envelope after a drive starts / stops, per actuator kind: ERM's spin-up and its slow coast-down
+SCHEDULE_TAUS = {'erm': (0.13, 0.2), 'lra': (0.005, 0.005)}   # s (rise, fall) of the vibration's envelope after a drive starts / stops, per actuator kind: ERM's spin-up and its fall as the phone sees it (0.2 s: validated against the engine-check records' LRA-anchored offset; the motor's own coast-down is longer)
 
 
 def expected_envelope(windows, r0, n, default_kind=None, taus=None, delay=0.0):
