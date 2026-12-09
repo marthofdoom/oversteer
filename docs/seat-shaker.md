@@ -111,17 +111,28 @@ Layers (the boundary is Synth -> waveform, so an audio shaker or the Switch Pro'
 
 `scripts/seat-shaker-check.py CAPTURE ...` runs the synth over recordings (no device): the engine's frequency range, how
 much of the time each motor is on, and where traction fires (launch, braking, cruise), then the shifts (the gears' learnt
-ratios, the class counts, the amplitudes, how many shifts rang; `--shifts` lists each). Log
+ratios, the class counts, the amplitudes, how many shifts rang; `--shifts` lists each), and per event kind (engine, thump, spin, lock, slide) the median and p95 of the pad's and the Switch's commanded levels with each traction kind's median against the engine's p95. Log
 `~/.cache/seat-shaker-check/latest.log`.
 
 ## The pad's own events: spin, lock and slide
 
 A DualShock plays the three apart on its own motors, beside the Switch controller or alone. Beside the Switch, the Switch keeps
 its tread-frequency shares of spin and lock (hundreds of Hz: the pad's low share of them is nearly nothing) and the pad's events
-come in addition. Each event's level is `pad_level` of its slip in units of the tyre's peak: 0 at the peak, 0.86 at 1.5 units (0.33
-at 1.1), then rising to 1.0 at that kind's p99.95 slip (`PAD_TOP`: spin 84, lock 6.75, slide 10.3 units in 24 ACR and RBR captures)
-by the logarithm of the slip, so the strong motor's response curve reaches its top (1.0) only at the top of the demand, as it does
-for everything else. Only the strongest plays (`Synth._lead`, 1.2 x hysteresis), and while it plays the plain spin, lock and
+come in addition. Each event's level is its onset (`onset` of its slip in units of the tyre's peak: 0 at the peak, 0.86 at 1.5
+units, 0.33 at 1.1) times `power_amplitude` of the power its tyres dissipate: the sum over the wheels past their peak of load x
+`MU` x slip speed (W). One law for both sources: the engine delivers torque x angular speed, the vibration's power follows the
+source's, so the amplitude goes with the square root of the power, anchored where the engine's own part ends at full load
+(`ENGINE_PEAK` at the car's rated power): a slide that dissipates as much as the engine's rated power plays as strong as the engine
+at full load, one that dissipates four times as much twice (capped at 1.0, so a big physical jolt stays full). Channels per game
+(`docs/telemetry-channels.md`): rated power: FH6 sends `power` (and `torque`), the highest seen; ACR and RBR send neither, the car
+table's torque curve gives it (max of torque x angular speed), else `POWER_DEFAULT` (150 kW). Tyre load: ACR and RBR `tyre_load`;
+FH6 none: the car's weight over four. Slip speed: wheelspin and lock, the slip ratio's units x `PEAK_RATIO` x the ground speed (ACR
+`tyre_slip_ratio`, FH6 `slip_ratio`, RBR's wheel turning); slide, the slip angle's units x `PEAK_ANGLE` x the ground speed (ACR
+`tyre_slip_angle` and FH6 `slip_angle` per wheel; RBR derives the worse axle's only: half the weight). Without a ground speed the
+old logarithm of the slip plays (`pad_level`, `PAD_TOP`). The Switch's spin, lock and slide parts use the same amplitude (their
+ramp from the peak to 2.5 units, the waveform factors 1 / 0.8 / 0.7). The engine's own part is unchanged. The weak motor's rule
+(0 or 0.75..1.0, `WeakDrive` from the spin level 0.35) is unchanged, so a wheelspin must now dissipate enough to reach that level.
+Only the strongest plays (`Synth._lead`, 1.2 x hysteresis), and while it plays the plain spin, lock and
 slide parts leave the pad (`pad_gate`; the Switch keeps them), so nothing beats against it. The rhythm is the car's, from
 telemetry:
 - **Wheelspin** (strong + weak motor): the level follows the driven wheels' slip itself (wheel surface speed minus real speed;

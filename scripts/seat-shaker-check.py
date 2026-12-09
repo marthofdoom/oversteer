@@ -138,6 +138,8 @@ class Shared:
         self.time = self.playing = self.engaged = self.whole = self.short = 0.0
         self.line = [0.0, 0.0, 0.0, 0.0]          # s the strong motor and the Switch's low band played, and of that on the straight line
         self.hd_square = self.hd_moved = 0.0
+        self.amps = {}                            # event kind -> the synth's amplitude before any mapping (engine part, thump, pad event level)
+        self.kinds = {}                           # event kind -> ([pad strong magnitudes], [Switch amplitudes]) per pass it played
 
     PASS = 8                                      # points (ms) one render pass takes: the shaker process renders what a few samples
                                                   # (updates) have brought, not one pass per sample
@@ -177,6 +179,13 @@ class Shared:
             self.engaged += dt
             self.whole += dt * (short <= sp.PRESERVED)
             self.short += dt * short
+        kind = self.kind(synth)
+        if kind:
+            pad, hd = self.kinds.setdefault(kind, ([], []))
+            self.amps.setdefault(kind, []).append(synth.parts['engine'] if kind == 'engine' else
+                                                  synth.parts['thump'] if kind == 'thump' else synth.pad[kind])
+            pad.append(m[0])
+            hd.append(max(side[1], side[3]) if side is not None else 0.0)
         for i in (0, 1):
             self.heat[i] = max(self.heat[i], self.guards[i].heat)
             self.square[i] += m[i] * m[i] * dt
@@ -187,6 +196,38 @@ class Shared:
                 floor, top = sh.feel_floor(side[0], rig.floors['low']), sh.amp_limit(rig.limits, side[0])
                 self.line[2] += dt
                 self.line[3] += dt * (side[1] <= floor + ss.KNEE * (top - floor) + 1e-6)
+
+    @staticmethod
+    def kind(synth):
+        """What the pass plays: the pad's lead event (spin, lock, slide) while one plays, else a gear thump, else the engine."""
+        for name, level in synth.pad.items():
+            if level > 0.05 and name == synth._lead:
+                return name
+        if synth.parts['thump'] > 0.02:
+            return 'thump'
+        return 'engine' if synth.parts['engine'] > 0.0 else None
+
+    def kind_lines(self):
+        """Per event kind the median and p95 of the pad's strong motor magnitude and the Switch's amplitude, and each traction
+        kind's median against the engine's p95 (the engine's median is 0 on the pad: its strong motor plays it only at load)."""
+        if self.route != 'low' or not self.kinds:
+            return
+        yield '  commanded levels per event kind (pad strong motor magnitude / Switch amplitude: median, p95; passes):'
+        med, amps = {}, {}
+        for kind in ('engine', 'thump', 'spin', 'lock', 'slide'):
+            if kind in self.kinds:
+                pad, hd = (np.array(x) for x in self.kinds[kind])
+                med[kind] = (np.median(pad), np.median(hd), np.percentile(pad, 95), np.percentile(hd, 95))
+                amp = np.array(self.amps[kind])
+                yield ('    %-7s pad %.3f %.3f  Switch %.3f %.3f  synth amplitude %.3f %.3f  (%d)'
+                       % (kind, med[kind][0], np.percentile(pad, 95), med[kind][1], np.percentile(hd, 95),
+                          np.median(amp), np.percentile(amp, 95), len(pad)))
+                amps[kind] = np.median(amp)
+        for kind in ('slide', 'lock', 'spin'):
+            if kind in med and 'engine' in med:
+                yield ('    %s median to engine: synth amplitude (median over median) %.2f; to engine p95: pad %.2f  Switch %.2f'
+                       % (kind, amps[kind] / max(amps['engine'], 1e-9),
+                          med[kind][0] / max(med['engine'][2], 1e-9), med[kind][1] / max(med['engine'][3], 1e-9)))
 
     def lines(self):
         t, playing, engaged = max(self.time, 1e-9), max(self.playing, 1e-9), self.engaged
@@ -274,7 +315,7 @@ def run(path, engine, traction, out, listing=False, fast=False, rig=None):
         ss.DutyGuard.LIMIT, ss.DutyGuard.TAU, '  '.join(
             '%s held %.2f %% of its playing time, highest mean square %.2f' % (name, 100.0 * g.held / max(g.passes, 1), h)
             for name, g, h in zip(('strong', 'weak'), guards, heat))))
-    for line in list(shared.lines()) + list(lone.lines()):
+    for line in list(shared.lines()) + list(shared.kind_lines()) + list(lone.lines()):
         out(line)
     # steady cruising: the speed a second either side within 0.3 m/s
     step = max(int(round(1.0 / max(np.median(np.diff(t)), 1e-3))), 1)

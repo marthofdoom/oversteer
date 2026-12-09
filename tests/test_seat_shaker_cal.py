@@ -790,7 +790,7 @@ def test_protection_engages_on_a_held_limiter_and_not_on_a_lap():
                 guards[i].feed(m[i], 0.02)
         return guards
     from tests.test_seat_shaker import frame
-    abuse = drive(lambda t: frame(rpm=7000, max_rpm=7000, throttle=1.0, gear=1, speed=3.0, slip_ratio=(0, 0, 3.0, 3.0),
+    abuse = drive(lambda t: frame(rpm=7000, max_rpm=7000, throttle=1.0, gear=1, speed=20.0, slip_ratio=(0, 0, 6.0, 6.0),
                                   slip_kind='normalised', drivetrain='rwd'), 180.0)
     assert max(g.held for g in abuse) > 0
     lap = drive(lambda t: frame(rpm=3000 + 2500 * math.sin(t / 3.0), max_rpm=7000, throttle=0.5 + 0.4 * math.sin(t / 2.0),
