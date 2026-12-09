@@ -56,14 +56,14 @@ not clear, it plays as before):
   sqrt(target^2 - delivered^2) (the pad's delivered amplitude from the magnitude it was sent: `delivered_amplitude`, `HdMapper.pad_ratio`), within its reach; a pad under its floor
   leaves it the whole share. The Switch's tone is the order's frequency in the band (1:1 between 1.1 x lo and hi / 1.1, exponential slope-1 knees), the band cut per frequency by
   the right actuator's reach. Events play on each actuator's high channel, the engine on its low channel (low + high <= `AMP_CEILING` on every path, `take_load` too). A weak
-  event takes only the room the engine leaves and never mutes it; a strong one takes over by its strength, the engine keeping `ENGINE_KEEP` of its amplitude as a felt floor (also where its own want falls faster than the yield releases), giving
+  event makes room by yielding up to `WEAK_YIELD` (15 %) of the engine by its strength (continuous into the strong yield), so it is not silent where the engine is at its cap; a strong one takes over by its strength, the engine keeping `ENGINE_KEEP` of its amplitude as a felt floor (also where its own want falls faster than the yield releases), giving
   way over `EVENT_ATTACK_S` while the event plays from its first pass (whole: the FLOOR..2 x FLOOR ramp is for a strength that crosses the floor mid-event); there is no side fade.
 - **The limiter** is felt: a game's limit (or, where none is known, the rpm pinned within 0.5 % of the highest seen with the throttle over 0.9 for 0.15 s) cuts the SENT amplitude
-  to `LIMIT_GATE` for 45 % of each 11 Hz cycle: on both Switch actuators after the felt mapping and the soft cap (`parts['limit_gate']`), and on the pad's strong-motor magnitude, never in
-  the 40 ms power smoother. Checked on ACR 260 to 265 s (both actuators 0.67 to 0.10) and RBR 146.5 s (0.94 to 0.14).
+  to `LIMIT_GATE` for 45 % of each 11 Hz cycle: on both Switch actuators' engine channel after the felt mapping and the soft cap (`parts['limit_gate']`), and on the pad's strong-motor magnitude by the ENGINE's share of its drive only (`Synth.pad_engine_share`: wheelspin and slides play through the cut), never in
+  the 40 ms power smoother. The pinned-rpm detection runs only where no limit is known. Checked on ACR 260 to 265 s (both actuators 0.67 to 0.10) and RBR 146.5 s (0.94 to 0.14).
 - **ABS** for a game that sends no `abs_active` (FH6 and RBR; ACR sends it): derived (`Synth._abs_derived`) from the brake over 0.5, the speed over 3 m/s and the braked wheels' slip
   reversing its direction four times within 0.5 s around the peak (a packet rate of 60 folds a 15 to 25 Hz cycle: sign and size flip packet to packet), held 0.15 s; the `abs` part
-  plays at the lock cycle's rate where one is measured, else at its own 14 Hz.
+  plays at the lock cycle's rate where one is measured, else at its own 14 Hz. FH6 only (ACR sends the flag, RBR's rally cars have none); the foot brake only; reversals counted per wheel; the braked slip never over `ABS_CEIL` (2.5 units) in the window.
 - **The fill.** Where the ERM's weak motor was measured to add level under an LRA tone without taking the tone over
   (the seat gets 1.1 x or more beyond the spread, the tone's own size within 15 %, the strongest line still the
   LRA's in every repeat), it may make up what the LRA's protection takes off its low band (`hand_back` -> `_fill`),

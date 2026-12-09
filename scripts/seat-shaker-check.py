@@ -229,6 +229,7 @@ class EngineBands:
         self.on[:] = [v > 0.0 for v in wanted]
         if self.law is not None:                       # what the pad delivers of what it was asked, for the Switch's share
             self.new.pad_ratio = (ss.delivered_amplitude(wanted[0], rig.starts[0], rig.curves[0], rig.slope, rig.feel) / amplitudes[0]) if amplitudes[0] > 0.0 else 0.0
+        wanted[0] *= 1.0 - (1.0 - parts.get('limit_gate', 1.0)) * synth.pad_engine_share        # (the limiter's cut gates the pad's engine share, as the process does)
         if (frame.throttle or 0.0) < ENGINE_MIN_THROTTLE or not frame.rpm or synth.target['engine'] <= 0.0:
             return
         band = int(frame.rpm // ENGINE_RPM_BAND)

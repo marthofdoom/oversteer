@@ -73,6 +73,7 @@ CHATTER_RATE = {'lock': 17.0, 'abs': 14.0}   # Hz (the synth's): lock-up and ABS
 STRONG_HZ = (RESONANCE[0] / 2 ** 0.5, RESONANCE[0] * 2 ** 0.5)     # the octave around the low resonance (113 to 226 Hz)
 STRONG = 0.3                                 # traction amplitude from which an event takes both bands and mutes the engine (the old chain)
 STRONG_FADE = 0.1                            # strength over STRONG across which the event's second tone (the weak one's 320 Hz) gives way to the strong one's (bands_split)
+WEAK_YIELD = 0.15                            # the share of its amplitude the engine gives up at most to a WEAK event (scaled by the event's strength), under the strong yield's continuous blend
 ENGINE_KEEP = 0.35                           # the share of its amplitude the engine keeps under the strongest event: an event takes over by its strength, the engine stays felt (no cutout)
 PAD_GAIN_MAX = 1.5                           # the most the engine's gain into the pad's low path is raised to keep what the Switch cannot reach (pad_engine_gain)
 
@@ -761,17 +762,20 @@ class HdMapper:
                 if route == 'high' and self.pad_ratio is not None:      # the pad's DELIVERED level is known: the Switch plays what is left of the target as power, sqrt(T^2 - pad^2), within its reach
                     full = min(sum(a for a, _h in parts_in), self.cap)
                     delivered = min(self.pad_frac * self.pad_ratio, 1.0)
-                    engine = (hz, law.wanted_mg(full, hz, 1.0) * math.sqrt(max(1.0 - delivered * delivered, 0.0)))
+                    target = law.wanted_mg(full, hz, 1.0)
+                    pad = law.wanted_mg(delivered * full, hz, 1.0) if delivered > 0.0 else 0.0     # (the pad's felt level: the law maps a level to mg, it is not linear in it)
+                    engine = (hz, math.sqrt(max(target * target - pad * pad, 0.0)))
         # the events: per channel, (Hz, amplitude) for the left and the right; and the same at the pulse's peak (the room they take from the engine)
         high_left = high_right = None
         budget = (None, None)
-        strong_w = 0.0
+        strong_w = weak_yield = 0.0
         if traction is not None:
             pulse, strength, carrier, tshare, peak = traction
             x = min(max((strength - STRONG) / STRONG_FADE, 0.0), 1.0)
             weak_w, strong_w = min(max(1.0 - 2.0 * x, 0.0), 1.0), min(max(2.0 * x - 1.0, 0.0), 1.0)
             gate = 1.0 if self._first else min(max((strength - FLOOR) / FLOOR, 0.0), 1.0)         # (an event comes in over FLOOR to 2 x FLOOR, not as a step of its feel floor; its first pulse plays whole: an onset)
             weak_w, strong_w = weak_w * gate, strong_w * gate
+            weak_yield = WEAK_YIELD * gate * min(strength / STRONG, 1.0)           # (any event leaves the engine a little room by its strength, so a weak one is not silent where the engine is at its cap)
 
             def sides(level):
                 """The high channel of (left, right) at pulse `level`: (Hz, amplitude) or None each."""
@@ -812,7 +816,7 @@ class HdMapper:
             wants = (left_want, right_want)
         # the engine yields to an event by the event's STRENGTH: a weak one (strong_w 0) takes only the room the engine leaves; a strong one takes over what it needs over that room, down to
         # the engine's felt floor (ENGINE_KEEP of its amplitude: never a cutout), the yield attacking over EVENT_ATTACK_S (the event itself plays at once, with the room that is there)
-        targets = [min(max(ev + w - AMP_CEILING, 0.0), (1.0 - ENGINE_KEEP) * w) * strong_w for ev, w in zip((ev_left, ev_right), wants)]
+        targets = [max(min(max(ev + w - AMP_CEILING, 0.0), (1.0 - ENGINE_KEEP) * w) * strong_w, weak_yield * w) for ev, w in zip((ev_left, ev_right), wants)]
         yields = [min(f.step(now, y), (1.0 - ENGINE_KEEP) * w) for f, y, w in zip(self.follow, targets, wants)]      # (never over the floor, even where the want falls faster than the follower releases)
         if engine is not None:
             hz, mg = engine

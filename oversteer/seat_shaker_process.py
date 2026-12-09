@@ -1523,14 +1523,15 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i], slope, pad.feel, pad.knee, pad.xmax) for i in (0, 1)]
                     if pid != 'hd':                      # the weak motor: 0 or 0.75..1.0 (its top quarter); a spin's own drive by its level, whatever the strength but 0
                         m[1] = ss.weak_motor(m[1], weak_drive.setdefault(pid, ss.WeakDrive()).step(synth.cue['spin'], scale))
-                    m = [k.step(v, now) if k else v for k, v in zip(getattr(pad, 'kicks', None) or (None, None), m)]
-                    on[:] = [v > 0.0 for v in m]
-                    if pid != 'hd':                      # what the pad delivers of the engine it was asked for, for the Switch's share (HdMapper.pad_ratio); the limiter's cut gates the magnitude sent
+                    if pid != 'hd':                      # what the pad delivers of the engine it was asked for, for the Switch's share (HdMapper.pad_ratio): from the mapped magnitude, before the kick's overdrive
                         if hd_mapper is not None and a[0] * scale > 0.0:
                             hd_mapper.pad_ratio = ss.delivered_amplitude(m[0], pad.starts[0], pad.curves[0], slope, pad.feel, pad.knee, pad.xmax) / (a[0] * scale)
                         elif hd_mapper is not None:
                             hd_mapper.pad_ratio = 0.0
-                        m[0] *= synth.parts.get('limit_gate', 1.0)
+                    m = [k.step(v, now) if k else v for k, v in zip(getattr(pad, 'kicks', None) or (None, None), m)]
+                    on[:] = [v > 0.0 for v in m]
+                    if pid != 'hd':                      # the limiter's cut gates the pad's ENGINE share of the magnitude sent; its events (spin, slides) play through it
+                        m[0] *= 1.0 - (1.0 - synth.parts.get('limit_gate', 1.0)) * synth.pad_engine_share
                     if back > 0.0 and pad.transfer and pad.curves[0]:
                         m, back = hand_back(m, pad, back, side[0]), 0.0
                     # protection: what a motor's guard holds back goes to the other motor (share_load)

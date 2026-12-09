@@ -2768,12 +2768,16 @@ NYQUIST_ROWS_DEFAULT = (200.0, 213.0)             # the rows over the engine's t
 
 
 def _nyquist_rows(rate=None):
-    """The two extra rows of the seated sweep that read the Switch's response around the phone's Nyquist (the engine's top band is there): just under rate / 2 - NYQUIST_BAND and just over
-    rate / 2 + NYQUIST_BAND, the nearest the phone's reading is not refused (phone_module.tone_line); NYQUIST_ROWS_DEFAULT with no rate."""
+    """The two extra rows of the seated sweep that read the Switch's response around the phone's Nyquist (the engine's top band is there): the played (quantized) frequencies nearest under
+    rate / 2 - NYQUIST_BAND and over rate / 2 + NYQUIST_BAND, the nearest the phone's reading is not refused (phone_module.tone_line); NYQUIST_ROWS_DEFAULT with no rate. They are picked
+    from the codes the Switch can play, so no row is quantized into the refused band."""
     if not rate:
         return NYQUIST_ROWS_DEFAULT
     nyquist = rate / 2.0
-    return (nyquist - cal.NYQUIST_BAND - 1.0, nyquist + cal.NYQUIST_BAND + 1.0)
+    codes = sorted({played_hz(nyquist - 4.0 * cal.NYQUIST_BAND + 0.25 * k, 'low') for k in range(0, int(8.0 * cal.NYQUIST_BAND / 0.25) + 1)})
+    below = [hz for hz in codes if hz <= nyquist - cal.NYQUIST_BAND]
+    above = [hz for hz in codes if hz >= nyquist + cal.NYQUIST_BAND]
+    return (below[-1] if below else nyquist - 2.0 * cal.NYQUIST_BAND, above[0] if above else nyquist + 2.0 * cal.NYQUIST_BAND)
 
 
 def _seated_frequencies(rate=None):

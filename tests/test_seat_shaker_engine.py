@@ -182,32 +182,50 @@ def test_the_limiter_gates_what_is_sent_on_the_switch_and_the_synth_sees_a_pinne
     assert set(gates) == {1.0, ss.LIMIT_GATE}                                           # (it cycles: the sent amplitude pulses)
 
 
-def test_abs_is_derived_where_a_game_sends_none_from_the_braked_wheels_slip_reversing():
-    def run(slips, brake=1.0, speed=40.0, step=0.016):
+def test_abs_is_derived_for_fh6_only_from_the_foot_brake_and_one_wheels_slip_reversing_around_the_peak():
+    def run(slips, brake=1.0, speed=40.0, step=0.016, wheel=0):
         synth = ss.Synth()
         t = [0.0]
         synth.idle_time = lambda: t[0]
         on = []
         for lock in slips:
-            f = _car_frame(3000.0, throttle=0.0)
-            f.brake, f.speed = brake, speed
-            synth._abs_derived(brake, speed, lock) if False else None
+            units = [0.0] * 4
+            units[wheel] = -lock                                                              # (a braked wheel: negative units)
             t[0] += step
-            on.append(synth._abs_derived(brake, speed, lock))
+            on.append(synth._abs_derived(brake, speed, units))
         return on
-    folded = [4.0, 6.5, 3.0, 5.5, 2.5, 7.0, 3.5, 6.0, 3.0, 6.5, 2.8, 5.0]                # (the slip's size flips from packet to packet: a cycle folded by the packet rate)
-    assert run(folded)[-1] is True
-    assert not any(run([4.0, 4.1, 4.2, 4.1, 4.3, 4.2, 4.3, 4.2, 4.4, 4.3, 4.4, 4.3]))     # a steady lock: no reversal, that is the lock's part not ABS
-    assert not any(run(folded, brake=0.2)) and not any(run(folded, speed=1.0))             # not braking hard, or not moving
-    synth = ss.Synth()
-    synth.idle_time = lambda: 0.0
-    f = _car_frame(3000.0, throttle=0.0)
-    f.abs_active, f.brake, f.speed = True, 1.0, 30.0
-    synth.update(f)
-    assert synth.target['abs'] == 0.5                                                     # (a game that sends abs_active: as it was)
-    f.abs_active = False
-    synth.update(f)
-    assert synth.target['abs'] == 0.0
+    folded = [1.0, 1.6, 0.8, 1.5, 0.7, 1.7, 0.9, 1.6, 0.8, 1.7, 0.7, 1.5]                   # (the slip's size flips from packet to packet: a cycle folded by the packet rate)
+    assert run(folded)[-1] is True and run(folded, wheel=3)[-1] is True                       # (counted per wheel, whichever wheel it is)
+    assert not any(run([1.2, 1.25, 1.3, 1.25, 1.35, 1.3, 1.35, 1.3, 1.4, 1.35, 1.4, 1.35]))   # a steady lock: no reversal
+    assert not any(run(folded, brake=0.2)) and not any(run(folded, speed=1.0))                # not braking hard, or not moving
+    assert not any(run([x * 4.0 for x in folded]))                                             # slipping deep past the peak (over ABS_CEIL): the driver's lock, not ABS
+    mean_hidden = ss.Synth()                                                                   # two wheels in opposite phase: the mean is flat, each wheel's cycle is not
+    t = [0.0]
+    mean_hidden.idle_time = lambda: t[0]
+    seen = False
+    for x in folded:
+        t[0] += 0.016
+        seen = mean_hidden._abs_derived(1.0, 40.0, [-x, -(2.5 - x), 0.0, 0.0])
+    assert seen
+
+    def drive(game, **more):
+        synth = ss.Synth()
+        f = _car_frame(3000.0, throttle=0.0)
+        f.game = game
+        f.brake, f.speed, f.drivetrain = 1.0, 30.0, 'awd'
+        for k, v in more.items():
+            setattr(f, k, v)
+        f.slip_ratio, f.slip_kind = (0.0,) * 4, 'normalised'
+        t = [0.0]
+        synth.idle_time = lambda: t[0]
+        for x in folded * 2:
+            t[0] += 0.016
+            f.slip_ratio = (-x, 0.0, 0.0, 0.0)
+            synth.update(f)
+        return synth.target['abs']
+    assert drive('forza-fh', abs_active=None) == 0.5                                           # FH6: derived
+    assert drive('rbr', abs_active=None) == 0.0 and drive('acr', abs_active=None) == 0.0       # RBR's rally cars have none; ACR sends the flag (a missing one is not derived)
+    assert drive('acr', abs_active=True) == 0.5 and drive('forza-fh', abs_active=False) == 0.0
 
 
 def test_equal_intended_level_feels_the_same_at_every_pitch():
@@ -661,8 +679,9 @@ def test_a_weak_event_takes_only_the_room_the_engine_leaves_and_never_mutes_it()
             m._rand = lambda: 0.1
             left, right = _steady(m, dict(engine, **{kind: strength}), passes=30)
             for side in (left, right):
-                assert side[1] == pytest.approx(base[1], rel=1e-6)                   # the engine is untouched by a weak event
+                assert (1.0 - hd.WEAK_YIELD) * base[1] - 1e-9 <= side[1] <= base[1] + 1e-9      # the engine gives up at most WEAK_YIELD of itself to a weak event
                 assert side[1] + side[3] <= hd.AMP_CEILING + 1e-9                     # and the event plays in what room it leaves
+                assert side[3] > 0.0 or base[1] < 0.5                                   # (never silent where the engine is at its cap: it makes the room)
     m = mapper()
     m._rand = lambda: 0.1
     left, right = _steady(m, dict(engine, spin=0.9, v_spinning=0.0), passes=60)       # a strong one takes over by its strength, the engine keeps its felt floor
@@ -701,3 +720,47 @@ def test_the_engine_keeps_its_floor_when_its_own_want_falls_faster_than_the_yiel
     low = m.bands(dict(parts(7000.0, engine=0.3), **event), 0.005 * 61, 'full')[0]
     alone = mapper().bands(parts(7000.0, engine=0.3), 0.0, 'full')[0]
     assert low[1] >= hd.ENGINE_KEEP * alone[1] - 1e-9
+
+
+def test_the_pad_pitch_glides_with_the_order_move_and_does_not_step_when_it_starts():
+    fire, top = 250.0, 267.0
+    seen = [ss.pad_pitch(fire, o, top, goal=0.5) for o in (1.0, 0.999, 0.95, 0.9, 0.8, 0.7, 0.6, 0.5)]
+    assert seen[0] == fire and abs(seen[1] - seen[0]) < 0.5                                # (no step when the move starts)
+    assert all(b <= a for a, b in zip(seen, seen[1:])) and seen[-1] == pytest.approx(ss.pad_pitch(fire, 0.5, top))
+    back = [ss.pad_pitch(fire, o, top, goal=0.5) for o in (0.5, 0.7, 0.9, 1.0)]            # (and back to the true pitch the same way, when the Switch closes)
+    assert all(b >= a for a, b in zip(back, back[1:])) and back[-1] == fire
+
+
+def test_the_pinned_rpm_limiter_is_used_only_where_no_limit_is_known():
+    synth = ss.Synth()
+    t = [0.0]
+    synth.idle_time = lambda: t[0]
+    for rpm in (6000.0, 7000.0, 7990.0, 7995.0):
+        t[0] += 0.05
+        synth.update(_car_frame(rpm, max_rpm=8000.0))
+    for _ in range(6):
+        t[0] += 0.05
+        synth.update(_car_frame(7990.0 - 20.0 * _, max_rpm=8000.0))
+    assert synth._max_sent == 8000.0 and synth.limiter                                     # (the game's limit: 0.985 x it, the throttle open)
+    synth = ss.Synth()
+    synth.idle_time = lambda: t[0]
+    synth.update(_car_frame(8000.0, max_rpm=None))
+    for _ in range(6):                                                                      # a learnt limit (RBR) turns the pinned guess off: the learnt one decides
+        t[0] += 0.05
+        synth._limit = 9000.0
+        synth.update(_car_frame(7990.0, max_rpm=None))
+    assert synth._limit == 9000.0 and not synth.limiter                                     # (pinned at 7990 is not the limiter where the limit is 9000)
+
+
+def test_the_pad_reports_the_engines_share_of_its_drive_for_the_limiters_gate_and_events_play_through_the_cut():
+    synth = ss.Synth()
+    synth.update(_car_frame(5000.0))
+    xo = ss.ErmMapper()
+    ss.pad_feed(synth, xo, 64, 137.0, 'low')
+    assert synth.pad_engine_share > 0.99                                                   # (an engine alone: the gate cuts all of it)
+    f = _car_frame(5000.0)
+    f.speed, f.drivetrain, f.slip_ratio, f.slip_kind = 30.0, 'awd', (1.5,) * 4, 'normalised'
+    for _ in range(20):
+        synth.update(f)
+        ss.pad_feed(synth, xo, 64, 137.0, 'low')
+    assert synth.pad_engine_share < 0.99                                                   # a wheelspin in the drive: the cut takes only the engine's share of it

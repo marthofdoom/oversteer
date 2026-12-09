@@ -2250,3 +2250,13 @@ def test_the_delivered_amplitude_inverts_the_motors_mapping_and_is_over_the_aske
     assert ss.delivered_amplitude(0.0, 0.4) == 0.0
     lifted = ss.ErmMapper.magnitude(0.06, True, 0.4)                                        # (a small ask is lifted to the start)
     assert ss.delivered_amplitude(lifted, 0.4) <= 0.06 + 0.02 or lifted == 0.0
+
+
+def test_the_nyquist_rows_are_never_in_the_refused_band_at_any_phone_rate_from_400_to_460_hz():
+    from oversteer import seat_shaker_calrun as run
+    from oversteer import seat_shaker_phone as phone
+    for k in range(0, 121):
+        rate = 400.0 + 0.5 * k
+        for hz in run._nyquist_rows(rate):
+            assert not phone.tone_line(run.played_hz(hz, 'low'), rate)[1], (rate, hz)
+        assert all(not phone.tone_line(f, rate)[1] for f in run._seated_frequencies(rate))
