@@ -2164,14 +2164,40 @@ def test_the_process_writes_a_trace_of_what_it_commanded_only_when_asked_to(monk
     assert proc._trace == 'x.jsonl' and sp.ShakerProcess()._trace is None
 
 
-def test_slip_power_is_load_times_mu_times_slip_speed_and_one_law_maps_it_to_the_engines_amplitude():
+def test_one_law_maps_power_to_amplitude_anchored_at_the_engines_full_part():
     assert ss.power_amplitude(0.0, 100e3) == 0.0
-    assert ss.power_amplitude(100e3, 100e3) == pytest.approx(ss.ENGINE_PEAK)          # as much as the engine's rated power: as strong
-    assert ss.power_amplitude(400e3, 100e3) == pytest.approx(2.0 * ss.ENGINE_PEAK)
-    # a slide of 0.2 rad on 4 x 3000 N at 20 m/s: 12000 N x mu x tan(0.2) x 20 m/s
+    full = ss.TRACTION_ANCHOR * ss.ENGINE_FULL
+    assert ss.power_amplitude(100e3, 100e3) == pytest.approx(full)                 # the rated power: the anchor
+    assert ss.power_amplitude(400e3, 100e3) == pytest.approx(2.0 * full)
+    assert ss.ENGINE_FULL == pytest.approx(0.4125, abs=1e-3)                       # the engine part at full load, not ENGINE_PEAK
+
+
+def test_slip_power_uses_the_games_own_force_else_newtons_total():
+    # ACR: tyre_fy as sent, v tan(slip angle) per wheel past its peak: 4 x 2400 N at 0.2 rad, 20 m/s
     synth = ss.Synth()
-    synth.update(frame(rpm=3000.0, speed=20.0, tyre_load=(3000.0,) * 4, tyre_slip_angle=(0.2,) * 4))
-    assert synth.power['slide'] == pytest.approx(12000.0 * ss.MU * math.tan(0.2) * 20.0)
+    synth.update(frame(rpm=3000.0, speed=20.0, tyre_load=(3000.0,) * 4, tyre_fx=(0.0,) * 4, tyre_fy=(2400.0,) * 4,
+                       tyre_slip_angle=(0.2,) * 4))
+    assert synth.power['slide'] == pytest.approx(4 * 2400.0 * math.tan(0.2) * 20.0)
+    # no force sent: Newton's m |a_y| shared by load (car/entry-less: MASS_DEFAULT), the same slip
+    news = ss.Synth()
+    news.update(frame(rpm=3000.0, speed=20.0, tyre_load=(3000.0,) * 4, accel=(0.0, 8.0, 0.0), tyre_slip_angle=(0.2,) * 4))
+    assert news.power['slide'] == pytest.approx(ss.MASS_DEFAULT * 8.0 * math.tan(0.2) * 20.0)
     heavier = ss.Synth()
-    heavier.update(frame(rpm=3000.0, speed=20.0, tyre_load=(6000.0,) * 4, tyre_slip_angle=(0.2,) * 4))
-    assert heavier.target['pad_slide'] > synth.target['pad_slide'] > 0.0                # the same slip on more load plays stronger
+    heavier.update(frame(rpm=3000.0, speed=20.0, tyre_load=(3000.0,) * 4, tyre_fx=(0.0,) * 4, tyre_fy=(4800.0,) * 4,
+                         tyre_slip_angle=(0.2,) * 4))
+    assert heavier.target['pad_slide'] > synth.target['pad_slide'] > 0.0          # more force at the same slip plays stronger
+
+
+def test_the_weak_motors_cue_is_the_spins_onset_not_its_power():
+    synth = ss.Synth()
+    synth.update(frame(rpm=6000.0, throttle=1.0, speed=5.0, wheels_speed=7.0, drivetrain=None))       # spin: 2 m/s over at 5 m/s
+    synth.render(500)
+    assert synth.cue['spin'] == pytest.approx(ss.onset(synth.traction['spin']), abs=0.02)
+    assert synth.cue['spin'] > synth.pad['spin']
+
+
+def test_a_spin_never_dissipates_more_than_the_engine_gives_the_wheels():
+    synth = ss.Synth()
+    synth.update(frame(rpm=6000.0, throttle=0.3, speed=20.0, drivetrain='rwd', slip_kind='normalised', slip_ratio=(0.0, 0.0, 9.0, 9.0),
+                       accel=(6.0, 0.0, 0.0), tyre_load=(4000.0,) * 4))
+    assert synth.power['spin'] <= ss.ETA * max(synth.power['engine'], 0.1 * synth.power['rated']) + 1e-6

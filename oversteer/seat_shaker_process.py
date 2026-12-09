@@ -1467,7 +1467,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
                     m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i], slope, pad.feel, pad.knee, pad.xmax) for i in (0, 1)]
                     if pid != 'hd':                      # the weak motor: 0 or 0.75..1.0 (its top quarter); a spin's own drive by its level, whatever the strength but 0
-                        m[1] = ss.weak_motor(m[1], weak_drive.setdefault(pid, ss.WeakDrive()).step(synth.pad['spin'], scale))
+                        m[1] = ss.weak_motor(m[1], weak_drive.setdefault(pid, ss.WeakDrive()).step(synth.cue['spin'], scale))
                     m = [k.step(v, now) if k else v for k, v in zip(getattr(pad, 'kicks', None) or (None, None), m)]
                     cold = cold or (pid != 'hd' and m[0] > 0.0 and not on[0])      # (its strong motor starts from off)
                     on[:] = [v > 0.0 for v in m]

@@ -39,6 +39,8 @@ MIN_R = 0.7                 # the correlation with the game's real jolt at which
 RING_GAIN = 2.0             # a game rings after its events this many times as often as at random stretches
 RING_RATE = 0.25            # and after at least this share of them
 MIN_SHIFTS, MIN_ROAD = 8, 20
+ENGINE_FELT = 0.2           # the engine part's amplitude from which a pass counts as the engine playing (under it the engine is a background)
+PAD_SEATED = ((0.40, 10.0), (1.0, 51.0))    # the seated DS4 strong motor, mg at the seat at two magnitudes (2026-12-09 seated run)
 PAD = (0x054c, 0x09cc)        # the motor starts the magnitudes are reported with: the recommended setup's DualShock 4
 STARTS = (ss.erm_start(PAD, 0), ss.erm_start(PAD, 1))
 
@@ -156,7 +158,7 @@ class Shared:
         parts = synth.parts
         wanted = [ss.ErmMapper.magnitude(a, self.on[i], rig.starts[i], rig.curves[i], rig.slope, rig.feel)
                   for i, a in enumerate(amplitudes)]
-        wanted[1] = ss.weak_motor(wanted[1], self.weak.step(synth.pad['spin']))      # (the weak motor: 0 or 0.75..1.0)
+        wanted[1] = ss.weak_motor(wanted[1], self.weak.step(synth.cue['spin']))      # (the weak motor: 0 or 0.75..1.0)
         self.on[:] = [v > 0.0 for v in wanted]
         if wanted[0] > 0.0 and rig.curves[0] and rig.slope:        # under its knee: on the line every actuator shares
             knee = 1.0 + ss.KNEE * (ss.curve_top(rig.curves[0], rig.feel) - 1.0)
@@ -205,23 +207,24 @@ class Shared:
                 return name
         if synth.parts['thump'] > 0.02:
             return 'thump'
-        return 'engine' if synth.parts['engine'] > 0.0 else None
+        return 'engine' if synth.parts['engine'] >= ENGINE_FELT else None
 
     def kind_lines(self):
         """Per event kind the median and p95 of the pad's strong motor magnitude and the Switch's amplitude, and each traction
         kind's median against the engine's p95 (the engine's median is 0 on the pad: its strong motor plays it only at load)."""
         if self.route != 'low' or not self.kinds:
             return
-        yield '  commanded levels per event kind (pad strong motor magnitude / Switch amplitude: median, p95; passes):'
+        yield ('  commanded levels per event kind (pad strong motor magnitude / Switch amplitude: median, p95; the engine counts where its part is over %.1f; passes):' % ENGINE_FELT)
         med, amps = {}, {}
         for kind in ('engine', 'thump', 'spin', 'lock', 'slide'):
             if kind in self.kinds:
                 pad, hd = (np.array(x) for x in self.kinds[kind])
                 med[kind] = (np.median(pad), np.median(hd), np.percentile(pad, 95), np.percentile(hd, 95))
                 amp = np.array(self.amps[kind])
-                yield ('    %-7s pad %.3f %.3f  Switch %.3f %.3f  synth amplitude %.3f %.3f  (%d)'
-                       % (kind, med[kind][0], np.percentile(pad, 95), med[kind][1], np.percentile(hd, 95),
-                          np.median(amp), np.percentile(amp, 95), len(pad)))
+                mg = _square_law(PAD_SEATED)[0]
+                yield ('    %-7s pad %.3f %.3f (about %.0f %.0f mg seated)  Switch %.3f %.3f  synth amplitude %.3f %.3f  (%d)'
+                       % (kind, med[kind][0], np.percentile(pad, 95), mg(med[kind][0]), mg(np.percentile(pad, 95)),
+                          med[kind][1], np.percentile(hd, 95), np.median(amp), np.percentile(amp, 95), len(pad)))
                 amps[kind] = np.median(amp)
         for kind in ('slide', 'lock', 'spin'):
             if kind in med and 'engine' in med:

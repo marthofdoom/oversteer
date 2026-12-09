@@ -119,19 +119,27 @@ ratios, the class counts, the amplitudes, how many shifts rang; `--shifts` lists
 A DualShock plays the three apart on its own motors, beside the Switch controller or alone. Beside the Switch, the Switch keeps
 its tread-frequency shares of spin and lock (hundreds of Hz: the pad's low share of them is nearly nothing) and the pad's events
 come in addition. Each event's level is its onset (`onset` of its slip in units of the tyre's peak: 0 at the peak, 0.86 at 1.5
-units, 0.33 at 1.1) times `power_amplitude` of the power its tyres dissipate: the sum over the wheels past their peak of load x
-`MU` x slip speed (W). One law for both sources: the engine delivers torque x angular speed, the vibration's power follows the
-source's, so the amplitude goes with the square root of the power, anchored where the engine's own part ends at full load
-(`ENGINE_PEAK` at the car's rated power): a slide that dissipates as much as the engine's rated power plays as strong as the engine
-at full load, one that dissipates four times as much twice (capped at 1.0, so a big physical jolt stays full). Channels per game
-(`docs/telemetry-channels.md`): rated power: FH6 sends `power` (and `torque`), the highest seen; ACR and RBR send neither, the car
-table's torque curve gives it (max of torque x angular speed), else `POWER_DEFAULT` (150 kW). Tyre load: ACR and RBR `tyre_load`;
-FH6 none: the car's weight over four. Slip speed: wheelspin and lock, the slip ratio's units x `PEAK_RATIO` x the ground speed (ACR
-`tyre_slip_ratio`, FH6 `slip_ratio`, RBR's wheel turning); slide, the slip angle's units x `PEAK_ANGLE` x the ground speed (ACR
-`tyre_slip_angle` and FH6 `slip_angle` per wheel; RBR derives the worse axle's only: half the weight). Without a ground speed the
-old logarithm of the slip plays (`pad_level`, `PAD_TOP`). The Switch's spin, lock and slide parts use the same amplitude (their
-ramp from the peak to 2.5 units, the waveform factors 1 / 0.8 / 0.7). The engine's own part is unchanged. The weak motor's rule
-(0 or 0.75..1.0, `WeakDrive` from the spin level 0.35) is unchanged, so a wheelspin must now dissipate enough to reach that level.
+units, 0.33 at 1.1) times `power_amplitude` of the power its tyres dissipate: the sum over the wheels past their peak of friction
+force x slip speed (W). Physics sets the events' sizes against one another; one law gives the amplitude of a power (the vibration's
+power follows the source's, so the amplitude goes with the square root); one anchor, `TRACTION_ANCHOR`, sets the traction events'
+overall level against the engine: a source at the car's rated power plays `TRACTION_ANCHOR` x `ENGINE_FULL` (the engine part at full
+load, 0.41, not `ENGINE_PEAK`). The anchor is a choice (events are transients that stand out of a continuous engine), set so that a
+median slide or lock plays about 1.4 x under what it did before power (the seated DS4's strong motor is 10 mg at 0.40, 51 mg at
+1.0) and stays over the engine's p95 on the pad and the Switch. The force, per game (`docs/telemetry-channels.md`): ACR sends
+`tyre_fx` and `tyre_fy` per wheel, used as sent (past the peak |F| / Fz has a median of 0.79); RBR and FH6 send none: Newton's
+total, mass x |accel| (`accel[0]` longitudinal for spin and lock, `accel[1]` lateral for a slide), shared by load over the wheels
+past their peak; a frame with neither: `MU_PAST_PEAK` x the load. Mass: the car table's `mass_kg` (ACR, RBR; looked up on every
+path), FH6 the mass `ffb_forza.MassLearner` derives from `power`, `rpm` and `pos`, else 1400 kg. Load: ACR and RBR `tyre_load`;
+FH6 none: the weight over four. Slip speed: spin and lock, the slip ratio's units x `PEAK_RATIO` x the ground speed (ACR
+`tyre_slip_ratio`, FH6 `slip_ratio`, RBR's wheel turning); slide, v tan of the slip angle's units x `PEAK_ANGLE` (ACR
+`tyre_slip_angle` and FH6 `slip_angle` per wheel; RBR derives the worse axle's only, taken at its force, `AXLE_SHARE`). FH6's slip
+is normalised (1 = the peak): the units are read as they are and converted with ACR's raw peaks, an assumption. Rated power: FH6
+`power` (else `torque` x rpm), the highest seen and no less than 150 kW until the throttle has been held over 0.9; ACR and RBR the
+car table's torque curve (max torque x angular speed), else 150 kW. A spin never dissipates more than `ETA` x the engine's power
+now. Without a ground speed the old logarithm of the slip plays (`pad_level`, `PAD_TOP`). The Switch's spin, lock and slide parts
+use the same amplitude (the ramp from the peak to 2.5 units, the waveform factors 1 / 0.8 / 0.7). The engine's own part is
+unchanged. The weak motor's rule (0 or 0.75..1.0, `WeakDrive` from level 0.35) is driven by the spin's onset alone
+(`Synth.cue['spin']`), not its power-scaled strength, so a spin keeps its cue.
 Only the strongest plays (`Synth._lead`, 1.2 x hysteresis), and while it plays the plain spin, lock and
 slide parts leave the pad (`pad_gate`; the Switch keeps them), so nothing beats against it. The rhythm is the car's, from
 telemetry:
