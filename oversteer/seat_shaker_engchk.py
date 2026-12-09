@@ -405,7 +405,7 @@ def main(args, found, phone_url, tools, out):
     if not found.get('hd'):
         out("The engine check needs the Switch Pro Controller: tick it on the seat shaker page first.")
         return 2
-    config_dir = tools.config_dir() if tools is not None else os.path.join(os.path.expanduser('~'), '.config', 'oversteer')
+    config_dir = (tools() if callable(tools) else tools).config_dir() if tools is not None else os.path.join(os.path.expanduser('~'), '.config', 'oversteer')
     settings = run.shaker_settings(config_dir)
     quiet = {which: (dict(target, imu=None) if target else None) for which, target in found.items()}        # (no controller sensor is read: the body damps them)
     hd_item = None

@@ -3352,7 +3352,7 @@ def main(argv=None, tools=None):
         phone_url = args.phone
         if not phone_url:
             try:
-                phone_url = shaker_settings(tools.config_dir() if tools is not None else os.path.join(os.path.expanduser('~'), '.config', 'oversteer'))['phone'] or None
+                phone_url = shaker_settings((tools() if callable(tools) else tools).config_dir() if tools is not None else os.path.join(os.path.expanduser('~'), '.config', 'oversteer'))['phone'] or None
             except Exception:                                # (no stored setting readable: as without one)
                 phone_url = None
             if phone_url:
