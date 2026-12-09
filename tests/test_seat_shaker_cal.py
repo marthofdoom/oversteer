@@ -389,7 +389,7 @@ def test_run_is_gentle_and_short(chair):
     rig, _result = chair
     driven = [(s, a, b, side) for s, a, b, side in rig.holds if a or b or side]
     assert max(s for s, *_rest in driven) <= run.MAX_ON
-    assert sum(s for s, *_rest in rig.holds) < 200.0                  # about three minutes
+    assert sum(s for s, *_rest in rig.holds) < 230.0                  # about three minutes
     full = [s for s, a, b, _side in driven if max(a, b) >= 1.0]
     assert len(full) == 4 and sum(full) <= 4.0                        # each motor at full twice, a second each
     for (s, a, b, side), after in zip(rig.holds, rig.holds[1:]):
@@ -806,7 +806,8 @@ def test_the_app_sets_what_a_calibration_found_once_and_leaves_it_adjustable(mon
     state = {'outputs': ('pad:DS4', 'hd'), 'strengths': {}, 'crossover': None}
     model = SimpleNamespace(get_seat_shaker_outputs=lambda: state['outputs'],
                             set_seat_shaker_output_strengths=lambda new: state['strengths'].update(new),
-                            set_seat_shaker_crossover=lambda hz: state.update(crossover=hz))
+                            set_seat_shaker_crossover=lambda hz: state.update(crossover=hz),
+                            seat_shaker_crossover_source=lambda: ('calibration', 112))
     monkeypatch.setattr(sp, 'pad_ids', lambda *a, **kw: {'DS4': (0x054c, 0x05c4, 'aa'), 'Other': (0x045e, 0x028e, None)})
     monkeypatch.setattr(sp, 'node_ids', lambda path, *a: (0x057e, 0x2009, 'bb'))
     monkeypatch.setattr(hd, 'hd_candidates', lambda *a, **kw: [{'name': 'Pro', 'event': '/dev/input/event264', 'hidraw': '/dev/hidraw22', 'raw': True}])
@@ -816,7 +817,7 @@ def test_the_app_sets_what_a_calibration_found_once_and_leaves_it_adjustable(mon
     cal.store({pad_key: _entry()}, ((pad_key, hd_key), {'crossover': 112, 'crossover_how': 'measured',
                                                          'strengths': {'erm': 60, 'hd': 100, 'ratio': 0.6}}))
     gui.Gui.apply_shaker_calibration(g)
-    assert state['strengths'] == {'pad:DS4': 100} and state['crossover'] == 112   # the curve levels the actuators: an older run's strength is taken back, once
+    assert state['strengths'] == {'pad:DS4': 100} and state['crossover'] is None   # the curve levels the actuators: an older run's strength is taken back, once; the crossover is not written (the calibrated one is in effect while the user has none)
     state.update(crossover=90, strengths={'pad:DS4': 80})             # the user's own change afterwards
     cal.store({pad_key: _entry()}, ((pad_key, hd_key), {'crossover': 112, 'crossover_how': 'measured', 'strengths': {}}))
     assert 'reset' not in cal.load(fresh=True)['pending']             # a later calibration leaves the strengths alone
@@ -834,6 +835,9 @@ def test_the_crossovers_default_is_the_measured_one_until_it_is_set():
     assert Model.get_seat_shaker_crossover(model) == 131
     model.data['seat_shaker_crossover'] = 95                          # the user's setting comes first
     assert Model.get_seat_shaker_crossover(model) == 95
+    assert Model.seat_shaker_crossover_source(model) == ('user', 95)
+    del model.data['seat_shaker_crossover']
+    assert Model.seat_shaker_crossover_source(model) == ('calibration', 131)
 
 
 def test_the_window_stops_the_shaker_runs_the_calibration_and_starts_it_again(monkeypatch, tmp_path):
@@ -2409,3 +2413,27 @@ def test_calibration_refuses_without_a_phone_but_the_check_does_not_need_one(tmp
     assert run.main(['--no-check']) == 2 and rig.calls == []
     text = (tmp_path / 'latest.log').read_text()
     assert 'strap a phone running phyphox' in text and 'docs/seat-shaker.md' in text and 'shipped best-guess defaults' in text
+
+
+def test_a_phone_reading_replaces_the_sensors_in_the_motors_levels_and_the_shares_are_per_band():
+    noise = {'own': {'a': 0.01, 'a_max': 0.02, 'rate': 250.0, 'gravity': (0.0, 0.0, 9.8)}, 'phone': {'a': 0.005, 'a_max': 0.01, 'rate': 414.0, 'gravity': (0.0, 0.0, 9.8)}}
+    steps = [{'m': m, 'own': 0.5 * m, 'own_g': 0.0, 'far': None, 'hz': 40.0, 'sure': True, 'phone': 3.0 * 0.5 * m} for m in (0.3, 0.5, 0.7, 1.0)]
+    plain = cal.erm_motor([dict(s, phone=None) for s in steps], noise)
+    live = cal.erm_motor(steps, noise)
+    assert 'phone' not in plain['sensors'] and live['sensors'] == ['phone']
+    assert live['full']['seat'] == pytest.approx(plain['full']['seat'] * 3.0, rel=0.05) and live['full']['phone']
+    want = ss.FEEL_MG * 2.6
+    hd_knee = cal.knee_entry('hd_low', 0.3 * want, 2.0 * want, slope=2.0)       # the shipped demand 0.8 -> FEEL x (1 + 2 x 0.8)
+    assert hd_knee['share'] == pytest.approx(0.5) and hd_knee['demand'] == pytest.approx(want)
+    assert cal.hd_knees({'knee': {'low': hd_knee, 'high': {'share': 7}}}) == {'low': pytest.approx(0.5)}
+    assert cal.DEMAND_P99_AMP['erm_strong'] == 0.943 and cal.DEMAND_P99_AMP['hd_low'] == 0.8
+    assert cal.phone_factor('057e:2009', 160.0, {'057e:2009': ((160.0, 20.0),)}) == 20.0                # this run's own factor wins
+    assert cal.phone_factor('057e:2009', 137.0, {'057e:2009': ((160.0, 20.0),)}) == pytest.approx(17.86)  # a frequency it did not read: the table
+
+
+def test_the_hd_mapper_takes_the_calibrated_share_per_band():
+    import oversteer.seat_shaker_hd as hdm
+    base = hdm.feel(120.0, 0.7, [(120.0, 0.1), (200.0, 0.1)], 'low', 6.0, 2.0)
+    wide = hdm.feel(120.0, 0.7, [(120.0, 0.1), (200.0, 0.1)], 'low', 6.0, 2.0, 1.0)
+    narrow = hdm.feel(120.0, 0.7, [(120.0, 0.1), (200.0, 0.1)], 'low', 6.0, 2.0, 0.5)
+    assert wide >= base >= narrow

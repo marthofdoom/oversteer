@@ -669,7 +669,7 @@ def _erm_step(rig, index, magnitude, noise, rates, out):
     t_off = rig.hold(ERM_OFF)
     window = (t_off - MEASURE_S, t_off)
     own, far = rig.stream('erm'), rig.stream('hd')
-    step = {'m': magnitude, 'own': None, 'own_g': None, 'far': None, 'hz': None, 'sure': False}
+    step = {'m': magnitude, 'own': None, 'own_g': None, 'far': None, 'hz': None, 'sure': False, 'window': [round(w, 3) for w in window]}
     lines = []
     if own is not None:
         cut = own.cut(*window)
@@ -719,6 +719,9 @@ def _erm_motor(rig, index, noise, rates, out):
     which = 'own' if own_noise['own'] else 'far'
     repeat = [s[which] for s in steps if s['m'] == 1.0] + ([again[which]] if again else [])
     motor = cal.erm_motor(steps, own_noise, repeat=[r for r in repeat if r])
+    if getattr(rig, 'erm_inputs', None) is None:
+        rig.erm_inputs = {}
+    rig.erm_inputs[index] = (list(steps), own_noise, [r for r in repeat if r])        # (to be read again with the phone's levels: _live_phone)
     at_start = next((s for s in motor['steps'] if motor['start'] is not None and s['m'] >= motor['start'] - 1e-9), {})
     motor.update(clunk_share=at_start.get('clunk'), rise_63=(at_start.get('rise') or {}).get('0.63'),
                  fall_37=at_start.get('fall'))
@@ -753,8 +756,11 @@ def _hd_band(rig, band, frequencies, rest, noise, rates, spread, out):
             side = (hz, amp, RESONANCE[1], 0.0) if band == 'low' else (RESONANCE[0], 0.0, hz, amp)
             rig.hold(HD_ON, side=side)
             t_off = rig.hold(HD_OFF)
-            return (_views(rig, t_off - HD_MEASURE_S, t_off, lambda cut: cal.tone(cut, hz)),
-                    _views(rig, t_off - HD_MEASURE_S, t_off, cal.rms).get(judge))
+            views = _views(rig, t_off - HD_MEASURE_S, t_off, lambda cut: cal.tone(cut, hz))
+            if getattr(rig, 'hd_steps', None) is None:
+                rig.hd_steps = []
+            rig.hd_steps.append({'band': band, 'hz': hz, 'amp': amp, 'window': (t_off - HD_MEASURE_S, t_off), 'views': views})
+            return views, _views(rig, t_off - HD_MEASURE_S, t_off, cal.rms).get(judge)
 
         def judged():
             return cal.hd_onset([(a, v.get(judge), w) for (a, v), w in zip(ladder, whole)],
@@ -812,10 +818,154 @@ def _hd_limits(bands):
     return [[hz, None if onset is None else round(LIMIT_MARGIN * onset, 3), onset] for hz, onset in sorted(table.items())]
 
 
+TICK_HZ = (99.0, 160.0)                                  # Hz of the single pulses (the LRA's low band)
+TICK_FRAMES = (1, 2, 3)                                  # lengths in HD frames (the relay's PERIOD each: 20, 40, 60 ms)
+TICK_AMP = 0.9
+TICK_REPEATS = 3
+TICK_REST = 0.7                                          # s of silence either side of a pulse
+TICK_WINDOW = (0.05, 0.4)                                # s before the pulse starts and after it ends that the phone's peak and energy are read over
+
+
+def _ticks(rig, out):
+    """The Switch's single pulses, for the phone (a later clunk design: an LRA one-frame tick for the onset): each of TICK_HZ at
+    TICK_AMP for 1, 2 and 3 HD frames, TICK_REPEATS times with rests. Measures only; nothing is routed from it.
+    Returns [(Hz played, frames, t start, t end)]."""
+    from .seat_shaker_hd import PERIOD, RESONANCE
+    log = []
+    out("Switch single pulses for the phone: {} Hz, {} frames of {:.0f} ms at amplitude {}, {} times each".format(
+        '/'.join('{:.0f}'.format(h) for h in TICK_HZ), '/'.join(str(n) for n in TICK_FRAMES), PERIOD * 1000.0, TICK_AMP, TICK_REPEATS))
+    for hz in TICK_HZ:
+        played = played_hz(hz, 'low')
+        for frames in TICK_FRAMES:
+            for _ in range(TICK_REPEATS):
+                rig.hold(TICK_REST)
+                t_on = rig.hold((frames - 0.5) * PERIOD, side=(played, TICK_AMP, RESONANCE[1], 0.0))
+                rig.hold(TICK_REST)
+                log.append((played, frames, t_on, t_on + frames * PERIOD))
+    return log
+
+
+def _tick_rows(stream, log, noise_a):
+    """Per pulse the phone's peak (mg, the largest net vector over the pulse's window after its rest's mean is taken off) and
+    energy (mg2 s over the window), from the phone's `stream`: [{'hz', 'frames', 'peak_mg', 'energy', 'clears'}]."""
+    import numpy as np
+    rows = []
+    for hz, frames, t0, t1 in log:
+        before = stream.cut(t0 - TICK_WINDOW[0], t0)
+        cut = stream.cut(t0 - TICK_WINDOW[0], t1 + TICK_WINDOW[1])
+        if len(before) < 4 or len(cut) < 8:
+            continue
+        net = cut.a - before.a.mean(axis=0)
+        mag = np.sqrt((net * net).sum(axis=1)) / cal.G * 1000.0
+        dt = float(np.median(np.diff(cut.t)))
+        peak = float(mag.max())
+        rows.append({'hz': hz, 'frames': frames, 'peak_mg': peak, 'energy': float((mag * mag).sum() * dt), 'clears': peak >= cal.ss.FEEL_MG})
+    return rows
+
+
+def _live_phone(rig, noise, models, out):
+    """The phone's reading of this run, fetched and aligned once, after the measurements: {'stream', 'noise', 'rate', 'live': {model:
+    ((Hz, factor), ...)}, 'ticks': [...]} or None (said: the run then goes on with the shipped table, stated).
+    Every logged step is read on the phone (a tone fitted at the played frequency within phone_module.TONE_SEARCH, its SNR against
+    the phone's rest at that frequency; a tone over its Nyquist shows folded, a lower bound, and its factor is left to the shipped
+    table) and said beside the IMUs'. The factors, phone over each IMU's level on the common gravity scale, are the medians per
+    played frequency over the steps both read."""
+    got = phone_module.attach(rig, {w: rig.stream(w) for w in ('erm', 'hd') if rig.stream(w) is not None}, out)
+    if got is None:
+        return None
+    stream, rate = got['stream'], got['rate']
+    rest = phone_module.quiet_window(stream)
+    scales = {w: cal.scale_of(n) for w, n in noise.items()}
+    per = {}                                             # (sensor, Hz) -> [phone over IMU]
+    for step in getattr(rig, 'hd_steps', None) or ():
+        hz = step['hz']
+        shown, lower = phone_module.tone_line(hz, rate)
+        cut = stream.cut(*step['window'])
+        fitted = cal.tone(cut, shown, search=phone_module.TONE_SEARCH)
+        floor = cal.tone_noise(rest, shown, HD_MEASURE_S, search=phone_module.TONE_SEARCH)
+        clear = fitted is not None and cal.measurable(fitted, floor)
+        text = ["phone {} mg SNR {}{}".format(_mg(fitted), _f(cal.snr(fitted, floor), 0), " or more (folded from {:.0f} Hz: a lower bound)".format(hz) if lower else '')]
+        for which, value in sorted((step['views'] or {}).items()):
+            text.append("{} {} mg".format(which, _mg(None if value is None else value * scales.get(which, 1.0))))
+            if clear and not lower and value:
+                per.setdefault((which, hz), []).append(fitted / (value * scales.get(which, 1.0)))
+        out("  step {} band {:.0f} Hz amp {:.2f}: {}".format(step['band'], hz, step['amp'], '; '.join(text)))
+    live = {}
+    for (which, hz), values in sorted(per.items()):
+        model = models.get(which)
+        if model:
+            values = sorted(values)
+            live.setdefault(model, []).append((hz, values[len(values) // 2]))
+    live = {m: tuple(rows) for m, rows in live.items()}
+    for m, rows in sorted(live.items()):
+        out("  phone over the sensor ({}), measured in this run: {}".format(m, '  '.join('{:.0f} Hz x{:.2f}'.format(h, f) for h, f in rows)))
+    if not live:
+        out("  phone: no tone read by both: the shipped table of phone factors stays ({})".format(
+            ', '.join(sorted(cal.IMU_PHONE)) or 'none'))
+    got.update(live=live, floor=got['noise']['a'], rest=rest)
+    return got
+
+
+def _hd_knees(bands, erm_knee, strong, out):
+    """{band: seat_shaker_cal.knee_entry} of the Switch: per frequency the highest level it delivers while still linear (the
+    highest amplitude played before its response stopped being linear, times its phone-true response per unit, mg at the seat; the
+    controller's own sensor through the table where the phone did not read it) against the band's demand p99, the band's share the
+    median over its frequencies."""
+    slope = None
+    if strong and strong.get('curve'):
+        slope = cal.ss.feel_slope(cal.ss.curve_top(cal.ss.clean_curve(strong['curve']), cal.ss.FEEL_MG))
+    out = out or print
+    knees = {}
+    for band, rows in bands.items():
+        shares, caps, maxima = [], [], []
+        for hz, point, ladder, onset in rows:
+            true = [g for g in (point.get('true') or {}).values() if g]
+            if not true:
+                continue
+            gain = math.exp(sum(math.log(g) for g in true) / len(true))              # m/s2 at the seat per unit of amplitude
+            amps = [a for a, _v in ladder][:-1] if onset is not None else [a for a, _v in ladder]
+            if not amps:
+                continue
+            caps.append(amps[-1] * gain / cal.G * 1000.0)
+            maxima.append(min(max(a for a, _v in ladder), 1.0) * gain / cal.G * 1000.0)
+        if not caps:
+            knees[band] = cal.knee_entry('hd_' + band, None, None)
+            continue
+        top_slope = slope or cal.ss.feel_slope(max(maxima) / cal.ss.FEEL_MG)
+        caps.sort()
+        entry = cal.knee_entry('hd_' + band, caps[len(caps) // 2], max(maxima), slope=top_slope)
+        entry['by_hz'] = [[hz, round(c, 1)] for (hz, _p, _l, _o), c in zip(rows, caps)] if len(caps) == len(rows) else None
+        knees[band] = entry
+        out("Response curve's linear share, Switch {} band: {} {}".format(band, '-' if entry['share'] is None else '{:.2f}'.format(entry['share']), entry['why']))
+    return knees
+
+
+def _tick_results(phone, ticks, out):
+    """The single pulses on the phone, said and kept: per frequency and length the repeats' median peak (mg) and energy and
+    whether the peak clears the feel threshold; None without a phone."""
+    if phone is None:
+        out("Switch single pulses: no phone reading, not measured.")
+        return None
+    rows = _tick_rows(phone['stream'], ticks, phone['noise']['a'])
+    table = []
+    for hz in sorted({r['hz'] for r in rows}):
+        for frames in sorted({r['frames'] for r in rows if r['hz'] == hz}):
+            same = [r for r in rows if r['hz'] == hz and r['frames'] == frames]
+            peaks, energy = sorted(r['peak_mg'] for r in same), sorted(r['energy'] for r in same)
+            entry = {'hz': hz, 'frames': frames, 'n': len(same), 'peak_mg': peaks[len(peaks) // 2], 'energy': energy[len(energy) // 2],
+                     'clears': peaks[len(peaks) // 2] >= cal.ss.FEEL_MG}
+            table.append(entry)
+            out("  pulse {:.0f} Hz, {} frame{} ({:.0f} ms): phone peak {:.0f} mg (n={}), energy {:.0f} mg2 s: {} {:.0f} mg".format(
+                hz, frames, '' if frames == 1 else 's', frames * 20.0, entry['peak_mg'], entry['n'], entry['energy'],
+                "clears" if entry['clears'] else "does NOT clear", cal.ss.FEEL_MG))
+    return table
+
+
 def run(rig, out=print):
     """The whole run on `rig`; returns (results {'erm': entry, 'hd': entry} for the outputs there are, the pair's
     result or None, notes). Nothing is stored here."""
     notes = []
+    _phone_begin(rig)                                    # (the phone records the whole run: its record is read once, after the measurements)
     out("Rest: {:.0f} s of silence".format(REST_S))
     t0 = rig.hold(REST_S)
     rest = {which: rig.stream(which).cut(t0, t0 + REST_S) for which in ('erm', 'hd') if rig.stream(which) is not None}
@@ -831,28 +981,66 @@ def run(rig, out=print):
             "(scale {:.3f})".format(which, n['rate'], n['a'], n['a_max'], n['g'],
                                     sum(v * v for v in n.get('gravity') or (0.0,)) ** 0.5, cal.scale_of(n)))
     results, pair = {}, None
+    models = getattr(rig, 'models', None) or {}
+    motors, bands, ticks = None, None, []
     if rig.has('erm'):
         out("ERM motors: each step {:.1f} s on, {:.1f} s off".format(ERM_ON, ERM_OFF))
         motors = {cal.MOTORS[i]: _erm_motor(rig, i, noise, rates, out) for i in (0, 1)}
-        strong = motors['strong']
-        knee = cal.knee_entry('erm', strong['full'].get('seat'), strong['full'].get('seat'))       # (the motor is linear by its curve: its most is its capability)
-        out("Response curve's linear share, pad: {} {}".format('-' if knee['share'] is None else '{:.2f}'.format(knee['share']), knee['why']))
-        results['erm'] = {'kind': 'erm', 'imu': noise.get('erm'), 'motors': motors, 'knee': knee,
-                          'clunk': cal.clunk_view(strong.get('clunk_share'), strong.get('rise_63'), strong.get('fall_37')),
-                          'coupling': {name: cal.coupling(m['full'].get('own'), m['full'].get('far')) for name, m in motors.items()}}
     if rig.has('hd'):
         out("Switch actuators: each step {:.2f} s on, {:.2f} s off".format(HD_ON, HD_OFF))
         repeat = _hd_repeat(rig, rates, out)
         spread = cal._spread(repeat)
         bands = {'low': _hd_band(rig, 'low', HD_LOW, rest, noise, rates, spread, out),
                  'high': _hd_band(rig, 'high', HD_HIGH, rest, noise, rates, spread, out)}
+        if getattr(rig, 'phone', None) is not None:
+            ticks = _ticks(rig, out)
+    # the phone's reading of every step (the absolute reference: calibration needs it, run() is only called with one in the
+    # tool; a rig without one, a test's, keeps to the controllers' sensors and the shipped table, said)
+    phone = _live_phone(rig, noise, models, out) if getattr(rig, 'phone', None) is not None else None
+    live = (phone or {}).get('live') or {}
+    scales = {which: cal.scale_of(n) for which, n in noise.items()}
+    if phone is None:
+        out("No phone reading: every level is the controllers' own sensors', the Switch's through the shipped table of phone factors "
+            "({}). Uncalibrated levels are a best guess.".format(', '.join(sorted(cal.IMU_PHONE))))
+    else:
+        out("Levels at the seat are the phone's ({} Hz, noise {:.2f} mg); the controllers' sensors give the timing, and the Switch's own "
+            "tones where the phone cannot see them (over its Nyquist {:.0f} Hz: a lower bound) through the table.".format(
+                _f(phone['rate'], 0), 1000.0 * phone['noise']['a'] / cal.G, (phone['rate'] or 0.0) / 2.0))
+    strong = None
+    if motors:
+        if phone is not None:
+            for index, (steps, own_noise, repeat) in sorted((getattr(rig, 'erm_inputs', None) or {}).items()):
+                for step in steps:
+                    cut = phone['stream'].cut(*step['window']) if step.get('window') else None
+                    step['phone'] = cal.rms(cut) if cut is not None else None
+                    out("  {} {:.3f}: phone {} mg SNR {}; own {} mg, far {} mg".format(
+                        cal.MOTORS[index], step['m'], _mg(cal.above(step['phone'], phone['noise']['a']) if step['phone'] else None),
+                        _f(cal.snr(step['phone'], phone['noise']['a']), 0), _mg(step.get('own')), _mg(step.get('far'))))
+                old = motors[cal.MOTORS[index]]
+                new = cal.erm_motor(steps, dict(own_noise, phone=phone['noise']), repeat=repeat)
+                for key in ('clunk_share', 'rise_63', 'fall_37'):
+                    new[key] = old.get(key)
+                motors[cal.MOTORS[index]] = new
+        strong = motors['strong']
+        slope = None
+        if strong.get('curve'):
+            slope = cal.ss.feel_slope(cal.ss.curve_top(cal.ss.clean_curve(strong['curve']), cal.ss.FEEL_MG))
+        knee = cal.knee_entry('erm_strong', strong['full'].get('seat'), strong['full'].get('seat'), slope=slope)       # (a motor is linear up to its most)
+        out("Response curve's linear share, pad: {} {}".format('-' if knee['share'] is None else '{:.2f}'.format(knee['share']), knee['why']))
+        results['erm'] = {'kind': 'erm', 'imu': noise.get('erm'), 'motors': motors, 'knee': knee,
+                          'clunk': cal.clunk_view(strong.get('clunk_share'), strong.get('rise_63'), strong.get('fall_37')),
+                          'coupling': {name: cal.coupling(m['full'].get('own'), m['full'].get('far')) for name, m in motors.items()}}
+    if bands:
+        for rows in bands.values():                      # (anchored again, now with the phone's own factors where it read the step)
+            for hz, point, _ladder, _onset in rows:
+                cal.anchor_point(point, hz, models, scales, live)
         limits = _hd_limits(bands)
         # the floors: the amplitude that delivers FEEL_MG at the seat, as each sensor would read it
-        reference = cal.feel_reference({which: cal.scale_of(n) for which, n in noise.items()})
-        strong = (results.get('erm') or {}).get('motors', {}).get('strong')
+        reference = cal.feel_reference(scales)
         points = {band: [(hz, point) for hz, point, _l, _o in rows] for band, rows in bands.items()}
         floors = cal.hd_floors_from(points, reference, rates)
-        results['hd'] = {'kind': 'hd', 'imu': noise.get('hd'),
+        knees = _hd_knees(bands, (results.get('erm') or {}).get('knee'), strong, out)
+        results['hd'] = {'kind': 'hd', 'imu': noise.get('hd'), 'knee': knees, 'ticks': ticks and _tick_results(phone, ticks, out),
                          'floors': {band: [[hz, a] for hz, a, _f in table] for band, table in floors.items()},
                          'floor_notes': {band: [[hz, flags] for hz, _a, flags in table if flags] for band, table in floors.items()},
                          'ladder': {band: [[hz, point, ladder] for hz, point, ladder, _o in rows] for band, rows in bands.items()},
@@ -862,9 +1050,10 @@ def run(rig, out=print):
                          'response': [[hz, point['gain'].get('hd') or point['gain'].get('erm')] for hz, point in points['low']],
                          'coupling': [[hz, cal.coupling(point['gain'].get('hd'), point['gain'].get('erm'))] for hz, point in points['low']]}
         if strong and strong['start'] is not None:
-            pair = cal.pair_result({'erm': strong['full'].get('own'), 'hd': strong['full'].get('far')},
-                                   strong['full'].get('hz'), points['low'], rates,
-                                   {which: cal.scale_of(n) for which, n in noise.items()})
+            full = strong['full']
+            pad_true = full.get('phone') and full['phone'] * (phone and cal.scale_of(phone['noise']) or 1.0)
+            pair = cal.pair_result({'erm': full.get('own'), 'hd': full.get('far')}, full.get('hz'), points['low'], rates, scales,
+                                   pad_true=pad_true)
     return results, pair, notes
 
 
@@ -1681,7 +1870,9 @@ def shaker_settings(config_dir):
     Model.load_shaker_store(os.path.join(config_dir, 'seat_shaker.ini'))
     model = Model()
     outputs = tuple(o for o in model.get_seat_shaker_outputs() if o != 'audio')
-    return {'device': model.get_seat_shaker_device(), 'engine': model.get_seat_shaker_engine(), 'traction': model.get_seat_shaker_traction(),
+    source, crossover = model.seat_shaker_crossover_source()
+    logging.info("seat shaker: crossover in effect %s Hz, from %s", crossover, source)
+    return {'crossover_source': source, 'device': model.get_seat_shaker_device(), 'engine': model.get_seat_shaker_engine(), 'traction': model.get_seat_shaker_traction(),
             'output': model.get_seat_shaker_output(), 'outputs': outputs, 'crossover': model.get_seat_shaker_crossover(),
             'strengths': model.get_seat_shaker_output_strengths(), 'phone': model.get_seat_shaker_phone()}
 

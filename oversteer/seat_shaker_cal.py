@@ -176,27 +176,53 @@ def erm_curves(item):
     return tuple(ss.clean_curve(_motor(item, i).get('curve')) for i in (0, 1))
 
 
-# The demand: the delivered level (mg at the seat) the telemetry asks for at its 99th percentile, per output, from shipped real
-# captures (RBR and ACR through the replay path's synth at strengths 100 %), computed once by a dev script and shipped here.
-# TODO: not computed yet (None): the calibration then keeps the shipped linear share (seat_shaker.KNEE) and says so.
-DEMAND_P99_MG = {'erm': None, 'hd': None}
+# The demand: what the telemetry asks of each output at its 99th percentile, from shipped real captures (RBR and ACR through the
+# synth at strengths 100 %): the commanded amplitude (0..1, before any calibration) while the output is commanded, the larger of the
+# two games' p99s. scripts/dev/shaker-demand.py, 2026-12-08, 8 captures per game (the first 180 s of each, spread over the
+# folder; the files of the one rig and the one driver); paste its last line here to renew. None: not commanded in the captures
+# (the weak motor: the synth commands it in none of them), the shipped linear share then stays. The Switch's 0.8 is the synth's
+# own ceiling (TRACTION_PEAK) reached in both games.
+DEMAND_P99_AMP = {'erm_strong': 0.943, 'erm_weak': None, 'hd_low': 0.8, 'hd_high': 0.8}
 
 
-def knee_entry(kind, capability, maximum, demand=None):
+def demand_mg(amplitude, slope):
+    """The level in mg at the seat the shared line asks for at a commanded `amplitude`: FEEL_MG x (1 + slope x amplitude)
+    (seat_shaker.feel_curve before its knee; `slope` the rig's feel_slope). None where either is unknown."""
+    if amplitude is None or not slope:
+        return None
+    return ss.FEEL_MG * (1.0 + slope * amplitude)
+
+
+def knee_entry(kind, capability, maximum, demand=None, amplitude=None, slope=None):
     """The chosen linear share of an output's response curve and why: {'share', 'capability' (the highest level it delivers while
     still linear, mg at the seat, from the phone), 'demand' (p99, mg), 'max' (its most under the 1.0 cap and the duty guard),
     'why'}. The share is clamp(capability / demand, 0.5, 1): 1.0 where the output delivers the demand linearly (1:1 all the
     way), else the bottom share of the demand plays 1:1 and the rest is compressed into the headroom up to `max`; the shipped
-    share (None) where the demand or the capability is unknown."""
-    demand = demand if demand else DEMAND_P99_MG.get(kind)
+    share (None) where the demand or the capability is unknown. The demand: `demand` in mg, else the shipped p99 of
+    `kind` (DEMAND_P99_AMP) through the rig's `slope` (demand_mg), or `amplitude` given."""
+    if demand is None:
+        demand = demand_mg(amplitude if amplitude is not None else DEMAND_P99_AMP.get(kind), slope)
     share = ss.knee_share(capability, demand)
     if share is None:
-        why = "the demand at the 99th percentile is not known yet: the shipped share {:.2f} stays".format(ss.KNEE)
+        why = "the demand at the 99th percentile is not known for {}: the shipped share {:.2f} stays".format(kind, ss.KNEE)
     else:
-        why = "{} delivers {:.0f} mg linearly (most {}) against a demand of {:.0f} mg: {}".format(
+        why = "{} delivers {:.0f} mg linearly (most {}) against a demand of {:.0f} mg (p99): {}".format(
             kind, capability, '-' if not maximum else '{:.0f} mg'.format(maximum), demand,
             "1:1 all the way" if share >= 1.0 else "the bottom {:.0f} % of the demand 1:1, the rest compressed into the headroom".format(100.0 * share))
     return {'share': share, 'capability': capability, 'demand': demand, 'max': maximum, 'why': why}
+
+
+def hd_knees(item):
+    """{band: linear share} stored for the Switch (item['knee'], per band), only the valid ones."""
+    out = {}
+    for band, entry in ((item or {}).get('knee') or {}).items():
+        try:
+            share = float((entry or {}).get('share'))
+        except (TypeError, ValueError):
+            continue
+        if ss.KNEE_SHARES[0] <= share <= ss.KNEE_SHARES[1]:
+            out[band] = share
+    return out
 
 
 def erm_knee(item):
@@ -734,10 +760,14 @@ def model_key(vendor, product):
     return '{:04x}:{:04x}'.format(int(vendor), int(product))
 
 
-def phone_factor(model, hz):
+def phone_factor(model, hz, live=None):
     """The factor phone / sensor for a sensor model ('vvvv:pppp', IMU_PHONE) at `hz` (straight in log frequency between
     the table's points, held at its ends), or None where the table does not cover it (another model, or `hz` outside
-    IMU_PHONE_SPAN)."""
+    IMU_PHONE_SPAN). `live`: {model: ((Hz, factor), ...)} measured by this run against its phone (phone_table): a point of it within
+    1 Hz of `hz` is the factor; the shipped table is the fallback where the phone could not see (over its Nyquist, under its SNR)."""
+    for f, v in ((live or {}).get(model) or ()):
+        if v and hz is not None and abs(f - hz) <= 1.0:
+            return v
     table = IMU_PHONE.get(model)
     if not table or hz is None or not IMU_PHONE_SPAN[0] <= hz <= IMU_PHONE_SPAN[1]:
         return None
@@ -749,12 +779,12 @@ def phone_factor(model, hz):
     return table[-1][1]
 
 
-def anchor_point(point, hz, models, scales):
+def anchor_point(point, hz, models, scales, live=None):
     """`point` (hd_point) with 'true': {sensor: response per unit of amplitude in m/s2 at the seat, phone-true} for the
     sensors whose model the table covers at `hz` (gain x the gravity scale x phone_factor); the raw 'gain' is kept."""
     true = {}
     for sensor, gain in point['gain'].items():
-        factor = phone_factor((models or {}).get(sensor), hz)
+        factor = phone_factor((models or {}).get(sensor), hz, live)
         if gain and factor:
             true[sensor] = gain * (scales or {}).get(sensor, 1.0) * factor
     point['true'] = true
@@ -976,8 +1006,10 @@ def erm_motor(steps, noise, repeat=None):
     the seat's level is from: the ones the motor is measurable on at its top step) and 'full'. A reading under
     SNR_MIN x its sensor's noise is no number: its 'own_net' / 'far_net' is None ('own_snr', 'far_snr' say how far
     it was), and a step where one of those sensors has none has no seat level and is not on the curve."""
-    own, far = noise.get('own'), noise.get('far')
+    own, far, phone = noise.get('own'), noise.get('far'), noise.get('phone')
     scales = {k: scale_of(n) for k, n in (('own', own), ('far', far)) if n}
+    if phone:
+        scales['phone'] = scale_of(phone)
     rows = []
     for step in sorted(steps, key=lambda s: s['m']):
         seen = False
@@ -990,7 +1022,9 @@ def erm_motor(steps, noise, repeat=None):
                          own_snr=snr(step.get('own'), own['a']) if own else None,
                          far_snr=snr(step.get('far'), far['a']) if far else None,
                          own_net=above(step['own'], own['a']) if clear['own'] else None,
-                         far_net=above(step['far'], far['a']) if clear['far'] else None))
+                         far_net=above(step['far'], far['a']) if clear['far'] else None,
+                         phone_net=above(step['phone'], phone['a']) if phone and step.get('phone') is not None
+                         and measurable(step['phone'], phone['a']) else None))
     turns = None
     for row in reversed(rows):                          # the smallest step from which every larger one shows too
         if not row['seen']:
@@ -998,6 +1032,8 @@ def erm_motor(steps, noise, repeat=None):
         turns = row['m']
     top = rows[-1] if rows else {}
     sensors = [k for k in ('own', 'far') if top.get(k + '_net')]
+    if phone and top.get('phone_net'):
+        sensors = ['phone']                              # (the phone on the seat is the absolute level: the controllers' sensors are relative)
     for row in rows:
         row['seat'] = seat({k: row[k + '_net'] for k in sensors}, scales) if sensors else None
     valid = [r for r in rows if turns is not None and r['m'] >= turns and r['seat']]
@@ -1026,12 +1062,14 @@ def erm_motor(steps, noise, repeat=None):
     if start is not None and reached is not None:
         points = ([(start, ss.FEEL_MG)] if start < reached else []) + [(r['m'], r['seat']) for r in valid if r['m'] >= reached]
     curve = ss.clean_curve(points)
-    if len(sensors) == 1 and len(scales) > 1:
+    if len(sensors) == 1 and len(scales) > 1 and sensors != ['phone']:
         flags.append("seen by one sensor only: the seat's level is that sensor's")
     out = {'start': start, 'turns': turns, 'reached': reached, 'curve': [list(p) for p in curve] if curve else None,
            'steps': rows, 'sensor': 'seat', 'sensors': sensors, 'scales': {k: round(v, 4) for k, v in scales.items()},
            'flags': flags,
            'full': {'own': top.get('own_net'), 'far': top.get('far_net'), 'hz': top.get('hz'), 'seat': top.get('seat')}}
+    if sensors == ['phone']:
+        out['full']['phone'] = top.get('phone_net')
     if repeat:
         out['repeat'] = repeat
     return out
@@ -1183,9 +1221,9 @@ def crossing(rows, low=40.0, high=200.0):
 SEEN_AT = 0.5                    # the Switch counts as measurable at a frequency where every step from this amplitude up clears the SNR
 
 
-def pair_result(erm_full, erm_hz, hd_low, rates, scales=None, feel=None):
+def pair_result(erm_full, erm_hz, hd_low, rates, scales=None, feel=None, pad_true=None):
     """A pad with a Switch controller: `erm_full` {sensor: the strong motor at 1.0}, `erm_hz` its speed there,
-    `hd_low` [(Hz, hd_point)] of the low band, `scales` the sensors' gravity scales, `feel` Hz -> threshold mg (None: flat).
+    `hd_low` [(Hz, hd_point)] of the low band, `scales` the sensors' gravity scales, `feel` Hz -> threshold mg (None: flat), `pad_true` the strong motor's level at full in m/s2 at the seat from the phone (compared with the Switch's phone-true points where there is one).
     Returns {'crossover', 'crossover_how', 'why', 'ratios': [[Hz, Switch at full over the pad at full, whether from a
     folded view]], 'full_mg': [[Hz, the Switch at full amplitude, mg at the seat, phone-true]] (where anchored),
     'strengths': {'erm': 100, 'hd': 100, 'ratio'}, 'flags'}.
@@ -1200,6 +1238,8 @@ def pair_result(erm_full, erm_hz, hd_low, rates, scales=None, feel=None):
     for hz, point in sorted(hd_low):
         true = {s: g for s, g in (point.get('true') or {}).items() if g}
         pad = {s: v * (scales or {}).get(s, 1.0) for s, v in (erm_full or {}).items() if v}
+        if pad_true:
+            pad = {s: pad_true for s in true}
         if true and pad and any(s in pad for s in true):
             value, how = ratio(true, pad)                          # (phone-true Switch against the pad's motor at 42 Hz, where the sensor is true)
             folded = False

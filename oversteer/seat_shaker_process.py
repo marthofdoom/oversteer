@@ -1376,6 +1376,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         ids = node_ids(candidate['event'])       # (this unit's measured floors and limits where it was calibrated)
                         item = _calibration(ids, ids[2]) if ids else None
                         hd_mapper = HdMapper(compensate=True, floors=_cal.hd_floors(item), limits=_cal.hd_limits(item))
+                        hd_mapper.shares = _cal.hd_knees(item)
                         if hd_watch is not None:
                             hd_watch.close()
                         fd = motion_opener(candidate['event']) if motion_opener else getattr(hd, 'motion_fd', lambda: None)()

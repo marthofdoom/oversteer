@@ -1300,16 +1300,27 @@ class Model:
         except ValueError:
             return ''
 
-    def get_seat_shaker_crossover(self):
+    def seat_shaker_crossover_source(self):
+        """(where the crossover in effect comes from, its value in Hz): 'user' (the setting was set: it wins), 'calibration' (never
+        set: what the newest calibration of a pad with a Switch controller found), else 'default' (SHAKER_CROSSOVER)."""
         default, low, high = self.SHAKER_CROSSOVER
         value = self._shaker_value('seat_shaker_crossover')
-        if value is None:                               # never set: what the calibration measured, else the shipped default
+        source = 'user'
+        if value is None:
+            source = 'default'
             try:
                 from . import seat_shaker_cal
-                value = seat_shaker_cal.crossover() or default
+                found = seat_shaker_cal.crossover()
+                if found:
+                    value, source = found, 'calibration'
             except Exception:
+                pass
+            if value is None:
                 value = default
-        return min(max(int(value), low), high)
+        return source, min(max(int(value), low), high)
+
+    def get_seat_shaker_crossover(self):
+        return self.seat_shaker_crossover_source()[1]
 
     def get_seat_shaker_channels(self):
         """(left zone, left strength, right zone, right strength): both channels the mono mix at 100 % until set."""

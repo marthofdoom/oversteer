@@ -476,6 +476,21 @@ runs without a phone and reports its levels when one is there.
    settings (`seat_shaker_phone` in `seat_shaker.ini`, in the app's config folder; the settings page gets a field for it later;
    the tool reads it when `--phone` is not given).
 
+In the calibration run the phone records the whole run and is read once after the measurements, aligned to the run's clock. Every
+level at the seat (the pad's motor curve and start, the Switch's response per frequency, floors, linear limit, Switch over pad) is the
+phone's reading of the same step: a tone fitted at the played frequency within 3 %, gated at ten times the phone's noise there, said per
+step beside the controllers' own sensors. The Switch's sensor under-reads above about 100 Hz, so its factor against the phone is measured
+in the same run per frequency; where the phone cannot see a step (over its Nyquist, about 207 Hz: a lower bound) the shipped table of
+factors (`seat_shaker_cal.IMU_PHONE`, one rig and one phone, derived by `scripts/dev/phone-attenuation.py`) stands in. Each output's response curve
+is 1:1 with the telemetry up to a calibrated share (0.5 to 1.0) of the demand: the highest level the output delivers while still
+linear (phone) over the 99th percentile of what the synth asks of it (`seat_shaker_cal.DEMAND_P99_AMP`, from RBR and ACR captures by
+`scripts/dev/shaker-demand.py`), the rest compressed into the headroom up to its most; stored per output (per band for the Switch) and
+logged with its reasons. The crossover is the calibrated one while the setting has never been set; one you set wins, and the log says
+which is in effect. The run also plays the Switch's single pulses (99 and 160 Hz, 1 to 3 frames, 3 times each) and reports the phone's
+peak and energy per pulse: measured only, nothing is routed from it. The calibration file also stores each output's usable band
+(`bands` of the pair); the routing is still the two-way split at the crossover (TODO: share overlapping bands by response, so a full-band
+transducer can play in addition).
+
 The address must be on your own network: a private (10.x, 172.16-31.x, 192.168.x), link-local or loopback IP address over plain
 http; a name or a public address is refused. The tool only asks the phone to clear, start, stop and return its acceleration, every
 request with a timeout; a phone that stops answering is said once. The phone's clock is aligned to the run by cross-correlating the

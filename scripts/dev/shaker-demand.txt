@@ -1,0 +1,23 @@
+20260925-203154.ovcap.gz: acr, erm_strong 10995 erm_weak 0 hd_low 11025 hd_high 0
+20260925-212030.ovcap.gz: acr, erm_strong 985 erm_weak 0 hd_low 5101 hd_high 848
+20260925-222302.ovcap.gz: acr, erm_strong 376 erm_weak 0 hd_low 10534 hd_high 0
+20261002-155356.ovcap.gz: acr, erm_strong 1055 erm_weak 0 hd_low 3718 hd_high 1111
+20261003-181815.ovcap.gz: acr, erm_strong 3251 erm_weak 0 hd_low 7757 hd_high 3141
+20261003-193057.ovcap.gz: acr, erm_strong 1437 erm_weak 0 hd_low 9965 hd_high 1790
+20261014-164155.ovcap.gz: acr, erm_strong 636 erm_weak 0 hd_low 9221 hd_high 1780
+20261015-161502.ovcap.gz: acr, erm_strong 4235 erm_weak 0 hd_low 4785 hd_high 287
+20261026-185716.ovcap.gz: rbr, erm_strong 3865 erm_weak 0 hd_low 5406 hd_high 1559
+20261026-190435.ovcap.gz: rbr, erm_strong 2621 erm_weak 0 hd_low 3702 hd_high 958
+20261026-191420.ovcap.gz: rbr, erm_strong 22306 erm_weak 0 hd_low 67462 hd_high 10791
+20261028-203116.ovcap.gz: rbr, erm_strong 3232 erm_weak 0 hd_low 3139 hd_high 1309
+20261103-133906.ovcap.gz: rbr, erm_strong 30878 erm_weak 0 hd_low 49016 hd_high 18971
+20261103-160256.ovcap.gz: rbr, erm_strong 37177 erm_weak 0 hd_low 55303 hd_high 17223
+20261103-172622.ovcap.gz: rbr, erm_strong 238 erm_weak 0 hd_low 16 hd_high 57
+20261103-214640.ovcap.gz: rbr, erm_strong 136 erm_weak 0 hd_low 0 hd_high 0
+
+p99 of the commanded amplitude while commanded (strengths 100 %, the synth before any calibration); captures {'rbr': 8, 'acr': 8}
+  erm_strong rbr 0.943  acr 0.417   pooled 0.930   n 123423
+  erm_weak   rbr none  acr none   pooled none   n 0
+  hd_low     rbr 0.800  acr 0.800   pooled 0.800   n 246150
+  hd_high    rbr 0.800  acr 0.800   pooled 0.800   n 59825
+DEMAND_P99_AMP = {'erm_strong': 0.943, 'erm_weak': None, 'hd_low': 0.8, 'hd_high': 0.8}   # the larger of the games' p99s

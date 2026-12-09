@@ -235,3 +235,30 @@ def test_the_stored_phone_address_is_read_and_calibration_refuses_without_a_phon
     model.set_seat_shaker_phone('')
     assert model.get_seat_shaker_phone() == ''
     Model.shaker_store, Model.shaker_global = None, {}
+
+
+def test_the_calibration_run_reads_every_level_on_the_phone_and_measures_the_pulses(tmp_path):
+    rig = FakeRig()
+    rig.models = {'erm': '054c:05c4', 'hd': '057e:2009'}
+
+    def record():
+        t_p, a = phone_record(rig.stream('erm'), offset=rig.stream('erm').t[0] + 2.0)
+        return t_p, a
+    rig.phone = ph.Phone('http://192.168.1.20:8080', opener=FakePhone(record), out=lambda line: None)
+    lines = []
+    results, pair, _notes = run.run(rig, out=lines.append)
+    text = '\n'.join(lines)
+    assert 'Levels at the seat are the phone' in text and 'No phone reading' not in text
+    assert any(l.startswith("  strong ") and 'phone ' in l and ' mg SNR ' in l for l in lines)            # a phone level per ERM step, beside the IMUs'
+    assert any(l.startswith("  step low band") and 'phone ' in l for l in lines)                          # and per Switch step
+    assert any(l.startswith("Switch single pulses for the phone: 99/160 Hz, 1/2/3 frames of 20 ms") for l in lines)
+    assert results['erm']['motors']['strong']['sensors'] == ['phone'] and 'knee' in results['erm']
+    ticks = results['hd']['ticks']
+    assert ticks is None or {t['frames'] for t in ticks} <= {1, 2, 3}
+    assert set(results['hd']['knee']) == {'low', 'high'}
+    assert pair is None or pair['strengths']['erm'] == pair['strengths']['hd'] == 100
+    # without a phone: said, and the rest goes on
+    plain = FakeRig()
+    again = []
+    run.run(plain, out=again.append)
+    assert any('No phone reading' in l for l in again)

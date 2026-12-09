@@ -1072,7 +1072,7 @@ class Gui:
 
     def apply_shaker_calibration(self):
         """Set once what a finished calibration found (seat_shaker_cal.take_pending: the window's or the script's):
-        the crossover and each calibrated output's strength. They stay the user's to change."""
+        each calibrated output's strength (the crossover is the calibration's while the user has not set one). They stay the user's to change."""
         from . import seat_shaker_cal as cal
         from .seat_shaker_hd import hd_candidates, pick_hd
         from .seat_shaker_process import node_ids, pad_ids
@@ -1099,8 +1099,10 @@ class Gui:
         strengths.update({keys[k]: 100 for k in pending.get('reset') or () if k in keys and keys[k] in model.get_seat_shaker_outputs()})
         if strengths:
             model.set_seat_shaker_output_strengths(strengths)
-        if pending.get('crossover') is not None:
-            model.set_seat_shaker_crossover(pending['crossover'])
+        # (the crossover is not written to the settings: the calibrated one is in effect while the user has not set one,
+        # model.get_seat_shaker_crossover; one the user set stays theirs)
+        source, value = model.seat_shaker_crossover_source()
+        logging.info("seat shaker: crossover in effect %s Hz, from %s (calibration found %s Hz)", value, source, pending.get('crossover'))
 
     def seat_shaker_test(self, channel):
         """The Test button: a test signal on one audio channel (0 left, 1 right) through the shaker process: (True, "") or
