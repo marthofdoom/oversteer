@@ -416,12 +416,25 @@ def relaxation_s(speed):
     return RELAX_LENGTH / max(speed if finite(speed) else 0.0, RELAX_V_MIN)
 
 
+LOAD_TAU_MAX = 0.020                     # s: the most lag the load's relaxation (LoadRelax) puts on a force, at any speed
+
+
+def load_relaxation_s(speed):
+    """The lag (s) of a tyre force behind its load: the rolling tyre's sigma / V (relaxation_s) where that is under LOAD_TAU_MAX, LOAD_TAU_MAX
+    below. Relaxation is a distance, so the lag in time grows as the car slows (100 ms at 4 m/s), but that is the rolling tyre's limit: at a walking
+    pace the force follows the load with the carcass's own response (the stationary end of Pacejka's stretched-string model, a time constant of
+    the order of the damping over the stiffness, 10-20 ms), not with ever more lag. At speed nothing changes (13 ms at 30 m/s, 20 from 20 m/s
+    down); what the cap takes out is the lag that delayed a brake dive or a landing at hairpin speeds by up to 230 ms (90 %). Jitter at the
+    road mesh's 600 Hz and wheel hop's 15-25 Hz is still taken out by 20 ms (a 8 Hz first-order corner)."""
+    return min(relaxation_s(speed), LOAD_TAU_MAX)
+
+
 class LoadRelax:
     """The front tyres' forces with the load through the relaxation lag. ACR's Fy, Fx and Mz follow the contact load at once, so wheel hop and
     road-mesh jitter (0, 5118, 10849, 3836 N in consecutive packets on rough gravel, with the suspension travel smooth) reach the rim as one-sample
     spikes; a real tyre's force builds over its relaxation length. Per wheel the instantaneous force over the load is kept (the slip-driven part,
     which the game's own tyre model already relaxes, passes in the same sample) and multiplied by the load through a first-order lag
-    (tau = relaxation_s). The ratios are capped (no tyre makes more than RATIO_CAP of its load in Fy or Fx, nor MZ_CAP m of arm in Mz: ACR's p99.9
+    (tau = load_relaxation_s: sigma / V, at most LOAD_TAU_MAX). The ratios are capped (no tyre makes more than RATIO_CAP of its load in Fy or Fx, nor MZ_CAP m of arm in Mz: ACR's p99.9
     are 1.5, 1.4 and 0.038) and, with the load under HOP_N (hop or airborne), held at the last valid one so the lagged load carries the force down."""
 
     RATIO_CAP = 2.0                      # |Fy / Fz|, |Fx / Fz|
@@ -455,7 +468,7 @@ class LoadRelax:
             self._t = None
         else:
             dt = 0.0 if self._t is None else t - self._t
-            a = min(dt / relaxation_s(getattr(sample, 'speed', None)), 1.0)
+            a = min(dt / load_relaxation_s(getattr(sample, 'speed', None)), 1.0)
             self._t = t
             fxs = fx if fx is not None and len(fx) > 1 and finite(fx[0]) and finite(fx[1]) else (0.0, 0.0)
             res = ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0])

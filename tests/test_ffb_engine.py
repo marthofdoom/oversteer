@@ -1284,10 +1284,27 @@ def test_load_relax_sustained_load_change_arrives_within_the_relaxation_time():
     for i in range(100):
         relaxed_torque(lr, i * dt, relax_sample(4000.0, speed=v))
     target = fe.front_torque(relax_sample(8000.0, speed=v), fe.CASTER_TRAIL, 0.0)
-    n = int(3 * fz.relaxation_s(v) / dt)
+    n = int(3 * fz.load_relaxation_s(v) / dt)
     got = [relaxed_torque(lr, (100 + i) * dt, relax_sample(8000.0, speed=v)) for i in range(n)]
     assert got[n - 1] == pytest.approx(target, rel=0.06)
     assert abs(got[0]) < 0.6 * abs(target)
+
+
+def test_load_relax_lag_is_sigma_over_v_at_speed_and_capped_at_20_ms_at_a_walking_pace():
+    assert fz.load_relaxation_s(30.0) == fz.relaxation_s(30.0) and fz.load_relaxation_s(30.0) < 0.014
+    assert fz.load_relaxation_s(20.0) == pytest.approx(0.020)
+    for v in (10.0, 4.0, 1.5, 0.0, None):
+        assert fz.load_relaxation_s(v) == fz.LOAD_TAU_MAX == 0.020
+    assert fz.relaxation_s(4.0) == pytest.approx(0.1)                     # (the other users of the tyre lag keep sigma / V)
+    # a load step at 1.5 m/s reaches 90 % of the force in under 50 ms (230 ms with sigma / V)
+    lr, dt, v = fz.LoadRelax(), 0.0025, 1.5
+    for i in range(100):
+        relaxed_torque(lr, i * dt, relax_sample(4000.0, speed=v))
+    target = fe.front_torque(relax_sample(8000.0, speed=v), fe.CASTER_TRAIL, 0.0)
+    start = fe.front_torque(relax_sample(4000.0, speed=v), fe.CASTER_TRAIL, 0.0)
+    got = [relaxed_torque(lr, (100 + i) * dt, relax_sample(8000.0, speed=v)) for i in range(40)]
+    first = next(i for i, g in enumerate(got) if abs(g - start) >= 0.9 * abs(target - start))
+    assert (first + 1) * dt < 0.050
 
 
 def test_load_relax_airborne_holds_the_ratio_and_a_gap_restarts_the_lag():
