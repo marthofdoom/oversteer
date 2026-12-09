@@ -309,6 +309,7 @@ def run(drive, hz=50.0, wheel_peak=None, texture_level=None, align_on=None, mapp
         out = {k: (np.array(v) if k != 'source' else np.array(v, dtype=object)) for k, v in rec.items()}
         out['align_on'] = bool(rack.align_on)
         out['mapping'] = rack.mapping
+        out['limit'] = rack.limit
         out['align_k_limit'] = float(rack.align_k_limit)
         out['wheel_peak'] = rack.wheel_peak or wheel_torque.DEFAULT_PEAK_NM
     return out
@@ -461,10 +462,14 @@ def physics(tr):
     # consistency: expected share from first principles against what the engine plays
     sel = ready & np.isfinite(tr['rim_model'])
     peak, scale, ceiling = tr['peak'], tr['scale'], tr['ceiling']
-    classic = tr['mapping'] != 'knee'
+    classic = tr['mapping'] == 'classic'
+    real = tr['mapping'] == 'real'
     with np.errstate(invalid='ignore'):
         if classic:
             share = scale * tr['rim_model'] / peak
+        elif real:
+            share = np.array([wheel_torque.real_share(r * q, p, 1.0, tr['limit']) if np.isfinite(r) else np.nan
+                              for r, p, q in zip(tr['rim_model'], peak, tr['rho'])])
         else:
             share = np.array([wheel_torque.rim_share(r * q, p, 1.0, x * q, wheel_torque.KNEE) if np.isfinite(r) and np.isfinite(x) else np.nan
                               for r, p, x, q in zip(tr['rim_model'], peak, tr['x_top'], tr['rho'])])
