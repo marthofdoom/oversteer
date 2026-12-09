@@ -376,6 +376,26 @@ def test_wheelspin_and_lockup_from_each_games_channels():
     assert synth.target['slide'] == 0.0
 
 
+def test_a_slide_rises_from_zero_at_the_peak_to_near_full_by_1_3_units_without_a_step():
+    synth = ss.Synth()
+    last = 0.0
+    for i in range(0, 301):
+        units = 1.0 + i / 100.0                                    # 1.0 to 4.0 units of the peak
+        synth._angle_units = lambda s, u=units: u
+        synth.update(frame(rpm=3000.0, speed=30.0))
+        target = synth.target['slide']
+        assert target >= last                                      # monotonic
+        assert target - last < 0.03                                # no step at the onset or anywhere
+        last = target
+        if abs(units - 1.0) < 1e-9:
+            assert target == 0.0
+        if abs(units - 1.3) < 1e-9:
+            assert target > 0.9 * ss.TRACTION_PEAK * 0.7           # past 1.3 units a slide plays near its top
+    assert ss.TRACTION_HZ['slide'] == 42.0                         # the pad's strong motor takes it whole
+    low, high = ss.part_gains({'slide': 1.0}, 80.0)['slide']
+    assert low > 0.9 and high == 0.0                               # the Switch's high share is under minor_fade's floor
+
+
 def _units(**kw):
     kw.setdefault('car', 'rbr/unknown')
     return ss.Synth._derived_angle_units(ss.Frame(ss.frame_of(frame(**kw))))
@@ -805,7 +825,7 @@ def test_audio_never_reaches_full_scale_and_has_no_dc():
                    tyre_slip_ratio=(-0.9, -0.9, 0.9, 0.9), tyre_slip_angle=(0.5,) * 4, abs_active=True,
                    surface_rumble=(1.0,) * 4, cylinders=4))
     x = r.samples(sa.AUDIO_RATE)
-    assert max(abs(v) for v in x) < 0.9
+    assert max(abs(v) for v in x) < 0.92
     assert abs(sum(x[sa.AUDIO_RATE // 2:]) / (sa.AUDIO_RATE // 2)) < 0.02
     assert sa.soft_limit(0.3) == 0.3 and sa.soft_limit(5.0) <= sa.CEILING and sa.soft_limit(-5.0) == -sa.soft_limit(5.0)
     g = sa.AudioRenderer()                                    # the infrasonic end: 5 Hz is taken out

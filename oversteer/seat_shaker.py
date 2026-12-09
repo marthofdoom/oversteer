@@ -202,7 +202,9 @@ ZONE_WEIGHTS = {'engine': (1.0, 0.5), 'clunk': (1.0, 0.5), 'surge': (1.0, 0.3), 
                 'abs': (0.25, 1.0), 'slide': (1.0, 0.0), 'road': (1.0, 0.0)}
 # The frequency each traction part is rendered at (render() below; slide and road are noise low-passed at about 130 Hz,
 # weighted at half that): what a crossover weighs a part by where no physical carrier is known
-TRACTION_HZ = {'spin': 38.0, 'lock': 17.0, 'abs': 14.0, 'slide': 65.0, 'road': 65.0}
+# slide's 42 Hz is the strong motor's own: part_gains gives the pad 93 % of it and the Switch's high band none (its 7 % is
+# under minor_fade's floor), where 65 Hz split it between the two
+TRACTION_HZ = {'spin': 38.0, 'lock': 17.0, 'abs': 14.0, 'slide': 42.0, 'road': 65.0}
 ENGINE_PARTS = ('engine', 'clunk', 'surge')
 TRACTION_PARTS = ('spin', 'lock', 'abs', 'slide', 'road')
 PARTS = ENGINE_PARTS + TRACTION_PARTS
@@ -352,6 +354,9 @@ SLIP_BEND = 2.5
 SLIP_B = 0.20747172
 SLIP_A = SLIP_B / 1.5
 SLIP_MAX = 100.0
+# A slide is felt as a slide, not a hint of one: its level rises five times as fast past the peak as the spin's and lock's
+# slip_target (full at 1.3 units, not 2.5), from 0 at the peak with no step, so the pad's strong motor plays it near max
+SLIDE_RISE = 5.0
 
 
 def slip_target(x):
@@ -1017,7 +1022,7 @@ class Synth:
                        'lock_rate': self._lock_cycle(lock)}
         t['spin'] = slip_target(spin) * TRACTION_PEAK
         t['lock'] = slip_target(lock) * TRACTION_PEAK * 0.8
-        t['slide'] = slip_target(slide) * TRACTION_PEAK * 0.7
+        t['slide'] = slip_target(1.0 + SLIDE_RISE * (slide - 1.0)) * TRACTION_PEAK * 0.7 if slide > 1.0 else 0.0
         t['abs'] = 0.5 if getattr(s, 'abs_active', None) is True else 0.0
         rumble = _worst(getattr(s, 'surface_rumble', None)) if isinstance(getattr(s, 'surface_rumble', None), (tuple, list)) \
             else _num(getattr(s, 'surface_rumble', None))
