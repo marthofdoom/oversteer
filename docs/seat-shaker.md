@@ -920,6 +920,32 @@ so the strongest felt drive of the strong motor). What protects stays the empty 
 the lower of the two per frequency, and a motor never starts under the empty chair's start (its own turning threshold; a seated curve that begins
 lower is cut there). The Switch's two bands' linear shares keep the empty run's on purpose: a linear share needs the amplitude ladder up to its top (where the response stops being linear), and the seated pass plays one amplitude, which cannot show that.
 
+## The seated engine check (`--engine-check`)
+
+`scripts/seat-shaker-calibrate.py --engine-check [--phone URL]` is a seated baseline of what the shaker's engine gives at the body, for deciding how the engine should be
+split between the pad and the two Switch actuators. Sit still on the chair with the phone under you (as in the seated calibration; the phone's address is `--phone` or the app's
+setting; the Switch must be ticked, the pad is played too where there is one). It plays no calibration step and **stores nothing** in the calibration file; the shaker must be off.
+
+What is played: the shaker's own engine synth (`Synth`, then `HdMapper.bands` / `pad_feed` / the pad's response curves, weak-motor rule and `share_load`: the same code the shaker's process
+runs) offline on synthetic frames, at the app's settings (engine level, crossover, output strengths) and the stored calibration (floors, limits, curves, knees). The frames: rpm 900, 1500 ... 8000
+in 12 steps at full throttle, and idle (900) at closed throttle (gear 0); no torque is sent, so the synth's generic torque curve is used; 4 cylinders (so the firing frequency is rpm / 30:
+30 Hz to 267 Hz, inside `ENGINE_HZ`); `max_rpm` 8500, so 8000 is under the limiter's cuts, which a steady hold would average. Routing is today's: with a pad and the Switch both open the pad plays
+what is under the crossover and the Switch what is over it. Each rpm is played in five configurations: the Switch's two actuators (`both`), the right only, the left only (the same per-actuator
+amplitude as `both`, no compensation: what one side gives), the pad alone (its share of the mix), and the pad with both actuators (the full mix). A step that is silent in the mix (the Switch's share
+at 900 rpm is nil) is not played. Not modelled: the pad's kick-start, the Switch's onset hold, the hand-back between outputs, the sag watch.
+
+Hard rules, held in the plan (checked before anything is played, and again at each hold): every hold at most 1.4 s (under `MAX_ON`), a rest after it of at least 1.4 s (so the pad's motors rest at
+least as long as they ran), the weak motor 0 or 0.75 to 1.0, no Switch amplitude over the stored limit or `AMP_CEILING`, silence in a `finally`. The phone is asked only to start, to
+fetch and once for the stop (each with a timeout). The plan, its length (about 2 minutes 15, countdown included: a step where the pad or the Switch is zero is not played) and the app's settings are printed at the start, then the 5 s "sit still" countdown.
+
+Reading: the phone's record is aligned by the schedule alone (`seat_shaker_phone.align_schedule`, strict; a record it cannot place is refused, never read on a controller's sensor). The rest noise
+(high-passed over 10 Hz) over 4 mg refuses the run (you were not still, or the phone is loose). Each hold's level is the phone's high-passed RMS over the last second but 0.1 s, with the rest's noise power taken
+off, counted from 3 x the noise (`<noise` under it; `moved` where the rest after the hold was over 4 mg). The table: rpm x configuration, the phone's mg at the body, with the firing frequency (physical and
+as played), the amplitude per actuator, and a `*` where the played frequency is near the phone's Nyquist or its rate. The summary: right/both and left/both per rpm; the rpm where the right
+alone is under 80 % of both; and, per rpm, what the right actuator's amplitude headroom (up to its stored limit or 1.0) could make up, assuming a linear response (which the calibration measured):
+the right's mg times cap / amplitude, as a share of both. Raw record and schedule: `~/.cache/seat-shaker-calibrate/engine-check-<date>.npz`; `--reanalyse FILE` reads it again
+with today's code and prints the table (nothing played or stored). Log: `~/.cache/seat-shaker-calibrate/latest.log`.
+
 ## Protection against hours of high output
 
 Protection, not shaping: it acts in the shaker process after all mapping, changes nothing in ordinary playing, and

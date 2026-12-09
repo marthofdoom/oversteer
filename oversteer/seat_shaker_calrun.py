@@ -2921,6 +2921,9 @@ def _run_reanalyse(data, meta, out):
 
 def _reanalyse(path, store, out):
     """--reanalyse: a saved record read with today's code, printed; stored (a seated top-up pass only) with --store. Returns the exit code."""
+    from . import seat_shaker_engchk
+    if seat_shaker_engchk.is_record(path):
+        return seat_shaker_engchk.reanalyse_main(path, out)
     try:
         results, notes = seated_reanalyse(path, out)
     except (OSError, ValueError, RuntimeError, KeyError) as e:
@@ -2963,7 +2966,7 @@ def _seated_read(got, t_rest, sweep, steps, freqs, stored, play_hd, play_erm, ou
     # made before that was stored has none: this pass's own opening rest, high-passed, stands for it)
     stored_noise = [((i or {}).get('phone_noise') or {}).get('a_hp') for i in (hd_item, erm_item)]
     stored_noise = [a for a in stored_noise if isinstance(a, (int, float)) and a > 0.0]
-    opening = cal.rms(_hp_cut(stream, t_rest + 0.2, t_rest + REST_S)) or noise['a']
+    opening = cal.rms(_hp_cut(stream, t_rest + 0.2, t_rest + REST_S - 0.3, margin=0.0)) or noise['a']      # (ends 0.3 s short: the first step's start must not read as noise)
     reference = min(stored_noise) if stored_noise else opening
     noise = dict(noise, a=opening)
     ceiling = cal.SEATED_NOISE_X * reference
@@ -3298,6 +3301,9 @@ def main(argv=None, tools=None):
                         "check and calibration run with you seated, about 6 minutes, and the result is what the shaker reads first)")
     parser.add_argument('--reanalyse', metavar='NPZ', help="read a seated pass's saved record again with the current code and print the readings (nothing played, nothing stored unless --store); "
                         "records are saved to ~/.cache/seat-shaker-calibrate/seated-<date>.npz by every seated pass")
+    parser.add_argument('--engine-check', action='store_true', help="the seated engine baseline (about 3 minutes, sit still, the phone under you, needs the Switch and a phone): the shaker's own engine synth at the app's settings "
+                        "(rpm 900 to 8000 at full throttle, idle closed) played as the Switch both sides, right only, left only, the pad only and the pad with the Switch, read on the phone; nothing stored, "
+                        "raw record in engine-check-<date>.npz (--reanalyse reads it again)")
     parser.add_argument('--store', action='store_true', help="with --reanalyse: store the recomputed readings (as the pass would have)")
     parser.add_argument('--seated', action='store_true', help="the SEATED pass, started only once you sit on the chair (needs the empty-chair calibration of these controllers, and the phone): "
                         "the Switch's per-side sweep (1/4 octave, 40-340 Hz, no top tones) and the pad's ladder at the levels a drive plays, about 2 minutes, sit still; stored beside the empty chair's "
@@ -3305,8 +3311,8 @@ def main(argv=None, tools=None):
     args = parser.parse_args(argv)
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     # (seated is the default: one calibration, the driver on the chair, still. --empty is the diagnostic; the pass-only flags and --replay keep to themselves)
-    default_run = not (args.check or args.check_first or args.interact or args.no_check or args.off_ab or args.seated or args.replay is not None or args.list or args.reanalyse)
-    seated_run = not (args.empty or args.seated or args.off_ab or args.replay is not None or args.list or args.reanalyse)
+    default_run = not (args.check or args.check_first or args.interact or args.no_check or args.off_ab or args.seated or args.replay is not None or args.list or args.reanalyse or args.engine_check)
+    seated_run = not (args.empty or args.seated or args.off_ab or args.replay is not None or args.list or args.reanalyse or args.engine_check)
     if default_run and not args.empty:
         args.check_first = True
     with open(LOG, 'w') as log:
@@ -3340,13 +3346,13 @@ def main(argv=None, tools=None):
         if not any(found.values()):
             out("No seat-shaker controller found: tick the controllers on the seat shaker page first (or name one with --pad).")
             return 2
-        if not any(t and t['imu'] for t in found.values()):
+        if not args.engine_check and not any(t and t['imu'] for t in found.values()):
             out("Neither controller has a motion sensor node: nothing can be measured.")
             return 2
         phone_url = args.phone
         if not phone_url:
             try:
-                phone_url = shaker_settings(tools.config_dir() if tools is not None else os.path.join(os.path.expanduser('~'), '.config', 'oversteer'))['phone'] or None
+                phone_url = shaker_settings((tools() if callable(tools) else tools).config_dir() if tools is not None else os.path.join(os.path.expanduser('~'), '.config', 'oversteer'))['phone'] or None
             except Exception:                                # (no stored setting readable: as without one)
                 phone_url = None
             if phone_url:
@@ -3354,6 +3360,12 @@ def main(argv=None, tools=None):
         if shaker_running():
             out("The seat shaker is running: switch it off in the app first (the calibration plays the controllers itself).")
             return 2
+        if args.engine_check:
+            if args.check or args.check_first or args.interact or args.off_ab or args.seated or args.replay is not None or args.store:
+                out("--engine-check is a pass of its own: leave out --check, --check-first, --interact, --off-ab, --seated, --replay and --store.")
+                return 2
+            from . import seat_shaker_engchk
+            return seat_shaker_engchk.main(args, found, phone_url, tools, out)
         stretch = None
         if args.replay is not None:
             if tools is None:
