@@ -939,6 +939,34 @@ def test_a_soft_verdict_must_last_before_ours_is_handed_back_and_a_hard_fault_do
     assert engine2.last_stop == 'state' and levels(path2) == [0, 100]
 
 
+def test_after_a_soft_hand_back_the_same_car_resumes_within_a_fraction_of_a_second_with_a_short_glide(tmp_path):
+    engine, path, t = active(tmp_path)
+    t = run(engine, t, 5.0, hz=100.0)                    # a rate dip that lasted: handed back softly
+    assert levels() == [0, 100] and engine.last_stop == 'state' and engine._rearm == fe.SOFT_REARM
+    assert engine._soft_car == engine.model.car
+    clean = None
+    while t < 30.0 and levels().count(0) < 2:            # the stream is clean again (the classifier needs its window of good packets)
+        t = run(engine, t, 0.05)
+        if clean is None and engine._verdict.state == 'replace':
+            clean = t
+    assert levels().count(0) == 2 and engine.status.active and clean is not None
+    assert t - clean <= 0.3                              # ... and ours is back right after it says so, not REARM (2.5 s) later
+    assert engine._glide_s == fe.GLIDE_IN_SOFT and engine._soft_car is None
+    run(engine, t, fe.GLIDE_IN_SOFT + 0.5)
+    assert engine._w == 1.0
+
+
+def test_a_real_stall_or_a_hard_fault_keeps_the_long_rearm_and_the_long_glide(tmp_path):
+    engine, path, t = active(tmp_path)
+    last = t - 1 / HZ
+    engine.step(last + 0.31)
+    assert engine.last_stop == 'stall' and engine._rearm == fe.REARM and engine._soft_car is None
+    FakeDriver.log.clear()
+    engine2, path2, t2 = active(tmp_path, name='wheel2')
+    run(engine2, t2, 0.6, mz=False)
+    assert engine2.last_stop == 'state' and engine2._rearm == fe.REARM and engine2._soft_car is None
+
+
 def test_the_release_line_says_what_the_classifier_saw(tmp_path, caplog):
     import logging
     engine, path, t = active(tmp_path)

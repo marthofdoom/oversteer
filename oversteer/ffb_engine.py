@@ -3158,7 +3158,8 @@ IDLE_STATUS = Status('none', 'no-telemetry', None, 0.0, None, False, False, Fals
 
 OWNER = 'countersteer-ffb'               # the engine's name with wheel_owner
 FADE = 0.2                               # s: ours fades in and out over the driver's game_ffb_level ramp
-REARM = 2.5                              # s after any release before it may take over again
+REARM = 2.5                              # s after any release before it may take over again (a car change, a refused fit, a real stall, the user)
+SOFT_REARM = 0.1                         # s after a soft release (a gap or a rate dip that lasted SOFT_HOLD, the fit unchanged) before it takes over again
 RAW_FRESH = 0.1                          # s: a raw level whose count has not moved for longer is not the game's now
 RAW_TWO_EFFECTS = 1.0                    # s: a change of effect id within this: two constant effects, raw unusable
 QUICK_FADE = 0.1                         # s: the last value faded out when the wheel is wanted elsewhere or at quit
@@ -3206,6 +3207,8 @@ BACKOFF_COUNT = 3                        # releases within BACKOFF_WITHIN s: sta
 BACKOFF_WITHIN = 30.0
 BACKOFF_FOR = 30.0
 GLIDE_IN = 2.5                           # s: from the game's level to our model's after a take-over
+GLIDE_IN_SOFT = 0.3                      # s: ... after a soft release's quick re-engage (the same car, the fit kept: the model is already trusted)
+SOFT_RESUME = 10.0                       # s: a take-over within this of a soft release, for the same car, is a resume
 GLIDE_OUT = 0.5                          # s: from ours back to the game's level before a planned handback's crossfade
 HOLD_DECAY_FROM = 0.03                   # s without a packet: the last value starts easing down (the driver holds it 30 ms) ...
 HOLD_DECAY = 0.15                        # ... over this long ...
@@ -3411,6 +3414,9 @@ class FfbEngine:
         self._muted = False              # game_ffb_level 0 written and not yet 100 again
         self._owned = False              # holds the wheel with wheel_owner
         self._released_at = None
+        self._rearm = REARM              # the wait after the last release: SOFT_REARM after a soft one, else REARM
+        self._soft_car = None            # the car of the last soft release (a take-over for it soon after is a resume), None: no such release
+        self._glide_s = GLIDE_IN
         self._raw_count = None
         self._raw_at = None              # when game_ffb_raw's count last moved
         self._raw_wake_at = None         # monotonic: game_ffb_raw's notification woke the wait, not yet read
@@ -4358,7 +4364,7 @@ class FfbEngine:
             else:
                 self._fade_out(t, 'off' if not self._enabled else 'state',
                                self._why(verdict) if self._enabled else None)
-        elif self._phase == 'idle' and want and (self._released_at is None or t - self._released_at >= REARM) \
+        elif self._phase == 'idle' and want and (self._released_at is None or t - self._released_at >= self._rearm) \
                 and (self._backoff_until is None or t >= self._backoff_until):
             self._activate(t)
         if self._phase in ('in', 'on') and self.model.ready:
@@ -4403,7 +4409,7 @@ class FfbEngine:
             if self._handback:
                 self._w = max(self._w - dt / GLIDE_OUT, 0.0)
             else:
-                self._w = min(self._w + dt / GLIDE_IN, 1.0)
+                self._w = min(self._w + dt / self._glide_s, 1.0)
         return self._w
 
     PROV_TOL = 0.10                      # the live slope may differ from the stored one by this share
@@ -4873,7 +4879,7 @@ class FfbEngine:
         if playing and not want:
             self._fade_out(now, 'off' if not self._enabled else reason)
         elif self._phase == 'idle' and want:
-            rearm = FH_REARM if self._mode == 'forza' else REARM
+            rearm = FH_REARM if self._mode == 'forza' else self._rearm
             if self._released_at is None or now - self._released_at >= rearm:
                 self._activate(now)
 
@@ -5237,6 +5243,9 @@ class FfbEngine:
         self._phase, self._fade_at = 'in', t
         self._played_mode = self._mode
         self._w, self._glide_at, self._handback, self._soft_since = 0.0, None, False, None
+        resume = self._soft_car is not None and self._soft_car == self.model.car and self._released_at is not None and t - self._released_at <= SOFT_RESUME
+        self._glide_s = GLIDE_IN_SOFT if resume else GLIDE_IN
+        self._soft_car = None
         self._hold_f, self._hold_at, self._taken_skipped = 1.0, None, self.skipped
         self._hand.reset()
         self._hand_t = None
@@ -5317,6 +5326,8 @@ class FfbEngine:
         if (self._muted or self._played_mode != 'forza') and self._safe_game_level(100):
             self._muted = False
         self._released_at = t
+        self._rearm = SOFT_REARM if soft else REARM
+        self._soft_car = self.model.car if soft else None
         self.last_stop = reason
         if detail is None:
             logging.info("Countersteer FFB: handing the force back (%s)%s", reason, self._hand_report())
@@ -5353,6 +5364,7 @@ class FfbEngine:
         if was:
             self._log_raw_lag()
             self._released_at = now
+            self._rearm, self._soft_car = REARM, None
             if playing or self.last_stop is None:
                 self.last_stop = reason
             logging.info("Countersteer FFB: the game's force is back (%s)%s", reason, self._hand_report())
