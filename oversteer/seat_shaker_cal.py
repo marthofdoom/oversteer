@@ -181,11 +181,11 @@ def erm_curves(item):
 # asked for and not deliverable), the larger of the two games' p99s. scripts/dev/shaker-demand.py (output in shaker-demand.txt),
 # 2026-12-08, 8 captures per game (the first 180 s of each, spread over the folder; one rig, one driver). The Switch's low band
 # carries the engine part (hd_engine: firing, clunk and surge over the crossover), its high band the traction pulses (hd_traction).
-# The traction figures are large because the synth's targets saturate at a slip of 2.5 x the tyre's peak (spin, lock and slide sit
-# there for 46, 50 and 37 % of the time they play) and unsaturated the slip ratio runs to 10 and more: the share they give is the
-# floor, 0.5, and the synth's saturation (not the curve) is what keeps the shipped Switch at its 0.8 for 19 % of its traction time.
+# The synth's traction targets are logarithmic above 2.5 x the tyre's peak slip (seat_shaker.slip_target) and scaled by
+# TRACTION_HEADROOM so that the top of the real demand is the top of the range: with them the pad's strong motor is at its cap 0.04 %
+# of the time it plays, the Switch never.
 # None: not commanded in the captures (the weak motor), the shipped linear share then stays.
-DEMAND_P99_AMP = {'erm_strong': 4.45, 'erm_weak': None, 'hd_low': 0.371, 'hd_high': 16.874}
+DEMAND_P99_AMP = {'erm_strong': 0.863, 'erm_weak': None, 'hd_low': 0.371, 'hd_high': 0.9}
 
 
 def demand_mg(amplitude, slope):

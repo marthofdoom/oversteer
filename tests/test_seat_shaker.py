@@ -646,14 +646,14 @@ def test_forza_slip_sign_spin_positive_lock_negative():
     assert synth.target['spin'] > 0.5 and synth.target['lock'] == 0.0
     s.throttle, s.brake, s.speed, s.slip_ratio = 0.0, 1.0, 30.0, (-2.0, -2.0, -1.5, -1.5)
     synth.update(s)
-    assert synth.target['lock'] > 0.3 and synth.target['spin'] == 0.0
+    assert synth.target['lock'] > 0.2 and synth.target['spin'] == 0.0
 
 
 def test_rbr_lock_needs_the_brake_and_a_straight_line():
     synth = ss.Synth()
     s = frame(rpm=3000.0, throttle=0.0, brake=1.0, speed=30.0, wheels_speed=10.0, yaw_rate=0.05)
     synth.update(s)
-    assert synth.target['lock'] > 0.3
+    assert synth.target['lock'] > 0.2
     s.yaw_rate = 0.8                                           # a gravel slide: the body is turning
     synth.update(s)
     assert synth.target['lock'] == 0.0

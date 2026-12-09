@@ -2422,11 +2422,11 @@ def test_a_phone_reading_replaces_the_sensors_in_the_motors_levels_and_the_share
     live = cal.erm_motor(steps, noise)
     assert 'phone' not in plain['sensors'] and live['sensors'] == ['phone']
     assert live['full']['seat'] == pytest.approx(plain['full']['seat'] * 3.0, rel=0.05) and live['full']['phone']
-    want = ss.FEEL_MG * (1.0 + 2.0 * 16.874)
-    hd_knee = cal.knee_entry('hd_high', 0.3 * want, 2.0 * want, slope=2.0)       # the shipped demand 16.874 -> FEEL x (1 + 2 x 16.874)
+    want = ss.FEEL_MG * (1.0 + 2.0 * 0.9)
+    hd_knee = cal.knee_entry('hd_high', 0.3 * want, 2.0 * want, slope=2.0)       # the shipped demand 16.874 -> FEEL x (1 + 2 x 0.9)
     assert hd_knee['share'] == pytest.approx(0.5) and hd_knee['demand'] == pytest.approx(want)
     assert cal.hd_knees({'knee': {'low': hd_knee, 'high': {'share': 7}}}) == {'low': pytest.approx(0.5)}
-    assert cal.DEMAND_P99_AMP['erm_strong'] == 4.45 and cal.DEMAND_P99_AMP['hd_low'] == 0.371
+    assert cal.DEMAND_P99_AMP['erm_strong'] == 0.863 and cal.DEMAND_P99_AMP['hd_low'] == 0.371
     assert cal.phone_factor('057e:2009', 160.0, {'057e:2009': ((160.0, 20.0),)}) == 20.0                # this run's own factor wins
     assert cal.phone_factor('057e:2009', 137.0, {'057e:2009': ((160.0, 20.0),)}) == pytest.approx(17.86)  # a frequency it did not read: the table
 
@@ -2449,3 +2449,18 @@ def test_a_crossover_an_older_calibration_wrote_is_not_the_users():
     assert Model.seat_shaker_crossover_source(model) == ('user', 90)
     model.data.update(seat_shaker_crossover=131, seat_shaker_crossover_user=1)          # set in the GUI: theirs, even if it is the same number
     assert Model.seat_shaker_crossover_source(model) == ('user', 131)
+
+
+def test_the_traction_target_rises_on_logarithmically_past_the_old_saturation():
+    f = ss.slip_target
+    assert f(0.5) == 0.0 and f(1.0) == 0.0 and f(1.75) == pytest.approx(0.5) and f(ss.SLIP_BEND) == pytest.approx(1.0)
+    assert f(10.0) == pytest.approx(1.5, abs=1e-4)                                   # 10 x the peak: 1.5 x the old saturated level
+    eps = 1e-6
+    below = (f(ss.SLIP_BEND) - f(ss.SLIP_BEND - eps)) / eps
+    above = (f(ss.SLIP_BEND + eps) - f(ss.SLIP_BEND)) / eps
+    assert below == pytest.approx(1.0 / 1.5, rel=1e-3) and above == pytest.approx(below, rel=1e-3)      # continuous in slope at the join
+    xs = [0.9 + 0.01 * i for i in range(0, 9900)]
+    ys = [f(x) for x in xs]
+    assert all(b >= a for a, b in zip(ys, ys[1:])) and ys[-1] <= f(ss.SLIP_MAX)       # monotonic, then the safety bound
+    assert f(1e6) == f(ss.SLIP_MAX) and f(ss.SLIP_MAX) < 2.0
+    assert f(20.0) - f(10.0) == pytest.approx(f(40.0) - f(20.0), rel=0.35)               # about equal steps per doubling out there

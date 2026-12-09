@@ -29,7 +29,7 @@ from oversteer import seat_shaker_hd as sh  # noqa: E402
 LOG = os.path.expanduser('~/.cache/seat-shaker-demand/latest.log')
 GAMES = ('rbr', 'acr')
 OUTPUTS = ('erm_strong', 'erm_weak', 'hd_engine', 'hd_traction')
-CEILING = {'erm_strong': 0.999, 'erm_weak': 0.999, 'hd_engine': 0.999, 'hd_traction': 0.79}      # the level a sample counts as at its ceiling
+CEILING = {'erm_strong': 0.999, 'erm_weak': 0.999, 'hd_engine': 0.999, 'hd_traction': 0.999}      # the level a sample counts as at its ceiling
 SATURATION = {'spin': ss.TRACTION_PEAK, 'lock': ss.TRACTION_PEAK * 0.8, 'slide': ss.TRACTION_PEAK * 0.7, 'road': 0.35}
 
 
@@ -39,7 +39,7 @@ PARTS = ('spin', 'lock', 'slide', 'road')
 def amplitudes(path, seconds, raw):
     """({output: [commanded levels while commanded]}, {part: [(target, at its saturation)]}, game) of one capture. raw False:
     the shipped synth as it plays (the traction targets saturate at slip 2.5 x peak, the mixes clip at 1). raw True: the same
-    synth with the traction targets and the pad's power mix left unsaturated ((slip - 1) / 1.5 x the part's gain, no cap) and
+    synth with the pad's power mix and the Switch's levels left uncapped (the traction targets are the synth's own, see seat_shaker.slip_target and TRACTION_HEADROOM) and
     the Switch's levels summed before any cap: what the telemetry asks for before any ceiling, cap or curve. Outputs: erm_strong,
     erm_weak (the pad's motors, amplitude), hd_engine (the engine part's share for the Switch above the crossover, summed over
     firing, clunk and surge) and hd_traction (the strongest traction part, times its high share)."""
@@ -47,15 +47,6 @@ def amplitudes(path, seconds, raw):
     synth, xo = ss.Synth(), ss.ErmMapper(split=ss.SPLIT_HZ)
     synth.set_levels(1.0, 1.0)
     mapper = sh.HdMapper(compensate=False)
-    if raw:
-        shipped = synth._traction
-        gains = {'spin': ss.TRACTION_PEAK, 'lock': ss.TRACTION_PEAK * 0.8, 'slide': ss.TRACTION_PEAK * 0.7}
-
-        def unsaturated(sample):
-            shipped(sample)
-            for part, gain in gains.items():
-                synth.target[part] = max((synth.traction[part] - 1.0) / 1.5, 0.0) * gain
-        synth._traction = unsaturated
     got = {o: [] for o in OUTPUTS}
     parts_seen = {p: [] for p in PARTS}
     game, last, first = None, None, None
@@ -146,7 +137,7 @@ def main():
                 games['today'][key][o] += today[o]
             for part, values in parts_seen.items():
                 sat[part][0] += len(values)
-                sat[part][1] += sum(v >= 0.999 * SATURATION[part] for v in values)
+                sat[part][1] += sum(v >= 0.999 * SATURATION[part] / ss.TRACTION_HEADROOM for v in values)
             out('%s: %s, %s' % (os.path.basename(path), game, ' '.join('%s %d' % (o, len(raw[o])) for o in OUTPUTS)))
         out('')
         out('Commanded level while commanded, strengths 100 %%, the synth before any calibration; captures %s' % kept)
@@ -168,7 +159,7 @@ def main():
             if len(v):
                 out('    %-12s p50 %.3f  p90 %.3f  p99 %.3f  max %.3f   at its ceiling (>= %.3f) %.2f %% of the time it is commanded' % (
                     o, *np.percentile(v, [50, 90, 99]), v.max(), CEILING[o], 100.0 * float((v >= CEILING[o]).mean())))
-        out('  parts of the shipped synth at their saturation (slip over 2.5 x peak for spin, lock, slide), of the time each plays:')
+        out('  parts at or over the old saturated level (slip of 2.5 x peak or more; now carried on logarithmically), of the time each plays:')
         for part, (n, at) in sat.items():
             out('    %-6s %.2f %%  (n %d)' % (part, 100.0 * at / max(n, 1), n))
         out('DEMAND_P99_AMP = %r   # pre-ceiling p99, the larger of the games\' ' % table)

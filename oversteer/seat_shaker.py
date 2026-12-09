@@ -177,6 +177,8 @@ CYLINDERS_DEFAULT = 4
 
 ENGINE_PEAK = 0.55               # waveform amplitude (1 = the full range of a motor) of full load
 TRACTION_PEAK = 0.8
+TRACTION_HEADROOM = 1.5          # slip_target's range above its old saturated level (1.0): the real captures' pre-ceiling traction demand peaks at 1.40, the pad adds engine power to it (scripts/dev/shaker-demand.txt),
+                                 # so the top of the demand is the top of the device's range (amplitude 1) and a part at the old saturation (2.5 x peak slip) sits at 0.8 / 1.4
 # Where a real car puts each part: (seat, pedals) weights. The mono mix (pads, HD, an audio channel on 'both') is every
 # part at 1, as before zones; docs/seat-shaker-physics.md gives the reasons.
 ZONES = ('seat', 'pedals')
@@ -322,6 +324,27 @@ def _worst(values, key=abs):
 
 def _sat(x):
     return 0.0 if x <= 0.0 else 1.0 if x >= 1.0 else x
+
+
+# A traction part's level from the slip in units of the tyre's peak: a line from 1 (0) to SLIP_BEND (1, the old saturated level),
+# then a logarithm that carries on rising: 1 + SLIP_A ln(1 + (x - SLIP_BEND) / SLIP_B). Sliding friction power keeps growing with
+# the sliding speed (force x speed), and the perceived intensity of a vibration grows about logarithmically with its energy
+# (Stevens, Weber-Fechner), so a wheel at 10 x the peak slip feels harder than one at 2.5 x, but each doubling adds the same, not
+# more. Continuous in value and slope at the join (SLIP_A / SLIP_B = 1 / 1.5, the line's slope), monotonic, and SLIP_B is set so that
+# 10 x the peak gives 1.5 x the old saturated level; SLIP_MAX is a safety bound far over anything real (1.85 there).
+SLIP_BEND = 2.5
+SLIP_B = 0.20747172
+SLIP_A = SLIP_B / 1.5
+SLIP_MAX = 100.0
+
+
+def slip_target(x):
+    """The part's level (1.0 = the old saturated one) for a slip of `x` in units of the tyre's peak (the formula above)."""
+    if x <= 1.0:
+        return 0.0
+    if x <= SLIP_BEND:
+        return (x - 1.0) / 1.5
+    return 1.0 + SLIP_A * math.log1p((min(x, SLIP_MAX) - SLIP_BEND) / SLIP_B)
 
 
 class _Ring:
@@ -976,9 +999,9 @@ class Synth:
                        'spinning': ground + spin * PEAK_RATIO * max(ground, V_FLOOR) if spin > 0.0 else 0.0,
                        'braked': ground * (1.0 - min(lock * PEAK_RATIO, 1.0)) if lock > 0.0 else 0.0,
                        'lock_rate': self._lock_cycle(lock)}
-        t['spin'] = _sat((spin - 1.0) / 1.5) * TRACTION_PEAK
-        t['lock'] = _sat((lock - 1.0) / 1.5) * TRACTION_PEAK * 0.8
-        t['slide'] = _sat((slide - 1.0) / 1.5) * TRACTION_PEAK * 0.7
+        t['spin'] = slip_target(spin) * TRACTION_PEAK / TRACTION_HEADROOM
+        t['lock'] = slip_target(lock) * TRACTION_PEAK * 0.8 / TRACTION_HEADROOM
+        t['slide'] = slip_target(slide) * TRACTION_PEAK * 0.7 / TRACTION_HEADROOM
         t['abs'] = 0.5 if getattr(s, 'abs_active', None) is True else 0.0
         rumble = _worst(getattr(s, 'surface_rumble', None)) if isinstance(getattr(s, 'surface_rumble', None), (tuple, list)) \
             else _num(getattr(s, 'surface_rumble', None))

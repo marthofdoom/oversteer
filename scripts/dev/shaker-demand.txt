@@ -1,33 +1,33 @@
 20260925-203154.ovcap.gz: acr, erm_strong 10995 erm_weak 0 hd_engine 5904 hd_traction 0
-20260925-212030.ovcap.gz: acr, erm_strong 997 erm_weak 0 hd_engine 5251 hd_traction 1708
+20260925-212030.ovcap.gz: acr, erm_strong 979 erm_weak 0 hd_engine 5251 hd_traction 1674
 20260925-222302.ovcap.gz: acr, erm_strong 376 erm_weak 0 hd_engine 10439 hd_traction 0
-20261002-155356.ovcap.gz: acr, erm_strong 1076 erm_weak 0 hd_engine 3825 hd_traction 1978
-20261003-181815.ovcap.gz: acr, erm_strong 3257 erm_weak 0 hd_engine 7371 hd_traction 5469
-20261003-193057.ovcap.gz: acr, erm_strong 1447 erm_weak 0 hd_engine 10712 hd_traction 3195
-20261014-164155.ovcap.gz: acr, erm_strong 656 erm_weak 0 hd_engine 9638 hd_traction 3196
-20261015-161502.ovcap.gz: acr, erm_strong 4241 erm_weak 0 hd_engine 4882 hd_traction 612
-20261026-185716.ovcap.gz: rbr, erm_strong 3880 erm_weak 0 hd_engine 5997 hd_traction 2889
-20261026-190435.ovcap.gz: rbr, erm_strong 2691 erm_weak 0 hd_engine 4125 hd_traction 2778
-20261026-191420.ovcap.gz: rbr, erm_strong 22542 erm_weak 0 hd_engine 70618 hd_traction 18389
-20261028-203116.ovcap.gz: rbr, erm_strong 3241 erm_weak 0 hd_engine 3544 hd_traction 2312
-20261103-133906.ovcap.gz: rbr, erm_strong 30999 erm_weak 0 hd_engine 56508 hd_traction 32396
-20261103-160256.ovcap.gz: rbr, erm_strong 37443 erm_weak 0 hd_engine 58227 hd_traction 30769
-20261103-172622.ovcap.gz: rbr, erm_strong 239 erm_weak 0 hd_engine 0 hd_traction 103
+20261002-155356.ovcap.gz: acr, erm_strong 1048 erm_weak 0 hd_engine 3825 hd_traction 1936
+20261003-181815.ovcap.gz: acr, erm_strong 3242 erm_weak 0 hd_engine 7371 hd_traction 5405
+20261003-193057.ovcap.gz: acr, erm_strong 1432 erm_weak 0 hd_engine 10712 hd_traction 3129
+20261014-164155.ovcap.gz: acr, erm_strong 623 erm_weak 0 hd_engine 9638 hd_traction 3016
+20261015-161502.ovcap.gz: acr, erm_strong 4228 erm_weak 0 hd_engine 4882 hd_traction 597
+20261026-185716.ovcap.gz: rbr, erm_strong 3819 erm_weak 0 hd_engine 5997 hd_traction 2854
+20261026-190435.ovcap.gz: rbr, erm_strong 2605 erm_weak 0 hd_engine 4125 hd_traction 2757
+20261026-191420.ovcap.gz: rbr, erm_strong 21293 erm_weak 0 hd_engine 70618 hd_traction 17685
+20261028-203116.ovcap.gz: rbr, erm_strong 3154 erm_weak 0 hd_engine 3544 hd_traction 2256
+20261103-133906.ovcap.gz: rbr, erm_strong 29068 erm_weak 0 hd_engine 56508 hd_traction 31891
+20261103-160256.ovcap.gz: rbr, erm_strong 35963 erm_weak 0 hd_engine 58227 hd_traction 29962
+20261103-172622.ovcap.gz: rbr, erm_strong 234 erm_weak 0 hd_engine 0 hd_traction 93
 20261103-214640.ovcap.gz: rbr, erm_strong 136 erm_weak 0 hd_engine 0 hd_traction 0
 
 Commanded level while commanded, strengths 100 %, the synth before any calibration; captures {'rbr': 8, 'acr': 8}
   pre-ceiling (traction targets and mixes unsaturated, nothing capped):
-    erm_strong   p50 0.154  p90 1.764  p99 4.315  max 6.213   (n 124216; p99 per game rbr 4.450 acr 1.139)
+    erm_strong   p50 0.133  p90 0.686  p99 0.852  max 1.099   (n 119195; p99 per game rbr 0.863 acr 0.341)
     erm_weak     none
     hd_engine    p50 0.213  p90 0.351  p99 0.371  max 0.503   (n 257041; p99 per game rbr 0.371 acr 0.368)
-    hd_traction  p50 0.224  p90 2.841  p99 14.343  max 26.210   (n 105794; p99 per game rbr 14.071 acr 16.874)
+    hd_traction  p50 0.139  p90 0.752  p99 0.887  max 0.934   (n 103255; p99 per game rbr 0.884 acr 0.900)
   as shipped today (saturated, capped):
-    erm_strong   p50 0.149  p90 0.804  p99 0.930  max 1.000   at its ceiling (>= 0.999) 0.37 % of the time it is commanded
+    erm_strong   p50 0.133  p90 0.686  p99 0.852  max 1.000   at its ceiling (>= 0.999) 0.04 % of the time it is commanded
     hd_engine    p50 0.213  p90 0.351  p99 0.370  max 0.375   at its ceiling (>= 0.999) 0.00 % of the time it is commanded
-    hd_traction  p50 0.170  p90 0.800  p99 0.800  max 0.800   at its ceiling (>= 0.790) 18.94 % of the time it is commanded
-  parts of the shipped synth at their saturation (slip over 2.5 x peak for spin, lock, slide), of the time each plays:
-    spin   46.12 %  (n 48066)
-    lock   49.66 %  (n 19017)
-    slide  36.70 %  (n 66140)
+    hd_traction  p50 0.139  p90 0.752  p99 0.888  max 0.934   at its ceiling (>= 0.999) 0.00 % of the time it is commanded
+  parts at or over the old saturated level (slip of 2.5 x peak or more; now carried on logarithmically), of the time each plays:
+    spin   46.86 %  (n 47324)
+    lock   50.42 %  (n 18722)
+    slide  37.56 %  (n 64624)
     road   0.00 %  (n 0)
-DEMAND_P99_AMP = {'erm_strong': 4.45, 'hd_engine': 0.371, 'hd_traction': 16.874}   # pre-ceiling p99, the larger of the games' 
+DEMAND_P99_AMP = {'erm_strong': 0.863, 'hd_engine': 0.371, 'hd_traction': 0.9}   # pre-ceiling p99, the larger of the games' 
