@@ -266,14 +266,32 @@ def hd_floors(item):
     return clean_floors((item or {}).get('floors'))
 
 
-def hd_limits(item):
+def hd_limits(item, side=None):
     """A Switch controller's measured amplitude limits ([[Hz, limit or None]]) for seat_shaker_hd.HdMapper(limits=);
-    () where not measured."""
+    () where not measured. The sweep's per-side check of the ladder's top ('sweep_sides': {left, right, both: {'limits': [[Hz, limit, onset,
+    mg]]}}) is in it too: with `side`, that side's rows; without, the lowest limit at each frequency over every side (what both actuators
+    playing together must stay under). Files without the sweep read as before."""
     from .seat_shaker_hd import clean_limits
     try:
-        return clean_limits([row[:2] for row in (item or {}).get('limits') or ()])
-    except TypeError:
+        rows = {}
+        for hz, limit in [row[:2] for row in (item or {}).get('limits') or ()]:
+            rows[hz] = limit
+    except (TypeError, ValueError, AttributeError, IndexError):
         return ()
+    ladder = dict(rows)
+    try:
+        sides = (item or {}).get('sweep_sides') or {}
+        for name in ((side,) if side else tuple(sides)):
+            for row in (sides.get(name) or {}).get('limits') or ():
+                hz, limit = row[0], row[1]
+                if limit is not None and (rows.get(hz) is None or limit < rows[hz]):
+                    rows[hz] = limit
+        return clean_limits(sorted(rows.items(), key=lambda kv: kv[0]))
+    except (TypeError, ValueError, AttributeError, IndexError):          # (a malformed sweep part leaves the ladder's own limits)
+        try:
+            return clean_limits(sorted(ladder.items(), key=lambda kv: kv[0]))
+        except (TypeError, ValueError):
+            return ()
 
 
 def hd_own(item):
@@ -340,7 +358,30 @@ def erm_speeds(item):
     except (TypeError, ValueError, KeyError, AttributeError):
         return None
     rows = sorted(set(rows))
+    if any(b[1] < 0.97 * a[1] for a, b in zip(rows, rows[1:])):          # (a speed that falls as the magnitude rises is a table mixing two sensors' readings)
+        return None
     return tuple(rows) if len(rows) >= 2 else None
+
+
+def erm_model(item, motor):
+    """A motor's stored dynamic model (calibration's 'erm_model': seat_shaker_erm.ErmModel with its per-rate corrections in `.rates`), or None
+    where it was not measured or is not whole. `motor`: 'strong', 'weak' or its index. Where the pad has a usable seated pass (item['seated']['motors'][name]
+    ['steps']) the model's output map and top drive are the seated ones (a driver damps the empty mount's resonance; the empty chair's peak would cap
+    the drive too low); a file without one reads as the empty chair's. For the synth, later."""
+    name = MOTORS[motor] if isinstance(motor, int) and motor in (0, 1) else motor
+    entry = ((item or {}).get('erm_model') or {}).get(name) if isinstance(item, dict) and isinstance((item or {}).get('erm_model'), dict) else None
+    if not isinstance(entry, dict):
+        return None
+    from .seat_shaker_erm import ErmModel, with_seated
+    model = ErmModel.from_dict(entry)
+    if model is None or model.motor != name:
+        return None
+    try:
+        seated = ((item.get('seated') or {}).get('motors') or {}).get(name) or {}
+        empty = ((item.get('motors') or {}).get(name) or {}).get('steps')
+        return with_seated(model, empty, seated.get('steps'))
+    except (AttributeError, TypeError, KeyError):
+        return model
 
 
 def clunk_on_erm(item):
@@ -441,25 +482,26 @@ TONE_SEARCH = 0.015              # the fitted sine's frequency is looked for thi
 TONE_TRIES = 31
 
 
-def tone(stream, hz, what='a', search=None):
+def tone(stream, hz, what='a', search=None, tries=None):
     """The RMS (three axes) of the sine of `hz` in a window, fitted on the sample times with a mean and a slope: where
     `hz` is over Nyquist this is its folded line, exactly. The controller's clock, the sensor's and the time stamps
     (hid-nintendo makes its own up from the reports' mean interval) do not agree to better than a part in a hundred
     or so, so the best fit within TONE_SEARCH of `hz` is taken (the rest is fitted the same way, so the noise it is
     compared with is as large). None where the window is too short or the fit cannot tell the sine from the mean (a
     fold onto 0 Hz or Nyquist: clear_frequency avoids those). `search`: the frequency range to look in (default
-    TONE_SEARCH)."""
+    TONE_SEARCH); `tries`: how many frequencies are tried across it (default TONE_TRIES)."""
     import numpy as np
     if stream is None or len(stream) < 16:
         return None
     t = stream.t - stream.t.mean()
     x = getattr(stream, what)
     span = max(float(np.ptp(t)), 1e-9)
+    tries = tries or TONE_TRIES
     best = None
-    for k in range(TONE_TRIES):
-        w = 2.0 * math.pi * hz * (1.0 + (TONE_SEARCH if search is None else search) * (2.0 * k / (TONE_TRIES - 1) - 1.0))
+    for k in range(tries):
+        w = 2.0 * math.pi * hz * (1.0 + (TONE_SEARCH if search is None else search) * (2.0 * k / (tries - 1) - 1.0))
         basis = np.stack([np.sin(w * t), np.cos(w * t), np.ones_like(t), t / span], axis=1)
-        if k == TONE_TRIES // 2 and np.linalg.cond(basis) > 20.0:
+        if k == tries // 2 and np.linalg.cond(basis) > 20.0:
             return None
         coef = np.linalg.lstsq(basis, x, rcond=None)[0]
         value = float(np.sqrt(0.5 * (coef[0] ** 2 + coef[1] ** 2).sum()))
@@ -880,7 +922,7 @@ def noise_of(stream, pieces=6):
             'rate': sample_rate(stream), 'n': len(stream)}
 
 
-def tone_noise(stream, hz, piece_s, search=None):
+def tone_noise(stream, hz, piece_s, search=None, tries=None):
     """The noise a fitted sine of `hz` must clear in a window of `piece_s`: the largest fit over the rest cut in
     pieces that long (a fit over the whole rest averages the noise down, by the root of how many times longer it is).
     None where no piece can be fitted."""
@@ -888,7 +930,7 @@ def tone_noise(stream, hz, piece_s, search=None):
         return None
     t0, t1 = float(stream.t[0]), float(stream.t[-1])
     pieces = max(int((t1 - t0 + 1e-6) / piece_s), 1)
-    fits = [tone(stream.cut(t0 + i * piece_s, t0 + (i + 1) * piece_s + (1e-6 if i == pieces - 1 else 0.0)), hz, search=search)
+    fits = [tone(stream.cut(t0 + i * piece_s, t0 + (i + 1) * piece_s + (1e-6 if i == pieces - 1 else 0.0)), hz, search=search, tries=tries)
             for i in range(pieces)]
     fits = [f for f in fits if f is not None]
     return max(fits) if fits else None
@@ -1421,6 +1463,139 @@ def store(results, pair=None, now=None):
     data['pending'] = pending
     save(data)
     return data
+
+
+# -- the phone's accelerometer over its Nyquist frequency and a motor's pitch (docs/dev/sensor-phone.md) --
+
+NYQUIST_BAND = 12.0              # Hz: a tone this near half the phone's rate is refused (its alias lies on the tone's own line)
+RATE_BAND = 20.0                 # Hz: and this near the rate (the alias lands near 0 Hz, in the gravity and the drift)
+SWEEP_SEARCH, SWEEP_TRIES = 0.03, 121    # the sweep's fit scans the played frequency x 0.97 .. 1.03 (the Switch plays about 1.4 % low) in 0.05 % steps (61 left 6 % of scalloping at 340 Hz)
+SPIN_RANGE = (15.0, 120.0)        # Hz: where a motor's spin frequency is looked for
+SPIN_PEAK = 0.2                   # a spin line is a candidate from this share of the strongest line, and its harmonics from SPIN_HARMONIC of it
+SPIN_HARMONIC = 0.1
+PITCH_BAND = 0.1                 # the pitch has settled where it stays within this share of its final value
+PITCH_FRAME_S, PITCH_WINDOW_S = 0.05, 0.25      # (27 Hz needs a quarter of a second to be a line)
+
+
+def acc_table(points, amp_ref, rate):
+    """The Switch's response table of one way of playing: [[Hz, mg at amplitude `amp_ref`, source]] rising. `points`: [{'hz', 'amp', 'acc' (mg
+    RMS on the phone or None), 'why' ('nyquist' where the reading is refused near half the rate or the rate, 'noise' where it is under SNR_MIN x
+    the phone's noise)}]; the response is taken as linear in amplitude (each is scaled from its own, which a measured limit may lower). Source 'acc' (under half the rate),
+    'acc_alias' (over it: fitted at the true frequency with the real sample times, continuous across Nyquist), 'nyquist' (refused), 'unseen'."""
+    table = []
+    for p in sorted(points, key=lambda p: p['hz']):
+        scale = amp_ref / p['amp'] if p['amp'] else 0.0
+        if p.get('acc'):
+            table.append([p['hz'], p['acc'] * scale, 'acc' if p['hz'] < rate / 2.0 else 'acc_alias'])
+        else:
+            table.append([p['hz'], None, 'nyquist' if p.get('why') == 'nyquist' else 'unseen'])
+    return table
+
+
+def acc_floors(table, amp_ref, limit_hz):
+    """The floors over half the phone's rate ([[Hz, floor, flags]]) from the rows of source 'acc_alias' at `limit_hz` or over: the amplitude that
+    delivers FEEL_MG (a line through 0), at most FLOOR_MAX: where `amp_ref`'s response is not enough the floor is FLOOR_MAX and the flags have 'unfeelable'."""
+    from .seat_shaker_hd import FLOOR_MAX
+    out = []
+    for hz, mg, source in table:
+        if source != 'acc_alias' or hz < limit_hz or not mg:
+            continue
+        need = amp_ref * ss.FEEL_MG / mg
+        out.append([hz, round(min(need, FLOOR_MAX), 3), ['phone'] if need <= FLOOR_MAX else ['phone', 'unfeelable']])
+    return out
+
+
+def pitch_of(x, rate, low=SPIN_RANGE[0], high=SPIN_RANGE[1]):
+    """(the spin frequency in Hz, the line's height over the spectrum's median) in a window of samples (n, or n x axes: the axes' spectra added in
+    power), or (None, None): the lowest strong line of `low`..`high` with its 2x or 3x also there (a motor's vibration is rich in harmonics), else the
+    strongest line; the line from a zero-padded spectrum, refined by a parabola and by the harmonics' (each is as sharp relatively)."""
+    import numpy as np
+    x = None if x is None else np.asarray(x, float)
+    if x is None or len(x) < 24 or not rate:
+        return None, None
+    x = x.reshape(len(x), -1)
+    x = x - x.mean(axis=0)
+    w = np.hanning(len(x))
+    size = 1 << int(math.ceil(math.log2(len(x) * 8)))
+    amp = np.sqrt((np.abs(np.fft.rfft(x * w[:, None], size, axis=0)) ** 2).sum(axis=1)) * 2.0 / w.sum()
+    freqs = np.fft.rfftfreq(size, 1.0 / rate)
+    keep = (freqs >= low) & (freqs <= min(400.0, rate / 2.0))
+    if not keep.any():
+        return None, None
+    top, floor = float(amp[keep].max()), float(np.median(amp[keep]))
+    if top <= 0.0 or floor <= 0.0:
+        return None, None
+    peaks = [k for k in np.nonzero(keep)[0] if 0 < k < len(amp) - 1 and amp[k] >= amp[k - 1] and amp[k] > amp[k + 1]]
+
+    def near(g):
+        pick = (freqs >= 0.92 * g) & (freqs <= 1.08 * g) & (freqs <= rate / 2.0)
+        return float(amp[pick].max()) if pick.any() else 0.0
+    candidates = [k for k in peaks if low <= freqs[k] <= high and amp[k] >= SPIN_PEAK * top]
+    pick = None
+    for k in candidates:
+        if max(near(2.0 * freqs[k]), near(3.0 * freqs[k])) >= SPIN_HARMONIC * top:
+            pick = k
+            break
+    if pick is None and candidates:
+        pick = max(candidates, key=lambda k: amp[k])
+        if amp[pick] < 0.5 * top:
+            return None, None
+    if pick is None:
+        return None, None
+
+    def refined(k):
+        a, b, c = (math.log(max(float(amp[k + d]), 1e-30)) for d in (-1, 0, 1))
+        shift = 0.5 * (a - c) / (a - 2.0 * b + c) if a - 2.0 * b + c else 0.0
+        return float((k + max(-1.0, min(1.0, shift))) * rate / size)
+    base, height = refined(pick), float(amp[pick]) / floor
+    parts = [(float(amp[pick]), base)]
+    for n in (2, 3):
+        around = np.nonzero((freqs >= 0.92 * n * base) & (freqs <= 1.08 * n * base) & (freqs <= rate / 2.0))[0]
+        inner = [k for k in around if 0 < k < len(amp) - 1 and amp[k] >= amp[k - 1] and amp[k] > amp[k + 1]]
+        if inner:
+            k = max(inner, key=lambda k: amp[k])
+            if amp[k] >= SPIN_HARMONIC * top:
+                parts.append((float(amp[k]), refined(k) / n))
+    return sum(w * f for w, f in parts) / sum(w for w, _f in parts), height
+
+
+def spin_hz(stream):
+    """(a motor's spin frequency, its height over the spectrum) in a Stream's window (the three axes together), or (None, None) where there is none
+    clear (SNR_MIN x the spectrum's median)."""
+    if stream is None or len(stream) < 24:
+        return None, None
+    hz, ratio = pitch_of(stream.a, sample_rate(stream))
+    return (hz, ratio) if hz is not None and ratio >= SNR_MIN else (None, None)
+
+
+def pitch_track(stream, t0, t1, frame=PITCH_FRAME_S, window=PITCH_WINDOW_S):
+    """[(time, Hz)] rising: the spin frequency (spin_hz) in frames of `window` s every `frame` s of the Stream between t0 and t1."""
+    out, t = [], t0
+    while t + window <= t1 + 1e-9:
+        hz, _r = spin_hz(stream.cut(t, t + window))
+        if hz is not None:
+            out.append((t + window / 2.0, hz))
+        t += frame
+    return out
+
+
+def pitch_settle(track, t_step, t_end=None):
+    """Seconds from `t_step` until the pitch of `track` ([(time, Hz)]) stays within PITCH_BAND of its final value (the median of
+    the last three frames before `t_end`, the next step): 0 where it moved by less than that; None with too few frames, or where it
+    had not settled by the end."""
+    after = [(t, h) for t, h in track if t >= t_step and (t_end is None or t < t_end)]
+    before = [h for t, h in track if t < t_step][-3:]
+    if len(after) < 4 or not before:
+        return None
+    final = sorted(h for _t, h in after[-3:])[1]
+    if abs(final - sorted(before)[len(before) // 2]) <= PITCH_BAND * final:
+        return 0.0
+    late = [i for i, (_t, h) in enumerate(after) if abs(h - final) > PITCH_BAND * final]
+    if not late:
+        return 0.0
+    if late[-1] >= len(after) - 3:
+        return None
+    return float(after[late[-1] + 1][0] - t_step)
 
 
 # -- a mouse as a vibration sensor (a developer's aid: scripts/dev-sensor-mouse.sh, docs/dev/sensor-mouse.md) --

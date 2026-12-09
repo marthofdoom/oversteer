@@ -337,7 +337,8 @@ class FakeRig:
         corner = self.lowpass.get(sensor)
         return 1.0 if not corner else 1.0 / np.sqrt(1.0 + (hz / corner) ** 2)
 
-    def hold(self, seconds, strong=0.0, weak=0.0, side=None):
+    def hold(self, seconds, strong=0.0, weak=0.0, side=None, pair=None):
+        side = side or (pair and (pair[0] or pair[1]))               # (the sweep's actuators one at a time: one of them is as good as both here)
         if (strong or weak or side) and seconds > run.MAX_ON:
             raise ValueError("a test signal longer than MAX_ON")
         self.holds.append((seconds, strong, weak, side))

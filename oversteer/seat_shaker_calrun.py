@@ -21,7 +21,10 @@ rests at least as long as it ran: the 50 % duty its makers' life tests run at):
    signal first (the repeat spread; a step that is not linear is played once more before it counts). A frequency is first moved off the folds that a
    sensor cannot read (seat_shaker_cal.clear_frequency) and measured as the frequency the controller really plays
    (its 1/32-octave step).
-About three minutes. Ctrl-C (or any error) silences everything on the way out.
+4. With the phone (always, in a calibration): the Switch's low band at 0.9 over 40 to 340 Hz in sixth-octave steps, each actuator alone and both
+   (the tones the phone would refuse are not played), the top of the ladder (1.0) per side at the ladder's frequencies, 178 and 260 Hz, and a
+   pitch step of each ERM motor (PITCH_SEGMENTS, one MAX_ON of drive and as long a rest); all read on the phone's accelerometer afterwards.
+About five minutes. Ctrl-C (or any error) silences everything on the way out.
 
 Without a sensor (an old proxy service, a controller without one) the outputs that have none are measured on the
 other controller's sensor only; with no sensor at all nothing is stored."""
@@ -45,10 +48,21 @@ ERM_ON, ERM_OFF, MEASURE_S = 1.0, 1.0, 0.5
 ERM_COARSE = tuple(round(0.1 * i, 3) for i in range(1, 11))
 ERM_FINE = 0.025
 HD_ON, HD_OFF, HD_MEASURE_S = 0.5, 0.25, 0.3
-HD_AMPS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.98)       # rising gently; a frequency's ladder ends at the first step that is not linear
+HD_AMPS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)       # rising gently; a frequency's ladder ends at the first step that is not linear
 HD_REPEATS, HD_REPEAT_AMP = 3, 0.2                # (before the sweep: an amplitude every ladder passes early)
 HD_LOW = (41.0, 50.0, 63.0, 80.0, 100.0, 126.0, 160.0, 200.0, 250.0, 320.0)
 HD_HIGH = (160.0, 320.0, 640.0)
+# the phone's accelerometer beyond its Nyquist frequency: the Switch's low band at a fixed amplitude over the whole playable range, each actuator
+# alone and both, fitted at the true frequency with the real sample times; a motor's spin frequency from it, and the time its pitch takes to settle after a step of its drive
+SWEEP_AMP = 0.9                                   # the sweep's amplitude: the ladder's in-game level (under a measured limit where there is one)
+SWEEP_GRID = tuple(40.0 * 2.0 ** (i / 6.0) for i in range(19)) + (340.0,)       # 40 .. 340 Hz in 1/6 octaves (the ladder's own frequencies are added)
+SWEEP_NEAR = 1.03                                 # two frequencies this close are one tone
+SWEEP_READ = (0.3, 0.1)                           # s into a tone the reading starts, and s before its end it stops
+TOP_READ = (0.15, 0.05)                           # the same for a tone at the ladder's top (HD_ON long)
+LIMIT_AT = (178.0, 260.0)                          # Hz added to the ladder's frequencies for the top check (the resonance, and one over Nyquist)
+SWEEP_MODES = ('left', 'right', 'both')           # the Switch's actuators played alone and together (their phases are free-running: both is not their sum)
+PITCH_STEPS = ((0.4, 1.0), (0.7, 1.0))            # (low, high) drive of the strong and the weak motor for the pitch step
+PITCH_SEGMENTS = (0.4, 0.6, 0.5)                  # s low, high, low again: together MAX_ON (one run of drive), then as long a rest
 
 # the check before a calibration (check): short and gentle
 CHECK_STAMP = os.path.expanduser('~/.cache/seat-shaker-calibrate/check-passed')
@@ -541,10 +555,11 @@ class Rig:
             self.hd.close(wait=True)
         self.erm = self.hd = None
 
-    def hold(self, seconds, strong=0.0, weak=0.0, side=None):
+    def hold(self, seconds, strong=0.0, weak=0.0, side=None, pair=None):
         """Drive for `seconds`: the ERM motors at (strong, weak), the Switch's actuators at `side` ((low Hz, amplitude,
-        high Hz, amplitude) or None: silent). Returns when it started."""
-        if (strong or weak or side) and seconds > MAX_ON:
+        high Hz, amplitude) or None: silent), or `pair` (left's side, right's side: each actuator on its own, the free-running
+        phases of the two making 'both' something other than their sum). Returns when it started."""
+        if (strong or weak or side or pair) and seconds > MAX_ON:
             raise ValueError("a test signal longer than MAX_ON")
         start = self.clock()
         if self.erm is not None:
@@ -557,8 +572,27 @@ class Rig:
             if self.erm is not None:
                 self.erm.set(strong, weak, now)              # (unchanged: nothing is written, but an off is sent again once)
             if self.hd is not None:
-                self.hd.set(side, side, now)
+                self.hd.set(*(pair or (side, side)), now)
             time.sleep(min(0.004, end - now))
+
+    def play(self, index, drive, dt):
+        """One ERM motor (0 strong, 1 weak) driven by the requests `drive` (0..1), one per `dt` s, the other off; at most MAX_ON in all.
+        Returns when it started. (A rhythm: seat_shaker_erm.plan.)"""
+        if len(drive) * dt > MAX_ON + 1e-9:
+            raise ValueError("a test signal longer than MAX_ON")
+        start = self.clock()
+        for k, u in enumerate(drive):
+            due = start + k * dt
+            while True:
+                now = self.clock()
+                if now >= due:
+                    break
+                time.sleep(min(0.002, due - now))
+            if now - start >= MAX_ON:                    # (a late pass: the clock, not the count, bounds the drive)
+                break
+            if self.erm is not None:
+                self.erm.set(*((u, 0.0) if index == 0 else (0.0, u)), now)
+        return start
 
     def silence(self):
         for stop in ((lambda: self.erm.set(0.0, 0.0, self.clock())) if self.erm is not None else None,
@@ -701,7 +735,8 @@ def _f(value, digits=3):
 
 
 def _erm_motor(rig, index, noise, rates, out):
-    """One motor's sweep; its entry (seat_shaker_cal.erm_motor) with 'clunk_share', 'rise_63' and 'fall_37' at its start."""
+    """One motor's sweep; its entry (seat_shaker_cal.erm_motor) with 'clunk_share', 'rise_63' and 'fall_37' at its start; with the
+    phone's accelerometer each step's spin frequency is its own and a pitch step is played (_pitch_step; read after the run in run())."""
     own_noise = {'own': noise.get('erm'), 'far': noise.get('hd')}
     steps = [_erm_step(rig, index, m, noise, rates, out) for m in ERM_COARSE]
     coarse = cal.erm_motor(steps, own_noise)
@@ -725,7 +760,49 @@ def _erm_motor(rig, index, noise, rates, out):
     at_start = next((s for s in motor['steps'] if motor['start'] is not None and s['m'] >= motor['start'] - 1e-9), {})
     motor.update(clunk_share=at_start.get('clunk'), rise_63=(at_start.get('rise') or {}).get('0.63'),
                  fall_37=at_start.get('fall'))
+    if getattr(rig, 'phone', None) is not None:
+        _pitch_step(rig, index, out)
     return motor
+
+
+def _pitch_step(rig, index, out):
+    """Plays a motor's pitch step: PITCH_STEPS' low drive, then high, then low again (PITCH_SEGMENTS s each, together one MAX_ON of drive), then a rest as
+    long as it ran (the duty its makers' life tests run at); the times are kept in rig.pitch_steps[index] for the phone's record (_pitch_results).
+    The motors are silenced where anything raises."""
+    low, high = PITCH_STEPS[index]
+    drive = lambda m: {'strong': m, 'weak': 0.0} if index == 0 else {'strong': 0.0, 'weak': m}
+    try:
+        starts = [rig.hold(seconds, **drive(m)) for seconds, m in zip(PITCH_SEGMENTS, (low, high, low))]
+        rig.hold(sum(PITCH_SEGMENTS))
+    finally:
+        _silence(rig)
+    if getattr(rig, 'pitch_steps', None) is None:
+        rig.pitch_steps = {}
+    rig.pitch_steps[index] = {'starts': starts, 'end': starts[-1] + PITCH_SEGMENTS[-1], 'drive': (low, high)}
+    out("  {} pitch step {:.2f} -> {:.2f} -> {:.2f} played".format(cal.MOTORS[index], low, high, low))
+
+
+def _silence(rig):
+    """The outputs silent (a rig without the method, a test's, has nothing to silence)."""
+    stop = getattr(rig, 'silence', None)
+    if stop is not None:
+        stop()
+
+
+def _pitch_results(rig, phone, out):
+    """{motor index: {'pitch_settle': {'up', 'down'} (s to within cal.PITCH_BAND of the final pitch, None where not seen), 'pitch_settle_s': the larger of
+    the two or None}} from the phone's record of the pitch steps, in windows of cal.PITCH_WINDOW_S (0.25 s: the 27 Hz of the strong motor needs it, and
+    blurs the time by about that much). Validated on synthetic motors only: the figure is trusted after a hardware run."""
+    done = {}
+    for index, step in sorted((getattr(rig, 'pitch_steps', None) or {}).items()):
+        track = cal.pitch_track(phone['stream'], step['starts'][0], step['end'])
+        settle = {'up': cal.pitch_settle(track, step['starts'][1], step['starts'][2]), 'down': cal.pitch_settle(track, step['starts'][2])}
+        seen = [v for v in settle.values() if v is not None]
+        done[index] = {'pitch_settle': settle, 'pitch_settle_s': max(seen) if seen else None}
+        out("  {} pitch step {:.2f} -> {:.2f} -> {:.2f}: {} Hz at the start, settles in {} s going up, {} s coming down ({} frames)".format(
+            cal.MOTORS[index], step['drive'][0], step['drive'][1], step['drive'][0], _f(track[0][1] if track else None, 1), _f(settle['up'], 2),
+            _f(settle['down'], 2), len(track)))
+    return done
 
 
 def _hd_band(rig, band, frequencies, rest, noise, rates, spread, out):
@@ -818,6 +895,147 @@ def _hd_limits(bands):
     return [[hz, None if onset is None else round(LIMIT_MARGIN * onset, 3), onset] for hz, onset in sorted(table.items())]
 
 
+def _phone_rate(rig):
+    """The phone's accelerometer rate as it records now, or None (Phone.measured_rate)."""
+    ask = getattr(getattr(rig, 'phone', None), 'measured_rate', None)
+    try:
+        return ask() if ask is not None else None
+    except Exception:
+        return None
+
+
+def _sweep_frequencies(rate=None):
+    """The Switch's low band frequencies the sweep plays, played_hz, rising: SWEEP_GRID, HD_LOW and LIMIT_AT, those within SWEEP_NEAR of the one before left
+    out, and (with the phone's measured `rate`) those it would refuse (phone_module.tone_line: near half the rate or the rate), which are not played."""
+    out = []
+    for hz in sorted({played_hz(h, 'low') for h in SWEEP_GRID + HD_LOW + LIMIT_AT}):
+        if (not out or hz > out[-1] * SWEEP_NEAR) and not (rate and phone_module.tone_line(hz, rate)[1]):
+            out.append(hz)
+    return out
+
+
+def _sweep_amp(limits, hz):
+    """SWEEP_AMP, or the limit of the nearest frequency of the ladder's `limits` ([[Hz, limit or None, onset]]) where that is lower."""
+    near = min(((abs(math.log(hz / f)), a) for f, a, _o in limits or ()), key=lambda row: row[0], default=None)
+    return SWEEP_AMP if near is None or near[1] is None else min(SWEEP_AMP, near[1])
+
+
+def _tone_sweep(rig, limits, out, rate=None):
+    """The Switch's low band at a fixed amplitude (SWEEP_AMP, under the ladder's limit near that frequency) at every _sweep_frequencies(rate), each of
+    SWEEP_MODES (left alone, right alone, both), one tone of MAX_ON each with HD_OFF between. Then the top of the ladder per side: one tone of HD_ON at
+    AMP_CEILING at the ladder's frequencies and LIMIT_AT (is 0.9 to 1.0 linear on this unit?), except where the sweep's own amplitude is held under a
+    ladder limit (`limits` [[Hz, limit, onset]]: _sweep_amp, the nearest ladder frequency, the ladder plays cleared ones). Returns [{'hz', 'mode', 'amp', 'window' (the part of the tone that is read: SWEEP_READ, TOP_READ), 'top'}]; the
+    phone reads them after the run. The outputs are silenced where anything raises."""
+    from .seat_shaker_hd import AMP_CEILING, RESONANCE
+    sweep = []
+    freqs = _sweep_frequencies(rate)
+
+    def play(hz, amp, mode, seconds, read, **extra):
+        side = (hz, amp, RESONANCE[1], 0.0)
+        t_on = rig.hold(seconds, pair=(side if mode != 'right' else None, side if mode != 'left' else None))
+        rig.hold(HD_OFF)
+        sweep.append(dict({'hz': hz, 'mode': mode, 'amp': amp, 'window': (t_on + read[0], t_on + seconds - read[1])}, **extra))
+    try:
+        for hz in freqs:
+            for mode in SWEEP_MODES:
+                play(hz, round(_sweep_amp(limits, hz), 3), mode, MAX_ON, SWEEP_READ)
+        wanted = [hz for hz in freqs if any(max(hz, h) / min(hz, h) < 1.04 for h in tuple(played_hz(x, 'low') for x in HD_LOW) + LIMIT_AT)
+                  and _sweep_amp(limits, hz) >= SWEEP_AMP]           # (where the sweep's own tone is already held under a limit, the top is no question)
+        for hz in wanted:
+            for mode in SWEEP_MODES:
+                play(hz, AMP_CEILING, mode, HD_ON, TOP_READ, top=True)
+    finally:
+        _silence(rig)
+    out("  sweep: {} tones played ({} frequencies x {}, and {} at the top, {:.2f}), read on the phone".format(
+        len(sweep), len(freqs), len(SWEEP_MODES), len(wanted) * len(SWEEP_MODES), AMP_CEILING))
+    return sweep
+
+
+def _read_tone(item, phone):
+    """(mg RMS or None, SNR or None, why not: 'nyquist' or 'noise' or None) of a sweep tone on the phone: the fit at its true frequency."""
+    hz, window = item['hz'], item['window']
+    if phone_module.tone_line(hz, phone['rate'])[1]:
+        return None, None, 'nyquist'
+    fitted = cal.tone(phone['stream'].cut(*window), hz, search=cal.SWEEP_SEARCH, tries=cal.SWEEP_TRIES)
+    floor = cal.tone_noise(phone['rest'], hz, window[1] - window[0], search=cal.SWEEP_SEARCH, tries=cal.SWEEP_TRIES)
+    ratio = cal.snr(fitted, floor)
+    if fitted is not None and cal.measurable(fitted, floor):
+        return fitted / cal.G * 1000.0, ratio, None
+    return None, ratio, 'noise'
+
+
+def _encoded(amplitude):
+    """The amplitude the controller really plays for `amplitude` (its nearest step, never over AMP_CEILING)."""
+    from .seat_shaker_hd import amp_step, amp_step_amplitude
+    return amp_step_amplitude(amp_step(amplitude))
+
+
+def _sweep_limits(sweep, mode, phone, out):
+    """[[Hz, amplitude limit or None, the amplitude the response stopped being linear from or None, [mg at SWEEP_AMP, mg at AMP_CEILING] or None]] of one
+    way of playing: the response at AMP_CEILING against SWEEP_AMP's, on the line through 0: under it by more than cal.NONLINEAR, the onset is
+    AMP_CEILING and the limit LIMIT_MARGIN x that (seat_shaker_hd); None where either tone is not read."""
+    from .seat_shaker_hd import AMP_CEILING, LIMIT_MARGIN
+    top = {i['hz']: i for i in sweep if i['mode'] == mode and i.get('top')}
+    base = {i['hz']: i for i in sweep if i['mode'] == mode and not i.get('top')}
+    table = []
+    for hz in sorted(top):
+        low, high = _read_tone(base[hz], phone)[0] if hz in base else None, _read_tone(top[hz], phone)[0]
+        if not low or not high:
+            table.append([hz, None, None, None])
+            continue
+        expected = _encoded(AMP_CEILING) / _encoded(base[hz]['amp'])           # (the controller plays steps: 1.0 is 0.981)
+        onset = AMP_CEILING if high < (1.0 - cal.NONLINEAR) * low * expected else None
+        table.append([hz, None if onset is None else round(LIMIT_MARGIN * onset, 3), onset, [round(low, 1), round(high, 1)]])
+        out("  limit {} {:.0f} Hz: {:.0f} mg at {:.2f}, {:.0f} mg at {:.2f}: {}".format(
+            mode, hz, low, base[hz]['amp'], high, AMP_CEILING, "linear to the top" if onset is None else "NOT linear from {:.2f}".format(onset)))
+    return table
+
+
+def _sweep_side(items, mode, phone, out):
+    """One way of playing (`mode`)'s part of the sweep read on the phone's accelerometer: each tone fitted at its true frequency (x0.97 .. 1.03: the
+    Switch plays about 1.4 % low) with the real sample times, so a tone over half the phone's rate reads as well as one under it; refused near half the rate and
+    near the rate (phone_module.tone_line, 'nyquist') and under cal.SNR_MIN x the phone's fit at that frequency at rest ('unseen'). {'amp', 'table' [[Hz, mg at
+    amp, source]], 'rows' [Hz, amp, mg, SNR, why not], 'floors' (cal.acc_floors), 'unfeelable' [Hz]}."""
+    rate = phone['rate']
+    points, rows = [], []
+    for item in items:
+        hz = item['hz']
+        acc, ratio, why = _read_tone(item, phone)
+        points.append({'hz': hz, 'amp': item['amp'], 'acc': acc, 'why': why})
+        rows.append([hz, item['amp'], acc, ratio, why])
+    table = cal.acc_table(points, SWEEP_AMP, rate)
+    floors = cal.acc_floors(table, SWEEP_AMP, rate / 2.0)
+    for (hz, mg, source), row in zip(table, rows):
+        out("  response {} {:.0f} Hz at {:.2f}: {} mg [{}]; SNR {}{}".format(
+            mode, hz, SWEEP_AMP, '-' if mg is None else '{:.0f}'.format(mg), source, _f(row[3], 1), '' if not row[4] else ' ({})'.format(row[4])))
+    unfeel = [hz for hz, _a, flags in floors if 'unfeelable' in flags]
+    if unfeel:
+        out("Not felt even at the floor limit, {} (under {:.0f} mg at amplitude {}): {}".format(
+            mode, cal.ss.FEEL_MG, SWEEP_AMP, ', '.join('{:.0f} Hz'.format(h) for h in unfeel)))
+    return {'amp': SWEEP_AMP, 'table': table, 'rows': rows, 'floors': floors, 'unfeelable': unfeel}
+
+
+def _sweep_results(sweep, phone, out):
+    """_sweep_side per mode: {'sides': {mode: that}, 'limit_hz' (half the phone's rate), and the keys of 'both' ('amp', 'table', 'rows', 'floors',
+    'unfeelable': what the shaker plays, and what the readers of the earlier keys expect)} or None."""
+    if not sweep or phone is None or not phone.get('rate'):
+        return None
+    main = [i for i in sweep if not i.get('top')]
+    sides = {mode: _sweep_side([i for i in main if i['mode'] == mode], mode, phone, out) for mode in SWEEP_MODES if any(i['mode'] == mode for i in main)}
+    for mode, side in sides.items():
+        side['limits'] = _sweep_limits(sweep, mode, phone, out)
+    if 'both' not in sides:
+        return None
+    return dict(sides['both'], sides=sides, limit_hz=phone['rate'] / 2.0)
+
+
+def _merge_floors(table, sweep_floors, limit):
+    """The low band's floors ([[Hz, floor, flags]]) with the sweep's (cal.acc_floors) over `limit`: the controller's own ones there go where a
+    sweep one is within SWEEP_NEAR of them."""
+    keep = [row for row in table if row[0] < limit or not any(max(row[0], m[0]) / min(row[0], m[0]) < SWEEP_NEAR for m in sweep_floors)]
+    return sorted(keep + sweep_floors, key=lambda row: row[0])
+
+
 TICK_HZ = (99.0, 160.0)                                  # Hz of the single pulses (the LRA's low band)
 TICK_FRAMES = (1, 2, 3)                                  # lengths in HD frames (the relay's PERIOD each: 20, 40, 60 ms)
 TICK_AMP = 0.9
@@ -867,7 +1085,7 @@ def _live_phone(rig, noise, models, out):
     """The phone's reading of this run, fetched and aligned once, after the measurements: {'stream', 'noise', 'rate', 'live': {model:
     ((Hz, factor), ...)}, 'ticks': [...]} or None (said: the run then goes on with the shipped table, stated).
     Every logged step is read on the phone (a tone fitted at the played frequency within phone_module.TONE_SEARCH, its SNR against
-    the phone's rest at that frequency; a tone over its Nyquist shows folded, a lower bound, and its factor is left to the shipped
+    the phone's rest at that frequency; a tone over its Nyquist is read at its true frequency, but its factor is left to the shipped
     table) and said beside the IMUs'. The factors, phone over each IMU's level on the common gravity scale, are the medians per
     played frequency over the steps both read."""
     got = phone_module.attach(rig, {w: rig.stream(w) for w in ('erm', 'hd') if rig.stream(w) is not None}, out)
@@ -884,10 +1102,15 @@ def _live_phone(rig, noise, models, out):
         fitted = cal.tone(cut, shown, search=phone_module.TONE_SEARCH)
         floor = cal.tone_noise(rest, shown, HD_MEASURE_S, search=phone_module.TONE_SEARCH)
         clear = fitted is not None and cal.measurable(fitted, floor)
-        text = ["phone {} mg SNR {}{}".format(_mg(fitted), _f(cal.snr(fitted, floor), 0), " or more (folded from {:.0f} Hz: a lower bound)".format(hz) if lower else '')]
+        if lower:                                        # (near half the rate or the rate: refused, no factor, no level)
+            fitted, clear = None, False
+        over = bool(rate) and hz >= rate / 2.0           # (read at its true frequency, but the controllers' sensors' factors are only measured under it)
+        text = ["phone {}".format("refused at {:.0f} Hz (nyquist: within {:.0f} Hz of half its {:.0f} Hz, or {:.0f} Hz of its rate)".format(
+            hz, cal.NYQUIST_BAND, rate, cal.RATE_BAND) if lower else
+                                  "{} mg SNR {}{}".format(_mg(fitted), _f(cal.snr(fitted, floor), 0), " (over its Nyquist: read at the true frequency)" if over else ''))]
         for which, value in sorted((step['views'] or {}).items()):
             text.append("{} {} mg".format(which, _mg(None if value is None else value * scales.get(which, 1.0))))
-            if clear and not lower and value:
+            if clear and not lower and not over and value:
                 per.setdefault((which, hz), []).append(fitted / (value * scales.get(which, 1.0)))
         out("  step {} band {:.0f} Hz amp {:.2f}: {}".format(step['band'], hz, step['amp'], '; '.join(text)))
     live = {}
@@ -983,7 +1206,7 @@ def run(rig, out=print):
                                     sum(v * v for v in n.get('gravity') or (0.0,)) ** 0.5, cal.scale_of(n)))
     results, pair = {}, None
     models = getattr(rig, 'models', None) or {}
-    motors, bands, ticks = None, None, []
+    motors, bands, ticks, sweep = None, None, [], None
     if rig.has('erm'):
         out("ERM motors: each step {:.1f} s on, {:.1f} s off".format(ERM_ON, ERM_OFF))
         motors = {cal.MOTORS[i]: _erm_motor(rig, i, noise, rates, out) for i in (0, 1)}
@@ -995,6 +1218,9 @@ def run(rig, out=print):
                  'high': _hd_band(rig, 'high', HD_HIGH, rest, noise, rates, spread, out)}
         if getattr(rig, 'phone', None) is not None:
             ticks = _ticks(rig, out)
+        if getattr(rig, 'phone', None) is not None:
+            out("Switch low band over the whole range, amplitude {:.2f} (under a limit), each actuator alone and both, {:.1f} s a tone".format(SWEEP_AMP, MAX_ON))
+            sweep = _tone_sweep(rig, _hd_limits(bands), out, _phone_rate(rig))
     # the phone's reading of every step (the absolute reference: calibration needs it, run() is only called with one in the
     # tool; a rig without one, a test's, keeps to the controllers' sensors and the shipped table, said)
     phone = _live_phone(rig, noise, models, out) if getattr(rig, 'phone', None) is not None else None
@@ -1003,6 +1229,8 @@ def run(rig, out=print):
                            "aligned with the run: see the lines above): a calibration without the phone's levels would store "
                            "guesses, so nothing is stored. Check that phyphox is running with remote access on, the phone awake, "
                            "and strapped to the seat, then run again")
+    heard = _sweep_results(sweep, phone, out)
+    pitch = _pitch_results(rig, phone, out) if phone is not None else {}
     live = (phone or {}).get('live') or {}
     scales = {which: cal.scale_of(n) for which, n in noise.items()}
     if phone is None:
@@ -1010,8 +1238,8 @@ def run(rig, out=print):
             "({}). Uncalibrated levels are a best guess.".format(', '.join(sorted(cal.IMU_PHONE))))
     else:
         out("Levels at the seat are the phone's ({} Hz, noise {:.2f} mg); the controllers' sensors give the timing, and the Switch's own "
-            "tones where the phone cannot see them (over its Nyquist {:.0f} Hz: a lower bound) through the table.".format(
-                _f(phone['rate'], 0), 1000.0 * phone['noise']['a'] / cal.G, (phone['rate'] or 0.0) / 2.0))
+            "tones where the phone is refused (within {:.0f} Hz of half its rate, {:.0f} Hz) or cannot see them through the table.".format(
+                _f(phone['rate'], 0), 1000.0 * phone['noise']['a'] / cal.G, cal.NYQUIST_BAND, (phone['rate'] or 0.0) / 2.0))
     strong = None
     if motors:
         if phone is not None:
@@ -1022,10 +1250,19 @@ def run(rig, out=print):
                     out("  {} {:.3f}: phone {} mg SNR {}; own {} mg, far {} mg".format(
                         cal.MOTORS[index], step['m'], _mg(cal.above(step['phone'], phone['noise']['a']) if step['phone'] else None),
                         _f(cal.snr(step['phone'], phone['noise']['a']), 0), _mg(step.get('own')), _mg(step.get('far'))))
+                    spin, spin_snr = cal.spin_hz(cut) if cut is not None and cal.measurable(step['phone'], phone['noise']['a']) else (None, None)
+                    if spin is not None:                 # (the phone reads the spin where the controllers' own sensors only fold it)
+                        step['hz_imu'], step['hz'], step['sure'] = step.get('hz'), spin, True
+                        out("    spin on the phone: {:.1f} Hz (height {:.0f}; the controllers' sensors: {} Hz)".format(spin, spin_snr, _f(step['hz_imu'], 1)))
+                if any('hz_imu' in step for step in steps):
+                    for step in steps:                   # (one source of speed per motor: a folded controller reading beside the phone's would make a table that falls)
+                        if 'hz_imu' not in step and step.get('hz') is not None:
+                            step['hz_imu'], step['hz'], step['sure'] = step['hz'], None, False
                 old = motors[cal.MOTORS[index]]
                 new = cal.erm_motor(steps, dict(own_noise, phone=phone['noise']), repeat=repeat)
                 for key in ('clunk_share', 'rise_63', 'fall_37'):
                     new[key] = old.get(key)
+                new.update(pitch.get(index) or {})
                 motors[cal.MOTORS[index]] = new
         strong = motors['strong']
         slope = None
@@ -1033,7 +1270,8 @@ def run(rig, out=print):
             slope = cal.ss.feel_slope(cal.ss.curve_top(cal.ss.clean_curve(strong['curve']), cal.ss.FEEL_MG))
         knee = cal.knee_entry('erm_strong', strong['full'].get('seat'), strong['full'].get('seat'), slope=slope)       # (a motor is linear up to its most)
         out("Response curve's linear share, pad: {} {}".format('-' if knee['share'] is None else '{:.2f}'.format(knee['share']), knee['why']))
-        results['erm'] = {'kind': 'erm', 'imu': noise.get('erm'), 'motors': motors, 'knee': knee,
+        model = erm_model_step(rig, motors, out) if phone is not None else None
+        results['erm'] = {'kind': 'erm', 'imu': noise.get('erm'), 'motors': motors, 'knee': knee, **({'erm_model': model} if model else {}),
                           'clunk': cal.clunk_view(strong.get('clunk_share'), strong.get('rise_63'), strong.get('fall_37')),
                           'coupling': {name: cal.coupling(m['full'].get('own'), m['full'].get('far')) for name, m in motors.items()}}
     if bands:
@@ -1045,6 +1283,8 @@ def run(rig, out=print):
         reference = cal.feel_reference(scales)
         points = {band: [(hz, point) for hz, point, _l, _o in rows] for band, rows in bands.items()}
         floors = cal.hd_floors_from(points, reference, rates)
+        if heard and heard['floors']:                  # (over half the phone's rate: from the sweep's table)
+            floors['low'] = _merge_floors(floors.get('low') or [], heard['floors'], heard['limit_hz'])
         knees = _hd_knees(bands, (results.get('erm') or {}).get('knee'), strong, out)
         results['hd'] = {'kind': 'hd', 'imu': noise.get('hd'), 'knee': knees, 'ticks': ticks and _tick_results(phone, ticks, out),
                          'floors': {band: [[hz, a] for hz, a, _f in table] for band, table in floors.items()},
@@ -1055,6 +1295,12 @@ def run(rig, out=print):
                                         if point['gain'].get('hd')}.items()),
                          'response': [[hz, point['gain'].get('hd') or point['gain'].get('erm')] for hz, point in points['low']],
                          'coupling': [[hz, cal.coupling(point['gain'].get('hd'), point['gain'].get('erm'))] for hz, point in points['low']]}
+        if heard:                                      # (alongside the keys above, which stay as they were; the sweep's own are 'both')
+            rounded = lambda table: [[hz, None if mg is None else round(mg, 1), source] for hz, mg, source in table]
+            results['hd'].update(sweep_response=rounded(heard['table']), sweep_response_amp=heard['amp'], sweep_rows=heard['rows'],
+                                 sweep_unfeelable=heard['unfeelable'], sweep_limits=heard['limits'], sweep_limit_hz=heard['limit_hz'],
+                                 sweep_sides={mode: {'response': rounded(side['table']), 'rows': side['rows'], 'unfeelable': side['unfeelable'],
+                                                     'floors': side['floors'], 'limits': side['limits']} for mode, side in heard['sides'].items()})
         if strong and strong['start'] is not None:
             full = strong['full']
             pad_true = full.get('phone') and full['phone'] * (phone and cal.scale_of(phone['noise']) or 1.0)
@@ -1567,7 +1813,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
             cut = phone['stream'].cut(t[0] + 0.1, t[-1])
             fitted = cal.tone(cut, shown, search=phone_module.TONE_SEARCH)
             snr = cal.snr(fitted, cal.tone_noise(floor_rest, shown, SWEEP_S - 0.1, search=phone_module.TONE_SEARCH))
-            cells.append("{:.0f} Hz{}: {} mg, SNR {}{}".format(sent, "" if not lower else " (shows at {:.0f} Hz: a lower bound)".format(shown), _mg(fitted), _f(snr, 0),
+            cells.append("{:.0f} Hz{}: {} mg, SNR {}{}".format(sent, "" if not lower else " (near half the phone's rate: refused)", _mg(None if lower else fitted), _f(None if lower else snr, 0),
                                                               "" if snr is not None and snr >= cal.SNR_MIN else " (not measurable)"))
         out("Phone (developer's sensor, absolute) on the LRA sweep at {:.1f}: {}".format(SWEEP_AMP, '; '.join(cells)))
 
@@ -1782,7 +2028,7 @@ def _phone_begin(rig):
 
 def _phone_steps(rig, log, out):
     """After a check: each step's reading on the phone (developer's sensor; informational, no item of the check), the
-    steps of `log` [(label, hz, t_on, t_off)]. A tone over half the phone's rate is read at its folded line, a lower bound."""
+    steps of `log` [(label, hz, t_on, t_off)]. A tone is fitted at its true frequency, also over half the phone's rate; near half the rate or the rate it is refused."""
     got = phone_module.attach(rig, {w: rig.stream(w) for w in ('erm', 'hd') if rig.stream(w) is not None}, out)
     if got is None:
         return
@@ -1796,8 +2042,9 @@ def _phone_steps(rig, log, out):
             shown, lower = phone_module.tone_line(hz, rate)
             fitted = cal.tone(cut, shown, search=phone_module.TONE_SEARCH)
             noise_tone = cal.tone_noise(rest, shown, CHECK_MEASURE_S, search=phone_module.TONE_SEARCH)
-            text += "; the tone at {:.0f} Hz{}: {} mg, SNR {}{}".format(
-                shown, "" if not lower else " (the fold of {:.0f} Hz)".format(hz), _mg(fitted), _f(cal.snr(fitted, noise_tone), 0), " or more: a lower bound" if lower else "")
+            text += "; the tone at {:.0f} Hz{}: {} mg, SNR {}".format(
+                shown, " (near half the phone's rate: refused)" if lower else (" (over its Nyquist: read at the true frequency)" if rate and hz >= rate / 2.0 else ""),
+                _mg(None if lower else fitted), _f(None if lower else cal.snr(fitted, noise_tone), 0))
         out("  phone  {}: {}".format(label, text))
 
 
@@ -1865,6 +2112,229 @@ def ladder(rig, out=print):
         _mouse_cross(rig, cross, out)
         _attenuation_table(curve, out)
     return {'rows': rows, 'noise': noise, 'rest': rest, 'mouse_floor': mouse_floor, 'clear': clear}
+
+
+# -- the ERM motors' model and rhythms (seat_shaker_erm): step recordings, then iterative learning per rhythm rate; needs the phone --
+# (the calibration's own plays bypass the shaker's duty guard: the duty is kept by the schedule, a rest as long as each drive ran, 50 % at most)
+ERM_LEAD_S, ERM_START_S = 0.5, 1.0   # s of rest before the first drive of a phone recording (the noise window); s at most waited for the phone to report samples
+ERM_RATES, ERM_RHYTHM_S = (2.0, 4.0, 6.0, 8.0), 1.4          # Hz of the rhythms the learning tries; s of each (under MAX_ON; a rest as long follows)
+ERM_ITERATIONS, ERM_GAIN_MIN = 4, 1.05                       # recordings of the learning at most; a rate stops once its depth gains less than 5 %
+ERM_SCORE_MIN = 0.7              # an alignment of the phone's record under this correlation is not trusted for timing: the pad's own sensor's lateness is used
+
+
+def _erm_sequences(index, floor):
+    """The step recordings of a motor: [[(drive, s) ...]], each at most MAX_ON in all and followed by a rest as long as it ran (from rest to
+    full and the fall back; a middle level to full; full to the middle level: the weak motor's middle is its floor, 0.75)."""
+    mid = floor if index == 1 else (0.5 if floor + 0.03 <= 0.5 else round((floor + 1.0) / 2.0, 2))
+    return [[(1.0, 1.0)], [(mid, 0.6), (1.0, 0.8)], [(1.0, 0.7), (mid, 0.7)]]
+
+
+def _erm_sequence(rig, index, holds):
+    """One step sequence played and its rest: ([(start, drive) ..., (rest's start, 0)], the rest's end). The drive stops where the clock says it has run MAX_ON
+    (a late pass), the rest is as long as it really ran; the motors are silenced where anything raises."""
+    log, first = [], None
+    try:
+        for u, s in holds:
+            if first is not None and rig.clock() - first + s > MAX_ON + 1e-6:
+                break
+            t = rig.hold(s, *((u, 0.0) if index == 0 else (0.0, u)))
+            first = t if first is None else first
+            log.append((t, u))
+        on = rig.clock() - first
+        rest = rig.hold(on)                              # (a rest as long as it ran: the fall's tail)
+    finally:
+        _silence(rig)
+    log.append((rest, 0.0))
+    return log, rest + on
+
+
+def _erm_record(rig, play, out):
+    """`play()` between the start and the end of a phone recording (after the phone reports samples, then ERM_LEAD_S of rest); returns the frames (t, envelope)
+    of the Hilbert envelope of the band-passed record on the run's clock with the rest's noise taken off, or None (said): the phone's record is aligned to
+    the run's clock by the pad's sensor; a phone under seat_shaker_erm.PHONE_RATE_MIN refuses. Returns {'t', 'env' (the phone's), 'score' (the alignment's
+    correlation), 'imu': (t, env) of the pad's own sensor over the same stretch or None}."""
+    phone = getattr(rig, 'phone', None)
+    if phone is None or not phone.start():
+        return None
+    from . import seat_shaker_erm as erm
+    ask, waited, rate = getattr(phone, 'measured_rate', None), 0.0, None
+    while waited < ERM_START_S - 1e-9:                   # (its buffer is empty just after the start: the noise window is of a recording that runs)
+        rig.hold(0.25)
+        waited += 0.25
+        rate = ask() if ask is not None else None
+        if rate:
+            break
+    if rate and rate < erm.PHONE_RATE_MIN:
+        phone.finish()
+        out("  phone: records at {:.0f} Hz, under {:.0f} Hz: the motors' model is left out".format(rate, erm.PHONE_RATE_MIN))
+        return None
+    t0 = rig.hold(ERM_LEAD_S)
+    play()
+    t1 = rig.clock()
+    refs = {w: rig.stream(w).cut(t0 - 0.5, t1 + 1.0) for w in ('erm', 'hd') if rig.stream(w) is not None}
+    got = phone_module.attach(rig, refs, out)
+    if got is None:
+        return None
+    if got.get('rate') and got['rate'] < erm.PHONE_RATE_MIN:
+        out("  phone: records at {:.0f} Hz, under {:.0f} Hz: the motors' model is left out".format(got['rate'], erm.PHONE_RATE_MIN))
+        return None
+    stream = got['stream']
+    t, env = erm.band_envelope(stream.t, stream.a, t0 - 0.2, float(stream.t[-1]) - 0.1)
+    if t is None:
+        return None
+    rest = env[(t >= t0) & (t < t0 + ERM_LEAD_S)]
+    floor = float(math.sqrt((rest ** 2).mean())) if len(rest) else 0.0
+    imu = rig.stream('erm')
+    own = erm.band_envelope(imu.t, imu.a, t0 - 0.2, t1 + 1.0) if imu is not None and len(imu) > 64 else (None, None)
+    return {'t': t, 'env': [math.sqrt(max(e * e - floor * floor, 0.0)) for e in env], 'score': (got.get('fit') or {}).get('score'),
+            'imu': own if own[0] is not None else None}
+
+
+def _erm_frames(frames, t0, t1):
+    """The frames (t, envelope) of a record's phone envelope, or of a pair given, from t0 to t1."""
+    import numpy as np
+    t, env = (np.asarray(frames['t']), np.asarray(frames['env'])) if isinstance(frames, dict) else (np.asarray(frames[0]), np.asarray(frames[1]))
+    keep = (t >= t0) & (t < t1)
+    return t[keep], env[keep]
+
+
+def _erm_fit(rig, protos, out):
+    """Every motor's step recordings in one phone record: {name: ErmModel fitted} (None per motor where it did not fit or the fit is not believed)."""
+    from . import seat_shaker_erm as erm
+    logs = {name: [] for name in protos}
+
+    def play():
+        for name, proto in protos.items():
+            index = cal.MOTORS.index(name)
+            for holds in _erm_sequences(index, proto.floor):
+                logs[name].append(_erm_sequence(rig, index, holds))
+    got = _erm_record(rig, play, out)
+    if got is None:
+        return {name: None for name in protos}
+    fitted = {}
+    for name, proto in protos.items():
+        sequences = [{'holds': log, 'frames': _erm_frames(got, log[0][0] - 0.1, end)} for log, end in logs[name]]
+        m = erm.fit_steps(sequences, proto)
+        why = erm.fit_problem(m)
+        out("  {} model: {}".format(name, "not believed ({})".format(why) if why else
+                                    "rise {} s, fall {} s, delay {} s (nominal), vibration at the top {} mg (drive up to {:.2f}), error {:.1f} % of it".format(
+                                        _f(m.tau_up), _f(m.tau_down), _f(m.delay), _f(m.c / cal.G * 1000.0, 0), m.u_top, 100.0 * m.fit['rms'])))
+        fitted[name] = None if why else m
+    return fitted
+
+
+def _erm_learn(rig, models, out):
+    """The learning: per motor and rate the lead and gain of the inverse, up to ERM_ITERATIONS recordings of ERM_RHYTHM_S rhythms (each
+    followed by a rest as long as it ran). Returns {name: {rate: {'lead', 'gain', 'depth', 'err', 'iterations'}}}: the try of each rate
+    with the smallest error against the rhythm (empty where no recording came)."""
+    from . import seat_shaker_erm as erm
+    state = {(name, rate): {'lead': 0.0, 'gain': erm.GAIN_START, 'tries': [], 'done': False} for name in models for rate in ERM_RATES}
+    for iteration in range(ERM_ITERATIONS):
+        active = [k for k, s in state.items() if not s['done']]
+        if not active:
+            break
+        started, drives = {}, {}
+
+        def play():
+            for name, rate in active:
+                s = state[(name, rate)]
+                drive = erm.plan(models[name], erm.rhythm(rate), ERM_RHYTHM_S, lead=s['lead'], gain=s['gain'])
+                try:
+                    drives[(name, rate)] = drive
+                    started[(name, rate)] = rig.play(cal.MOTORS.index(name), drive, erm.DT)
+                    on = rig.clock() - started[(name, rate)]
+                finally:
+                    _silence(rig)
+                rig.hold(on)                             # (a rest as long as it ran)
+        got = _erm_record(rig, play, out)
+        if got is None:
+            out("  rhythms: no phone record{}".format(" in try {}".format(iteration + 1) if iteration else ""))
+            break
+        for key in active:
+            name, rate = key
+            s = state[key]
+            t0 = started[key]
+            t, env = _erm_frames(got, t0 - 0.1, t0 + ERM_RHYTHM_S + 0.3)
+            trial = erm.measure_trial(t, env, models[name].c, t0, rate, ERM_RHYTHM_S)
+            if trial is None:
+                s['done'] = True
+                continue
+            # what the model says of the drive that was played (the gap is the model's or the measurement's), and the pad's own sensor's lateness
+            model_says = erm.model_trial(models[name], drives[key], t0, rate, ERM_RHYTHM_S)
+            imu_lag = None
+            if got.get('imu') is not None:
+                it, ie = _erm_frames(got['imu'], t0 - 0.1, t0 + ERM_RHYTHM_S + 0.3)
+                top = float(sorted(ie)[int(0.95 * len(ie))]) if len(ie) else 0.0
+                own = erm.measure_trial(it, ie, top, t0, rate, ERM_RHYTHM_S) if top > 0.0 else None
+                imu_lag = own['lag'] if own else None
+            score = got.get('score')
+            trial['phone_lag'] = trial['lag']
+            if imu_lag is not None and (score is None or score < ERM_SCORE_MIN):
+                trial['lag'] = imu_lag                   # (the phone's alignment is the doubtful part: the pad's sensor is on the run's clock)
+            s['tries'].append((s['lead'], s['gain'], trial))
+            out("  {} {:.0f} Hz, try {}: depth {:.2f} (model {}), lag {:.0f} ms (phone {:.0f}, pad sensor {}, model {}), alignment {}; lead {:+.0f} ms, gain {:.2f}, error {:.2f}".format(
+                name, rate, iteration + 1, trial['depth'], _f(model_says and model_says['depth'], 2), 1000.0 * trial['lag'], 1000.0 * trial['phone_lag'],
+                '-' if imu_lag is None else '{:.0f} ms'.format(1000.0 * imu_lag), '-' if not model_says else '{:.0f} ms'.format(1000.0 * model_says['lag']),
+                _f(score, 2), 1000.0 * s['lead'], s['gain'], trial['err']))
+            if len(s['tries']) > 1 and trial['depth'] < s['tries'][-2][2]['depth'] * ERM_GAIN_MIN:
+                s['done'] = True
+            else:
+                s['lead'], s['gain'] = erm.ilc_update(s['lead'], s['gain'], trial)
+    found = {name: {} for name in models}
+    for (name, rate), s in state.items():
+        if s['tries']:
+            lead, gain, trial = min(s['tries'], key=lambda x: x[2]['err'])
+            found[name][rate] = {'lead': round(lead, 4), 'gain': round(gain, 3), 'depth': round(trial['depth'], 3),
+                                 'err': round(trial['err'], 3), 'iterations': len(s['tries'])}
+    return found
+
+
+def erm_model_step(rig, motors, out=print, seated=None):
+    """The ERM motors' model and rhythm corrections ('erm_model' of the pad's entry) from the ladder's `motors` ({name: seat_shaker_cal.erm_motor}),
+    with the phone and the chair empty (`seated`: {name: a seated pass's steps}, whose seat response then is the map): {name: model dict (seat_shaker_erm.ErmModel.to_dict, the per-rate corrections in 'rates')} or None (said).
+    About 90 s; call it once the run's own phone record has been read (it starts the phone afresh). The motors are silent after it, whatever raises;
+    an OSError (the controller re-enumerating) goes on to the caller's restart, anything else is said and nothing is stored."""
+    from . import seat_shaker_erm as erm
+    try:
+        protos = {}
+        for name, motor in motors.items():
+            index = cal.MOTORS.index(name)
+            start = motor.get('start')
+            floor = max(start, erm.WEAK_FLOOR) if (start is not None and index == 1) else start
+            mapped = erm.ladder_map(motor.get('steps') or (), floor, (seated or {}).get(name)) if floor else None
+            if mapped is None:
+                out("  {}: the ladder has no speed table read on the phone that rises with the drive, or no rising part of the seat's response: no model".format(name))
+                continue
+            try:
+                protos[name] = erm.ErmModel(0.1, 0.1, mapped['g'], floor, motor=name, s=mapped['s'], u_top=mapped['u_top'])
+                out("  {}: the seat's response is the {} chair's, rhythms up to drive {:.2f}".format(name, 'seated' if mapped['source'] == 'seated' else 'empty', mapped['u_top']))
+            except ValueError as e:
+                out("  {}: the speed table is refused ({}): no model".format(name, e))
+        if not protos:
+            return None
+        out("ERM motors' dynamics: steps, then rhythms of {} Hz".format(', '.join('{:.0f}'.format(r) for r in ERM_RATES)))
+        fitted = {name: m for name, m in _erm_fit(rig, protos, out).items() if m is not None}
+        if not fitted:
+            out("  no step fitted: no model")
+            return None
+        found = _erm_learn(rig, fitted, out)
+        result = {}
+        for name, model in fitted.items():
+            for rate, row in found[name].items():
+                row['sim_depth'] = round(erm.achievable_depth(model, rate, erm.TARGET_LOW, erm.TARGET_HIGH, lead=row['lead'], gain=row['gain']), 3)
+                row['sim_plain_depth'] = round(erm.achievable_depth(model, rate, erm.TARGET_LOW, erm.TARGET_HIGH, plain=True), 3)
+                out("  {} {:.0f} Hz: measured depth {:.2f}, simulated {:.2f} (plain drive {:.2f})".format(
+                    name, rate, row['depth'], row['sim_depth'], row['sim_plain_depth']))
+            model.rates = found[name]
+            result[name] = model.to_dict()
+        return result
+    except OSError:
+        raise
+    except Exception as e:                                # (nothing here may stop a pass: the phone and the motors are no input of a decision)
+        out("  the motors' model failed ({}): none stored".format(e))
+        return None
+    finally:
+        _silence(rig)
 
 
 def shaker_settings(config_dir):

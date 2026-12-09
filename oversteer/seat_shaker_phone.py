@@ -108,6 +108,18 @@ class Phone:
             self._warn("stopped answering ({})".format(e))
             return False
 
+    def measured_rate(self):
+        """The accelerometer's sample rate as it records now (the median step of its newest times, Hz), or None (not said): asked before the sweep
+        so that no tone is played at a frequency the phone cannot read (tone_line)."""
+        import numpy as np
+        try:
+            body = json.loads(self._get('/get?acc_time=full', timeout=max(self.timeout, 15.0)))
+            t = np.asarray([float(v) for v in body['buffer']['acc_time']['buffer'] if v is not None], float)
+            step = float(np.median(np.diff(t[-2000:]))) if len(t) >= 100 else 0.0
+            return 1.0 / step if step > 0.0 else None
+        except Exception:
+            return None
+
     def finish(self):
         """Stop and fetch the record: {'t': phone seconds, 'a': n x 3 m/s2}, or None (said)."""
         import numpy as np
@@ -218,10 +230,10 @@ def quiet_window(stream, seconds=QUIET_S):
 
 
 def tone_line(hz, rate):
-    """(where a tone of `hz` shows at the phone's sampling `rate`, whether that is a lower bound): over half the
-    rate the tone folds, and its level there is a lower bound (the phone's own filter and the fold)."""
-    shown = cal.fold(hz, rate) if rate else hz
-    return shown, bool(rate) and hz > rate / 2.0
+    """(the frequency to fit a tone of `hz` at, whether the phone's reading of it is refused): the fit uses the true frequency and the real
+    sample times, so a tone over half the rate reads as well as one under it (the level is continuous across Nyquist); refused within
+    cal.NYQUIST_BAND of half the rate and cal.RATE_BAND of the rate (the alias lands on the tone's own line or on 0 Hz)."""
+    return hz, bool(rate) and (abs(hz - rate / 2.0) < cal.NYQUIST_BAND or abs(hz - rate) < cal.RATE_BAND)
 
 
 def attach(rig, reference, out=print):

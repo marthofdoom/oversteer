@@ -463,8 +463,7 @@ driver's own LED writes. So:
 The calibration needs a phone running phyphox strapped to the seat (so does `--interact`, which the tool refuses without one; what it stores, the actuators' summing, timing and kick laws, is decided from the controllers' sensors and the phone is only reported in it): its accelerometer
 is the absolute reference for every level at the seat, for the pad's motors and the Switch Pro alike (and for a tactile
 transducer later); the controllers' own motion sensors stay for the health check, the timing (kernel-timed: 3 ms for the
-LRA against 140 ms for the ERM), the silence check, and anything over the phone's Nyquist (about 207 Hz, reported as a
-lower bound, folded). Without a phone the calibration refuses ("strap a phone running phyphox to the seat; see
+LRA against 140 ms for the ERM), the silence check, and the tones within 12 Hz of half the phone's rate (about 207 Hz), which the phone cannot read. Without a phone the calibration refuses ("strap a phone running phyphox to the seat; see
 docs/seat-shaker.md") and the shaker runs on the shipped best-guess defaults, which are what a calibration with a phone on the
 maintainer's rig (DualShock 4 and Switch Pro Controller) produces; uncalibrated is a best guess. The check (`--check`)
 runs without a phone and reports its levels when one is there.
@@ -475,6 +474,13 @@ runs without a phone and reports its levels when one is there.
 3. Give the tool the address: `scripts/seat-shaker-calibrate.py --phone http://192.168.1.20:8080`, or store it in the app's
    settings (`seat_shaker_phone` in `seat_shaker.ini`, in the app's config folder; the settings page gets a field for it later;
    the tool reads it when `--phone` is not given).
+
+The phone just needs its plain accelerometer experiment ("Acceleration with g"); no custom file. Its accelerometer reads tones over its Nyquist frequency reliably (it is fitted at the tone's true frequency with the
+real sample times, and the level is continuous across half the rate), so the run also sweeps the Switch's low band at 0.9 (or its limit) from 40 to 340 Hz in sixth-octave steps (1.5 s a tone), each actuator
+alone and both together (their phases are free-running, so both is not their sum), and stores a table per side in mg (`sweep_sides`; `sweep_response` is both). A tone within 12 Hz of half the phone's rate or
+20 Hz of its rate is refused ('nyquist'). The low band's floors over half the rate come from it (a frequency the Switch cannot bring to 100 mg within the floor limit is marked `unfeelable`), and the top of the
+amplitude ladder is checked per side at the ladder's frequencies, 178 Hz and 260 Hz (the response at 1.0 against 0.9: `sweep_limits`). The pad's motors' spin frequencies are read on the phone too (the controllers' own sensors only fold them), and a pitch step
+(strong 0.4 to 1.0, weak 0.7 to 1.0, and back) gives the time each pitch takes to settle (`pitch_settle_s`).
 
 In the calibration run the phone records the whole run and is read once after the measurements, aligned to the run's clock. Every
 level at the seat (the pad's motor curve and start, the Switch's response per frequency, floors, linear limit, Switch over pad) is the
@@ -660,7 +666,7 @@ magnitude twice per motor, a second each.
 2. Each ERM motor alone, every step from rest (1 s on, 1 s off): magnitudes 0.1 to 1.0 in tenths, then the tenth
    under the first step that delivers the feel threshold in steps of 0.025, then 1.0 again (how well the run repeats).
 3. The Switch's actuators: ten frequencies of the low band (seven from 41 to 200 Hz, where the response is unknown),
-   three of the high band (0.5 s on, 0.25 s off). At each frequency the amplitude goes up in ten steps, 0.1 to 0.98,
+   three of the high band (0.5 s on, 0.25 s off). At each frequency the amplitude goes up in ten steps, 0.1 to 1.0,
    and the ladder ends at the first step whose response is no longer linear (below): nothing is played over it. A
    step that fails is played once more before it counts, so one noisy burst is no limit. The noise a step must clear
    is fitted on pieces of the rest as long as a step's window. Before the sweep, three bursts of one signal (160 Hz,
@@ -755,6 +761,27 @@ least 15 %), a Switch response that changed by more than 30 % at a frequency, an
 down at a frequency by more than one step of the ladder (a first limit at the top step is within that) (its response stops being linear earlier than it did); the window's calibration row and the log
 show it.
 
+### The pad's motors as a system: steps and rhythms (needs the phone)
+
+After the ladder, once the run's own phone record has been read, with the chair empty, the calibration records each ERM motor's dynamics (`seat_shaker_erm.py`,
+`seat_shaker_calrun.erm_model_step`; it starts the phone afresh for each recording, waits until the phone reports samples, refuses a phone under 150 Hz).
+A motor's speed follows the drive with a rise time constant and a fall one (the pad can only drive 0 to 1: a fall is a coast-down); the vibration is the speed
+squared on a mount that does not resonate, and on one that does (a measured pad: more vibration at 0.6 drive than at 1.0) a measured
+map S of the speed, from the ladder's steps (the phone's level at each drive against that step's spin frequency over the full drive's); the dynamics are the speed's, S is what the phone sees
+of it, and a rhythm never drives above the drive of S's peak (beyond it more drive gives less vibration and more heat). With a driver on the seat the mount's resonance is damped (a measured pad: seated, the strong motor's level rises with the drive to full, 6 to 53 mg): where the pad's file has a seated pass (`item['seated']`) S and the peak are the seated ones (`seat_shaker_cal.erm_model` applies them on reading, whichever pass came first; the empty chair's otherwise); the target is a share of the vibration at that peak;
+a command reaches the motion a delay later (nominal: it carries the phone's alignment error of about 10 ms; the learnt lead corrects what is left per rhythm).
+**Speed table**: only from the ladder's spin frequencies read on the phone, 15 to 120 Hz, rising with the drive; otherwise no model for that motor (nothing is guessed from levels).
+**Steps** (one phone recording, about 16 s): from rest to full and back, a middle level to full, full to the middle level (the weak motor's middle is 0.75; it is only ever driven at
+0 or 0.75 to 1); the phone's accelerometer, band-passed 15 to 100 Hz, gives the Hilbert envelope per 20 ms, and the rise and fall times, the delay and the full-drive vibration
+are fitted; a fit with a time constant on the end of what is searched, or an error over 10 % of the full speed, is not stored. **Rhythms** (up to four recordings, about 20 s each):
+envelope sines between 0.3 and 1.0 of the full vibration at 2, 4, 6 and 8 Hz, 1.4 s each, played through the inverse (more than the steady drive to rise faster, nothing to coast down
+faster, an overdrive never longer than 0.2 s per rise); each trial is read by a lock-in at the rhythm's rate over whole cycles of the drive only (the coast-down is left out), giving
+its depth and its lateness (the log says beside them what the model predicts for the drive that was played, the lateness on the pad's own sensor, and the phone's alignment: under a correlation of 0.7 the pad's sensor's lateness is the one used; one update moves a lead by 50 ms at most); per rate the lead and the gain are learnt from them, stopping once the depth gains under 5 %, and the try with the smallest error is kept. About 90 to 110 s in all.
+**Safety**: the calibration's plays bypass the shaker's duty guard; the duty is kept by the schedule (no drive over 1.5 s in a row by the clock, a rest as long as it really ran: 50 % at most),
+and a lost controller (EPIPE/ENODEV) silences the motors and goes to the run's restart. Stored under `erm_model` of the pad's entry per motor: rise, fall, delay, full vibration, the speed
+table, per rate the lead, gain, measured depth and error, the depth the simulation reaches and the plain drive's (`seat_shaker_cal.erm_model(item, motor)` reads it; the synth does not use
+it yet). Old keys are untouched.
+
 ## Protection against hours of high output
 
 Protection, not shaping: it acts in the shaker process after all mapping, changes nothing in ordinary playing, and
@@ -763,7 +790,7 @@ the log says every time it does something.
 | | limit | basis |
 |---|---|---|
 | ERM motors, mean square of the drive over 30 s | 0.5 | published: the life of rumble-type vibration motors is tested and stated at 50 % duty at rated voltage (Precision Microdrives: 2 s on, 2 s off, about 1780 h mean time to failure for their 307-103; the usual industry test is 1 s on, 1 s off) |
-| Switch actuators, amplitude | 1.0 per band | published: the encoding's steps from 1.025 up "are not safe for the integrity of the linear resonant actuators" (dekuNukem, rumble_data_table.md); the kernel stops at 1.003 (`joycon_max_rumble_amp`). The last step used is 0.981 (`AMP_CEILING`, `MAX_STEP`) |
+| Switch actuators, amplitude | 1.0 per band | published: the encoding's steps from 1.025 up "are not safe for the integrity of the linear resonant actuators" (dekuNukem, rumble_data_table.md); the kernel stops at 1.003 (`joycon_max_rumble_amp`). The last step used is 0.981 (`AMP_CEILING`, `MAX_STEP`; the ladder asks 1.0, which encodes to it) |
 | Switch actuators, amplitude per frequency | 0.7 of the amplitude from which the response is no longer linear | measured on the unit at calibration (above); the 0.7 is a choice |
 | Switch actuators, response while playing | a lasting sag of 15 % (or 3 x the unit's repeat spread) | measured on the unit while it plays (below); the figures are choices |
 | Switch actuators, duty | none | nothing is published: the part itself is not identified, and the kernel driver holds both bands for as long as a game's effect lasts. `seat_shaker_hd.DUTY_LIMIT` is there to set one |

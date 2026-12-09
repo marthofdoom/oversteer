@@ -99,10 +99,10 @@ def test_the_phones_clock_is_fitted_by_offset_and_scale():
     assert ph.align(None, reference) is None and ph.align({'t': t_p, 'a': a}, None) is None
 
 
-def test_a_tone_over_half_the_phones_rate_shows_at_its_fold_and_is_a_lower_bound():
-    assert ph.tone_line(160.0, 414.0) == (160.0, False)
-    shown, lower = ph.tone_line(250.0, 414.0)
-    assert shown == pytest.approx(164.0) and lower
+def test_a_tone_is_fitted_at_its_true_frequency_and_refused_only_near_half_the_rate_and_the_rate():
+    assert ph.tone_line(160.0, 414.0) == (160.0, False) and ph.tone_line(260.0, 414.0) == (260.0, False)       # (over Nyquist: read at its true frequency)
+    assert ph.tone_line(203.0, 414.0)[1] and ph.tone_line(212.0, 414.0)[1] and not ph.tone_line(190.0, 414.0)[1] and not ph.tone_line(220.0, 414.0)[1]
+    assert ph.tone_line(400.0, 414.0)[1] and not ph.tone_line(320.0, 414.0)[1]
     assert ph.tone_line(40.0, None) == (40.0, False)
 
 
@@ -147,7 +147,7 @@ def test_the_check_says_each_steps_reading_on_the_phone_and_a_tone_over_half_its
     assert all(ok for _name, ok, _text in items)                       # (the phone is no item of the check)
     steps = [l for l in lines if l.startswith('  phone  ')]
     assert len(steps) >= 7 and any('SNR' in l for l in steps)
-    assert any("(the fold of" in l and "a lower bound" in l for l in steps) or not any(hz > 207.0 for hz in run.CHECK_HD)
+    assert any("over its Nyquist: read at the true frequency" in l for l in steps) or not any(hz >= 207.0 for hz in run.CHECK_HD)
 
 
 def test_the_phone_decides_nothing_the_pass_stores_is_the_same_with_or_without_it():
