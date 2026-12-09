@@ -583,10 +583,15 @@ class Rig:
         start = self.clock()
         for k, u in enumerate(drive):
             due = start + k * dt
-            while self.clock() < due:
-                time.sleep(min(0.002, due - self.clock()))
+            while True:
+                now = self.clock()
+                if now >= due:
+                    break
+                time.sleep(min(0.002, due - now))
+            if now - start >= MAX_ON:                    # (a late pass: the clock, not the count, bounds the drive)
+                break
             if self.erm is not None:
-                self.erm.set(*((u, 0.0) if index == 0 else (0.0, u)), self.clock())
+                self.erm.set(*((u, 0.0) if index == 0 else (0.0, u)), now)
         return start
 
     def silence(self):
@@ -2110,7 +2115,8 @@ def ladder(rig, out=print):
 
 
 # -- the ERM motors' model and rhythms (seat_shaker_erm): step recordings, then iterative learning per rhythm rate; needs the phone --
-ERM_LEAD_S = 0.5                 # s of rest before the first drive of a phone recording (the alignment's and the noise's rest)
+# (the calibration's own plays bypass the shaker's duty guard: the duty is kept by the schedule, a rest as long as each drive ran, 50 % at most)
+ERM_LEAD_S, ERM_START_S = 0.5, 1.0   # s of rest before the first drive of a phone recording (the noise window); s at most waited for the phone to report samples
 ERM_RATES, ERM_RHYTHM_S = (2.0, 4.0, 6.0, 8.0), 1.4          # Hz of the rhythms the learning tries; s of each (under MAX_ON; a rest as long follows)
 ERM_ITERATIONS, ERM_GAIN_MIN = 3, 1.05                       # recordings of the learning at most; a rate stops once its depth gains less than 5 %
 
@@ -2122,23 +2128,53 @@ def _erm_sequences(index, floor):
     return [[(1.0, 1.0)], [(mid, 0.6), (1.0, 0.8)], [(1.0, 0.7), (mid, 0.7)]]
 
 
-def _erm_hold(rig, index, u, seconds):
-    return rig.hold(seconds, *((u, 0.0) if index == 0 else (0.0, u)))
+def _erm_sequence(rig, index, holds):
+    """One step sequence played and its rest: ([(start, drive) ..., (rest's start, 0)], the rest's end). The drive stops where the clock says it has run MAX_ON
+    (a late pass), the rest is as long as it really ran; the motors are silenced where anything raises."""
+    log, first = [], None
+    try:
+        for u, s in holds:
+            if first is not None and rig.clock() - first + s > MAX_ON + 1e-6:
+                break
+            t = rig.hold(s, *((u, 0.0) if index == 0 else (0.0, u)))
+            first = t if first is None else first
+            log.append((t, u))
+        on = rig.clock() - first
+        rest = rig.hold(on)                              # (a rest as long as it ran: the fall's tail)
+    finally:
+        _silence(rig)
+    log.append((rest, 0.0))
+    return log, rest + on
 
 
 def _erm_record(rig, play, out):
-    """`play()` between the start and the end of a phone recording (after ERM_LEAD_S of rest); returns the frames (t, envelope) of the band-passed
-    record on the run's clock with the rest's noise taken off, or None (said): the phone's record is aligned to the run's clock by the pad's sensor."""
+    """`play()` between the start and the end of a phone recording (after the phone reports samples, then ERM_LEAD_S of rest); returns the frames (t, envelope)
+    of the Hilbert envelope of the band-passed record on the run's clock with the rest's noise taken off, or None (said): the phone's record is aligned to
+    the run's clock by the pad's sensor; a phone under seat_shaker_erm.PHONE_RATE_MIN refuses."""
     phone = getattr(rig, 'phone', None)
     if phone is None or not phone.start():
         return None
     from . import seat_shaker_erm as erm
+    ask, waited, rate = getattr(phone, 'measured_rate', None), 0.0, None
+    while waited < ERM_START_S - 1e-9:                   # (its buffer is empty just after the start: the noise window is of a recording that runs)
+        rig.hold(0.25)
+        waited += 0.25
+        rate = ask() if ask is not None else None
+        if rate:
+            break
+    if rate and rate < erm.PHONE_RATE_MIN:
+        phone.finish()
+        out("  phone: records at {:.0f} Hz, under {:.0f} Hz: the motors' model is left out".format(rate, erm.PHONE_RATE_MIN))
+        return None
     t0 = rig.hold(ERM_LEAD_S)
     play()
     t1 = rig.clock()
     refs = {w: rig.stream(w).cut(t0 - 0.5, t1 + 1.0) for w in ('erm', 'hd') if rig.stream(w) is not None}
     got = phone_module.attach(rig, refs, out)
     if got is None:
+        return None
+    if got.get('rate') and got['rate'] < erm.PHONE_RATE_MIN:
+        out("  phone: records at {:.0f} Hz, under {:.0f} Hz: the motors' model is left out".format(got['rate'], erm.PHONE_RATE_MIN))
         return None
     stream = got['stream']
     t, env = erm.band_envelope(stream.t, stream.a, t0 - 0.2, float(stream.t[-1]) - 0.1)
@@ -2157,7 +2193,7 @@ def _erm_frames(frames, t0, t1):
 
 
 def _erm_fit(rig, protos, out):
-    """Every motor's step recordings in one phone record: {name: ErmModel fitted} (None per motor where it did not fit)."""
+    """Every motor's step recordings in one phone record: {name: ErmModel fitted} (None per motor where it did not fit or the fit is not believed)."""
     from . import seat_shaker_erm as erm
     logs = {name: [] for name in protos}
 
@@ -2165,26 +2201,26 @@ def _erm_fit(rig, protos, out):
         for name, proto in protos.items():
             index = cal.MOTORS.index(name)
             for holds in _erm_sequences(index, proto.floor):
-                log = [(_erm_hold(rig, index, u, s), u) for u, s in holds]
-                on = sum(s for _u, s in holds)
-                log.append((rig.hold(on), 0.0))                 # (a rest as long as it ran: the fall's tail)
-                logs[name].append((log, log[-1][0] + on))
+                logs[name].append(_erm_sequence(rig, index, holds))
     got = _erm_record(rig, play, out)
     if got is None:
         return {name: None for name in protos}
     fitted = {}
     for name, proto in protos.items():
         sequences = [{'holds': log, 'frames': _erm_frames(got, log[0][0] - 0.1, end)} for log, end in logs[name]]
-        fitted[name] = erm.fit_steps(sequences, proto)
-        m = fitted[name]
-        out("  {} model: {}".format(name, "no fit" if m is None else "rise {} s, fall {} s, delay {} s, full vibration {} mg, error {:.1f} % of full speed".format(
-            _f(m.tau_up), _f(m.tau_down), _f(m.delay), _f(m.c / cal.G * 1000.0, 0), 100.0 * m.fit['rms'])))
+        m = erm.fit_steps(sequences, proto)
+        why = erm.fit_problem(m)
+        out("  {} model: {}".format(name, "not believed ({})".format(why) if why else
+                                    "rise {} s, fall {} s, delay {} s (nominal), full vibration {} mg, error {:.1f} % of full speed".format(
+                                        _f(m.tau_up), _f(m.tau_down), _f(m.delay), _f(m.c / cal.G * 1000.0, 0), 100.0 * m.fit['rms'])))
+        fitted[name] = None if why else m
     return fitted
 
 
 def _erm_learn(rig, models, out):
     """The learning: per motor and rate the lead and gain of the inverse, up to ERM_ITERATIONS recordings of ERM_RHYTHM_S rhythms (each
-    followed by a rest as long). Returns ({name: {rate: {'lead', 'gain', 'depth', 'err', 'iterations'}}})."""
+    followed by a rest as long as it ran). Returns {name: {rate: {'lead', 'gain', 'depth', 'err', 'iterations'}}}: the try of each rate
+    with the smallest error against the rhythm (empty where no recording came)."""
     from . import seat_shaker_erm as erm
     state = {(name, rate): {'lead': 0.0, 'gain': erm.GAIN_START, 'tries': [], 'done': False} for name in models for rate in ERM_RATES}
     for iteration in range(ERM_ITERATIONS):
@@ -2195,20 +2231,24 @@ def _erm_learn(rig, models, out):
 
         def play():
             for name, rate in active:
-                index = cal.MOTORS.index(name)
                 s = state[(name, rate)]
                 drive = erm.plan(models[name], erm.rhythm(rate), ERM_RHYTHM_S, lead=s['lead'], gain=s['gain'])
-                started[(name, rate)] = rig.play(index, drive, erm.DT)
-                rig.hold(ERM_RHYTHM_S)
+                try:
+                    started[(name, rate)] = rig.play(cal.MOTORS.index(name), drive, erm.DT)
+                    on = rig.clock() - started[(name, rate)]
+                finally:
+                    _silence(rig)
+                rig.hold(on)                             # (a rest as long as it ran)
         got = _erm_record(rig, play, out)
         if got is None:
+            out("  rhythms: no phone record{}".format(" in try {}".format(iteration + 1) if iteration else ""))
             break
         for key in active:
             name, rate = key
             s = state[key]
             t0 = started[key]
-            t, env = _erm_frames(got, t0 - 0.1, t0 + ERM_RHYTHM_S + 0.2)
-            trial = erm.measure_trial(t, env, models[name].c, t0, rate)
+            t, env = _erm_frames(got, t0 - 0.1, t0 + ERM_RHYTHM_S + 0.3)
+            trial = erm.measure_trial(t, env, models[name].c, t0, rate, ERM_RHYTHM_S)
             if trial is None:
                 s['done'] = True
                 continue
@@ -2230,7 +2270,9 @@ def _erm_learn(rig, models, out):
 
 def erm_model_step(rig, motors, out=print):
     """The ERM motors' model and rhythm corrections ('erm_model' of the pad's entry) from the ladder's `motors` ({name: seat_shaker_cal.erm_motor}),
-    with the phone and the chair empty: {name: {'model': ..., 'rates': ...}} or None (said). About 90 s. Nothing here stops a pass."""
+    with the phone and the chair empty: {name: model dict (seat_shaker_erm.ErmModel.to_dict, the per-rate corrections in 'rates')} or None (said).
+    About 90 s; call it once the run's own phone record has been read (it starts the phone afresh). The motors are silent after it, whatever raises;
+    an OSError (the controller re-enumerating) goes on to the caller's restart, anything else is said and nothing is stored."""
     from . import seat_shaker_erm as erm
     try:
         protos = {}
@@ -2240,9 +2282,12 @@ def erm_model_step(rig, motors, out=print):
             floor = max(start, erm.WEAK_FLOOR) if (start is not None and index == 1) else start
             g = erm.ladder_g(motor.get('steps') or (), floor) if floor else None
             if g is None:
-                out("  {}: the ladder gives no speed table: no model".format(name))
+                out("  {}: the ladder has no speed table read on the phone that rises with the drive: no model".format(name))
                 continue
-            protos[name] = erm.ErmModel(0.1, 0.1, g, floor)
+            try:
+                protos[name] = erm.ErmModel(0.1, 0.1, g, floor, motor=name)
+            except ValueError as e:
+                out("  {}: the speed table is refused ({}): no model".format(name, e))
         if not protos:
             return None
         out("ERM motors' dynamics: steps, then rhythms of {} Hz".format(', '.join('{:.0f}'.format(r) for r in ERM_RATES)))
@@ -2261,9 +2306,13 @@ def erm_model_step(rig, motors, out=print):
             model.rates = found[name]
             result[name] = model.to_dict()
         return result
+    except OSError:
+        raise
     except Exception as e:                                # (nothing here may stop a pass: the phone and the motors are no input of a decision)
         out("  the motors' model failed ({}): none stored".format(e))
         return None
+    finally:
+        _silence(rig)
 
 
 def shaker_settings(config_dir):

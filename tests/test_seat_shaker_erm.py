@@ -89,29 +89,72 @@ def test_the_inverse_reaches_more_depth_than_the_plain_drive_at_four_hertz_and_u
     assert full > erm.achievable_depth(model(**STRONG), 4.0, 0.0, 1.0, plain=True) and 0.0 < full <= 1.0
 
 
-def _trial(plant, believed, rate, lead, gain, t0=20.0):
-    """One recorded trial as the phone would give it: the plant driven by the believed model's plan, 50 ms frames of its (delayed) envelope."""
-    drive = erm.plan(believed, erm.rhythm(rate), run.ERM_RHYTHM_S, lead=lead, gain=gain)
-    env = erm.play(plant, drive)
-    frames = np.arange(t0 - 0.1, t0 + 1.6, erm.FRAME_S) + erm.FRAME_S / 2.0
-    at = np.clip(((frames - t0 - plant.delay) / erm.DT).astype(int), 0, len(env) - 1)
-    values = np.where(frames - t0 - plant.delay < 0.0, 0.0, np.asarray(env)[at])
-    return erm.measure_trial(frames, values, plant.c, t0, rate)
+def _trial(plant, believed, rate, lead, gain, t0=20.0, tail=0.5):
+    """One recorded trial as the phone would give it: the plant driven by the believed model's plan (then silent: its coast-down is in the
+    frames), its delayed envelope averaged over FRAME_S frames."""
+    drive = erm.plan(believed, erm.rhythm(rate), run.ERM_RHYTHM_S, lead=lead, gain=gain) + [0.0] * int(tail / erm.DT)
+    env = np.asarray(erm.play(plant, drive))
+    frames = np.arange(t0 - 0.1, t0 + run.ERM_RHYTHM_S + tail, erm.FRAME_S)
+    values = []
+    for f in frames:                                       # (the mean of the envelope over the frame, `delay` later than the drive)
+        k0, k1 = int(round((f - t0 - plant.delay) / erm.DT)), int(round((f + erm.FRAME_S - t0 - plant.delay) / erm.DT))
+        values.append(0.0 if k1 <= 0 else float(env[max(k0, 0):max(k1, 1)].mean()) if k0 < len(env) else float(env[-1]))
+    return erm.measure_trial(frames + erm.FRAME_S / 2.0, values, plant.c, t0, rate, run.ERM_RHYTHM_S)
 
 
 def test_the_learning_converges_on_a_motor_that_is_slower_and_later_than_the_model_believes():
     believed = model(**STRONG)
     plant = model(**dict(STRONG, tau_up=0.16, tau_down=0.12, delay=0.11))        # (a model error of 45 % and 50 ms)
-    for rate in (2.0, 4.0, 6.0):
+    for rate in (2.0, 4.0, 6.0, 8.0):
         lead, gain = 0.0, erm.GAIN_START
-        first = _trial(plant, believed, rate, lead, gain)
-        tries = [first]
+        tries = [_trial(plant, believed, rate, lead, gain)]
         for _ in range(run.ERM_ITERATIONS):
             lead, gain = erm.ilc_update(lead, gain, tries[-1])
             tries.append(_trial(plant, believed, rate, lead, gain))
-        best = min(tries, key=lambda x: x['err'])
-        assert abs(first['lag']) >= 0.03 and abs(best['lag']) <= abs(first['lag'])
-        assert best['err'] < (0.9 if rate <= 4.0 else 0.99) * first['err']        # (faster rhythms are limited by the motor: on and off only)
+        first, best = tries[0], min(tries, key=lambda x: x['err'])
+        # the lateness goes from the 50 ms (and the slower rise) the model did not know to under 15 ms, and the error against the rhythm falls by a fifth (8 Hz: by 15 %)
+        assert first['lag'] > 0.03 and abs(best['lag']) < 0.015
+        assert best['err'] < (0.8 if rate <= 6.0 else 0.85) * first['err'], (rate, first, best)       # (8 Hz: on and off is all the motor has)
+
+
+def test_a_trial_is_read_over_the_rhythm_only_and_by_lock_in_so_the_coast_down_and_the_frame_do_not_matter():
+    rate, t0 = 6.0, 5.0
+    target = erm.rhythm(rate)
+    frames = np.arange(t0 - 0.1, t0 + 2.4, erm.FRAME_S)
+    fine = lambda x: np.mean([target(x + d - t0) for d in np.linspace(0.0, erm.FRAME_S, 9)])      # (the frame's average of a perfect envelope)
+    values = [0.0 if f < t0 else (fine(f) if f < t0 + run.ERM_RHYTHM_S else 0.9 * math.exp(-(f - t0 - run.ERM_RHYTHM_S) / 0.1)) for f in frames]
+    trial = erm.measure_trial(frames + erm.FRAME_S / 2.0, np.asarray(values) * 4.0, 4.0, t0, rate, run.ERM_RHYTHM_S)
+    assert trial['depth'] == pytest.approx(0.7, abs=0.03) and abs(trial['lag']) < 0.005 and trial['err'] < 0.05
+    shifted = [0.0 if f < t0 + 0.04 else fine(f - 0.04) for f in frames]                      # 40 ms late
+    late = erm.measure_trial(frames + erm.FRAME_S / 2.0, np.asarray(shifted) * 4.0, 4.0, t0, rate, run.ERM_RHYTHM_S)
+    assert late['lag'] == pytest.approx(0.04, abs=0.005)
+    assert erm.measure_trial(frames[:5], values[:5], 4.0, t0, rate, run.ERM_RHYTHM_S) is None
+
+
+def test_the_speed_table_comes_only_from_phone_read_spins_that_rise_with_the_drive():
+    row = lambda m, hz, phone=True: dict({'m': m, 'hz': hz}, **({'hz_imu': None} if phone else {}))
+    good = [row(0.4, 27.0), row(0.6, 32.0), row(0.8, 37.0), row(1.0, 42.0)]
+    g = erm.ladder_g(good, 0.4)
+    assert g[0] == (0.4, pytest.approx(27.0 / 42.0)) and g[-1] == (1.0, 1.0)
+    assert erm.ladder_g(good, 0.55)[0][0] == 0.6                                           # (only the steps from the floor up)
+    assert erm.ladder_g([row(0.4, 27.0, False)] + good[1:], 0.4) is None                    # a controller's folded reading beside the phone's
+    assert erm.ladder_g([row(0.4, 27.0), row(0.6, 32.0), row(0.8, 90.0), row(1.0, 42.0)], 0.4) is None      # a harmonic or an alias in the middle: falls after
+    assert erm.ladder_g([row(0.4, 27.0), row(0.6, 32.0), row(0.8, 37.0), row(1.0, 160.0)], 0.4) is None     # over the believed range
+    assert erm.ladder_g([row(0.4, 2.0), row(1.0, 42.0)], 0.4) is None                       # under it
+    assert erm.ladder_g(good[:3], 0.4) is None                                              # no full drive
+    assert erm.ladder_g([dict(r, hz=None) for r in good], 0.4) is None                      # (no level fallback: nothing is guessed)
+
+
+def test_a_table_that_is_no_speed_table_or_a_floor_out_of_range_is_refused_not_clipped():
+    ok = dict(tau_up=0.1, tau_down=0.1, g=G_STRONG, floor=0.4)
+    model(**ok)
+    for bad in (dict(g=[(0.4, 0.9), (0.6, 0.5), (1.0, 1.0)]), dict(g=[(0.4, 0.5), (0.9, 0.9)]), dict(g=[(0.4, 0.5), (1.2, 1.0)]),
+                dict(g=[(0.4, 0.5), (0.4, 0.7), (1.0, 1.0)]), dict(g=[(0.4, 1.4), (1.0, 1.0)]), dict(floor=0.0), dict(floor=1.5)):
+        with pytest.raises(ValueError):
+            model(**dict(ok, **bad))
+    with pytest.raises(ValueError):
+        model(**dict(WEAK, floor=0.6, motor='weak'))
+    model(**dict(WEAK, motor='weak'))
 
 
 def test_the_stored_model_is_read_back_whole_or_not_at_all():
@@ -122,8 +165,15 @@ def test_the_stored_model_is_read_back_whole_or_not_at_all():
     assert back.tau_up == m.tau_up and back.g == m.g and back.rates[4.0]['gain'] == 3.0 and cal.erm_model(item, 0).floor == 0.4
     assert cal.erm_model(item, 'weak') is None and cal.erm_model(item, 1) is None and cal.erm_model({}, 'strong') is None
     assert cal.erm_model(None, 'strong') is None
-    assert cal.erm_model({'erm_model': {'strong': dict(m.to_dict(), tau_up=-1.0)}}, 'strong') is None
-    assert cal.erm_model({'erm_model': {'strong': dict(m.to_dict(), g=[[0.5, 2.0], [1.0, 1.0]])}}, 'strong') is None
+    assert cal.erm_model({'erm_model': {'weak': m.to_dict()}}, 'weak') is None                  # (a strong motor's entry under 'weak')
+    good = m.to_dict()
+    for change in (dict(tau_up=-1.0), dict(tau_up=5.0), dict(delay=-0.1), dict(c=0.0), dict(g=[[0.5, 2.0], [1.0, 1.0]]), dict(g=[[0.4, 0.6], [0.9, 0.9]]),
+                   dict(g=[[0.4, 0.9], [0.6, 0.5], [1.0, 1.0]]), dict(motor='other'),
+                   dict(rates={'4.0': {'lead': 0.5, 'gain': 3.0}}), dict(rates={'4.0': {'lead': 0.0, 'gain': 50.0}}), dict(rates={'0': {'lead': 0.0, 'gain': 2.0}})):
+        assert cal.erm_model({'erm_model': {'strong': dict(good, **change)}}, 'strong') is None, change
+    weak = model(**dict(WEAK, motor='weak')).to_dict()
+    assert cal.erm_model({'erm_model': {'weak': weak}}, 'weak').floor == 0.75
+    assert cal.erm_model({'erm_model': {'weak': dict(weak, floor=0.6)}}, 'weak') is None         # (a weak motor is never driven under 0.75)
 
 
 # -- the calibration step, on a simulated pad and phone --
@@ -141,7 +191,7 @@ class ModelRig:
         self.fine = ([self.now], [[0.0], [0.0]], [[0.0], [0.0]])           # the speeds and phases per millisecond
         self.t, self.a = [], []
         self.next = self.now
-        self.holds, self.plays = [], []
+        self.holds, self.plays, self.events = [], [], []          # events: (start, end, driven)
         self.phone = None
 
     def clock(self):
@@ -188,6 +238,7 @@ class ModelRig:
         start = self.now
         self.holds.append((seconds, strong, weak))
         self._advance([(seconds, strong, weak)])
+        self.events.append((start, self.now, bool(strong or weak)))
         return start
 
     def play(self, index, drive, dt):
@@ -196,6 +247,7 @@ class ModelRig:
         start = self.now
         self.plays.append((index, list(drive)))
         self._advance([(dt, u, 0.0) if index == 0 else (dt, 0.0, u) for u in drive])
+        self.events.append((start, self.now, True))
         return start
 
     def silence(self):
@@ -222,7 +274,7 @@ def ladder(plant):
     out = {}
     for name, kw, index in (('strong', STRONG, 0), ('weak', WEAK, 1)):
         m = plant[name]
-        steps = [{'m': u, 'hz': m.speed(u) * ModelRig.FULL_HZ[index]} for u, _s in kw['g']]
+        steps = [{'m': u, 'hz': m.speed(u) * ModelRig.FULL_HZ[index], 'hz_imu': None} for u, _s in kw['g']]
         out[name] = {'start': kw['floor'], 'steps': steps}
     return out
 
@@ -252,23 +304,38 @@ def test_the_step_fits_the_motors_and_learns_each_rate(stepped):
     assert result['strong']['rates']['4.0']['depth'] > 0.2
 
 
+def _runs(events):
+    """[(drive's start, its length, the rest's length after)] of the driven events in a row."""
+    out, i = [], 0
+    while i < len(events):
+        if events[i][2]:
+            j = i
+            while j + 1 < len(events) and events[j + 1][2]:
+                j += 1
+            k = j + 1
+            while k < len(events) and not events[k][2]:
+                k += 1
+            out.append((events[i][0], events[j][1] - events[i][0], (events[k - 1][1] - events[j][1]) if k - 1 > j else 0.0))
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
 def test_the_step_is_gentle_and_short(stepped):
     rig, _plant, result, lines = stepped
-    # every drive is at most MAX_ON in a row and followed by a rest as long as it ran; the weak motor is only ever 0 or 0.75 and up
-    for (seconds, strong, weak), after in zip(rig.holds, rig.holds[1:] + [(0.0, 0.0, 0.0)]):
-        assert seconds <= run.MAX_ON and not (strong and weak)
-        assert weak == 0.0 or weak >= 0.75
-    on = 0.0
+    # no continuous drive over MAX_ON (back-to-back holds and plays together), a rest at least as long after each (also from a play to the next play),
+    # the weak motor only ever 0 or 0.75 and up
+    runs = _runs(rig.events)
+    assert len(runs) >= 3 * 2 + 3
+    for start, on, rest in runs:
+        assert on <= run.MAX_ON + 1e-6 and rest >= on - 1e-6, (start, on, rest)
     for seconds, strong, weak in rig.holds:
-        if strong or weak:
-            on += seconds
-            assert on <= run.MAX_ON + 1e-9
-        else:
-            on = 0.0
+        assert not (strong and weak) and (weak == 0.0 or weak >= 0.75)
     for index, drive in rig.plays:
         assert len(drive) * erm.DT <= run.MAX_ON and (index == 0 or all(u == 0.0 or u >= 0.75 for u in drive))
     total = sum(s for s, *_ in rig.holds) + sum(len(d) * erm.DT for _i, d in rig.plays)
-    assert total < 110.0
+    assert total < 100.0
     assert any('measured depth' in line for line in lines)
 
 
@@ -289,3 +356,77 @@ def test_the_stored_entry_round_trips_through_json(stepped):
     for name in ('strong', 'weak'):
         a, b = cal.erm_model(item, name), cal.erm_model(again, name)
         assert a.to_dict() == b.to_dict() and b.rates and all(isinstance(k, float) for k in b.rates)
+
+
+def _rig(plant, phone=RigPhone):
+    rig = ModelRig(plant)
+    rig.phone = ph.Phone('http://192.168.1.20:8080', opener=phone(rig), out=lambda line: None)
+    return rig
+
+
+class DeadAfterSteps(RigPhone):
+    """The phone answers the first recording and then nothing."""
+    starts = 0
+
+    def __call__(self, url, timeout=None):
+        if 'cmd=start' in url:
+            self.starts += 1
+        if self.starts > 1:
+            raise OSError("unreachable")
+        return super().__call__(url, timeout)
+
+
+class SlowPhone(RigPhone):
+    """A phone that records at about 100 Hz."""
+
+    def record(self):
+        t, a = super().record()
+        return t[::4], a[::4]
+
+
+def test_a_phone_that_goes_after_the_steps_leaves_the_model_without_rates_and_says_so():
+    plant = {'strong': model(**dict(STRONG, tau_up=0.14, tau_down=0.1, delay=0.09)), 'weak': model(**dict(WEAK, delay=0.07))}
+    lines = []
+    result = run.erm_model_step(_rig(plant, DeadAfterSteps), ladder(plant), out=lines.append)
+    assert result is not None and result['strong']['rates'] == {} and result['weak']['rates'] == {}
+    assert any('rhythms: no phone record' in l for l in lines)
+
+
+def test_a_phone_recording_under_150_hz_gives_no_model():
+    plant = {'strong': model(**STRONG), 'weak': model(**WEAK)}
+    lines = []
+    assert run.erm_model_step(_rig(plant, SlowPhone), ladder(plant), out=lines.append) is None
+    assert any('under 150 Hz' in l for l in lines)
+
+
+def test_a_fit_on_a_search_bound_is_not_believed():
+    m = model(**STRONG)
+    m.tau_up, m.fit = erm.TAU_RANGE[1], {'rms': 0.02}
+    assert 'end of what is searched' in erm.fit_problem(m)
+    m.tau_up, m.fit = 0.1, {'rms': 0.3}
+    assert '30 %' in erm.fit_problem(m)
+    m.fit = {'rms': 0.05}
+    assert erm.fit_problem(m) is None and erm.fit_problem(None)
+
+
+def test_a_ladder_without_phone_spins_gives_no_model_and_an_oserror_goes_on_with_the_motors_silent():
+    plant = {'strong': model(**STRONG), 'weak': model(**WEAK)}
+    bad = {name: dict(m, steps=[dict(s, hz_imu=None, hz=None) for s in m['steps']]) for name, m in ladder(plant).items()}
+    lines = []
+    assert run.erm_model_step(_rig(plant), bad, out=lines.append) is None and any('no model' in l for l in lines)
+
+    class Gone(ModelRig):
+        silenced = 0
+
+        def hold(self, *args, **kw):
+            if len(self.holds) > 3:
+                raise OSError(19, "gone")
+            return super().hold(*args, **kw)
+
+        def silence(self):
+            self.silenced += 1
+    rig = Gone(plant)
+    rig.phone = ph.Phone('http://192.168.1.20:8080', opener=RigPhone(rig), out=lambda line: None)
+    with pytest.raises(OSError):
+        run.erm_model_step(rig, ladder(plant), out=lambda line: None)
+    assert rig.silenced >= 1

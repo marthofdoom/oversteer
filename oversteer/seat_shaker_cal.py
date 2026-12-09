@@ -371,7 +371,8 @@ def erm_model(item, motor):
     if not isinstance(entry, dict):
         return None
     from .seat_shaker_erm import ErmModel
-    return ErmModel.from_dict(entry)
+    model = ErmModel.from_dict(entry)
+    return model if model is not None and model.motor == name else None
 
 
 def clunk_on_erm(item):

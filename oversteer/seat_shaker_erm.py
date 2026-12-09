@@ -5,7 +5,8 @@ depends on the direction: dw/dt = (g(u) - w) / tau_up while it speeds up, / tau_
 a fall is a coast-down, there is no braking). The vibration an eccentric mass makes goes with the square of the speed: envelope =
 c x w^2 (c: the envelope at full drive, in whatever unit it was measured in; the pitch is w x the full-drive frequency). g is zero
 under `floor` (the drive the motor starts from rest at: its measured start; the weak motor is only ever driven at 0 or 0.75..1), and
-a command reaches the motion `delay` s later (the pad's latency and the phone's alignment).
+a command reaches the motion `delay` s later (nominal: the pad's latency with, mixed in, each recording's alignment error of the phone, about 10 ms;
+the learnt lead corrects what is left per rhythm).
 
 ErmModel is that system, fit_steps() fits it to recorded steps, ErmInverse is the online inverse (the drive that brings the
 speed to a target envelope: more than the steady drive to rise faster, nothing to coast down faster; the extra bounded to
@@ -28,8 +29,13 @@ GAIN_RANGE, LEAD_RANGE = (0.25, 8.0), (-0.05, 0.2)
 GAIN_START = 2.0                 # the learning starts from this gain (the simulation's depth at 1 is well short of what 2 reaches)
 TAU_RANGE = (0.02, 1.0)          # s: what a fit may find
 DELAY_MAX = 0.15
-FRAME_S = 0.05                   # s: an envelope frame
+FIT_RMS_MAX = 0.1                # a fit over this error (share of the full speed) is not believed
+FRAME_S = 0.02                   # s: an envelope frame (the Hilbert envelope averaged over it)
+SPIN_RANGE = (15.0, 120.0)       # Hz: where a motor's phone-read spin line is believed
+RISING = 0.97                    # a speed table never falls by more than this share as the drive rises (as seat_shaker_cal.erm_speeds)
+PHONE_RATE_MIN = 150.0           # Hz: a phone recording under this cannot hold the motors' lines and harmonics
 BAND = (15.0, 100.0)             # Hz: the accelerometer is band-passed here around the motors' spin lines (27-56 Hz) and their harmonics
+LAG_BACK = 0.03                  # s: a lateness this early is still taken as early (the rest of a cycle's range is late)
 TARGET_LOW, TARGET_HIGH = 0.3, 1.0   # the rhythms' envelope between these shares of the full vibration
 
 
@@ -50,13 +56,21 @@ class ErmModel:
     """tau_up, tau_down (s), delay (s), c (the envelope at full drive), floor (drive), g ((drive, speed share) ascending ending at (1.0, 1.0)),
     rates ({Hz: {'lead', 'gain', ...}}: what the learning found per rhythm rate; carried, not used here)."""
 
-    def __init__(self, tau_up, tau_down, g, floor, delay=0.0, c=1.0, rates=None, fit=None):
-        pairs = sorted((float(u), float(s)) for u, s in g)
-        top = 0.0
-        self.g = []
-        for u, s in pairs:                               # (a speed that never falls with the drive)
-            top = max(top, min(max(s, 0.0), 1.0))
-            self.g.append((u, top))
+    def __init__(self, tau_up, tau_down, g, floor, delay=0.0, c=1.0, rates=None, fit=None, motor='strong'):
+        """ValueError where the table is not a speed table (drive 0..1 rising, speed 0..1 not falling by more than RISING, ending at (1, 1))
+        or the floor is out of range (the weak motor's under WEAK_FLOOR): nothing is clipped to fit."""
+        g = [(float(u), float(s)) for u, s in g]
+        if len(g) < 2 or any(not (0.0 <= u <= 1.0 and 0.0 <= s <= 1.0 + 1e-6) for u, s in g) or any(b[0] <= a[0] for a, b in zip(g, g[1:])):
+            raise ValueError("not a speed table")
+        if any(b[1] < RISING * a[1] for a, b in zip(g, g[1:])) or abs(g[-1][0] - 1.0) > 1e-6 or abs(g[-1][1] - 1.0) > 1e-6:
+            raise ValueError("a speed table rises with the drive and ends at (1, 1)")
+        if not 0.0 < floor <= 1.0 or (motor == 'weak' and floor < WEAK_FLOOR - 1e-9):
+            raise ValueError("the floor is out of range")
+        top, self.g = 0.0, []
+        for u, s in g:                                   # (a dip within RISING is flat: the speed never falls with the drive)
+            top = max(top, s)
+            self.g.append((u, min(top, 1.0)))
+        self.motor = motor
         self.tau_up, self.tau_down, self.delay, self.c = float(tau_up), float(tau_down), float(delay), float(c)
         self.floor = float(floor)
         self.rates = dict(rates or {})
@@ -95,46 +109,49 @@ class ErmModel:
         return self.c * w * w
 
     def to_dict(self):
-        return {'tau_up': self.tau_up, 'tau_down': self.tau_down, 'delay': self.delay, 'c': self.c, 'floor': self.floor,
+        return {'motor': self.motor, 'tau_up': self.tau_up, 'tau_down': self.tau_down, 'delay': self.delay, 'c': self.c, 'floor': self.floor,
                 'g': [[u, s] for u, s in self.g], 'rates': {str(k): v for k, v in self.rates.items()}, 'fit': self.fit}
 
     @classmethod
     def from_dict(cls, d):
-        """The model of a stored dict, or None where it is not whole or not in range."""
+        """The model of a stored dict, or None where it is not whole or not in range (the taus within TAU_RANGE, the table a speed table, a
+        weak motor's floor from WEAK_FLOOR, every rate's lead and gain within their ranges)."""
         try:
             number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
             tau_up, tau_down, delay, c, floor = (d[k] for k in ('tau_up', 'tau_down', 'delay', 'c', 'floor'))
-            g = [(float(u), float(s)) for u, s in d['g']]
-            if not all(number(v) for v in (tau_up, tau_down, delay, c, floor)) or len(g) < 2:
+            motor = d.get('motor', 'strong')
+            if motor not in ('strong', 'weak') or not all(number(v) for v in (tau_up, tau_down, delay, c, floor)):
                 return None
-            if not (TAU_RANGE[0] / 2 <= tau_up <= 2 * TAU_RANGE[1] and TAU_RANGE[0] / 2 <= tau_down <= 2 * TAU_RANGE[1]):
+            if not (TAU_RANGE[0] <= tau_up <= TAU_RANGE[1] and TAU_RANGE[0] <= tau_down <= TAU_RANGE[1]):
                 return None
-            if not (0.0 <= delay <= 2 * DELAY_MAX and c > 0.0 and 0.0 < floor <= 1.0):
+            if not (0.0 <= delay <= DELAY_MAX and c > 0.0):
                 return None
-            if not all(0.0 <= u <= 1.0 and 0.0 <= s <= 1.0 and math.isfinite(u + s) for u, s in g):
+            g = [(u, s) for u, s in d['g']]
+            if not all(number(u) and number(s) for u, s in g):
                 return None
             rates = {}
             for k, v in (d.get('rates') or {}).items():
-                if isinstance(v, dict) and number(v.get('lead')) and number(v.get('gain')) and float(k) > 0.0:
-                    rates[float(k)] = v
-            return cls(tau_up, tau_down, g, floor, delay, c, rates, d.get('fit') if isinstance(d.get('fit'), dict) else None)
+                if not (isinstance(v, dict) and number(v.get('lead')) and number(v.get('gain')) and float(k) > 0.0
+                        and LEAD_RANGE[0] <= v['lead'] <= LEAD_RANGE[1] and GAIN_RANGE[0] <= v['gain'] <= GAIN_RANGE[1]):
+                    return None
+                rates[float(k)] = v
+            return cls(tau_up, tau_down, g, floor, delay, c, rates, d.get('fit') if isinstance(d.get('fit'), dict) else None, motor)
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
 
 
 def ladder_g(steps, floor):
-    """The speed table ((drive, speed share) ascending, 1.0 at the top) from the ladder's steps ({'m', 'hz', 'phone_net' or 'seat', ...}) at
-    or over `floor`: the spin frequency over the full drive's where every such step has one, else the root of the vibration's share (it
-    goes with the speed squared). None where fewer than two steps are usable."""
-    rows = [s for s in sorted(steps, key=lambda s: s['m']) if s['m'] >= floor - 1e-9 and s['m'] <= 1.0 + 1e-9]
-    level = lambda s: s.get('phone_net') or s.get('seat')
+    """The speed table ((drive, speed share) ascending, 1.0 at the top) from the ladder's steps ({'m', 'hz', 'hz_imu' (there where the
+    phone read the spin), ...}) at or over `floor`: the phone's spin frequency over the full drive's. None (no model) unless every such step has
+    its spin read on the phone within SPIN_RANGE, they reach the full drive, and the frequency rises with the drive (RISING: a table that
+    falls mixes two sensors' readings, or is a harmonic or an alias)."""
+    rows = [s for s in sorted(steps, key=lambda s: s['m']) if floor - 1e-9 <= s['m'] <= 1.0 + 1e-9]
     if len(rows) < 2 or rows[-1]['m'] < 1.0 - 1e-9:
         return None
-    if all(s.get('hz') for s in rows):
-        values = [float(s['hz']) for s in rows]
-    elif all(level(s) for s in rows):
-        values = [math.sqrt(float(level(s))) for s in rows]
-    else:
+    if not all('hz_imu' in s and s.get('hz') and SPIN_RANGE[0] <= s['hz'] <= SPIN_RANGE[1] for s in rows):
+        return None
+    values = [float(s['hz']) for s in rows]
+    if any(b < RISING * a for a, b in zip(values, values[1:])):
         return None
     return [(float(s['m']), v / values[-1]) for s, v in zip(rows, values)]
 
@@ -142,17 +159,18 @@ def ladder_g(steps, floor):
 # -- the fit --
 
 def band_envelope(t, a, t0, t1, floor=0.0, frame=FRAME_S, band=BAND):
-    """(frame centres, RMS of the three axes band-passed over `band`) per `frame` s over [t0, t1) of an accelerometer record (t s, a n x 3),
-    the noise `floor`'s power taken off; (None, None) where the record is too short. The filter runs on the whole record (zero phase)."""
+    """(frame centres, the envelope) per `frame` s over [t0, t1) of an accelerometer record (t s, a n x 3): the band-passed axes' analytic
+    magnitude (Hilbert; zero-phase filter, both on the whole record), averaged per frame, the noise `floor`'s power taken off; (None, None)
+    where the record is too short. (Not a windowed RMS: its smoothing nulls a rhythm of 6 Hz at 50 ms.)"""
     import numpy as np
     from scipy import signal
     t, a = np.asarray(t, float), np.asarray(a, float)
     if len(t) < 64:
         return None, None
     rate = (len(t) - 1) / max(float(t[-1] - t[0]), 1e-9)
-    high = min(band[1], 0.45 * rate)
-    sos = signal.butter(4, [band[0], high], 'bandpass', fs=rate, output='sos')
-    power = (signal.sosfiltfilt(sos, a, axis=0) ** 2).sum(axis=1)
+    sos = signal.butter(4, [band[0], min(band[1], 0.45 * rate)], 'bandpass', fs=rate, output='sos')
+    x = signal.sosfiltfilt(sos, a, axis=0)
+    power = (np.abs(signal.hilbert(x, axis=0)) ** 2).sum(axis=1)
     edges = np.arange(t0, t1 + 1e-9, frame)
     index = np.searchsorted(edges, t, side='right') - 1
     keep = (index >= 0) & (index < len(edges) - 1)
@@ -222,7 +240,20 @@ def fit_steps(sequences, model):
     if not k > 0.0:
         return None
     rms = math.sqrt(c / n) / k
-    return ErmModel(math.exp(lu), math.exp(ld), model.g, model.floor, d, k * k, model.rates, {'rms': round(rms, 4), 'n': n})
+    return ErmModel(math.exp(lu), math.exp(ld), model.g, model.floor, d, k * k, model.rates, {'rms': round(rms, 4), 'n': n}, model.motor)
+
+
+def fit_problem(model):
+    """Why a fit is not believed (a tau on a search bound, an error over FIT_RMS_MAX of the full speed), or None."""
+    if model is None:
+        return "nothing to fit"
+    for name in ('tau_up', 'tau_down'):
+        v = getattr(model, name)
+        if v <= TAU_RANGE[0] * 1.05 or v >= TAU_RANGE[1] / 1.05:
+            return "{} {:.3f} s is at the end of what is searched".format(name, v)
+    if model.fit.get('rms', 1.0) > FIT_RMS_MAX:
+        return "the error is {:.0f} % of the full speed".format(100.0 * model.fit['rms'])
+    return None
 
 
 # -- the inverse --
@@ -329,28 +360,31 @@ def achievable_depth(model, rate_hz, low=0.0, high=1.0, shape='sine', plain=Fals
 
 # -- the iterative learning --
 
-LAG_SEARCH = (-0.05, 0.25, 0.005)   # s: a measured envelope's lateness against the target, searched (within half a period of the rhythm: a lag is no more than that)
-
-
-def measure_trial(t, env, c, t0, rate, low=TARGET_LOW, high=TARGET_HIGH):
-    """One recorded trial of the rhythm started at run time `t0`: frames (t, envelope) and c (the envelope at full vibration).
-    Returns {'depth' (1 - min/max of the settled part, from half a cycle in), 'lag' (s the envelope is late against the target: where
-    its error is least), 'err' (RMS error against the target at no shift, in shares of the full vibration), 'n'} or None
-    where there are too few frames."""
+def measure_trial(t, env, c, t0, rate, seconds, low=TARGET_LOW, high=TARGET_HIGH, frame=FRAME_S):
+    """One recorded trial of the rhythm started at run time `t0` and played `seconds`: envelope frames (t, env) and c (the envelope at full
+    vibration). Only the frames before t0 + seconds count (the coast-down after the drive is no part of the rhythm), over whole cycles
+    that end there and start at least half a cycle in. The envelope as a share of full, a + p sin + q cos at the rhythm rate fitted by least
+    squares (a lock-in, the frame average's attenuation given back): 'depth' of the fitted fundamental (1 - min/max), 'lag' (s it is late against the target, within one cycle from LAG_BACK early: a motor is later than its model more often than earlier), 'err'
+    (RMS of the envelope against the target as played, shares of full), 'n'; None where there are too few frames."""
     import numpy as np
     t, env = np.asarray(t, float), np.asarray(env, float)
-    keep = t - t0 >= 0.5 / rate
-    t, a = t[keep], env[keep] / c
-    if len(t) < 8:
+    cycles = int(math.floor((seconds - 0.5 / rate) * rate + 1e-9))
+    start = t0 + seconds - cycles / rate
+    keep = (t >= start) & (t < t0 + seconds)
+    if cycles < 1 or keep.sum() < 5 * cycles:
         return None
-    a = np.convolve(a, np.ones(3) / 3.0, mode='same')[1:-1]
-    t = t[1:-1]
+    t, a = t[keep], env[keep] / c
+    w = 2.0 * math.pi * rate
+    basis = np.stack([np.ones_like(t), np.sin(w * (t - t0)), np.cos(w * (t - t0))], axis=1)
+    mean, p, q = np.linalg.lstsq(basis, a, rcond=None)[0]
+    x = math.pi * rate * frame
+    p, q = p * x / math.sin(x), q * x / math.sin(x)      # (a frame's average takes sinc of the rhythm off its fundamental)
+    amp = math.hypot(p, q)
     target = rhythm(rate, low, high)
-    want = lambda s: np.asarray([target(x - t0 - s) for x in t])
-    lags = np.arange(max(LAG_SEARCH[0], -0.3 / rate), min(LAG_SEARCH[1], 0.45 / rate) + 1e-9, LAG_SEARCH[2])
-    errs = [float(np.sqrt(((a - want(s)) ** 2).mean())) for s in lags]
-    return {'depth': depth_of(list(np.maximum(a, 0.0))), 'lag': float(lags[int(np.argmin(errs))]),
-            'err': float(np.sqrt(((a - want(0.0)) ** 2).mean())), 'n': len(t)}
+    want = np.asarray([target(x - t0) for x in t])
+    # the target's fundamental is -amp_t cos: a lateness s turns it by w s (p = -amp sin(w s), q = -amp cos(w s))
+    return {'depth': float(2.0 * amp / (mean + amp)) if mean + amp > 0.0 else 0.0, 'lag': float((math.atan2(-p, -q) / w + LAG_BACK) % (1.0 / rate) - LAG_BACK),
+            'err': float(np.sqrt(((a - want) ** 2).mean())), 'n': int(len(t)), 'mean': float(mean), 'amp': float(amp)}
 
 
 def ilc_update(lead, gain, trial, low=TARGET_LOW, high=TARGET_HIGH):
