@@ -39,7 +39,7 @@ PARTS = ('spin', 'lock', 'slide', 'road')
 def amplitudes(path, seconds, raw):
     """({output: [commanded levels while commanded]}, {part: [(target, at its saturation)]}, game) of one capture. raw False:
     the shipped synth as it plays (the traction targets saturate at slip 2.5 x peak, the mixes clip at 1). raw True: the same
-    synth with the pad's power mix and the Switch's levels left uncapped (the traction targets are the synth's own, see seat_shaker.slip_target and TRACTION_HEADROOM) and
+    synth with the pad's power mix and the Switch's levels left uncapped (the traction targets are the synth's own, see seat_shaker.slip_target) and
     the Switch's levels summed before any cap: what the telemetry asks for before any ceiling, cap or curve. Outputs: erm_strong,
     erm_weak (the pad's motors, amplitude), hd_engine (the engine part's share for the Switch above the crossover, summed over
     firing, clunk and surge) and hd_traction (the strongest traction part, times its high share)."""
@@ -137,12 +137,12 @@ def main():
                 games['today'][key][o] += today[o]
             for part, values in parts_seen.items():
                 sat[part][0] += len(values)
-                sat[part][1] += sum(v >= 0.999 * SATURATION[part] / ss.TRACTION_HEADROOM for v in values)
+                sat[part][1] += sum(v >= 0.999 * SATURATION[part] for v in values)
             out('%s: %s, %s' % (os.path.basename(path), game, ' '.join('%s %d' % (o, len(raw[o])) for o in OUTPUTS)))
         out('')
         out('Commanded level while commanded, strengths 100 %%, the synth before any calibration; captures %s' % kept)
         out('  pre-ceiling (traction targets and mixes unsaturated, nothing capped):')
-        table = {}
+        table, tops = {}, {}
         for o in OUTPUTS:
             v = np.array(pooled['raw'][o])
             if not len(v):
@@ -151,8 +151,9 @@ def main():
             p50, p90, p99 = np.percentile(v, [50, 90, 99])
             per_game = [np.percentile(games['raw'][g][o], 99) for g in GAMES if games['raw'][g][o]]
             table[o] = round(float(max(per_game)), 3)
-            out('    %-12s p50 %.3f  p90 %.3f  p99 %.3f  max %.3f   (n %d; p99 per game %s)' % (
-                o, p50, p90, p99, v.max(), len(v), ' '.join('%s %.3f' % (g, np.percentile(games['raw'][g][o], 99)) for g in GAMES if games['raw'][g][o])))
+            tops[o] = round(float(np.percentile(v, 99.95)), 3)
+            out('    %-12s p50 %.3f  p90 %.3f  p99 %.3f  p99.95 %.3f  max %.3f   (n %d; p99 per game %s)' % (
+                o, p50, p90, p99, tops[o], v.max(), len(v), ' '.join('%s %.3f' % (g, np.percentile(games['raw'][g][o], 99)) for g in GAMES if games['raw'][g][o])))
         out('  as shipped today (saturated, capped):')
         for o in OUTPUTS:
             v = np.array(pooled['today'][o])
@@ -162,6 +163,7 @@ def main():
         out('  parts at or over the old saturated level (slip of 2.5 x peak or more; now carried on logarithmically), of the time each plays:')
         for part, (n, at) in sat.items():
             out('    %-6s %.2f %%  (n %d)' % (part, 100.0 * at / max(n, 1), n))
+        out('DEMAND_TOP_AMP = %r   # p99.95, where the curve ends at the device max (at least 1)' % tops)
         out('DEMAND_P99_AMP = %r   # pre-ceiling p99, the larger of the games\' ' % table)
 
 

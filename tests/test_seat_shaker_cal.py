@@ -2422,11 +2422,11 @@ def test_a_phone_reading_replaces_the_sensors_in_the_motors_levels_and_the_share
     live = cal.erm_motor(steps, noise)
     assert 'phone' not in plain['sensors'] and live['sensors'] == ['phone']
     assert live['full']['seat'] == pytest.approx(plain['full']['seat'] * 3.0, rel=0.05) and live['full']['phone']
-    want = ss.FEEL_MG * (1.0 + 2.0 * 0.9)
-    hd_knee = cal.knee_entry('hd_high', 0.3 * want, 2.0 * want, slope=2.0)       # the shipped demand 16.874 -> FEEL x (1 + 2 x 0.9)
+    want = ss.FEEL_MG * (1.0 + 2.0 * 1.35)
+    hd_knee = cal.knee_entry('hd_high', 0.3 * want, 2.0 * want, slope=2.0)       # the shipped demand 16.874 -> FEEL x (1 + 2 x 1.35)
     assert hd_knee['share'] == pytest.approx(0.5) and hd_knee['demand'] == pytest.approx(want)
     assert cal.hd_knees({'knee': {'low': hd_knee, 'high': {'share': 7}}}) == {'low': pytest.approx(0.5)}
-    assert cal.DEMAND_P99_AMP['erm_strong'] == 0.863 and cal.DEMAND_P99_AMP['hd_low'] == 0.371
+    assert cal.DEMAND_P99_AMP['erm_strong'] == 1.287 and cal.DEMAND_P99_AMP['hd_low'] == 0.371
     assert cal.phone_factor('057e:2009', 160.0, {'057e:2009': ((160.0, 20.0),)}) == 20.0                # this run's own factor wins
     assert cal.phone_factor('057e:2009', 137.0, {'057e:2009': ((160.0, 20.0),)}) == pytest.approx(17.86)  # a frequency it did not read: the table
 
@@ -2464,3 +2464,21 @@ def test_the_traction_target_rises_on_logarithmically_past_the_old_saturation():
     assert all(b >= a for a, b in zip(ys, ys[1:])) and ys[-1] <= f(ss.SLIP_MAX)       # monotonic, then the safety bound
     assert f(1e6) == f(ss.SLIP_MAX) and f(ss.SLIP_MAX) < 2.0
     assert f(20.0) - f(10.0) == pytest.approx(f(40.0) - f(20.0), rel=0.35)               # about equal steps per doubling out there
+
+
+def test_the_curve_ends_at_the_device_max_at_the_top_of_the_demand_and_the_bottom_stays_one_to_one():
+    top, slope = 6.0, ss.feel_slope(6.0)
+    for share in (0.5, 0.75, 1.0):
+        base = [ss.feel_curve(x / 100.0, top, slope, share) for x in range(0, 101)]
+        wide = [ss.feel_curve(x / 100.0, top, slope, share, 1.4) for x in range(0, 141)]
+        at = (1.0 + share * (top - 1.0) - 1.0) / slope
+        assert wide == sorted(wide) and wide[-1] == pytest.approx(top)                  # monotonic; the max at the demand's top
+        for x in range(0, int(min(at, 1.0) * 100)):
+            assert wide[x] == pytest.approx(base[x])                                    # the line below the knee is the same: 1:1
+        step = [(b - a) / 0.01 for a, b in zip(wide, wide[1:])]
+        assert max(abs(b - a) for a, b in zip(step, step[1:])) < 0.2 * slope + 1e-9 or share == 1.0      # no jump in slope
+        assert ss.feel_curve(5.0, top, slope, share, 1.4) == pytest.approx(top)
+    assert ss.feel_curve(0.5, top, slope, None, None) == ss.feel_curve(0.5, top, slope)           # no xmax: as before
+    assert cal.demand_cap('erm_strong') == pytest.approx(1.476) and cal.demand_cap('hd') == pytest.approx(1.366) and cal.demand_cap('x') == 1.0
+    m = ss.ErmMapper()
+    assert m.cap == 1.0

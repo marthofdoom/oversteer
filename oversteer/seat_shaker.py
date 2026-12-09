@@ -98,12 +98,13 @@ def knee_share(capability, demand):
 
 
 @functools.lru_cache(maxsize=512)
-def _knee(top, slope, share=KNEE):
-    """(amplitude at the knee, level there, c of the logarithm or None where the line alone fits under `top`)."""
+def _knee(top, slope, share=KNEE, xmax=1.0):
+    """(amplitude at the knee, level there, c of the logarithm or None where the line alone fits under `top`). The logarithm
+    ends at `top` at the amplitude `xmax` (1 where nothing over the device's range is asked for)."""
     level = 1.0 + share * (top - 1.0)
     at = (level - 1.0) / slope
-    rest, span = top - level, slope * (1.0 - at)
-    if at >= 1.0 or rest <= 0.0 or span <= rest * (1.0 + 1e-9):
+    rest, span = top - level, slope * (xmax - at)
+    if at >= xmax or rest <= 0.0 or span <= rest * (1.0 + 1e-9):
         return at, level, None
     low, high = 1e-9 * rest, rest
     while high * math.log1p(span / high) < rest:        # c ln(1 + span / c) rises with c, to span
@@ -114,17 +115,20 @@ def _knee(top, slope, share=KNEE):
     return at, level, 0.5 * (low + high)
 
 
-def feel_curve(amplitude, top, slope=None, share=None):
+def feel_curve(amplitude, top, slope=None, share=None, xmax=None):
     """What `amplitude` (0..1) delivers on an actuator whose most is `top`, both in thresholds (the text above):
     1 at 0, `top` at 1 at the most. `slope`: the rig's (feel_slope of its strongest actuator); None: this actuator's
     own. `share`: the linear share the calibration chose for this output (knee_share; None: KNEE). Monotonic, and
-    continuous in value and slope at the knee (the logarithm leaves it with the line's slope and ends at `top`)."""
+    continuous in value and slope at the knee (the logarithm leaves it with the line's slope and ends at `top`). `xmax`: the
+    amplitude at which it ends there (the top of the demand, from 1 up: what the synth asks for over the device's range is
+    compressed into the headroom, the bottom of the range staying 1:1; None: 1)."""
     if not top > 1.0:
         return top
     slope = slope or feel_slope(top)
-    x = min(max(amplitude, 0.0), 1.0)
-    at, level, c = _knee(round(top, 4), round(slope, 4), round(share if share else KNEE, 4))
-    if c is not None and x >= 1.0:
+    xm = max(xmax or 1.0, 1.0)
+    x = min(max(amplitude, 0.0), xm)
+    at, level, c = _knee(round(top, 4), round(slope, 4), round(share if share else KNEE, 4), round(xm, 4))
+    if c is not None and x >= xm:
         return top
     if c is None or x <= at:
         return min(1.0 + slope * x, top)
@@ -137,12 +141,12 @@ def curve_top(curve, feel=None):
     return curve[-1][1] / (feel or curve[0][1])
 
 
-def curve_magnitude(curve, amplitude, slope=None, feel=None, share=None):
+def curve_magnitude(curve, amplitude, slope=None, feel=None, share=None, xmax=None):
     """The magnitude at which a motor delivers `amplitude` (0..1) through the response curve above (feel_curve), from
     its measured response `curve`: ((magnitude, response), ...) from its start to 1.0, both rising. The response
     asked for is the threshold x feel_curve(amplitude) (`feel`, `slope`: curve_top, feel_curve), never under what
     the motor delivers at its start (one that is over the threshold from its first turn)."""
-    want = max((feel or curve[0][1]) * feel_curve(amplitude, curve_top(curve, feel), slope, share), curve[0][1])
+    want = max((feel or curve[0][1]) * feel_curve(amplitude, curve_top(curve, feel), slope, share, xmax), curve[0][1])
     if want >= curve[-1][1] * (1.0 - 1e-9):
         return curve[-1][0]
     for (m0, r0), (m1, r1) in zip(curve, curve[1:]):
@@ -177,8 +181,6 @@ CYLINDERS_DEFAULT = 4
 
 ENGINE_PEAK = 0.55               # waveform amplitude (1 = the full range of a motor) of full load
 TRACTION_PEAK = 0.8
-TRACTION_HEADROOM = 1.5          # slip_target's range above its old saturated level (1.0): the real captures' pre-ceiling traction demand peaks at 1.40, the pad adds engine power to it (scripts/dev/shaker-demand.txt),
-                                 # so the top of the demand is the top of the device's range (amplitude 1) and a part at the old saturation (2.5 x peak slip) sits at 0.8 / 1.4
 # Where a real car puts each part: (seat, pedals) weights. The mono mix (pads, HD, an audio channel on 'both') is every
 # part at 1, as before zones; docs/seat-shaker-physics.md gives the reasons.
 ZONES = ('seat', 'pedals')
@@ -999,9 +1001,9 @@ class Synth:
                        'spinning': ground + spin * PEAK_RATIO * max(ground, V_FLOOR) if spin > 0.0 else 0.0,
                        'braked': ground * (1.0 - min(lock * PEAK_RATIO, 1.0)) if lock > 0.0 else 0.0,
                        'lock_rate': self._lock_cycle(lock)}
-        t['spin'] = slip_target(spin) * TRACTION_PEAK / TRACTION_HEADROOM
-        t['lock'] = slip_target(lock) * TRACTION_PEAK * 0.8 / TRACTION_HEADROOM
-        t['slide'] = slip_target(slide) * TRACTION_PEAK * 0.7 / TRACTION_HEADROOM
+        t['spin'] = slip_target(spin) * TRACTION_PEAK
+        t['lock'] = slip_target(lock) * TRACTION_PEAK * 0.8
+        t['slide'] = slip_target(slide) * TRACTION_PEAK * 0.7
         t['abs'] = 0.5 if getattr(s, 'abs_active', None) is True else 0.0
         rumble = _worst(getattr(s, 'surface_rumble', None)) if isinstance(getattr(s, 'surface_rumble', None), (tuple, list)) \
             else _num(getattr(s, 'surface_rumble', None))
@@ -1352,6 +1354,7 @@ class ErmMapper:
         self.high = (_Biquad(split, rate, True), _Biquad(split, rate, True))
         self.p = [0.0, 0.0]
         self._on = [False, False]
+        self.cap = 1.0                  # the most an amplitude may reach (above 1: the demand's top, for an output whose curve takes it)
 
     GLIDE_OCTAVES_PER_S = 2.0           # the crossover moves at most this fast (glide_split)
 
@@ -1371,7 +1374,7 @@ class ErmMapper:
             pl += (tl * tl - pl) * k
             ph += (th * th - ph) * k
         self._pt = [pl, ph]
-        return min(math.sqrt(2.0 * (p[0] + pl)), 1.0), min(math.sqrt(2.0 * (p[1] + ph)), 1.0)
+        return min(math.sqrt(2.0 * (p[0] + pl)), self.cap), min(math.sqrt(2.0 * (p[1] + ph)), self.cap)
 
     def set_split(self, split):
         """Move the split live: new coefficients, the filters' and the power smoothers' state kept."""
@@ -1390,10 +1393,10 @@ class ErmMapper:
             high = h2(h1(x))
             p[0] += (low * low - p[0]) * k
             p[1] += (high * high - p[1]) * k
-        return min(math.sqrt(2.0 * p[0]), 1.0), min(math.sqrt(2.0 * p[1]), 1.0)
+        return min(math.sqrt(2.0 * p[0]), self.cap), min(math.sqrt(2.0 * p[1]), self.cap)
 
     @classmethod
-    def magnitude(cls, amplitude, on=False, start=ERM_START, curve=None, slope=None, feel=None, share=None):
+    def magnitude(cls, amplitude, on=False, start=ERM_START, curve=None, slope=None, feel=None, share=None, xmax=None):
         """One band's amplitude to the motor's magnitude 0..1: off below ERM_FLOOR (`on`: a motor already running goes
         off only below HYSTERESIS of it), else `start` (the device's, ERM_START by default) up to 1, quantised.
         `curve`: the motor's measured response (clean_curve), through which the amplitude is delivered by the shared
@@ -1401,7 +1404,7 @@ class ErmMapper:
         point is the start."""
         if amplitude < ERM_FLOOR * (cls.HYSTERESIS if on else 1.0):
             return 0.0
-        m = curve_magnitude(curve, amplitude, slope, feel, share) if curve else start + (1.0 - start) * min(amplitude, 1.0)
+        m = curve_magnitude(curve, amplitude, slope, feel, share, xmax) if curve else start + (1.0 - start) * min(amplitude, 1.0)
         return round(m * cls.STEPS) / cls.STEPS
 
     def magnitudes(self, strong, weak, starts=(ERM_START, ERM_START)):

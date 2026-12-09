@@ -181,11 +181,25 @@ def erm_curves(item):
 # asked for and not deliverable), the larger of the two games' p99s. scripts/dev/shaker-demand.py (output in shaker-demand.txt),
 # 2026-12-08, 8 captures per game (the first 180 s of each, spread over the folder; one rig, one driver). The Switch's low band
 # carries the engine part (hd_engine: firing, clunk and surge over the crossover), its high band the traction pulses (hd_traction).
-# The synth's traction targets are logarithmic above 2.5 x the tyre's peak slip (seat_shaker.slip_target) and scaled by
-# TRACTION_HEADROOM so that the top of the real demand is the top of the range: with them the pad's strong motor is at its cap 0.04 %
-# of the time it plays, the Switch never.
+# The synth's traction targets are logarithmic above 2.5 x the tyre's peak slip (seat_shaker.slip_target) and otherwise unchanged;
+# what they ask over the device's range (amplitude 1) is compressed by the response curve, which ends at the device's max at the
+# top of this demand (DEMAND_TOP_AMP, p99.95), so an output is at its cap for at most 0.05 % of the time it is commanded.
 # None: not commanded in the captures (the weak motor), the shipped linear share then stays.
-DEMAND_P99_AMP = {'erm_strong': 0.863, 'erm_weak': None, 'hd_low': 0.371, 'hd_high': 0.9}
+DEMAND_P99_AMP = {'erm_strong': 1.287, 'erm_weak': None, 'hd_low': 0.371, 'hd_high': 1.35}
+DEMAND_TOP_AMP = {'erm_strong': 1.476, 'hd': 1.366}     # p99.95 (the Switch's: the larger of its engine 0.411 and its traction 1.366)
+
+
+def demand_cap(kind, item=None):
+    """The amplitude an output's synth levels may reach before the curve and at which the curve ends at the device's max: the top of
+    the real demand (DEMAND_TOP_AMP, p99.95), at least 1. `kind`: 'erm_strong' or 'hd'. A stored calibration's knee entry carries
+    its own ('xmax') where it has one."""
+    stored = ((item or {}).get('knee') or {}) if isinstance(item, dict) else {}
+    value = stored.get('xmax') if isinstance(stored, dict) else None
+    try:
+        value = float(value if value is not None else DEMAND_TOP_AMP.get(kind) or 1.0)
+    except (TypeError, ValueError):
+        value = 1.0
+    return min(max(value, 1.0), 2.0)
 
 
 def demand_mg(amplitude, slope):

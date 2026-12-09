@@ -198,7 +198,7 @@ def amp_limit(limits, hz):
     return limits[-1][1]
 
 
-def feel(hz, amplitude, table=None, band='low', top=None, slope=None, share=None):
+def feel(hz, amplitude, table=None, band='low', top=None, slope=None, share=None, xmax=None):
     """A requested amplitude to the one that is felt: 0 stays 0, and so does anything the device would encode as 0
     anyway (amp_step; no step up to the floor out of nothing), a > 0 maps to floor(hz) + (1 - floor(hz)) x a, so the
     smallest sound the synth asks for is just above the feel threshold and full stays full. Frequencies and the
@@ -208,17 +208,17 @@ def feel(hz, amplitude, table=None, band='low', top=None, slope=None, share=None
     if not amp_step(amplitude) > 0:
         return 0.0
     floor = feel_floor(hz, table, band)
-    return floor + lift(floor, min(amplitude, 1.0), top, slope, share)
+    return floor + lift(floor, min(amplitude, max(xmax or 1.0, 1.0)), top, slope, share, xmax)
 
 
-def lift(floor, amplitude, top=None, slope=None, share=None):
+def lift(floor, amplitude, top=None, slope=None, share=None, xmax=None):
     """What an amplitude adds over the floor. Without `top`: (1 - floor) x amplitude. With it: the shared response
     curve, floor x (feel_curve(amplitude) - 1): the actuators' response is a line through 0 up to their limit, so an
     amplitude of n floors is n thresholds at the seat. A floor at or over `top` adds nothing over it (it is held at
     `top` after this)."""
     if top is None:
         return (1.0 - floor) * amplitude
-    return floor * (feel_curve(amplitude, top / floor, slope, share) - 1.0) if floor > 0.0 else 0.0
+    return floor * (feel_curve(amplitude, top / floor, slope, share, xmax) - 1.0) if floor > 0.0 else 0.0
 
 
 def transfer(ratios, hz):
@@ -470,6 +470,7 @@ class HdMapper:
     def __init__(self, boost=None, compensate=False, floors=None, clunk_high=False, limits=None, slope=None):
         self.limits = clean_limits(limits)           # this controller's measured amplitude limit per frequency (amp_limit)
         self.slope = slope                           # the rig's line (seat_shaker.feel_slope of its strongest actuator; None: this one's own)
+        self.cap = 1.0                               # the most an amplitude may reach before the curve (the demand's top, from 1 up: seat_shaker_cal.hd_cap)
         self.shares = {}                             # the calibration's linear share per band ('low', 'high'; seat_shaker_cal.hd_knees): none: the shipped one
         self.held = self.passes = 0                  # passes that played, and those a limit held an amplitude down
         self.compensate = compensate                 # amplitudes through feel(): once per event, before the octave shares
@@ -555,7 +556,7 @@ class HdMapper:
         kind = max(CHATTER_RATE, key=lambda k: parts.get(k) or 0.0)
         chatter = parts.get(kind) or 0.0
         slide = math.hypot(parts.get('slide') or 0.0, parts.get('road') or 0.0)
-        strength = min(max(spin, chatter, slide), 1.0)
+        strength = min(max(spin, chatter, slide), self.cap)
         dt, self._last = (0.0 if self._last is None else min(max(now - self._last, 0.0), 0.1)), now
         if strength < FLOOR:
             return None
@@ -581,7 +582,7 @@ class HdMapper:
         engine, parts_in = None, []
         if terms is not None and terms[2] + terms[3] + terms[4] > 0.0:
             total = terms[2] + terms[3] + terms[4]
-            keep = min(total, 1.0) / total                               # (never over full)
+            keep = min(total, self.cap) / total                          # (never over the demand's top)
             frequencies = (terms[1], CLUNK_HZ, terms[5] or SURGE_HZ)
             parts_in = [(a * keep * scale, lr_weights(f, split)[1] if route == 'high' else 1.0)
                         for a, f in zip(terms[2:5], frequencies)]
@@ -599,7 +600,7 @@ class HdMapper:
             return min(amp_limit(self.limits, hz), AMP_CEILING) if band in tables else None
 
         def felt(hz, level, band='low', fade=1.0):
-            return ((feel(hz, level, tables.get(band), band, top(hz, band), self.slope, self.shares.get(band)) if comp else level)
+            return ((feel(hz, level, tables.get(band), band, top(hz, band), self.slope, self.shares.get(band), self.cap) if comp else level)
                     * (minor_fade(fade) if fade < 0.5 else 1.0))
 
         def engine_level(hz, factor, band):
@@ -610,10 +611,10 @@ class HdMapper:
             most-present component (F: the largest fi among those that encode above 0), so a faded minor component
             never dims the dominant one. A full mix (every fi 1) is feel() of the sum, as before."""
             if route != 'high':                                 # the full mix: one level, as it always was
-                x = min((parts.get('engine') or 0.0) + (parts.get('thump') or 0.0), 1.0) * scale * factor
-                return (feel(hz, x, tables.get(band), band, top(hz, band), self.slope, self.shares.get(band)) if comp else x) if amp_step(x) > 0 or not comp else 0.0
+                x = min((parts.get('engine') or 0.0) + (parts.get('thump') or 0.0), self.cap) * scale * factor
+                return (feel(hz, x, tables.get(band), band, top(hz, band), self.slope, self.shares.get(band), self.cap) if comp else x) if amp_step(x) > 0 or not comp else 0.0
             levels = [(a * factor * h, minor_fade(h) if h < 0.5 else 1.0) for a, h in parts_in]
-            total = min(sum(level for level, _f in levels), 1.0)
+            total = min(sum(level for level, _f in levels), self.cap)
             if not amp_step(total) > 0:
                 return 0.0
             linear = sum(level * f for level, f in levels)
@@ -621,7 +622,7 @@ class HdMapper:
                 return min(linear, 1.0)
             present = [f for level, f in levels if amp_step(level) > 0] or [max(levels, key=lambda lf: lf[0])[1]]
             floor = feel_floor(hz, tables.get(band), band)
-            return floor * max(present) + lift(floor, min(linear, 1.0), top(hz, band), self.slope, self.shares.get(band))
+            return floor * max(present) + lift(floor, min(linear, self.cap), top(hz, band), self.slope, self.shares.get(band), self.cap)
         low_hz, low = (engine, engine_level(engine, 1.0, 'low')) if engine is not None else (RESONANCE[0], 0.0)
         high_hz = RESONANCE[1]
         high = engine_level(high_hz, self.boost, 'high') if engine is not None else 0.0

@@ -617,6 +617,7 @@ class PadOutput:
         # `top` is this pad's stronger motor's most in thresholds (rig_slope takes the rig's strongest)
         self.feel = ss.FEEL_MG if any(self.curves) else None
         self.top = max([ss.curve_top(c, self.feel) for c in self.curves if c], default=0.0)
+        self.xmax = _cal.demand_cap('erm_strong', item) if any(self.curves) else 1.0       # (where its curve ends at its max: the top of the demand)
         self.knee = _cal.erm_knee(item)                      # the calibration's linear share for this pad's motors (None: the shipped one; ss.knee_share)
         self.clunk = _cal.clunk_on_erm(item)                 # whether its strong motor can play the gear change's clunk
         self.guards = (ss.DutyGuard(), ss.DutyGuard())       # each motor's protection against sustained high output
@@ -1377,6 +1378,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         item = _calibration(ids, ids[2]) if ids else None
                         hd_mapper = HdMapper(compensate=True, floors=_cal.hd_floors(item), limits=_cal.hd_limits(item))
                         hd_mapper.shares = _cal.hd_knees(item)
+                        hd_mapper.cap = _cal.demand_cap('hd', item) if item else 1.0
                         if hd_watch is not None:
                             hd_watch.close()
                         fd = motion_opener(candidate['event']) if motion_opener else getattr(hd, 'motion_fd', lambda: None)()
@@ -1440,6 +1442,10 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     failed[pid] = now
             for pid in [i for i in pads if i not in wanted]:        # no longer chosen, or off: let it go
                 pads.pop(pid).close()
+            cap = max([pad.xmax for pad in pads.values() if pad.xmax] or [1.0])        # (what the synth may ask of the pads: the top of the demand)
+            mapper.cap = cap
+            if xo_mapper is not None:
+                xo_mapper.cap = cap
             slope = rig_slope(pads.values())                 # one line for every actuator: the same amplitude, the same vibration
             hd_wait, cold = onset_hold(pads.values()) if hd is not None else 0.0, False
             side, back, far = None, 0.0, 0.0                 # the Switch's bands; what its watch took off (share of a pad's strong motor); the pads' part at its sensor
@@ -1464,7 +1470,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 try:
                     a = ss.route_magnitudes(amplitudes, hd_route if pid == 'hd' else erm_route)   # ('hd': the Switch as a plain pad)
                     scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
-                    m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i], slope, pad.feel, pad.knee) for i in (0, 1)]
+                    m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i], slope, pad.feel, pad.knee, pad.xmax) for i in (0, 1)]
                     m = [k.step(v, now) if k else v for k, v in zip(getattr(pad, 'kicks', None) or (None, None), m)]
                     cold = cold or (pid != 'hd' and m[0] > 0.0 and not on[0])      # (its strong motor starts from off)
                     on[:] = [v > 0.0 for v in m]
