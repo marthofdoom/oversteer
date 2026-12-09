@@ -363,6 +363,17 @@ def erm_speeds(item):
     return tuple(rows) if len(rows) >= 2 else None
 
 
+def erm_model(item, motor):
+    """A motor's stored dynamic model (calibration's 'erm_model': seat_shaker_erm.ErmModel with its per-rate corrections in `.rates`), or None
+    where it was not measured or is not whole. `motor`: 'strong', 'weak' or its index. For the synth, later."""
+    name = MOTORS[motor] if isinstance(motor, int) and motor in (0, 1) else motor
+    entry = ((item or {}).get('erm_model') or {}).get(name) if isinstance(item, dict) and isinstance((item or {}).get('erm_model'), dict) else None
+    if not isinstance(entry, dict):
+        return None
+    from .seat_shaker_erm import ErmModel
+    return ErmModel.from_dict(entry)
+
+
 def clunk_on_erm(item):
     """Whether the pad's strong motor plays the gear change's clunk: True unless its calibration measured that it
     cannot (clunk_view)."""
