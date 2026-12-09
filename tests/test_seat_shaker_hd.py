@@ -169,10 +169,10 @@ def test_traction_pulses_at_resonance_and_a_strong_event_mutes_the_engine():
 
 def test_an_event_this_output_carries_none_of_leaves_the_engine_on_its_bands():
     engine = {'hz': 200.0, 'engine': 0.4}
-    alone = hd.HdMapper().bands(engine, 0.0, 'high', 80.0)[0]
-    # a strong slide at 42 Hz: the pad has it, this output's share is faded to nothing: the engine plays on
+    alone = hd.HdMapper().bands(engine, 0.0, 'high', 200.0)[0]
+    # a strong slide (65 Hz) under a 200 Hz crossover: the pad has it, this output's share is faded to nothing: the engine plays on
     for _ in range(20):
-        side = hd.HdMapper().bands(dict(engine, slide=1.0), 0.0, 'high', 80.0)[0]
+        side = hd.HdMapper().bands(dict(engine, slide=1.0), 0.0, 'high', 200.0)[0]
         assert side == alone and side[1] > 0.0
     # the same strong event as the whole mix (share 1): the pulses take both bands, as before
     full = hd.HdMapper()
@@ -585,6 +585,32 @@ def test_child_plays_hd_on_the_pro_controller_only_and_closes_at_eof(monkeypatch
     _run_child(monkeypatch, [(0.2, ('cfg', True, None, 100, 100, 'controller', None), S)], opener=FakePad,
                hd_opener=hd_opener, hd_finder=finder)
     assert not opened                                                       # off, or another output: never opened
+
+
+class _Rows:
+    """A Trace stand-in: what each pass wrote to the pads."""
+    def __init__(self):
+        self.sent = []
+
+    def row(self, now, parts, split, pads, side, scale):
+        self.sent += list(pads.values())
+
+    def close(self):
+        pass
+
+
+def test_the_pads_weak_motor_is_never_between_0_and_0_75_and_the_spin_reaches_it(monkeypatch):
+    """The real loop, a spin on a pad beside the Switch controller and on a pad alone: after kicks, guards and sharing, the weak motor is 0
+    or 0.75..1.0, and the spin's own drive reaches it; the strong motor plays the event."""
+    spin = ('s', ss.frame_of(sample(rpm=1500.0, throttle=1.0, max_rpm=8000.0, cylinders=4, speed=20.0, drivetrain='rwd',
+                                    slip_kind='normalised', slip_ratio=(0.0, 0.0, 3.0, 3.0), game='acr')))
+    for outputs in (('hd', 'pad:other pad'), ('pad:other pad',)):
+        rows = _Rows()
+        cfg = ('cfg', True, None, 100, 100, 'controller', None, outputs)
+        _run_child(monkeypatch, [(1.2, cfg, spin)], opener=FakePad, hd_opener=lambda c, o: FakeHd(c), hd_finder=lambda d: RAW, trace=rows)
+        weak = [w for strong, w in rows.sent]
+        assert weak and all(w == 0.0 or w >= 0.75 for w in weak) and max(weak) >= 0.75      # (own reaches it)
+        assert max(strong for strong, w in rows.sent) > 0.4
 
 
 def test_child_goes_silent_when_the_samples_stop(monkeypatch):

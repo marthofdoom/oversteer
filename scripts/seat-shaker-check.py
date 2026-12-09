@@ -128,6 +128,7 @@ class Shared:
     def __init__(self, rig, engine=1.0, traction=1.0):
         self.rig, self.guards, self.on = rig, (ss.DutyGuard(), ss.DutyGuard()), [False, False]
         self.synth, self.xo = ss.Synth(), ss.ErmMapper(split=ss.SPLIT_HZ)
+        self.weak = ss.WeakDrive()
         self.synth.set_levels(engine, traction)
         self.mapper = sh.HdMapper(compensate=True, floors=rig.floors, limits=rig.limits, slope=rig.slope)
         self.heat, self.square, self.asked = [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]
@@ -135,26 +136,29 @@ class Shared:
         self.line = [0.0, 0.0, 0.0, 0.0]          # s the strong motor and the Switch's low band played, and of that on the straight line
         self.hd_square = self.hd_moved = 0.0
 
+    PASS = 8                                      # points (ms) one render pass takes: the shaker process renders what a few samples
+                                                  # (updates) have brought, not one pass per sample
     def step(self, frame, t, n):
-        rig, synth, dt = self.rig, self.synth, n / ss.RATE
+        rig, synth = self.rig, self.synth
         synth.idle_time = lambda: t
         synth.update(frame)
-        if not n:
+        self.pending = getattr(self, 'pending', 0) + n
+        if self.pending < self.PASS:
             return
-        waves, gains = synth.render_parts(n), ss.part_gains(synth.parts, ss.SPLIT_HZ)
-        mix = [[sum(gains[p][k] * waves[p][i] for p in ss.ENGINE_PARTS) for i in range(n)] for k in (0, 1)]
-        mix += ss.pad_traction(gains, waves, n)
-        amplitudes = ss.route_magnitudes(self.xo.feed_split(*mix), 'low', self.xo.own)
+        n, self.pending = self.pending, 0
+        dt = n / ss.RATE
+        amplitudes = ss.route_magnitudes(ss.pad_feed(synth, self.xo, n, ss.SPLIT_HZ), 'low')
         parts = synth.parts
         wanted = [ss.ErmMapper.magnitude(a, self.on[i], rig.starts[i], rig.curves[i], rig.slope, rig.feel)
                   for i, a in enumerate(amplitudes)]
-        wanted[1] = ss.weak_drive(amplitudes[1])          # (the weak motor plays the spin's own, in its top quarter)
+        wanted[1] = ss.weak_motor(wanted[1], self.weak.step(synth.pad['spin']))      # (the weak motor: 0 or 0.75..1.0)
         self.on[:] = [v > 0.0 for v in wanted]
         if wanted[0] > 0.0 and rig.curves[0] and rig.slope:        # under its knee: on the line every actuator shares
             knee = 1.0 + ss.KNEE * (ss.curve_top(rig.curves[0], rig.feel) - 1.0)
             self.line[0] += dt
             self.line[1] += dt * (ss.curve_response(rig.curves[0], wanted[0]) <= knee * rig.feel * 1.001)
-        m, info = ss.share_load(wanted, self.guards, rig.curves, dt)
+        m, info = ss.share_load(wanted, self.guards, (rig.curves[0], ss.weak_curve(rig.curves[1])), dt)
+        m, info = ss.snap_weak(m, info, rig.curves[1])
         side = self.mapper.bands(parts, t, 'high', ss.SPLIT_HZ)[0]
         self.time += dt
         if any(wanted):

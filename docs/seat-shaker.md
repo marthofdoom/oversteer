@@ -116,20 +116,28 @@ ratios, the class counts, the amplitudes, how many shifts rang; `--shifts` lists
 
 ## The pad's own events: spin, lock and slide
 
-Where a pad plays beside the Switch controller, the Switch keeps its tread-frequency shares of spin and lock (hundreds of
-Hz: the pad's low share of them is nearly nothing), and the pad plays the three apart on its own motors, in addition, at the
-same scale (`pad_level`: 0 at the peak slip, 0.86 at 1.5 units; the strong motor's wave is `PAD_GAIN` x the level, because
-the response curve reaches its top only at the demand's top). Only the strongest plays (`Synth._lead`, 1.2 x hysteresis), so
-they never sum to mush. Each has the car's own rhythm, from telemetry (no fixed pattern):
-- **Wheelspin** (strong + weak motor): the level follows the driven wheels' slip itself (wheel surface speed minus real
-  speed; ACR `tyre_slip_ratio`, Forza `slip_ratio`, RBR's wheel turning), so the glimpses of grip, where the slip drops as the
-  tyre hooks up, and the re-spins after are the motor's. The weak motor is only reliable in its top quarter: from a spin of
-  1.1 units it is driven at 0.75, rising to 1.0 with the spin, never between 0 and 0.75 (`weak_drive`).
-- **Lock** (strong motor): modulated at the measured lock cycle (`motion['lock_rate']`, ABS or pumping, 4 to 25 Hz): full depth
-  up to 3 Hz (`LOCK_FULL_HZ`, the strong motor's rise), shallower above (depth 3 / rate); steady where no cycle is measured.
-- **Slide** (strong motor): the sliding axle's load hop (stick-slip) from `tyre_load` (ACR, RBR, Forza), else `susp_vel`,
-  `susp`, `susp_norm`; band-passed 0.5 to 3 Hz (`HOP_BAND`), dips the level by up to `HOP_DEPTH` where the axle is
-  unloaded; steady where a game sends none. Its carrier is the strong motor's own 42 Hz, so the pad takes 93 % of it.
+A DualShock plays the three apart on its own motors, beside the Switch controller or alone. Beside the Switch, the Switch keeps
+its tread-frequency shares of spin and lock (hundreds of Hz: the pad's low share of them is nearly nothing) and the pad's events
+come in addition. Each event's level is `pad_level` of its slip in units of the tyre's peak: 0 at the peak, 0.86 at 1.5 units (0.33
+at 1.1), then rising to 1.0 at that kind's p99.95 slip (`PAD_TOP`: spin 84, lock 6.75, slide 10.3 units in 24 ACR and RBR captures)
+by the logarithm of the slip, so the strong motor's response curve reaches its top (1.0) only at the top of the demand, as it does
+for everything else. Only the strongest plays (`Synth._lead`, 1.2 x hysteresis), and while it plays the plain spin, lock and
+slide parts leave the pad (`pad_gate`; the Switch keeps them), so nothing beats against it. The rhythm is the car's, from
+telemetry:
+- **Wheelspin** (strong + weak motor): the level follows the driven wheels' slip itself (wheel surface speed minus real speed;
+  ACR `tyre_slip_ratio`, Forza `slip_ratio`, RBR's wheel turning), so the glimpses of grip, where the slip drops as the tyre hooks
+  up, and the re-spins after are the motor's. The weak motor is only reliable in its top quarter: from a spin level of 0.35
+  (1.1 units) it is driven at 0.75, rising to 1.0, off again under 0.25 (`WeakDrive`), whatever the output's strength.
+- **Lock** (strong motor): the level follows the locked wheel's slip itself (the lock units, as the spin's cadence does). The
+  measured lock cycle (`motion['lock_rate']`, 4 to 25 Hz) is too fast for an ERM to render: the Switch keeps it.
+- **Slide** (strong motor): the sliding axle's load hop (stick-slip) dips the level by up to `HOP_DEPTH` where the axle is
+  unloaded: the leading axle's two wheels' `tyre_load` (ACR, RBR, Forza), else `susp_vel`, `susp`, `susp_norm`, band-passed 0.5 to
+  3 Hz (`HOP_BAND`), over the band's rms with a floor in physical units (`HOP_FLOOR`, from the slides' own p5 in the captures: a
+  flat trace is not modulated). Steady where a game sends none.
+
+The weak motor is 0 or 0.75..1.0 on every route: other content on it (a pad alone's engine high band) is put into that range, the sharing
+between a pad's motors starts it only at 0.75 (`weak_curve`), and a hold by its guard that leaves it under that is not played
+(`snap_weak`): the loss goes to the Switch. The pad alone (route 'full') uses the same path (`pad_feed`, `full_gains`).
 
 ## Gear changes and throttle reversals
 
@@ -923,7 +931,7 @@ between 40 and 200 Hz (`seat_shaker_crossover`, app-wide with the other keys; a 
 shown only while a pad and the Switch controller are both ticked; it takes effect live, over the same socket as the other
 settings, the pad's motor split moving with it) (`ErmMapper(split=...)`, `lr_weights`; `route_outputs`, from which outputs are open now): the pad plays the part under
 it (its strong motor only; `route_magnitudes`), the Switch controller the part above it (`HdMapper.bands(..., route='high')`:
-each component of the engine part weighted by the high share at its own physical frequency (the firing frequency before any fold or clamp, the clunk's 32 Hz, the surge's own), and each traction part by the high share at its own frequency: the tread frequency where a rolling tyre gives one, else the frequency the synth renders that part at (`TRACTION_HZ`: 38, 17, 14 Hz, the slide 42 Hz (the strong motor's own, so the pad takes 93 % of it and the Switch's high band none), road noise about 65 Hz). The pad plays the same part through its filter, which keeps the low share of that frequency, so the two shares add up to one part and nothing is doubled. Each part's requested level is split linearly (HD: a x high share, pad: a x low share), each device maps its part through its own response (HD `feel`, pad `ERM_START`), and only the device with the smaller share (under 0.5) is faded after that, by `minor_fade`: 0 at a share of 0.1, rising smoothly to 1 at 0.3; the dominant device is never faded, so any event one device would play is felt on at least one of the pair, and a part sweeping the crossover enters without a step. The fade is per part, never per mix: `part_gains` gives each part (engine, clunk, surge, each traction part) its own gains for the low device and the high device (`Synth.render_parts` renders them apart). A traction part's gain is its share times its fade and bypasses the filters; the engine, clunk and surge waves are scaled by their fade and then go through the filters, which keep the share of their own frequencies. The ERM motor power is the sum of the parts' powers, so a quiet 30 Hz engine under a loud 500 Hz spin stays felt on the pad, and the spin is felt on whichever device carries it, including a Switch controller played as a plain pad (its weak motor). On the Switch controller's own path each engine component (firing, clunk, surge) is split by its own share, the linear levels are faded per component and summed, and the floor is held by the most-present component (floor x F + (1 - floor) x sum of the faded levels), so a faded minor component never dims the dominant one; a full mix is `feel()` of one level, as before. A step of the pad's or the Switch controller's own onset (the ERM floor to `ERM_START`, one quantum) remains where a part fades through it. The crossover glides to a new setting at one octave per 0.5 s (state kept), so a big jump does not drive the strong motor through a transient). The two cover the whole range, so nothing falls to the closest device; if one is lost
+each component of the engine part weighted by the high share at its own physical frequency (the firing frequency before any fold or clamp, the clunk's 32 Hz, the surge's own), and each traction part by the high share at its own frequency: the tread frequency where a rolling tyre gives one, else the frequency the synth renders that part at (`TRACTION_HZ`: 38, 17, 14 Hz, noise about 65 Hz). The pad plays the same part through its filter, which keeps the low share of that frequency, so the two shares add up to one part and nothing is doubled. Each part's requested level is split linearly (HD: a x high share, pad: a x low share), each device maps its part through its own response (HD `feel`, pad `ERM_START`), and only the device with the smaller share (under 0.5) is faded after that, by `minor_fade`: 0 at a share of 0.1, rising smoothly to 1 at 0.3; the dominant device is never faded, so any event one device would play is felt on at least one of the pair, and a part sweeping the crossover enters without a step. The fade is per part, never per mix: `part_gains` gives each part (engine, clunk, surge, each traction part) its own gains for the low device and the high device (`Synth.render_parts` renders them apart). A traction part's gain is its share times its fade and bypasses the filters; the engine, clunk and surge waves are scaled by their fade and then go through the filters, which keep the share of their own frequencies. The ERM motor power is the sum of the parts' powers, so a quiet 30 Hz engine under a loud 500 Hz spin stays felt on the pad, and the spin is felt on whichever device carries it, including a Switch controller played as a plain pad (its weak motor). On the Switch controller's own path each engine component (firing, clunk, surge) is split by its own share, the linear levels are faded per component and summed, and the floor is held by the most-present component (floor x F + (1 - floor) x sum of the faded levels), so a faded minor component never dims the dominant one; a full mix is `feel()` of one level, as before. A step of the pad's or the Switch controller's own onset (the ERM floor to `ERM_START`, one quantum) remains where a part fades through it. The crossover glides to a new setting at one octave per 0.5 s (state kept), so a big jump does not drive the strong motor through a transient). The two cover the whole range, so nothing falls to the closest device; if one is lost
 the other plays the full mix again at once. A single output, or several of one kind (two pads), keeps the full mix, and the
 audio output always gets the full mix. Nothing is invented: timing, size and frequency are the synth's, only which device
 plays which part. What each alone does: the pad alone plays everything its two motors can (no pitch, no content over ~80 Hz
