@@ -3646,8 +3646,8 @@ class FfbEngine:
         self._wake.set()
 
     def set_power_class(self, name):
-        """The assist class (profile INI only, countersteer_power_class): 'rally' (default, hydraulic top end 7.0 Nm),
-        'street' (3.7 Nm) or 'off' (unassisted); anything else is rally."""
+        """The assist class (profile INI only, countersteer_power_class): 'rally' (default, hydraulic top end 5.0 Nm),
+        'street' (2.0 Nm) or 'off' (unassisted); anything else is rally."""
         self._power_class_req = name or ffb_carprops.DEFAULT_POWER_CLASS
         self._wake.set()
 

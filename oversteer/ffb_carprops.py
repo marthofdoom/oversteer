@@ -487,8 +487,8 @@ def _assist(mag, speed, assist):
 
 
 # The assist class: (HYD_K, HYD_R) of the hydraulic top end. 'rally' (the default) keeps the road curve's low and mid
-# range and runs to 7.0 Nm (marth's WRC research: cruise about 0.5 Nm, corners 2-3 Nm, a held maximum 6-8 Nm, no damping
-# or isolation filters); 'street' is the commuter's 3.7 Nm top; 'off' is unassisted (the column torque). INI only.
+# range and its top end approaches 5.0 Nm (HYD_K 3 + HYD_R 2; marth's WRC research: cruise about 0.5 Nm, corners 2-3 Nm, a held maximum 6-8 Nm, no damping
+# or isolation filters); 'street' is the commuter's 2.0 Nm top (1.5 + 0.5); 'off' is unassisted (the column torque). INI only.
 POWER_CLASSES = ('rally', 'street', 'off')
 # Rally: k 3, r 2, gain 0.9, the curve held at 15 m/s, fitted to a real rally car's hand torque on this rim (0.4 Nm cruising,
 # 0.9 light, 1.5 medium, 2.0 heavy, 2.4 at the limit) over ACR and RBR, same car, learnt ratios: within 10 % in every band

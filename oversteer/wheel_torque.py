@@ -29,7 +29,7 @@ C_U0 = 0.25                              # the compression's early-bend width in
 
 def __getattr__(name):
     """HYD_TOP_NM: the top of an assisted car's driver torque (Nm), the active assist class's asymptote
-    (ffb_carprops.hyd_top(): 7.0 rally, 3.7 street)."""
+    (ffb_carprops.hyd_top(): 5.0 rally, 2.0 street)."""
     if name == 'HYD_TOP_NM':
         from . import ffb_carprops
         return ffb_carprops.hyd_top()
