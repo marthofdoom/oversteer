@@ -513,20 +513,28 @@ shows the motion late or before it was asked for). The samples are timed by the 
 CLOCK_MONOTONIC (`EVIOCSCLOCKID`), the clock the commands use, not by when the reading thread got to them; the
 "silent" window ends 100 ms before its hold does, for samples still on their way.
 
-A pad's motors are switched off by the playing effect at magnitude 0, never by a stop (`PadOutput.set`). The
-kernel's rumble layer (ff-memless) takes a playing effect out of play when it is uploaded again and plays it at its
-next timer tick; a stop that arrives before that tick finds nothing playing and sends the motors nothing, so they
-run on at their last magnitude. Until 2026-12-08 off was a zero upload and the stop at once: the motors ran on after
-every off (the first run of the check on the hardware showed it: every step "still moving", the weak motor running
-on through the Switch's tones). A stop alone has the same gap within a tick of the last change of magnitude. An
-uploaded zero has none; it is sent once more 100 ms later, started anew; the stop comes only when the output
-closes, 30 ms after its zero.
+A pad's motors are switched off by the effect uploaded at magnitude 0 and its stop 20 ms later, in a later pass
+(`PadOutput.set`). The kernel's rumble layer (ff-memless) takes a playing effect out of play when it is uploaded
+again and plays it at its next timer tick; a stop that arrives before that tick finds nothing playing and sends the
+motors nothing, so they run on at their last magnitude. Until 2026-12-08 off was a zero upload and the stop at once:
+the motors ran on after every off (the first run of the check on the hardware showed it: every step "still moving",
+the weak motor running on through the Switch's tones). A stop alone has the same gap within a tick of the last
+change of magnitude. The zero upload has none, and the stop after it finds the effect playing and sends zero at
+once. 100 ms after the off the zero is started anew and stopped again, for a tick that came later than the stop; the
+effect holds zero from the off on, so nothing else is ever replayed. On the hardware the zero alone left 7 to 16 mg
+in the last 0.3 s of a 0.7 s rest where the stop alone left none; that is measured and not explained (the kernel
+should send the same zero). `--off-ab` compares the three ways ('both', 'upload', 'stop'; `--off-method` picks one
+for a run) in one session, about 40 s: what is left 0.1-0.4, 0.3-0.6 and 0.6-0.9 s after the off, per sensor.
+`sudo scripts/usbmon-capture.sh 054c:05c4 60 OUT` records the bytes the pad is sent meanwhile (read-only).
 
 The LRA's tones are judged as the calibration judges them: a sine of the tone's frequency fitted to the window,
 against the largest such fit in pieces of the rest x `TONE_DETECT`. At 0.4 these actuators deliver a few mg off
 their resonance, under the sensors' whole noise (the second hardware run read "none showed" with 11.5 mg at 137 Hz
 on the pad's sensor and 5 mg of noise) and far over the noise at one frequency. Four tones (60, 120, 160, 250 Hz);
-most have to show. The daemon logs each relay's totals when it ends (packets written, replaced, refused, input
+most have to show. Over 100 Hz (`TRUST_HZ`) a level is relative only: the sensors' own low-pass takes it down (a
+tone at 137-160 Hz that was plain to feel read 17-23 mg on the pad's sensor and 1 mg on the Switch's own), so the
+check says "plays (relative only over 100 Hz)" and never judges such a tone by its mg, and the calibration marks a
+Switch floor there `unanchored` instead of `weak`: it may only lower the shipped floor. The daemon logs each relay's totals when it ends (packets written, replaced, refused, input
 reports read): `journalctl -u oversteer-proxy.service | grep relay`. The relay's own count of input
 reports stays in the daemon: the check sees them through the sensor.
 

@@ -688,12 +688,12 @@ def check(rig, out=print, state=None):
                 break
             shown += seen
             parts.append("{:.0f} Hz at {:.1f}: {}{}".format(
-                hz, CHECK_HD_AMP, "shows" if seen else "does not show",
+                hz, CHECK_HD_AMP, ("plays (relative only over {:.0f} Hz)".format(cal.TRUST_HZ) if hz > cal.TRUST_HZ else "plays") if seen else "does not show",
                 ''.join(', {} {} mg (to clear: {})'.format(w, _mg(v), '-' if f is None else '{:.1f}'.format(cal.TONE_DETECT * f / cal.G * 1000.0))
                         for w, (v, f) in tones.get(label, {}).items())))
         # (the tone as a fitted sine against the noise at its frequency x TONE_DETECT; most of the tones have to show)
         say("LRA tones (played path)", failed is None and 2 * shown > len(CHECK_HD),
-            "the output failed: {}".format(failed) if failed is not None else '; '.join(parts) + "; {} of {} show".format(shown, len(parts)))
+            "the output failed: {}".format(failed) if failed is not None else '; '.join(parts) + "; {} of {} play. Over {:.0f} Hz the sensors' own low-pass takes the level down: the mg there say that it plays, not how strongly".format(shown, len(parts), cal.TRUST_HZ))
         stream = rig.stream('hd')
         if stream is None or len(stream) < 2:
             say("LRA input reports", False, "its sensor sent nothing: not measured")
@@ -1037,6 +1037,55 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
     return found
 
 
+OFF_METHODS = ('both', 'upload', 'stop')
+OFF_AB = (0.30, 0.45, 0.60)      # the strong motor's steps for comparing the ways of switching off
+OFF_WINDOWS = ((0.1, 0.4), (0.3, 0.6), (0.6, 0.9))      # s after the off the rest is read over
+
+
+def off_ab(rig, out=print, methods=OFF_METHODS, repeats=2):
+    """The ways of switching a pad's motors off, compared in one session (PadOutput.OFF_METHOD: 'both' the zero
+    upload and its stop 20 ms later, 'upload' the zero alone, 'stop' the stop alone): the strong motor at OFF_AB,
+    0.7 s on and 1.0 s off, `repeats` times per method, the methods in turn; what is left in the rest, per sensor,
+    over OFF_WINDOWS. About 40 s, gentle, nothing stored. Returns {method: {sensor: [mean net mg per window]}}."""
+    pad = getattr(rig, 'erm', None)
+    t0 = rig.hold(CHECK_REST)
+    noise = {which: cal.noise_of(rig.stream(which).cut(t0, t0 + CHECK_REST)) for which in ('erm', 'hd') if rig.stream(which) is not None}
+    noise = {which: n for which, n in noise.items() if n}
+    if pad is None or not noise:
+        out("Off A/B: no pad, or no motion sensor: nothing measured.")
+        return {}
+    rows = {method: {which: [[] for _ in OFF_WINDOWS] for which in noise} for method in methods}
+    on = {method: {which: [] for which in noise} for method in methods}
+    before = getattr(pad, 'OFF_METHOD', None)
+    try:
+        for _ in range(repeats):
+            for method in methods:
+                pad.OFF_METHOD = method
+                for magnitude in OFF_AB:
+                    rig.hold(CHECK_ON, strong=magnitude)
+                    t_off = rig.hold(OFF_WINDOWS[-1][1] + CHECK_LATE)
+                    for which in noise:
+                        stream = rig.stream(which)
+                        on[method][which].append(cal.above(cal.rms(stream.cut(t_off - CHECK_MEASURE_S, t_off)) or 0.0, noise[which]['a']))
+                        for i, (a, b) in enumerate(OFF_WINDOWS):
+                            rows[method][which][i].append(cal.above(cal.rms(stream.cut(t_off + a, t_off + b)) or 0.0, noise[which]['a']))
+    finally:
+        if before is not None:
+            pad.OFF_METHOD = before
+        else:
+            del pad.OFF_METHOD
+    found = {}
+    out("Off A/B: what is left after the off (mean net mg over the strong motor at {}, {} times each; the sensors' noise: {})".format(
+        ', '.join('{:.2f}'.format(m) for m in OFF_AB), repeats, ', '.join('{} {} mg'.format(w, _mg(n['a'])) for w, n in sorted(noise.items()))))
+    for method in methods:
+        found[method] = {which: [sum(v) / len(v) / cal.G * 1000.0 for v in rows[method][which]] for which in noise}
+        out("  {:<6} {}".format(method, '; '.join("{} sensor: on {} mg, then {}".format(
+            which, _mg(sum(on[method][which]) / len(on[method][which])),
+            ', '.join('{:.1f} mg at {:.1f}-{:.1f} s'.format(v, a, b) for v, (a, b) in zip(found[method][which], OFF_WINDOWS)))
+            for which in sorted(noise))))
+    return found
+
+
 def check_passed(now=None):
     """Whether a check passed within CHECK_VALID (the stamp file's time)."""
     try:
@@ -1184,6 +1233,8 @@ def main(argv=None):
     parser.add_argument('--check', action='store_true', help="the 15 s check only: sensors, a few gentle steps, the Switch's path, hiding, lights")
     parser.add_argument('--check-first', action='store_true', help="run the check, then the calibration if it passed")
     parser.add_argument('--interact', action='store_true', help="how the actuators act together (about 3 min, after a passed check): summing, beats, timing; stored for the synth")
+    parser.add_argument('--off-method', choices=OFF_METHODS, help="how the pad's motors are switched off in this run (default: both, as the shaker does)")
+    parser.add_argument('--off-ab', action='store_true', help="compare the three ways of switching the pad's motors off (about 40 s, gentle; nothing stored)")
     parser.add_argument('--no-check', action='store_true', help="calibrate without a check passed in the last ten minutes")
     args = parser.parse_args(argv)
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
@@ -1213,7 +1264,7 @@ def main(argv=None):
         if shaker_running():
             out("The seat shaker is running: switch it off in the app first (the calibration plays the controllers itself).")
             return 2
-        if not (args.check or args.check_first or args.no_check or check_passed()):
+        if not (args.check or args.check_first or args.no_check or args.off_ab or check_passed()):
             out("Stopped: no check passed in the last {:.0f} minutes. Run it first (--check, or --check-first to go on "
                 "by itself), or --no-check to calibrate anyway.".format(CHECK_VALID / 60.0))
             return 3
@@ -1233,6 +1284,12 @@ def main(argv=None):
             if not any(r is not None for r in rig.imus.values()):
                 out("No motion sensor could be opened (see above): nothing can be measured.")
                 return 2
+            if args.off_method and rig.erm is not None:
+                rig.erm.OFF_METHOD = args.off_method
+                out("The pad's motors are switched off by: {}".format(args.off_method))
+            if args.off_ab:
+                off_ab(rig, out)
+                return 0
             if args.check or args.check_first:
                 out("Check before the calibration (gentle, about 15 s; nothing is stored):")
                 items = check(rig, out, lambda: _sysfs_state(found))

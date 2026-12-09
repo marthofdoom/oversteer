@@ -1956,8 +1956,9 @@ def test_pad_output_off_reaches_the_motors_whenever_the_kernels_tick_comes():
     dev.upload_effect(sp.PadOutput._effect(SimpleNamespace(effect_id=3), half + 1, 0)); ff_write(dev, 3, 0)
     assert dev.tick()[0] == half                                    # the motor runs on at the magnitude before
 
-    # the output: the tick late, early or in between, the motors end at zero
-    for ticks in ((), (0,), (1,), (0, 1), (2,)):
+    # the output: zero uploaded, its stop 20 ms later in a later call; the tick late, early or in between, the motors
+    # end at zero, and a late tick is made good by the zero started anew
+    for ticks in ((), (0,), (1,), (0, 1), (2,), (0, 2), (3,), (0, 1, 2, 3)):
         dev = Memless()
         out = sp.PadOutput(dev.path, opener=lambda path: dev)
         out.set(0.5, 0.0, now=100.0)
@@ -1967,22 +1968,44 @@ def test_pad_output_off_reaches_the_motors_whenever_the_kernels_tick_comes():
         if 1 in ticks:
             dev.tick()
         assert out.set(0.0, 0.0, now=100.005)
-        assert [w[2] for w in dev.writes] == [1]                    # no stop was written
+        assert [w[2] for w in dev.writes] == [1] and dev.effect == (0, 0)       # the zero is uploaded; no stop yet
         if 2 in ticks:
             dev.tick()
-        assert not out.set(0.0, 0.0, now=100.05)                    # (unchanged: nothing)
-        assert dev.tick() == (0, 0), ticks
-        # once more after OFF_AGAIN, started anew: an effect that was not playing after all plays the zero too
-        dev.started = dev.playing = False
-        dev.motor = (half, 0)                                       # (whatever left it running)
-        assert out.set(0.0, 0.0, now=100.005 + sp.PadOutput.OFF_AGAIN) and not out.set(0.0, 0.0, now=101.0)
-        assert dev.tick() == (0, 0) and dev.started
+        assert not out.set(0.0, 0.0, now=100.015)                   # (not yet)
+        assert out.set(0.0, 0.0, now=100.005 + sp.PadOutput.OFF_STOP) and [w[2] for w in dev.writes] == [1, 0]
+        if 3 in ticks:
+            dev.tick()
+        if 2 in ticks:
+            assert dev.motor == (0, 0)                              # the tick played the zero, or the stop sent it
+        assert not out.set(0.0, 0.0, now=100.08)
+        # (a tick later than the stop: the stop found nothing playing; the motor is whatever it was. Made good:)
+        assert out.set(0.0, 0.0, now=100.005 + sp.PadOutput.OFF_AGAIN) and [w[2] for w in dev.writes] == [1, 0, 1]
+        assert dev.tick() == (0, 0), ticks                          # the zero, started anew, is played
+        assert out.set(0.0, 0.0, now=100.005 + sp.PadOutput.OFF_AGAIN + sp.PadOutput.OFF_STOP)
+        assert [w[2] for w in dev.writes] == [1, 0, 1, 0] and dev.tick() == (0, 0) and not dev.started
+        assert not out.set(0.0, 0.0, now=101.0) and not out.set(0.0, 0.0, now=200.0)      # and that is all
+        assert dev.uploads == 4 and dev.effect == (0, 0)            # (nothing but zero was uploaded since the off)
         # on again, and closing while it plays: the zero, its tick, then the stop
-        assert out.set(0.0, 0.3, now=102.0) and dev.tick() == (0, round(0.3 * 0xFFFF))
+        assert out.set(0.0, 0.3, now=202.0) and dev.tick() == (0, round(0.3 * 0xFFFF))
         slept = []
         out._sleep = lambda seconds: (slept.append(seconds), dev.tick())
         out.close()
         assert slept and 0.0 < slept[0] <= sp.PadOutput.OFF_SETTLE and dev.tick() == (0, 0) and not dev.started
+    # on again before the off's later parts: they are dropped, the level plays
+    dev = Memless()
+    out = sp.PadOutput(dev.path, opener=lambda path: dev)
+    out.set(0.5, 0.0, now=1.0); dev.tick(); out.set(0.0, 0.0, now=1.1); out.set(0.4, 0.0, now=1.11)
+    assert not out.set(0.4, 0.0, now=1.3) and dev.tick() == (round(0.4 * 0xFFFF), 0) and [w[2] for w in dev.writes] == [1, 1]
+    # each half alone, for comparing them on a device
+    for method, writes, uploads in (('upload', [1, 1], 4), ('stop', [1, 0], 1)):
+        dev = Memless()
+        out = sp.PadOutput(dev.path, opener=lambda path: dev)
+        out.OFF_METHOD = method
+        out.set(0.5, 0.0, now=1.0); dev.tick(); out.set(0.0, 0.0, now=1.5)
+        for k in range(1, 40):
+            out.set(0.0, 0.0, now=1.5 + 0.01 * k)
+        assert [w[2] for w in dev.writes] == writes and dev.tick() == (0, 0), method
+    assert sp.PadOutput.OFF_METHOD == 'both'
     # a pad that never played has nothing to switch off
     dev = Memless()
     out = sp.PadOutput(dev.path, opener=lambda path: dev)

@@ -646,6 +646,9 @@ def kick_verdict(rows, feel=None):
         felt, len(kicks), useless, 1000.0 * KICK_GAIN)
 
 
+TRUST_HZ = 100.0                 # Hz up to which a motion sensor's level is taken as absolute: over it the sensors' own low-pass
+                                 # takes a vibration down (a Switch tone at 137-160 Hz read 17-23 mg on the pad's sensor and 1 mg on
+                                 # its own, and was plain to feel), so a level there is relative only
 CLEAR = 0.75                     # 'amplitude' counts from this far of the way from the power sum to the plain sum
 
 
@@ -971,7 +974,8 @@ def hd_floors_from(points, reference, rates, erm_hz=None):
     what the floor must deliver as that sensor reads it} (feel_reference: FEEL_MG at the seat) or None. Per
     frequency the floor is the amplitude at which the Switch delivers the reference (ratio: same sensors, in-band
     ones first; its response is a line through 0); never under the amplitude that clears the noise, never over
-    FLOOR_MAX (flag 'weak': it does not deliver the reference by then). A figure from a folded view, or from one
+    FLOOR_MAX (flag 'weak': it does not deliver the reference by then). Over TRUST_HZ the sensors' levels are
+    relative only (flag 'unanchored', never 'weak'): the figure can only lower the shipped floor. A figure from a folded view, or from one
     sensor only, can only lower the shipped floor (flag 'aliased'). With no reference: the amplitude that clears the
     noise (flag 'detect'). A frequency nothing showed at keeps the shipped floor (flag 'unseen'). `erm_hz`: unused
     with a reference that is not a motor's (kept for a caller that compares with one)."""
@@ -1001,7 +1005,11 @@ def hd_floors_from(points, reference, rates, erm_hz=None):
                 table.append([hz, shipped, ['unseen']])
                 continue
             value = max(value, clear or 0.0)
-            if value > FLOOR_MAX:
+            if hz > TRUST_HZ:
+                # (over the sensors' own band their level is relative: the floor is not anchored to the reference by
+                # it, and it is not the actuator that is weak there. It may only lower the shipped floor.)
+                value, flags = min(value, FLOOR_MAX, shipped), flags + ['unanchored']
+            elif value > FLOOR_MAX:
                 value, flags = FLOOR_MAX, flags + ['weak']
             if 'aliased' in flags:
                 value = min(value, shipped)

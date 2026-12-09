@@ -220,7 +220,7 @@ def test_floors_match_the_pads_start_and_a_folded_view_only_lowers_one():
     low = {hz: (a, flags) for hz, a, flags in floors['low']}
     assert low[50.0] == (hd.FLOOR_MAX, ['weak'])
     assert low[80.0] == (pytest.approx(0.15), [])
-    assert low[160.0] == (pytest.approx(0.06), ['aliased'])           # under the shipped 0.5: taken
+    assert low[160.0] == (pytest.approx(0.06), ['aliased', 'unanchored'])     # under the shipped 0.5: taken (over 100 Hz: relative only)
     assert low[250.0][0] == 0.5 and 'aliased' in low[250.0][1]        # over it, from a folded view: the shipped floor stays
     assert low[320.0] == (0.5, ['unseen'])
     assert floors['high'][0][1] == pytest.approx(0.02)                # never under what clears the noise
@@ -1986,10 +1986,45 @@ def test_the_check_finds_a_gentle_tone_under_the_sensors_whole_noise_by_its_own_
     def tones(rig):
         return {name: (ok, text) for name, ok, text in run.check(rig, lambda line: None)}["LRA tones (played path)"]
     ok, text = tones(FakeRig(full=(2.0, 3.0), noise=0.06))            # noisy sensors (6 mg): the tones' RMS does not clear them
-    assert ok and "160 Hz at 0.4: shows" in text and "3 of 4 show" in text and "to clear" in text
+    assert ok and "160 Hz at 0.4: plays (relative only over 100 Hz)" in text and "3 of 4 play" in text and "to clear" in text
 
     class Mute(FakeRig):                                              # the path plays nothing at all
         def hold(self, seconds, strong=0.0, weak=0.0, side=None):
             return FakeRig.hold(self, seconds, strong, weak, None)
     ok, text = tones(Mute(full=(2.0, 3.0)))
-    assert not ok and "0 of 4 show" in text
+    assert not ok and "0 of 4 play" in text
+
+
+def test_the_ways_of_switching_off_are_compared_in_one_session(tmp_path, monkeypatch):
+    class Pad:                                                        # the method in force when each step ended
+        OFF_METHOD = 'both'
+
+    class Rig(FakeRig):
+        """A pad whose zero alone leaves the motor at a tenth (what the hardware seemed to do); the others stop it."""
+        def __init__(self):
+            FakeRig.__init__(self, hd_out=False, full=(2.0, 3.0))
+            self.erm, self.left = Pad(), 0.0
+
+        def hold(self, seconds, strong=0.0, weak=0.0, side=None):
+            if strong:
+                self.left = 0.45 if self.erm.OFF_METHOD == 'upload' else 0.0
+            return FakeRig.hold(self, seconds, strong or self.left, weak, side)
+    rig, lines = Rig(), []
+    found = run.off_ab(rig, lines.append)
+    assert set(found) == set(run.OFF_METHODS) and all(len(v) == len(run.OFF_WINDOWS) for v in found['both'].values())
+    assert max(found['both']['erm']) < 2.0 and max(found['stop']['erm']) < 2.0 and min(found['upload']['erm']) > 5.0
+    assert rig.erm.OFF_METHOD == 'both'                               # put back
+    assert lines[0].startswith("Off A/B: what is left after the off") and [l.split()[0] for l in lines[1:]] == list(run.OFF_METHODS)
+    assert sum(h[0] for h in rig.holds) < 60.0 and max(h[1] for h in rig.holds) <= 0.6
+    assert run.off_ab(FakeRig(erm=False), lambda line: None) == {}
+
+
+def test_a_floor_over_the_sensors_band_is_unanchored_not_weak():
+    point = {'gain': {'erm': 0.001, 'hd': 0.001}, 'detect': {'erm': 0.1, 'hd': 0.1}}      # far too little for the reference
+    rates = {'erm': 250.0, 'hd': 200.0}
+    floors = cal.hd_floors_from({'low': [(80.0, point), (160.0, point)]}, {'erm': 1.0, 'hd': 1.0}, rates)
+    by = {hz: (value, flags) for hz, value, flags in floors['low']}
+    assert 'weak' in by[80.0][1] and 'unanchored' not in by[80.0][1]
+    assert 'unanchored' in by[160.0][1] and 'weak' not in by[160.0][1]
+    assert by[160.0][0] <= hd.feel_floor(160.0, band='low')           # it can only lower the shipped floor
+    assert cal.TRUST_HZ == 100.0
