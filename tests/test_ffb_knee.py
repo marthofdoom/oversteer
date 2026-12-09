@@ -198,3 +198,21 @@ def test_the_engine_takes_the_limit_from_the_calibration_unless_overridden():
     engine.set_match('wheel')
     engine._requests(0.0)
     assert engine.model.match == 'wheel' and engine.model.rho() == 1.0
+
+
+def test_a_sample_without_its_channel_holds_the_last_force_and_eases_it_out_instead_of_dropping_to_0():
+    rack = _rack()
+    torque = [1.0]
+    rack.rim_torque = lambda sample, *a, **k: torque[0]
+    rack._now = 1.0
+    good = rack.force(object())
+    assert good != 0
+    torque[0] = None
+    for dt, frac in ((0.001, 1.0), (0.015, 1.0), (rack.MISSING_HOLD, 1.0), (rack.MISSING_HOLD + 0.015, 0.5)):
+        rack._now = 1.0 + dt
+        assert rack.force(object()) == pytest.approx(frac * good)
+    rack._now = 1.0 + rack.MISSING_HOLD + rack.MISSING_DECAY + 0.001
+    assert rack.force(object()) == 0
+    torque[0] = 1.0
+    rack._now = 2.0
+    assert rack.force(object()) == good

@@ -1269,8 +1269,27 @@ class RackForce:
         peak = self.wheel_peak or wheel_torque.DEFAULT_PEAK_NM
         return max(abs(self.p99 / ratio), 2.0 * self.knee * peak)
 
+    MISSING_HOLD = 0.020                 # s: a sample with no usable channel plays the last force for this long, then eases to 0 over ...
+    MISSING_DECAY = 0.030                # ... this (one dropped packet is no dip; a channel that stays away is not played)
+    _good = None                         # (time, ext_force) of the last force worked out from a sample that had its channels
+
     def force(self, sample):
-        """ext_force for this sample at the overall steering strength (0 without Mz): the rim torque (rim_torque) as a
+        """ext_force for this sample (see _force); a sample without the channel the torque needs (_force: None) holds the last force and eases
+        it to 0 (MISSING_HOLD, MISSING_DECAY), not a drop to 0 on the one packet that lacked it."""
+        value = self._force(sample)
+        if value is not None:
+            self._good = (self._now, value)
+            return value
+        good = self._good
+        if good is None:
+            return 0
+        age = self._now - good[0]
+        if not 0.0 <= age < self.MISSING_HOLD + self.MISSING_DECAY:
+            return 0
+        return good[1] * min(1.0, 1.0 - (age - self.MISSING_HOLD) / self.MISSING_DECAY)
+
+    def _force(self, sample):
+        """ext_force for this sample at the overall steering strength (None without Mz): the rim torque (rim_torque) as a
         share of the wheel's peak, 1:1 up to the knee and compressed above, clamped at the steering budget
         (wheel_torque.rim_share; the classic mapping: the uniform scale times the strength). A reversing car (backwards over REVERSE_SPEED) keeps the
         game's own sign of Mz and Fy, which turn with the travel (the caster trail is negative to it: the wheel swings
@@ -1279,7 +1298,7 @@ class RackForce:
         held = None if self.ready else self._held_fit
         torque = self.rim_torque(sample, held[0], self.pull_scrub(held[1]), held[2], held[3]) if held is not None else self.rim_torque(sample)
         if torque is None:
-            return 0
+            return None
         self.last_torque = torque                # (for the hand-force summary: the car's torque this sample)
         ratio, assist = (held[2], held[3]) if held is not None else (None, None)
         peak = self.wheel_peak or wheel_torque.DEFAULT_PEAK_NM
