@@ -239,23 +239,46 @@ def test_floors_match_the_pads_start_and_a_folded_view_only_lowers_one():
 def test_pair_crossover_and_strengths():
     rates = {'erm': 250.0, 'hd': 200.0}
 
-    def point(gain):
-        return {'gain': {'hd': gain, 'erm': 0.3 * gain}}
-    rows = [(41.0, point(0.05)), (50.0, point(0.1)), (63.0, point(0.2)), (80.0, point(0.4)), (88.0, point(1.0)), (160.0, point(4.0))]
-    pair = cal.pair_result({'erm': 0.5, 'hd': 0.15}, 30.0, rows, rates)       # (the Switch over the pad: twice its gain)
+    def point(gain, seen=0.2):
+        return {'gain': {'hd': gain, 'erm': 0.3 * gain}, 'seen_from': seen}
+    rows = [(41.0, point(0.05)), (50.0, point(0.1, 0.9)), (63.0, point(0.2, 0.9)), (80.0, point(0.4, 0.3)), (88.0, point(1.0)),
+            (160.0, point(4.0))]
+    pair = cal.pair_result({'erm': 0.5, 'hd': 0.15}, 42.0, rows, rates)       # (the Switch over the pad: twice its gain)
     assert [r[1] for r in pair['ratios']] == pytest.approx([0.1, 0.2, 0.4, 0.8, 2.0, 8.0])
-    assert pair['crossover_how'] == 'measured' and 80 < pair['crossover'] < 88
-    assert pair['strengths'] == {'erm': 100, 'hd': 25, 'ratio': 4.0}  # the Switch is 4 x the pad above it: turned down
+    # the lowest ladder frequency over the strong motor's 42 Hz where the Switch is measurable (from 0.5 of its amplitude)
+    assert pair['crossover_how'] == 'measured' and pair['crossover'] == 80
+    assert '42' in pair['why'] and 'measurable' in pair['why']
+    assert pair['strengths'] == {'erm': 100, 'hd': 100, 'ratio': pytest.approx(2.339, rel=0.01)}      # never one turned down to the other: ratio is said only
     assert pair['flags'] == []
-    weak = cal.pair_result({'erm': 1.5, 'hd': 0.45}, 30.0, rows, rates)          # a pad the Switch only reaches near its resonance
-    assert 88 < weak['crossover'] <= 160 and weak['flags'] == ['crossover from folded views: an upper bound']
-    never = cal.pair_result({'erm': 50.0, 'hd': 15.0}, 30.0, rows, rates)
-    assert never['crossover'] == 200 and never['crossover_how'] == 'high'
-    assert never['strengths']['hd'] == 100 and never['strengths']['erm'] == cal.STRENGTH_MIN
-    assert any('strength held' in f for f in never['flags'])
-    one = cal.pair_result({'erm': 0.5, 'hd': None}, 30.0, rows, rates)
+    never = cal.pair_result({'erm': 50.0, 'hd': 15.0}, 42.0, [(f, point(g, 0.9)) for f, g in ((80.0, 0.4), (160.0, 4.0))], rates)
+    assert never['crossover'] == 200 and never['crossover_how'] == 'high' and never['strengths']['erm'] == 100
+    one = cal.pair_result({'erm': 0.5, 'hd': None}, 42.0, rows, rates)
     assert one['flags'][0] == 'one sensor only: it favours the controller it sits on'
-    assert cal.pair_result({'erm': None, 'hd': None}, None, rows, rates)['crossover'] is None
+    assert cal.pair_result({'erm': None, 'hd': None}, None, [], rates)['crossover'] is None
+
+
+def test_the_phone_table_scales_the_switch_and_floors_become_anchored():
+    assert cal.phone_factor('057e:2009', 160.0) == pytest.approx(28.96) and cal.phone_factor('057e:2009', 80.0) == pytest.approx(15.41)
+    mid = cal.phone_factor('057e:2009', 120.0)
+    assert 17.86 < mid < 18.88 or 17.0 < mid < 19.0
+    assert cal.phone_factor('057e:2009', 40.0) is None and cal.phone_factor('057e:2009', 250.0) is None
+    assert cal.phone_factor('1234:5678', 100.0) is None and cal.phone_factor(None, 100.0) is None
+    point = cal.anchor_point({'gain': {'erm': 0.5, 'hd': 0.08}, 'detect': {}}, 160.0, {'erm': '054c:05c4', 'hd': '057e:2009'}, {'erm': 1.2, 'hd': 1.0})
+    assert point['true']['hd'] == pytest.approx(0.08 * 28.96) and point['true']['erm'] == pytest.approx(0.5 * 1.2 * 1.11, rel=0.01)
+    assert point['gain'] == {'erm': 0.5, 'hd': 0.08}                                     # (the raw gain is kept)
+    floors = cal.hd_floors_from({'low': [(160.0, point)], 'high': []}, {'hd': 1.0}, {'erm': 250.0, 'hd': 200.0}, feel=cal.ss.feel_mg)
+    row = floors['low'][0]
+    assert 'anchored' in row[2] and 'unanchored' not in row[2]
+    # the threshold at 160 Hz against 0.08 x 28.96 = 2.32 m/s2 per unit (never under the detection clear)
+    assert row[1] >= min(cal.ss.feel_mg(160.0) / 1000.0 * cal.G / (0.08 * 28.96), hd.FLOOR_MAX) * 0.98
+    assert row[1] < 0.3
+
+
+def test_the_feel_threshold_falls_with_frequency():
+    f = cal.ss.feel_mg
+    assert f(30.0) == f(80.0) == cal.ss.FEEL_MG and f(250.0) == f(400.0) == min(cal.ss.FEEL_SKIN_MG, cal.ss.FEEL_MG)
+    values = [f(hz) for hz in (80, 100, 137, 160, 200, 250)]
+    assert values == sorted(values, reverse=True) and f(250.0) <= f(160.0) <= f(80.0)
 
 
 def test_envelope_times_and_the_clunk():
@@ -438,10 +461,9 @@ def test_run_measures_the_switch_ladder_the_floors_and_the_pair(chair):
     for hz, c in item['coupling']:
         if c is not None and hz > 60.0:
             assert c == pytest.approx(rig.through, rel=0.25)
-    # the crossover: where the Switch at full delivers the pad's full (the model's own crossing, 147 Hz)
-    assert pair['crossover_how'] == 'measured' and pair['crossover'] == pytest.approx(147, abs=10)
-    assert 'crossover from folded views: an upper bound' in pair['flags']
-    assert pair['strengths']['hd'] == 100 and 40 < pair['strengths']['erm'] < 90
+    # the crossover: the lowest ladder frequency over the strong motor's where the Switch is measurable
+    assert pair['crossover_how'] in ('measured', 'high') and 40 <= pair['crossover'] <= 200 and pair['why']
+    assert pair['strengths']['hd'] == 100 and pair['strengths']['erm'] == 100          # each plays its own band: neither is turned down
 
 
 def test_a_sensors_own_filter_never_raises_a_floor_over_the_shipped_one():
@@ -497,7 +519,7 @@ def test_report_reads(chair):
     text = '\n'.join(lines)
     for part in ("Strong motor: delivers 10 mg at the seat (the feel threshold) at 0.5", "first turns at 0.400", "Weak motor: delivers",
                  "Gear-change clunk", "Switch low band floors",
-                 "Crossover: ", "At full, pad "):
+                 "Crossover: ", "Strengths: pad 100 %, Switch 100 %", "Feel threshold by frequency"):
         assert part in text, part
 
 

@@ -1374,3 +1374,30 @@ def test_the_guard_plays_and_stops_through_a_write_only_descriptor(tmp_path):
         guard.write(ecodes.EV_FF, 5, 1)                                    # (python-evdev's refusal)
     out.close(wait=True)
     assert guard.writes == [(ecodes.EV_FF, 5, 1), (ecodes.EV_FF, 5, 0)] and guard.erased == [5]
+
+
+def test_silence_is_sent_once_more_after_a_gap_and_a_new_tone_cancels_it(tmp_path):
+    out, _guard, packets, _slept = _output(tmp_path)
+    side = (160.0, 0.46, 320.0, 0.2)
+    step = hd.PERIOD + 1e-6
+    t = 10.0
+    assert out.set(side, side, t) and out.flush()
+    wrote = []
+    for _ in range(hd.ZERO_PACKETS + 2):
+        t += step
+        wrote.append(out.set(None, None, t))
+        out.flush()
+    assert wrote == [True] * hd.ZERO_PACKETS + [False] * 2
+    assert not out.set(None, None, t + hd.TAIL_GAP / 2)                      # not yet
+    assert out.set(None, None, t + hd.TAIL_GAP + 0.001) and out.flush()      # the tail: one more silence
+    assert not out.set(None, None, t + 2 * hd.TAIL_GAP) and not out.set(None, None, t + 5.0)       # and then nothing
+    silent = [p for p in packets() if p[2:10] == hd.NEUTRAL + hd.NEUTRAL]
+    assert len(silent) == hd.ZERO_PACKETS + 1
+    # a tone in between starts the count again
+    out.set(side, side, t + 6.0)
+    out.set(None, None, t + 6.0 + step)
+    out.flush()
+    assert out.tail_at is None and out.zeros == hd.ZERO_PACKETS - 1          # (the tail comes after the last of the three)
+    out.set(side, side, t + 6.0 + 2 * step)
+    assert out.tail_at is None and out.zeros == hd.ZERO_PACKETS
+    out.close(wait=True)

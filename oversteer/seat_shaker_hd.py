@@ -56,7 +56,9 @@ REPORT_RUMBLE = 0x10
 PERIOD = 0.020                               # s between packets (see above)
 CLOSE_GAP = 0.030                            # s between the two silences on closing
 PACKET_LEN = 49
-ZERO_PACKETS = 3                             # silence is sent this many times, then nothing
+ZERO_PACKETS = 3                             # silence is sent this many times, then once more TAIL_GAP later, then nothing
+TAIL_GAP = 0.15                              # s after the last of them: one more (a stop that the writer or the relay dropped or coalesced
+                                             # left a controller vibrating until the next report; 2026-12-08, a check step's 'silent after')
 LOW_HZ = (41.0, 626.0)
 HIGH_HZ = (82.0, 1253.0)
 NEUTRAL = bytes((0x00, 0x01, 0x40, 0x40))
@@ -799,6 +801,7 @@ class HdOutput:
         self.counter = 0
         self.sent_at = -1e9
         self.zeros = 0                                 # neutral packets still to send
+        self.tail_at = None                            # when the one more silence after them is due (None: none)
         self.error = None                              # the writer's OSError: set() raises it
         self.grabbed = []                              # the input nodes held
         self._sleep = sleep or time.sleep
@@ -915,7 +918,8 @@ class HdOutput:
                 self._cond.notify_all()
 
     def set(self, left, right, now):
-        """One packet when PERIOD has passed: the two sides, or silence (ZERO_PACKETS times, then nothing), handed to
+        """One packet when PERIOD has passed: the two sides, or silence (ZERO_PACKETS times, and once more after TAIL_GAP: one
+        that was lost does not leave the actuators on, then nothing), handed to
         the writer. Returns whether it handed one over. OSError: the controller is gone (the writer's error)."""
         if self.error is not None:
             raise OSError(getattr(self.error, 'errno', None) or 0, "{}: {}".format(self.path, self.error))
@@ -923,11 +927,16 @@ class HdOutput:
             return False
         if packet(0, left, right)[2:10] == NEUTRAL + NEUTRAL:
             if self.zeros <= 0:
-                return False
-            self.zeros -= 1
+                if self.tail_at is None or now < self.tail_at:
+                    return False
+                self.tail_at = None                      # (the tail: the same silence again, once)
+            else:
+                self.zeros -= 1
+                if self.zeros == 0:
+                    self.tail_at = now + TAIL_GAP
             left = right = None
         else:
-            self.zeros = ZERO_PACKETS
+            self.zeros, self.tail_at = ZERO_PACKETS, None
         with self._cond:
             self._slot = (left, right)                 # (replaces one the writer has not taken yet)
             self._cond.notify_all()

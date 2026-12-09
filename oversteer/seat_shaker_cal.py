@@ -683,6 +683,52 @@ def kick_verdict(rows, feel=None):
 TRUST_HZ = 100.0                 # Hz up to which a motion sensor's level is taken as absolute: over it the sensors' own low-pass
                                  # takes a vibration down (a Switch tone at 137-160 Hz read 17-23 mg on the pad's sensor and 1 mg on
                                  # its own, and was plain to feel), so a level there is relative only
+# What a phone says of the Switch's tones against what each controller's own motion sensor reads (the tools' reading, the
+# gravity scale applied): factor = the phone's mg / the sensor's mg at the frequency played, folded view and the sensor's
+# own low-pass included. Over TRUST_HZ the sensors under-read (the pad's: 0.4 to 1.1, the Switch's own: 15 to 29), so
+# their levels are relative only unless corrected by this table.
+# PROVENANCE: one rig (the chair of 2026-12-08), one phone (phyphox, on the bare metal of the seat frame), one pass
+# (interact-20261208-181444.npz, geometric means of the repeats; their spread 1 to 38 %, n 1 to 7), made by
+# scripts/dev/phone-attenuation.py (its output is scripts/dev/phone-attenuation.txt). Another pad or Switch controller of
+# the same model has the same sensor but another seat and mount: a good first figure, not a measurement.
+IMU_PHONE = {
+    '054c:05c4': ((80.0, 0.75), (99.0, 0.41), (137.0, 1.04), (160.0, 1.11)),      # DualShock 4's sensor
+    '057e:2009': ((80.0, 15.41), (99.0, 18.88), (137.0, 17.86), (160.0, 28.96)),      # Switch Pro Controller's sensor
+}
+IMU_PHONE_SPAN = (64.0, 200.0)   # Hz the table is applied over: the measured 80 to 160 Hz held flat to its ends, no further
+
+
+def model_key(vendor, product):
+    return '{:04x}:{:04x}'.format(int(vendor), int(product))
+
+
+def phone_factor(model, hz):
+    """The factor phone / sensor for a sensor model ('vvvv:pppp', IMU_PHONE) at `hz` (straight in log frequency between
+    the table's points, held at its ends), or None where the table does not cover it (another model, or `hz` outside
+    IMU_PHONE_SPAN)."""
+    table = IMU_PHONE.get(model)
+    if not table or hz is None or not IMU_PHONE_SPAN[0] <= hz <= IMU_PHONE_SPAN[1]:
+        return None
+    if hz <= table[0][0]:
+        return table[0][1]
+    for (f0, v0), (f1, v1) in zip(table, table[1:]):
+        if hz <= f1:
+            return math.exp(math.log(v0) + (math.log(v1) - math.log(v0)) * math.log(hz / f0) / math.log(f1 / f0))
+    return table[-1][1]
+
+
+def anchor_point(point, hz, models, scales):
+    """`point` (hd_point) with 'true': {sensor: response per unit of amplitude in m/s2 at the seat, phone-true} for the
+    sensors whose model the table covers at `hz` (gain x the gravity scale x phone_factor); the raw 'gain' is kept."""
+    true = {}
+    for sensor, gain in point['gain'].items():
+        factor = phone_factor((models or {}).get(sensor), hz)
+        if gain and factor:
+            true[sensor] = gain * (scales or {}).get(sensor, 1.0) * factor
+    point['true'] = true
+    return point
+
+
 CLEAR = 0.75                     # 'amplitude' counts from this far of the way from the power sum to the plain sum
 
 
@@ -1025,7 +1071,7 @@ def in_band(hz, rates):
     return {s for s, r in rates.items() if hz is not None and r and hz < r / 2.0 - BAD_ALIAS_HZ}
 
 
-def hd_floors_from(points, reference, rates, erm_hz=None):
+def hd_floors_from(points, reference, rates, erm_hz=None, feel=None):
     """The Switch's floors: {band: [[Hz, floor, flags]]}. `points`: {band: [(Hz, hd_point)]}; `reference`: {sensor:
     what the floor must deliver as that sensor reads it} (feel_reference: FEEL_MG at the seat) or None. Per
     frequency the floor is the amplitude at which the Switch delivers the reference (ratio: same sensors, in-band
@@ -1034,7 +1080,9 @@ def hd_floors_from(points, reference, rates, erm_hz=None):
     relative only (flag 'unanchored', never 'weak'): the figure can only lower the shipped floor. A figure from a folded view, or from one
     sensor only, can only lower the shipped floor (flag 'aliased'). With no reference: the amplitude that clears the
     noise (flag 'detect'). A frequency nothing showed at keeps the shipped floor (flag 'unseen'). `erm_hz`: unused
-    with a reference that is not a motor's (kept for a caller that compares with one)."""
+    with a reference that is not a motor's (kept for a caller that compares with one). `feel`: Hz -> the threshold in mg
+    at that frequency (seat_shaker.feel_mg); the reference is scaled by it. A point with 'true' (anchor_point: the phone
+    table covers its sensors there) is compared in true levels whatever TRUST_HZ: flag 'anchored', never 'unanchored'."""
     from .seat_shaker_hd import FLOOR_MAX, feel_floor
     out = {}
     for band, rows in points.items():
@@ -1048,9 +1096,16 @@ def hd_floors_from(points, reference, rates, erm_hz=None):
             if not gains:
                 table.append([hz, shipped, ['unseen']])
                 continue
+            true = {s: g for s, g in (point.get('true') or {}).items() if g}
             value = None
-            if reference:
-                value, how = ratio(reference, gains, in_band(hz, rates) & (in_band(erm_hz, rates) if erm_hz else set(rates)))
+            if reference and true:
+                # (phone-true levels: the threshold at this frequency in m/s2 at the seat)
+                level = (feel(hz) if feel else ss.FEEL_MG) / 1000.0 * G
+                value, _how = ratio({s: level for s in true}, true)
+                flags.append('anchored')
+            elif reference:
+                scaled = {s: r * (feel(hz) / ss.FEEL_MG if feel else 1.0) for s, r in reference.items() if r}
+                value, how = ratio(scaled, gains, in_band(hz, rates) & (in_band(erm_hz, rates) if erm_hz else set(rates)))
                 if value is not None and how:                    # (not a clean comparison: it may only lower the floor)
                     flags += ['aliased'] + [f for f in how if f != 'folded']
             if value is None:
@@ -1061,7 +1116,10 @@ def hd_floors_from(points, reference, rates, erm_hz=None):
                 table.append([hz, shipped, ['unseen']])
                 continue
             value = max(value, clear or 0.0)
-            if hz > TRUST_HZ:
+            if 'anchored' in flags:
+                if value > FLOOR_MAX:
+                    value, flags = FLOOR_MAX, flags + ['weak']
+            elif hz > TRUST_HZ:
                 # (over the sensors' own band their level is relative: the floor is not anchored to the reference by
                 # it, and it is not the actuator that is weak there. It may only lower the shipped floor.)
                 value, flags = min(value, FLOOR_MAX, shipped), flags + ['unanchored']
@@ -1090,40 +1148,65 @@ def crossing(rows, low=40.0, high=200.0):
     return high, 'high'
 
 
-def pair_result(erm_full, erm_hz, hd_low, rates):
+SEEN_AT = 0.5                    # the Switch counts as measurable at a frequency where every step from this amplitude up clears the SNR
+
+
+def pair_result(erm_full, erm_hz, hd_low, rates, scales=None, feel=None):
     """A pad with a Switch controller: `erm_full` {sensor: the strong motor at 1.0}, `erm_hz` its speed there,
-    `hd_low` [(Hz, hd_point)] of the low band. Returns {'crossover', 'crossover_how', 'ratios': [[Hz, Switch at full
-    over the pad at full, whether from a folded view]], 'strengths': {'erm': %, 'hd': %}, 'flags'}: the crossover is where the Switch at
-    full amplitude first delivers what the pad's strong motor does at full; the strengths turn the stronger down to
-    the other, the Switch taken as the geometric mean of what it delivers from the crossover up."""
+    `hd_low` [(Hz, hd_point)] of the low band, `scales` the sensors' gravity scales, `feel` seat_shaker.feel_mg.
+    Returns {'crossover', 'crossover_how', 'why', 'ratios': [[Hz, Switch at full over the pad at full, whether from a
+    folded view]], 'full_mg': [[Hz, the Switch at full amplitude, mg at the seat, phone-true]] (where anchored),
+    'strengths': {'erm': 100, 'hd': 100, 'ratio'}, 'flags'}.
+    Each controller plays its own band: the strengths are never set from one against the other (a controller is never
+    turned down to the other's ceiling; the balance of the two is the response curve's, per unit of the commanded
+    strength, and where the Switch cannot reach what the telemetry asks it plays at its limit, which is said in
+    'flags'). The crossover is the lowest frequency of the Switch's ladder over the strong motor's speed (the pad's
+    range ends there) where the Switch is measurable (every step from SEEN_AT of its amplitude up clears the SNR); the
+    ladder's top where it never is. 'ratio' is the Switch over the pad, from the crossover up, for the report only."""
     from .seat_shaker_process import CROSSOVER_RANGE
-    rows, flags = [], []
+    rows, flags, full_mg = [], [], []
     for hz, point in sorted(hd_low):
-        gains = {s: g for s, g in point['gain'].items() if g}
-        value, how = ratio(gains, erm_full, in_band(hz, rates) & (in_band(erm_hz, rates) if erm_hz else set(rates)))
+        true = {s: g for s, g in (point.get('true') or {}).items() if g}
+        pad = {s: v * (scales or {}).get(s, 1.0) for s, v in (erm_full or {}).items() if v}
+        if true and pad and any(s in pad for s in true):
+            value, how = ratio(true, pad)                          # (phone-true Switch against the pad's motor at 42 Hz, where the sensor is true)
+            folded = False
+            amp_mg = math.exp(sum(math.log(g) for g in true.values()) / len(true)) / G * 1000.0
+            full_mg.append([hz, amp_mg])
+        else:
+            gains = {s: g for s, g in point['gain'].items() if g}
+            value, how = ratio(gains, erm_full, in_band(hz, rates) & (in_band(erm_hz, rates) if erm_hz else set(rates)))
+            folded = 'folded' in how
         if value is not None:
-            rows.append([hz, value, 'folded' in how])
+            rows.append([hz, value, folded])
             if 'one-sided' in how and 'one sensor only: it favours the controller it sits on' not in flags:
                 flags.append('one sensor only: it favours the controller it sits on')
-    usable = [(f, r) for f, r, _folded in rows]
-    hz, how = crossing(usable, *CROSSOVER_RANGE)
-    clean = [f for f, _r, folded in rows if not folded]
-    if how == 'measured' and (not clean or hz > max(clean)):
-        # (a sensor's own low-pass over its Nyquist frequency makes the Switch look weaker there: the real crossing
-        # is at or under this one)
-        flags.append('crossover from folded views: an upper bound')
+    top = None if erm_hz is None else float(erm_hz)
+    seen = [hz for hz, point in sorted(hd_low) if (top is None or hz > top) and point.get('seen_from') is not None and point['seen_from'] <= SEEN_AT]
+    if seen:
+        hz, how = min(max(seen[0], CROSSOVER_RANGE[0]), CROSSOVER_RANGE[1]), 'measured'
+        why = "the lowest frequency over the strong motor's speed ({} Hz) where the Switch is measurable (every step from {:.0f} % of its amplitude up clears SNR {:.0f})".format(
+            _hz(top), 100.0 * SEEN_AT, SNR_MIN)
+    elif hd_low:
+        hz, how = CROSSOVER_RANGE[1], 'high'
+        why = "the Switch is not measurable from {:.0f} % of its amplitude at any frequency over the strong motor's speed ({} Hz)".format(100.0 * SEEN_AT, _hz(top))
+    else:
+        hz, how, why = None, 'none', "no Switch ladder"
+    if feel and full_mg:
+        for f, mg in full_mg:
+            if hz is not None and f >= hz and mg < feel(f):
+                flags.append("the Switch reaches {:.0f} mg at full at {:.0f} Hz, under the {:.0f} mg threshold there: it plays at its limit there (the pad is not turned down)".format(mg, f, feel(f)))
+                break
+    above_it = [r for f, r, _fold in rows if hz is not None and f >= hz] or [r for _f, r, _fold in rows]
     strengths = {'erm': 100, 'hd': 100}
-    above_it = [r for f, r in usable if hz is not None and f >= hz] or [r for _f, r in usable]
     if above_it:
-        mean = math.exp(sum(math.log(r) for r in above_it) / len(above_it))        # the Switch over the pad
-        weaker = 'hd' if mean > 1.0 else 'erm'
-        value = 100.0 / mean if mean > 1.0 else 100.0 * mean
-        if value < STRENGTH_MIN:
-            value, flags = STRENGTH_MIN, flags + ['strength held at {} %'.format(STRENGTH_MIN)]
-        strengths[weaker] = int(round(value))
-        strengths['ratio'] = round(mean, 3)
-    return {'crossover': None if hz is None else int(round(hz)), 'crossover_how': how, 'ratios': rows,
-            'strengths': strengths, 'flags': flags}
+        strengths['ratio'] = round(math.exp(sum(math.log(r) for r in above_it) / len(above_it)), 3)      # (the Switch over the pad: said, not set)
+    return {'crossover': None if hz is None else int(round(hz)), 'crossover_how': how, 'why': why, 'ratios': rows,
+            'full_mg': [[f, round(mg, 1)] for f, mg in full_mg], 'strengths': strengths, 'flags': flags}
+
+
+def _hz(value):
+    return '-' if value is None else '{:.0f}'.format(value)
 
 
 def coupling(own, far):

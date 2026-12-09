@@ -72,6 +72,28 @@ def erm_start(ids, motor, measured=None):
 # weaker actuator has the same line and its knee earlier; one too strong to reach its knee by amplitude 1 plays the
 # line alone. An actuator that never reaches the threshold plays its most.
 FEEL_MG = 100.0                  # mg (3-axis RMS at the seat): the least that is felt (the user's figure, 2026-12-08)
+FEEL_LOW_HZ = 80.0               # Hz up to which FEEL_MG holds (whole-body vibration: the figure above is from the pad's 30-45 Hz)
+FEEL_SKIN_HZ = 250.0             # Hz where the skin's Pacinian channel is most sensitive (Verrillo 1963; Bolanowski et al. 1988: threshold
+                                 # displacement falling about 12 dB/octave toward a minimum near 250 Hz)
+FEEL_SKIN_MG = 20.0              # mg: the least the threshold gets (the Pacinian threshold converted to acceleration is low and flat from
+                                 # about 100 Hz, tens of mg; the floor is a choice: the user feels the Switch at 160 Hz at 40-100 mg as
+                                 # "very noticeable", 2026-12-08)
+
+
+def feel_mg(hz):
+    """The least vibration felt at `hz`, mg at the seat: FEEL_MG up to FEEL_LOW_HZ, then falling in dB with the octave to
+    FEEL_SKIN_MG at FEEL_SKIN_HZ (the Pacinian threshold curve's trend: Verrillo 1963, Bolanowski 1988), held there
+    over it. Straight in log frequency between the two (a choice: the sources give the trend and the minimum, not
+    this rig's skin). The motors' (24 to 42 Hz) is FEEL_MG."""
+    if hz is None or hz <= FEEL_LOW_HZ:
+        return FEEL_MG
+    skin = min(FEEL_SKIN_MG, FEEL_MG)                  # (never over the low-frequency figure: a lower FEEL_MG is a test's)
+    if hz >= FEEL_SKIN_HZ:
+        return skin
+    share = math.log(hz / FEEL_LOW_HZ) / math.log(FEEL_SKIN_HZ / FEEL_LOW_HZ)
+    return FEEL_MG * (skin / FEEL_MG) ** share
+
+
 KNEE = 0.75                      # the share of an actuator's range above the threshold that is the straight line's
 KNEE_AT = 0.67                  # the amplitude at which the rig's strongest actuator reaches its knee
 

@@ -523,6 +523,7 @@ class Rig:
         self.mouse = mouse                               # a MouseReader or None (a developer's third sensor)
         self.hd_cap = None                               # (Hz, amplitude) -> the amplitude under this controller's measured limit
         self.phone = None                                # a seat_shaker_phone.Phone or None (a developer's extra sensor)
+        self.models = {}                                 # {'erm' | 'hd': 'vvvv:pppp'} of each sensor's controller (cal.IMU_PHONE's keys)
 
     def has(self, which):
         return (self.erm if which == 'erm' else self.hd) is not None
@@ -730,6 +731,8 @@ def _hd_band(rig, band, frequencies, rest, noise, rates, spread, out):
     is no longer linear (seat_shaker_cal.hd_onset, on the Switch's own sensor where it is read): nothing is played
     over it."""
     from .seat_shaker_hd import RESONANCE
+    models = getattr(rig, 'models', None) or {}
+    scales = {w: cal.scale_of(n) for w, n in noise.items()}
     rows, done = [], set()
     for wanted in frequencies:
         hz = played_hz(cal.clear_frequency(played_hz(wanted, band), list(rates.values())), band)
@@ -739,6 +742,12 @@ def _hd_band(rig, band, frequencies, rest, noise, rates, spread, out):
         # (the noise a step's fit must clear: from pieces of the rest as long as a step's window)
         floor = {which: cal.tone_noise(stream, hz, HD_MEASURE_S) for which, stream in rest.items()}
         judge = 'hd' if 'hd' in rest else 'erm'
+        # (where the phone table covers the sensors: linearity is judged on the one that under-reads least, whose level
+        # is the nearest the phone's; the Switch's own sensor at 160 Hz said 'not linear from 0.90' where the phone saw it linear to 0.9)
+        factors = {w: cal.phone_factor(models.get(w), hz) for w in rest}
+        known = {w: f for w, f in factors.items() if f}
+        if len(known) == len(rest) and known:
+            judge = min(known, key=lambda w: abs(math.log(known[w])))
         ladder, whole, onset = [], [], None
         def step(amp):
             side = (hz, amp, RESONANCE[1], 0.0) if band == 'low' else (RESONANCE[0], 0.0, hz, amp)
@@ -761,9 +770,11 @@ def _hd_band(rig, band, frequencies, rest, noise, rates, spread, out):
                 onset = judged()
                 if onset is not None:
                     break
-        point = cal.hd_point(ladder[:-1] if onset is not None else ladder, floor)
-        out("  {} band {:.0f} Hz: response per unit {}  measurable from {}  top step {}  {}".format(
+        point = cal.anchor_point(cal.hd_point(ladder[:-1] if onset is not None else ladder, floor), hz, models, scales)
+        out("  {} band {:.0f} Hz: response per unit {}{}  measurable from {}  top step {}  {}".format(
             band, hz, ' '.join('{} {}'.format(s, _f(g, 4)) for s, g in sorted(point['gain'].items())),
+            '' if not point['true'] else " (at the seat, phone-true: {} mg per unit; linearity judged on {})".format(
+                ' '.join('{} {:.0f}'.format(s, g / cal.G * 1000.0) for s, g in sorted(point['true'].items())), judge),
             _f(point['seen_from'], 2),
             ' '.join('{}{}'.format(s, _snr(ladder[-1][1].get(s), floor.get(s)) or ' -') for s in sorted(point['gain'])),
             "linear to the top" if onset is None else "NOT linear from {:.2f}: stopped there".format(onset)))
@@ -838,7 +849,7 @@ def run(rig, out=print):
         reference = cal.feel_reference({which: cal.scale_of(n) for which, n in noise.items()})
         strong = (results.get('erm') or {}).get('motors', {}).get('strong')
         points = {band: [(hz, point) for hz, point, _l, _o in rows] for band, rows in bands.items()}
-        floors = cal.hd_floors_from(points, reference, rates)
+        floors = cal.hd_floors_from(points, reference, rates, feel=cal.ss.feel_mg)
         results['hd'] = {'kind': 'hd', 'imu': noise.get('hd'),
                          'floors': {band: [[hz, a] for hz, a, _f in table] for band, table in floors.items()},
                          'floor_notes': {band: [[hz, flags] for hz, _a, flags in table if flags] for band, table in floors.items()},
@@ -850,7 +861,8 @@ def run(rig, out=print):
                          'coupling': [[hz, cal.coupling(point['gain'].get('hd'), point['gain'].get('erm'))] for hz, point in points['low']]}
         if strong and strong['start'] is not None:
             pair = cal.pair_result({'erm': strong['full'].get('own'), 'hd': strong['full'].get('far')},
-                                   strong['full'].get('hz'), points['low'], rates)
+                                   strong['full'].get('hz'), points['low'], rates,
+                                   {which: cal.scale_of(n) for which, n in noise.items()}, cal.ss.feel_mg)
     return results, pair, notes
 
 
@@ -1965,6 +1977,9 @@ def report(results, pair, notes, out=print):
             notes_of = dict(map(tuple, ((hz, ' '.join(flags)) for hz, flags in hd['floor_notes'][band])))
             out("Switch {} band floors (the amplitude for the feel threshold): ".format(band) + '  '.join(
                 '{:.0f} Hz {:.2f}{}'.format(hz, a, ' ({})'.format(notes_of[hz]) if hz in notes_of else '') for hz, a in hd['floors'][band]))
+        out("Feel threshold by frequency (mg at the seat: {:.0f} up to {:.0f} Hz, then falling toward the skin's Pacinian minimum of {:.0f} mg at {:.0f} Hz; seat_shaker.feel_mg): ".format(
+            cal.ss.FEEL_MG, cal.ss.FEEL_LOW_HZ, cal.ss.FEEL_SKIN_MG, cal.ss.FEEL_SKIN_HZ) + '  '.join(
+            '{:.0f} Hz {:.0f}'.format(hz, cal.ss.feel_mg(hz)) for hz, _point, _ladder in hd['ladder']['low']))
         out("Switch amplitude limits (x{} of where the response stopped being linear): ".format(_margin()) + ('  '.join(
             '{:.0f} Hz {:.2f}'.format(hz, limit) for hz, limit, _onset in hd['limits'] if limit is not None)
             or "none needed: linear up to the top at every frequency"))
@@ -1973,11 +1988,12 @@ def report(results, pair, notes, out=print):
     if pair:
         out("Switch at full over the pad's strong motor at full: " + '  '.join(
             '{:.0f} Hz {:.2f}{}'.format(hz, r, '*' if folded else '') for hz, r, folded in pair['ratios']) + "   (* folded view)")
-        out("Crossover: {} Hz ({}). At full, pad {} % against Switch {} % (levelled by the response curve: the strength "
-            "settings are left alone). {}".format(
-            pair['crossover'], {'measured': "where the two deliver the same", 'low': "the Switch is the stronger over the whole range",
-                                'high': "the Switch never reaches the pad in the range", 'none': "not found"}[pair['crossover_how']],
-            pair['strengths']['erm'], pair['strengths']['hd'], '; '.join(pair['flags'])))
+        if pair.get('full_mg'):
+            out("The Switch at full amplitude, phone-true, mg at the seat: " + '  '.join('{:.0f} Hz {:.0f}'.format(hz, mg) for hz, mg in pair['full_mg']))
+        out("Crossover: {} Hz ({}: {}). Strengths: pad {} %, Switch {} % (each plays its own band; neither is turned down to the other's ceiling, "
+            "the response curve levels them, and the user's strength settings are left alone){}".format(
+            pair['crossover'], pair['crossover_how'], pair.get('why') or "-", pair['strengths']['erm'], pair['strengths']['hd'],
+            ''.join('. ' + f for f in pair['flags'])))
     for note in notes:
         out("Note: " + note)
 
@@ -2051,6 +2067,7 @@ def open_rig(found, gate=None, mouse=None, cpi=None, out=print):
             if target and target['imu']:
                 try:
                     rig.imus[which] = ImuReader(gate.open_motion(target['imu']), target['ids'][0])
+                    rig.models[which] = cal.model_key(target['ids'][0], target['ids'][1])
                 except Busy:
                     raise
                 except OSError as e:
