@@ -666,7 +666,7 @@ magnitude twice per motor, a second each.
 2. Each ERM motor alone, every step from rest (1 s on, 1 s off): magnitudes 0.1 to 1.0 in tenths, then the tenth
    under the first step that delivers the feel threshold in steps of 0.025, then 1.0 again (how well the run repeats).
 3. The Switch's actuators: ten frequencies of the low band (seven from 41 to 200 Hz, where the response is unknown),
-   three of the high band (0.5 s on, 0.25 s off). At each frequency the amplitude goes up in ten steps, 0.1 to 0.98,
+   three of the high band (0.5 s on, 0.25 s off). At each frequency the amplitude goes up in ten steps, 0.1 to 1.0,
    and the ladder ends at the first step whose response is no longer linear (below): nothing is played over it. A
    step that fails is played once more before it counts, so one noisy burst is no limit. The noise a step must clear
    is fitted on pieces of the rest as long as a step's window. Before the sweep, three bursts of one signal (160 Hz,
@@ -769,7 +769,7 @@ the log says every time it does something.
 | | limit | basis |
 |---|---|---|
 | ERM motors, mean square of the drive over 30 s | 0.5 | published: the life of rumble-type vibration motors is tested and stated at 50 % duty at rated voltage (Precision Microdrives: 2 s on, 2 s off, about 1780 h mean time to failure for their 307-103; the usual industry test is 1 s on, 1 s off) |
-| Switch actuators, amplitude | 1.0 per band | published: the encoding's steps from 1.025 up "are not safe for the integrity of the linear resonant actuators" (dekuNukem, rumble_data_table.md); the kernel stops at 1.003 (`joycon_max_rumble_amp`). The last step used is 0.981 (`AMP_CEILING`, `MAX_STEP`) |
+| Switch actuators, amplitude | 1.0 per band | published: the encoding's steps from 1.025 up "are not safe for the integrity of the linear resonant actuators" (dekuNukem, rumble_data_table.md); the kernel stops at 1.003 (`joycon_max_rumble_amp`). The last step used is 0.981 (`AMP_CEILING`, `MAX_STEP`; the ladder asks 1.0, which encodes to it) |
 | Switch actuators, amplitude per frequency | 0.7 of the amplitude from which the response is no longer linear | measured on the unit at calibration (above); the 0.7 is a choice |
 | Switch actuators, response while playing | a lasting sag of 15 % (or 3 x the unit's repeat spread) | measured on the unit while it plays (below); the figures are choices |
 | Switch actuators, duty | none | nothing is published: the part itself is not identified, and the kernel driver holds both bands for as long as a game's effect lasts. `seat_shaker_hd.DUTY_LIMIT` is there to set one |

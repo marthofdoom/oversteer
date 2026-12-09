@@ -108,6 +108,18 @@ class Phone:
             self._warn("stopped answering ({})".format(e))
             return False
 
+    def measured_rate(self):
+        """The accelerometer's sample rate as it records now (the median step of its newest times, Hz), or None (not said): asked before the sweep
+        so that no tone is played at a frequency the phone cannot read (tone_line)."""
+        import numpy as np
+        try:
+            body = json.loads(self._get('/get?acc_time=full', timeout=max(self.timeout, 15.0)))
+            t = np.asarray([float(v) for v in body['buffer']['acc_time']['buffer'] if v is not None], float)
+            step = float(np.median(np.diff(t[-2000:]))) if len(t) >= 100 else 0.0
+            return 1.0 / step if step > 0.0 else None
+        except Exception:
+            return None
+
     def finish(self):
         """Stop and fetch the record: {'t': phone seconds, 'a': n x 3 m/s2}, or None (said)."""
         import numpy as np

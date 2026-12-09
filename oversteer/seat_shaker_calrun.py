@@ -21,7 +21,10 @@ rests at least as long as it ran: the 50 % duty its makers' life tests run at):
    signal first (the repeat spread; a step that is not linear is played once more before it counts). A frequency is first moved off the folds that a
    sensor cannot read (seat_shaker_cal.clear_frequency) and measured as the frequency the controller really plays
    (its 1/32-octave step).
-About three minutes. Ctrl-C (or any error) silences everything on the way out.
+4. With the phone (always, in a calibration): the Switch's low band at 0.9 over 40 to 340 Hz in sixth-octave steps, each actuator alone and both
+   (the tones the phone would refuse are not played), the top of the ladder (1.0) per side at the ladder's frequencies, 178 and 260 Hz, and a
+   pitch step of each ERM motor (PITCH_SEGMENTS, one MAX_ON of drive and as long a rest); all read on the phone's accelerometer afterwards.
+About five minutes. Ctrl-C (or any error) silences everything on the way out.
 
 Without a sensor (an old proxy service, a controller without one) the outputs that have none are measured on the
 other controller's sensor only; with no sensor at all nothing is stored."""
@@ -55,10 +58,11 @@ SWEEP_AMP = 0.9                                   # the sweep's amplitude: the l
 SWEEP_GRID = tuple(40.0 * 2.0 ** (i / 6.0) for i in range(19)) + (340.0,)       # 40 .. 340 Hz in 1/6 octaves (the ladder's own frequencies are added)
 SWEEP_NEAR = 1.03                                 # two frequencies this close are one tone
 SWEEP_READ = (0.3, 0.1)                           # s into a tone the reading starts, and s before its end it stops
+TOP_READ = (0.15, 0.05)                           # the same for a tone at the ladder's top (HD_ON long)
 LIMIT_AT = (178.0, 260.0)                          # Hz added to the ladder's frequencies for the top check (the resonance, and one over Nyquist)
 SWEEP_MODES = ('left', 'right', 'both')           # the Switch's actuators played alone and together (their phases are free-running: both is not their sum)
 PITCH_STEPS = ((0.4, 1.0), (0.7, 1.0))            # (low, high) drive of the strong and the weak motor for the pitch step
-PITCH_SEGMENTS = (0.8, 1.0, 1.0)                  # s low, high, low again (each under MAX_ON)
+PITCH_SEGMENTS = (0.4, 0.6, 0.5)                  # s low, high, low again: together MAX_ON (one run of drive), then as long a rest
 
 # the check before a calibration (check): short and gentle
 CHECK_STAMP = os.path.expanduser('~/.cache/seat-shaker-calibrate/check-passed')
@@ -743,21 +747,33 @@ def _erm_motor(rig, index, noise, rates, out):
 
 
 def _pitch_step(rig, index, out):
-    """Plays a motor's pitch step: PITCH_STEPS' low drive, then high, then low again (PITCH_SEGMENTS s each); the times are kept in rig.pitch_steps[index]
-    for the phone's record (_pitch_results)."""
+    """Plays a motor's pitch step: PITCH_STEPS' low drive, then high, then low again (PITCH_SEGMENTS s each, together one MAX_ON of drive), then a rest as
+    long as it ran (the duty its makers' life tests run at); the times are kept in rig.pitch_steps[index] for the phone's record (_pitch_results).
+    The motors are silenced where anything raises."""
     low, high = PITCH_STEPS[index]
     drive = lambda m: {'strong': m, 'weak': 0.0} if index == 0 else {'strong': 0.0, 'weak': m}
-    starts = [rig.hold(seconds, **drive(m)) for seconds, m in zip(PITCH_SEGMENTS, (low, high, low))]
-    rig.hold(ERM_OFF)
+    try:
+        starts = [rig.hold(seconds, **drive(m)) for seconds, m in zip(PITCH_SEGMENTS, (low, high, low))]
+        rig.hold(sum(PITCH_SEGMENTS))
+    finally:
+        _silence(rig)
     if getattr(rig, 'pitch_steps', None) is None:
         rig.pitch_steps = {}
     rig.pitch_steps[index] = {'starts': starts, 'end': starts[-1] + PITCH_SEGMENTS[-1], 'drive': (low, high)}
     out("  {} pitch step {:.2f} -> {:.2f} -> {:.2f} played".format(cal.MOTORS[index], low, high, low))
 
 
+def _silence(rig):
+    """The outputs silent (a rig without the method, a test's, has nothing to silence)."""
+    stop = getattr(rig, 'silence', None)
+    if stop is not None:
+        stop()
+
+
 def _pitch_results(rig, phone, out):
     """{motor index: {'pitch_settle': {'up', 'down'} (s to within cal.PITCH_BAND of the final pitch, None where not seen), 'pitch_settle_s': the larger of
-    the two or None}} from the phone's record of the pitch steps."""
+    the two or None}} from the phone's record of the pitch steps, in windows of cal.PITCH_WINDOW_S (0.25 s: the 27 Hz of the strong motor needs it, and
+    blurs the time by about that much). Validated on synthetic motors only: the figure is trusted after a hardware run."""
     done = {}
     for index, step in sorted((getattr(rig, 'pitch_steps', None) or {}).items()):
         track = cal.pitch_track(phone['stream'], step['starts'][0], step['end'])
@@ -860,11 +876,21 @@ def _hd_limits(bands):
     return [[hz, None if onset is None else round(LIMIT_MARGIN * onset, 3), onset] for hz, onset in sorted(table.items())]
 
 
-def _sweep_frequencies():
-    """The Switch's low band frequencies the sweep plays, played_hz, rising: SWEEP_GRID and HD_LOW, those within SWEEP_NEAR of the one before left out."""
+def _phone_rate(rig):
+    """The phone's accelerometer rate as it records now, or None (Phone.measured_rate)."""
+    ask = getattr(getattr(rig, 'phone', None), 'measured_rate', None)
+    try:
+        return ask() if ask is not None else None
+    except Exception:
+        return None
+
+
+def _sweep_frequencies(rate=None):
+    """The Switch's low band frequencies the sweep plays, played_hz, rising: SWEEP_GRID, HD_LOW and LIMIT_AT, those within SWEEP_NEAR of the one before left
+    out, and (with the phone's measured `rate`) those it would refuse (phone_module.tone_line: near half the rate or the rate), which are not played."""
     out = []
     for hz in sorted({played_hz(h, 'low') for h in SWEEP_GRID + HD_LOW + LIMIT_AT}):
-        if not out or hz > out[-1] * SWEEP_NEAR:
+        if (not out or hz > out[-1] * SWEEP_NEAR) and not (rate and phone_module.tone_line(hz, rate)[1]):
             out.append(hz)
     return out
 
@@ -875,30 +901,35 @@ def _sweep_amp(limits, hz):
     return SWEEP_AMP if near is None or near[1] is None else min(SWEEP_AMP, near[1])
 
 
-def _tone_sweep(rig, limits, out):
-    """The Switch's low band at a fixed amplitude (SWEEP_AMP, under the ladder's limit near that frequency) at every _sweep_frequencies(), each of
-    SWEEP_MODES (left alone, right alone, both), one tone of MAX_ON each with HD_OFF between. Returns [{'hz', 'mode', 'amp', 'window' (the part of the
-    tone that is read: SWEEP_READ)}]; the phone reads them after the run."""
-    from .seat_shaker_hd import RESONANCE
+def _tone_sweep(rig, limits, out, rate=None):
+    """The Switch's low band at a fixed amplitude (SWEEP_AMP, under the ladder's limit near that frequency) at every _sweep_frequencies(rate), each of
+    SWEEP_MODES (left alone, right alone, both), one tone of MAX_ON each with HD_OFF between. Then the top of the ladder per side: one tone of HD_ON at
+    AMP_CEILING at the ladder's frequencies and LIMIT_AT (is 0.9 to 1.0 linear on this unit?), except where the ladder already found an onset (`limits`
+    [[Hz, limit, onset]], both actuators). Returns [{'hz', 'mode', 'amp', 'window' (the part of the tone that is read: SWEEP_READ, TOP_READ), 'top'}]; the
+    phone reads them after the run. The outputs are silenced where anything raises."""
+    from .seat_shaker_hd import AMP_CEILING, RESONANCE
     sweep = []
-    for hz in _sweep_frequencies():
-        amp = round(_sweep_amp(limits, hz), 3)
+    freqs = _sweep_frequencies(rate)
+
+    def play(hz, amp, mode, seconds, read, **extra):
         side = (hz, amp, RESONANCE[1], 0.0)
-        for mode in SWEEP_MODES:
-            t_on = rig.hold(MAX_ON, pair=(side if mode != 'right' else None, side if mode != 'left' else None))
-            rig.hold(HD_OFF)
-            sweep.append({'hz': hz, 'mode': mode, 'amp': amp, 'window': (t_on + SWEEP_READ[0], t_on + MAX_ON - SWEEP_READ[1])})
-    # the top of the ladder per side: SWEEP_AMP's response against one at AMP_CEILING, at the ladder's frequencies and LIMIT_AT (is 0.9 to 1.0 linear on this unit?)
-    from .seat_shaker_hd import AMP_CEILING
-    wanted = [hz for hz in _sweep_frequencies() if any(max(hz, h) / min(hz, h) < 1.04 for h in tuple(played_hz(x, 'low') for x in HD_LOW) + LIMIT_AT)]
-    for hz in wanted:
-        side = (hz, AMP_CEILING, RESONANCE[1], 0.0)
-        for mode in SWEEP_MODES:
-            t_on = rig.hold(MAX_ON, pair=(side if mode != 'right' else None, side if mode != 'left' else None))
-            rig.hold(HD_OFF)
-            sweep.append({'hz': hz, 'mode': mode, 'amp': AMP_CEILING, 'top': True, 'window': (t_on + SWEEP_READ[0], t_on + MAX_ON - SWEEP_READ[1])})
+        t_on = rig.hold(seconds, pair=(side if mode != 'right' else None, side if mode != 'left' else None))
+        rig.hold(HD_OFF)
+        sweep.append(dict({'hz': hz, 'mode': mode, 'amp': amp, 'window': (t_on + read[0], t_on + seconds - read[1])}, **extra))
+    try:
+        for hz in freqs:
+            for mode in SWEEP_MODES:
+                play(hz, round(_sweep_amp(limits, hz), 3), mode, MAX_ON, SWEEP_READ)
+        known = [f for f, _l, onset in limits or () if onset is not None]
+        wanted = [hz for hz in freqs if any(max(hz, h) / min(hz, h) < 1.04 for h in tuple(played_hz(x, 'low') for x in HD_LOW) + LIMIT_AT)
+                  and not any(max(hz, f) / min(hz, f) < 1.04 for f in known)]
+        for hz in wanted:
+            for mode in SWEEP_MODES:
+                play(hz, AMP_CEILING, mode, HD_ON, TOP_READ, top=True)
+    finally:
+        _silence(rig)
     out("  sweep: {} tones played ({} frequencies x {}, and {} at the top, {:.2f}), read on the phone".format(
-        len(sweep), len(sweep) // len(SWEEP_MODES), len(SWEEP_MODES), len(wanted) * len(SWEEP_MODES), AMP_CEILING))
+        len(sweep), len(freqs), len(SWEEP_MODES), len(wanted) * len(SWEEP_MODES), AMP_CEILING))
     return sweep
 
 
@@ -973,11 +1004,11 @@ def _sweep_results(sweep, phone, out):
     return dict(sides['both'], sides=sides, limit_hz=phone['rate'] / 2.0)
 
 
-def _merge_floors(table, mic_floors, limit):
+def _merge_floors(table, sweep_floors, limit):
     """The low band's floors ([[Hz, floor, flags]]) with the sweep's (cal.acc_floors) over `limit`: the controller's own ones there go where a
     sweep one is within SWEEP_NEAR of them."""
-    keep = [row for row in table if row[0] < limit or not any(max(row[0], m[0]) / min(row[0], m[0]) < SWEEP_NEAR for m in mic_floors)]
-    return sorted(keep + mic_floors, key=lambda row: row[0])
+    keep = [row for row in table if row[0] < limit or not any(max(row[0], m[0]) / min(row[0], m[0]) < SWEEP_NEAR for m in sweep_floors)]
+    return sorted(keep + sweep_floors, key=lambda row: row[0])
 
 
 TICK_HZ = (99.0, 160.0)                                  # Hz of the single pulses (the LRA's low band)
@@ -1029,7 +1060,7 @@ def _live_phone(rig, noise, models, out):
     """The phone's reading of this run, fetched and aligned once, after the measurements: {'stream', 'noise', 'rate', 'live': {model:
     ((Hz, factor), ...)}, 'ticks': [...]} or None (said: the run then goes on with the shipped table, stated).
     Every logged step is read on the phone (a tone fitted at the played frequency within phone_module.TONE_SEARCH, its SNR against
-    the phone's rest at that frequency; a tone over its Nyquist shows folded, a lower bound, and its factor is left to the shipped
+    the phone's rest at that frequency; a tone over its Nyquist is read at its true frequency, but its factor is left to the shipped
     table) and said beside the IMUs'. The factors, phone over each IMU's level on the common gravity scale, are the medians per
     played frequency over the steps both read."""
     got = phone_module.attach(rig, {w: rig.stream(w) for w in ('erm', 'hd') if rig.stream(w) is not None}, out)
@@ -1164,7 +1195,7 @@ def run(rig, out=print):
             ticks = _ticks(rig, out)
         if getattr(rig, 'phone', None) is not None:
             out("Switch low band over the whole range, amplitude {:.2f} (under a limit), each actuator alone and both, {:.1f} s a tone".format(SWEEP_AMP, MAX_ON))
-            sweep = _tone_sweep(rig, _hd_limits(bands), out)
+            sweep = _tone_sweep(rig, _hd_limits(bands), out, _phone_rate(rig))
     # the phone's reading of every step (the absolute reference: calibration needs it, run() is only called with one in the
     # tool; a rig without one, a test's, keeps to the controllers' sensors and the shipped table, said)
     phone = _live_phone(rig, noise, models, out) if getattr(rig, 'phone', None) is not None else None
@@ -1198,6 +1229,10 @@ def run(rig, out=print):
                     if spin is not None:                 # (the phone reads the spin where the controllers' own sensors only fold it)
                         step['hz_imu'], step['hz'], step['sure'] = step.get('hz'), spin, True
                         out("    spin on the phone: {:.1f} Hz (height {:.0f}; the controllers' sensors: {} Hz)".format(spin, spin_snr, _f(step['hz_imu'], 1)))
+                if any('hz_imu' in step for step in steps):
+                    for step in steps:                   # (one source of speed per motor: a folded controller reading beside the phone's would make a table that falls)
+                        if 'hz_imu' not in step and step.get('hz') is not None:
+                            step['hz_imu'], step['hz'], step['sure'] = step['hz'], None, False
                 old = motors[cal.MOTORS[index]]
                 new = cal.erm_motor(steps, dict(own_noise, phone=phone['noise']), repeat=repeat)
                 for key in ('clunk_share', 'rise_63', 'fall_37'):
@@ -1967,7 +2002,7 @@ def _phone_begin(rig):
 
 def _phone_steps(rig, log, out):
     """After a check: each step's reading on the phone (developer's sensor; informational, no item of the check), the
-    steps of `log` [(label, hz, t_on, t_off)]. A tone over half the phone's rate is read at its folded line, a lower bound."""
+    steps of `log` [(label, hz, t_on, t_off)]. A tone is fitted at its true frequency, also over half the phone's rate; near half the rate or the rate it is refused."""
     got = phone_module.attach(rig, {w: rig.stream(w) for w in ('erm', 'hd') if rig.stream(w) is not None}, out)
     if got is None:
         return

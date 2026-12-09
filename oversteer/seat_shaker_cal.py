@@ -266,13 +266,24 @@ def hd_floors(item):
     return clean_floors((item or {}).get('floors'))
 
 
-def hd_limits(item):
+def hd_limits(item, side=None):
     """A Switch controller's measured amplitude limits ([[Hz, limit or None]]) for seat_shaker_hd.HdMapper(limits=);
-    () where not measured."""
+    () where not measured. The sweep's per-side check of the ladder's top ('sweep_sides': {left, right, both: {'limits': [[Hz, limit, onset,
+    mg]]}}) is in it too: with `side`, that side's rows; without, the lowest limit at each frequency over every side (what both actuators
+    playing together must stay under). Files without the sweep read as before."""
     from .seat_shaker_hd import clean_limits
     try:
-        return clean_limits([row[:2] for row in (item or {}).get('limits') or ()])
-    except TypeError:
+        rows = {}
+        for hz, limit in [row[:2] for row in (item or {}).get('limits') or ()]:
+            rows[hz] = limit
+        sides = (item or {}).get('sweep_sides') or {}
+        for name in ((side,) if side else tuple(sides)):
+            for row in (sides.get(name) or {}).get('limits') or ():
+                hz, limit = row[0], row[1]
+                if limit is not None and (rows.get(hz) is None or limit < rows[hz]):
+                    rows[hz] = limit
+        return clean_limits(sorted(rows.items(), key=lambda kv: kv[0]))
+    except (TypeError, ValueError, AttributeError, IndexError):
         return ()
 
 
@@ -340,6 +351,8 @@ def erm_speeds(item):
     except (TypeError, ValueError, KeyError, AttributeError):
         return None
     rows = sorted(set(rows))
+    if any(b[1] < 0.97 * a[1] for a, b in zip(rows, rows[1:])):          # (a speed that falls as the magnitude rises is a table mixing two sensors' readings)
+        return None
     return tuple(rows) if len(rows) >= 2 else None
 
 
@@ -1428,12 +1441,12 @@ def store(results, pair=None, now=None):
 
 NYQUIST_BAND = 12.0              # Hz: a tone this near half the phone's rate is refused (its alias lies on the tone's own line)
 RATE_BAND = 20.0                 # Hz: and this near the rate (the alias lands near 0 Hz, in the gravity and the drift)
-SWEEP_SEARCH, SWEEP_TRIES = 0.03, 61     # the sweep's fit scans the played frequency x 0.97 .. 1.03 (the Switch plays about 1.4 % low)
-MIC_PITCH = (15.0, 120.0)        # Hz: where a motor's spin frequency is looked for
-MIC_PEAK = 0.2                   # a spin line is a candidate from this share of the strongest line, and its harmonics from MIC_HARMONIC of it
-MIC_HARMONIC = 0.1
+SWEEP_SEARCH, SWEEP_TRIES = 0.03, 121    # the sweep's fit scans the played frequency x 0.97 .. 1.03 (the Switch plays about 1.4 % low) in 0.05 % steps (61 left 6 % of scalloping at 340 Hz)
+SPIN_RANGE = (15.0, 120.0)        # Hz: where a motor's spin frequency is looked for
+SPIN_PEAK = 0.2                   # a spin line is a candidate from this share of the strongest line, and its harmonics from SPIN_HARMONIC of it
+SPIN_HARMONIC = 0.1
 PITCH_BAND = 0.1                 # the pitch has settled where it stays within this share of its final value
-PITCH_FRAME_S, PITCH_WINDOW_S = 0.05, 0.1
+PITCH_FRAME_S, PITCH_WINDOW_S = 0.05, 0.25      # (27 Hz needs a quarter of a second to be a line)
 
 
 def acc_table(points, amp_ref, rate):
@@ -1464,7 +1477,7 @@ def acc_floors(table, amp_ref, limit_hz):
     return out
 
 
-def pitch_of(x, rate, low=MIC_PITCH[0], high=MIC_PITCH[1]):
+def pitch_of(x, rate, low=SPIN_RANGE[0], high=SPIN_RANGE[1]):
     """(the spin frequency in Hz, the line's height over the spectrum's median) in a window of samples (n, or n x axes: the axes' spectra added in
     power), or (None, None): the lowest strong line of `low`..`high` with its 2x or 3x also there (a motor's vibration is rich in harmonics), else the
     strongest line; the line from a zero-padded spectrum, refined by a parabola and by the harmonics' (each is as sharp relatively)."""
@@ -1489,10 +1502,10 @@ def pitch_of(x, rate, low=MIC_PITCH[0], high=MIC_PITCH[1]):
     def near(g):
         pick = (freqs >= 0.92 * g) & (freqs <= 1.08 * g) & (freqs <= rate / 2.0)
         return float(amp[pick].max()) if pick.any() else 0.0
-    candidates = [k for k in peaks if low <= freqs[k] <= high and amp[k] >= MIC_PEAK * top]
+    candidates = [k for k in peaks if low <= freqs[k] <= high and amp[k] >= SPIN_PEAK * top]
     pick = None
     for k in candidates:
-        if max(near(2.0 * freqs[k]), near(3.0 * freqs[k])) >= MIC_HARMONIC * top:
+        if max(near(2.0 * freqs[k]), near(3.0 * freqs[k])) >= SPIN_HARMONIC * top:
             pick = k
             break
     if pick is None and candidates:
@@ -1513,7 +1526,7 @@ def pitch_of(x, rate, low=MIC_PITCH[0], high=MIC_PITCH[1]):
         inner = [k for k in around if 0 < k < len(amp) - 1 and amp[k] >= amp[k - 1] and amp[k] > amp[k + 1]]
         if inner:
             k = max(inner, key=lambda k: amp[k])
-            if amp[k] >= MIC_HARMONIC * top:
+            if amp[k] >= SPIN_HARMONIC * top:
                 parts.append((float(amp[k]), refined(k) / n))
     return sum(w * f for w, f in parts) / sum(w for w, _f in parts), height
 

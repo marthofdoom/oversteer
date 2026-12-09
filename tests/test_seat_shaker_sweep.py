@@ -206,3 +206,138 @@ def test_the_top_of_the_ladder_is_checked_per_side_at_the_ladder_frequencies_and
     assert all(r[2] is None and r[1] is None for r in right if r[3]) and any(r[3] for r in right)
     assert heard['limits'] == heard['sides']['both']['limits'] and all(r[2] is None for r in heard['limits'] if r[3])
     assert run.HD_AMPS[-1] == 1.0
+
+
+# -- review fixes --
+
+def runs_of(holds):
+    """[(drive seconds, the rest after it)] of consecutive driven holds from a Seat's record."""
+    out, on, rest = [], 0.0, 0.0
+    for seconds, strong, weak, side, pair in holds:
+        if strong or weak or side or pair:
+            if rest:
+                out.append((on, rest))
+                on, rest = 0.0, 0.0
+            on += seconds
+        else:
+            rest += seconds
+    if on:
+        out.append((on, rest))
+    return out
+
+
+def test_a_pitch_step_is_one_run_of_drive_under_max_on_followed_by_as_long_a_rest():
+    seat = Seat(tau=0.1)
+    seat.hold(0.5)
+    run._pitch_step(seat, 0, lambda line: None)
+    drive = runs_of(seat.holds[1:])
+    assert len(drive) == 1 and drive[0][0] <= run.MAX_ON + 1e-9 and drive[0][1] >= drive[0][0] - 1e-9
+    assert sum(run.PITCH_SEGMENTS) <= run.MAX_ON and cal.PITCH_WINDOW_S == 0.25
+    seat2, sweep, _out = swept()
+    assert all(sec <= run.MAX_ON for sec, *_r in seat2.holds[1:])
+
+
+def test_the_top_tone_is_hd_on_long_and_skipped_where_the_ladder_found_an_onset():
+    seat = Seat()
+    seat.hold(2.5)
+    sweep = run._tone_sweep(seat, [[99.0, 0.7, 0.9], [126.0, None, None]], lambda line: None)
+    top = [i for i in sweep if i.get('top')]
+    assert top and all(i['window'][1] - i['window'][0] == pytest.approx(run.HD_ON - sum(run.TOP_READ)) for i in top)
+    assert not any(abs(i['hz'] / 99.0 - 1.0) < 0.04 for i in top) and any(abs(i['hz'] / 126.0 - 1.0) < 0.04 for i in top)
+    assert any(abs(i['hz'] / 99.0 - 1.0) < 0.04 for i in sweep if not i.get('top'))            # (its 0.9 tone is still played)
+    assert [h[0] for h in seat.holds if h[4] and h[4][0 if h[4][0] else 1][1] == 1.0] == [run.HD_ON] * len(top)
+
+
+def test_the_top_checks_limits_reach_the_mapper_per_side_and_the_lowest_over_the_sides_for_both():
+    item = {'limits': [[100.0, None], [200.0, 0.8]],
+            'sweep_sides': {'left': {'limits': [[252.0, 0.7, 1.0, [100.0, 80.0]], [160.0, None, None, [90.0, 100.0]]]},
+                            'right': {'limits': [[252.0, None, None, None], [160.0, 0.7, 1.0, [100.0, 80.0]]]},
+                            'both': {'limits': [[252.0, 0.7, 1.0, [100.0, 80.0]]]}}}
+    both = dict(cal.hd_limits(item))
+    assert both[252.0] == 0.7 and both[160.0] == 0.7 and both[200.0] == 0.8
+    assert dict(cal.hd_limits(item, 'left')).get(160.0, 1.0) == 1.0 and dict(cal.hd_limits(item, 'right'))[160.0] == 0.7
+    assert 252.0 not in dict(cal.hd_limits(item, 'right'))
+    assert cal.hd_limits({'limits': [[100.0, None], [200.0, 0.8]]}) == ((100.0, 1.0), (200.0, 0.8))        # (an older file)
+    assert cal.hd_limits({'sweep_sides': {'both': {'limits': [[100.0, None, None, None]]}}}) == () and cal.hd_limits(None) == ()
+    assert cal.hd_limits({'sweep_sides': 'x'}) == ()
+
+
+def test_the_motors_speed_table_ignores_a_table_that_falls_with_the_magnitude():
+    steps = lambda hzs: {'strong': {'steps': [{'m': 0.1 * (i + 1), 'hz': hz} for i, hz in enumerate(hzs)]}}
+    assert cal.erm_speeds({'motors': steps([20.0, 27.0, 33.0, 40.0])}) == ((0.1, 20.0), (0.2, 27.0), (0.30000000000000004, 33.0), (0.4, 40.0))
+    assert cal.erm_speeds({'motors': steps([20.0, 180.0, 33.0, 40.0])}) is None                # (a folded controller reading among the phone's)
+    assert cal.erm_speeds({'motors': steps([20.0])}) is None
+
+
+def test_tones_the_phone_would_refuse_are_not_played_and_the_fit_is_within_two_percent_at_340_hz():
+    free = run._sweep_frequencies()
+    kept = run._sweep_frequencies(RATE)
+    assert set(kept) < set(free) and all(not ph.tone_line(f, RATE)[1] for f in kept) and all(ph.tone_line(f, RATE)[1] for f in set(free) - set(kept))
+    seat = Seat()
+    seat.hold(2.5)
+    sweep = run._tone_sweep(seat, [], lambda line: None, RATE)
+    assert not any(ph.tone_line(i['hz'], RATE)[1] for i in sweep)
+    # the fit's frequency scan: a tone anywhere in the 1.4 %-low band reads within 2 %, at the top of the range
+    for offset in (0.972, 0.980, 0.986, 0.991, 1.0, 1.012, 1.025):
+        t = 10.0 + np.arange(int(2.0 * RATE)) / RATE
+        a = np.random.RandomState(1).normal(0.0, 0.004, (len(t), 3))
+        a[:, 2] += 9.81 + 100.0 * cal.G / 1000.0 * math.sqrt(2.0) * np.sin(2.0 * math.pi * 340.0 * offset * t)
+        got = cal.tone(cal.Stream(t, a, np.zeros((len(t), 3))).cut(10.3, 11.4), 340.0, search=cal.SWEEP_SEARCH, tries=cal.SWEEP_TRIES) / cal.G * 1000.0
+        assert got == pytest.approx(100.0, rel=0.02), offset
+
+
+def test_the_outputs_are_silenced_where_the_sweep_or_the_pitch_step_raises():
+    class Pad:
+        def __init__(self):
+            self.calls = []
+
+        def set(self, strong, weak, now):
+            self.calls.append((strong, weak))
+            if len(self.calls) == getattr(self, 'boom_at', -1):
+                raise OSError(19, 'No such device')
+
+        def close(self):
+            pass
+
+    class Hd:
+        def __init__(self):
+            self.calls = []
+
+        def set(self, left, right, now):
+            self.calls.append((left, right))
+            if len(self.calls) == 40:
+                raise RuntimeError("the relay ended")
+
+        def close(self, wait=False):
+            pass
+    rig = run.Rig(Pad(), Hd(), {})
+    with pytest.raises(RuntimeError):
+        run._tone_sweep(rig, [], lambda line: None)
+    assert rig.hd.calls[-1] == (None, None)                                   # (silence went out on the way out)
+    rig.erm.boom_at = len(rig.erm.calls) + 30
+    with pytest.raises(OSError):
+        run._pitch_step(rig, 0, lambda line: None)
+    assert rig.erm.calls[-1] == (0.0, 0.0)
+
+
+def test_a_whole_calibration_run_with_the_phone_merges_the_sweep_the_pitch_and_the_spin_into_the_results():
+    from tests.test_seat_shaker_cal import FakeRig
+    from tests.test_seat_shaker_phone import FakePhone, phone_record
+    rig = FakeRig(top_hz=(40.0, 56.0))
+    rig.models = {'erm': '054c:05c4', 'hd': '057e:2009'}
+    rig.phone = ph.Phone('http://192.168.1.20:8080', opener=FakePhone(lambda: phone_record(rig.stream('erm'), offset=rig.stream('erm').t[0] + 2.0)),
+                         out=lambda line: None)
+    lines = []
+    results, _pair, _notes = run.run(rig, out=lines.append)
+    hd = results['hd']
+    assert set(hd['sweep_sides']) == {'left', 'right', 'both'} and hd['sweep_response'] == hd['sweep_sides']['both']['response']
+    assert hd['sweep_response_amp'] == 0.9 and hd['sweep_limit_hz'] == pytest.approx(rig.phone.measured_rate() / 2.0, rel=0.02)
+    assert any(r[2] in ('acc', 'acc_alias') for r in hd['sweep_response'])
+    assert 'limits' in hd['sweep_sides']['both'] and hd['limits'] and 'floors' in hd and set(hd['floors']) == {'low', 'high'}
+    assert any(l.startswith('  response both ') for l in lines) and any('pitch step' in l and 'played' in l for l in lines)
+    strong = results['erm']['motors']['strong']
+    assert 'pitch_settle' in strong and 'pitch_settle_s' in strong and set(strong['pitch_settle']) == {'up', 'down'}
+    steps = [st for st in strong['steps'] if st.get('m') is not None]
+    spun = [st for st in steps if st.get('hz')]
+    assert any('spin on the phone' in l for l in lines) and spun
+    assert [h for h in rig.holds if sum(1 for x in h[1:3] if x) > 1] == []                    # (one motor at a time)
