@@ -36,17 +36,33 @@ def periodic_schedule(start=100.0, n=30):
 
 def test_the_schedule_aligns_the_phone_to_a_tenth_of_a_second_where_the_pattern_repeats():
     windows = periodic_schedule()
-    for offset in (99.4, 100.35, 100.9):
+    for offset in (100.2, 100.35, 100.5):
         data = drive_record(windows, [(150.0, 40.0 + 10 * (i % 7)) for i in range(len(windows))], 85.0, offset)
         fit = ph.align_schedule(data, windows, (100.0, 100.6))
-        assert fit['offset'] == pytest.approx(offset, abs=0.05) and fit['scale'] == pytest.approx(1.0, abs=0.0006)
+        assert fit['offset'] == pytest.approx(offset, abs=0.05) and fit['scale'] == pytest.approx(1.0, abs=0.0006) and fit['gap'] >= ph.RUNNER_GAP
+
+
+def test_a_record_the_schedule_cannot_tell_from_the_next_period_is_refused_never_taken_for_it():
+    windows = periodic_schedule()
+    for offset in (99.8, 101.0):                                   # (the next period, 2.3 s on, is within a second of the start window's edge)
+        data = drive_record(windows, [(150.0, 50.0)] * len(windows), 85.0, offset)
+        why = []
+        fit = ph.align_schedule(data, windows, (100.0, 100.6), why=why)
+        assert fit is None and 'does not say' in why[0] or abs(fit['offset'] - offset) < 0.05
+
+
+def test_a_schedule_the_phone_did_not_see_is_refused():
+    windows = periodic_schedule()
+    data = drive_record(windows, [(150.0, 0.0)] * len(windows), 85.0, 100.3)
+    why = []
+    assert ph.align_schedule(data, windows, (100.0, 100.6), why=why) is None and why
 
 
 def test_the_schedule_does_not_fit_a_scale_the_clock_does_not_have():
     windows = periodic_schedule()
-    data = drive_record(windows, [(150.0, 50.0)] * len(windows), 85.0, 100.2, scale=1.0003)
+    data = drive_record(windows, [(150.0, 50.0 + 10 * (i % 5)) for i in range(len(windows))], 85.0, 100.2, scale=1.0003)
     fit = ph.align_schedule(data, windows, (100.0, 100.6))
-    assert abs(fit['scale'] - 1.0) <= 0.002 and fit['offset'] == pytest.approx(100.2, abs=0.1)
+    assert abs(fit['scale'] - 1.0) <= 0.001 and fit['offset'] == pytest.approx(100.2, abs=0.1)
 
 
 def test_prepare_takes_the_schedule_before_a_controllers_envelope():
@@ -114,7 +130,7 @@ def test_a_seated_pass_reads_the_levels_it_was_given_within_fifteen_percent_at_t
 def test_the_seated_feel_level_is_relative_so_nothing_seated_is_unfeelable_by_the_empty_chairs_100_mg(seated_read):
     results, _notes, lines, _sched, _data = seated_read
     feel = results['erm']['feel']
-    assert 5.0 < feel['mg'] < 40.0 and feel['gain'] == pytest.approx(cal.FEEL_UNIT / feel['mg'], rel=0.01)
+    assert feel['mg'] == 10.0 and feel['gain'] == pytest.approx(10.0)
     hd = results['hd']
     assert hd['floors']['low'] and not hd['floor_notes']['low']                    # (the 100 mg rule on 230 mg of response at most would call the whole sweep unfeelable)
     assert not any('unfeelable' in l for l in lines if 'Switch floors' in l)
@@ -152,23 +168,57 @@ def test_reanalyse_stores_only_with_store(seated_read, tmp_path, monkeypatch):
 
 
 class Logged(FakeRig):
-    """A FakeRig that logs its drives and refuses the weak motor between 0 and 0.75, as the real rig does seated."""
+    """A FakeRig that logs its drives (on its own clock, as the real rig does), refuses the weak motor between 0 and 0.75 where `weak_min` says, and can have
+    outputs `dead` ('strong', 'weak', 'hd': commanded, logged, and nothing moves)."""
     weak_min = 0.0
 
-    def __init__(self, *a, **kw):
+    def __init__(self, *a, dead=(), **kw):
+        kw.setdefault('noise', 0.0075)                     # (1.3 mg RMS over the three axes: the phone's noise at rest)
         super().__init__(*a, **kw)
-        self.drive_log = []
+        self.drive_log, self.dead = [], dead
 
     def hold(self, seconds, strong=0.0, weak=0.0, side=None, pair=None):
         if weak and weak < self.weak_min - 1e-9:
             raise ValueError("the weak motor is never driven between 0 and {}".format(self.weak_min))
+        start = self.now
+        if strong or weak or side or pair:
+            self.drive_log.append((start, start + seconds))
+        if 'strong' in self.dead:
+            strong = 0.0
+        if 'weak' in self.dead:
+            weak = 0.0
+        if 'hd' in self.dead:
+            side = pair = None
         return super().hold(seconds, strong, weak, side, pair)
+
+
+class RigPhone(ph.Phone):
+    """A phone for a Logged rig: it starts when the rig's clock says, and records the first sensor's vibration on that clock at scale 1 (the run's clock is exact)."""
+
+    def __init__(self, rig):
+        super().__init__('http://192.168.1.20:8080', opener=FakePhone(lambda: self.record()), out=lambda line: None)
+        self.rig, self.offset = rig, None
+
+    def start(self):
+        self.offset = self.rig.now - 0.1
+        self.started = (self.rig.now - 0.2, self.rig.now)
+        return True
+
+    def record(self):
+        from tests.test_seat_shaker_phone import phone_record
+        return phone_record(self.rig.stream('erm'), offset=self.offset, scale=1.0)
+
+
+def logged(**kw):
+    rig = Logged(top_hz=(40.0, 56.0), **kw)
+    rig.models = {'erm': '054c:05c4', 'hd': '057e:2009'}
+    rig.phone = RigPhone(rig)
+    return rig
 
 
 @pytest.fixture(scope='module')
 def seated_calibration():
-    from tests.test_seat_shaker_seated import with_phone
-    rig = with_phone(Logged(top_hz=(40.0, 56.0)))
+    rig = logged()
     lines = []
     results, pair, notes = run.run(rig, lines.append, seated=True)
     return rig, results, pair, notes, lines
@@ -200,26 +250,110 @@ def test_the_seated_calibration_stores_the_curves_in_the_shakers_units_with_its_
     assert any(l.startswith('Seated: the feel level') for l in lines) and ss.FEEL_MG == cal.FEEL_UNIT and cal.READ_SNR is None
 
 
-def test_the_seated_check_passes_on_a_rig_and_never_plays_the_weak_motor_under_0_75():
-    from tests.test_seat_shaker_seated import with_phone
-    rig = with_phone(Logged(top_hz=(40.0, 56.0)))
+def seated_check(**kw):
+    rig = logged(**kw)
     rig.weak_min = run.SEATED_WEAK_MIN
-    items = run.check(rig, out=lambda line: None, seated=True)
-    assert {name for name, ok, _t in items if not ok} <= {'Sensor timing'} | {n for n, _ok, _t in items if 'Hidden' in n or 'Lights' in n}
-    assert [name for name, ok, _t in items if name in ('ERM motors', 'LRA tones (played path)') and not ok] == []
+    lines = []
+    items = {name: ok for name, ok, _t in run.check(rig, out=lines.append, seated=True)}
+    return rig, items, lines
+
+
+def test_the_seated_check_passes_on_a_rig_and_never_plays_the_weak_motor_under_0_75():
+    rig, items, lines = seated_check()
+    assert items['ERM motors'] and items['LRA tones (played path)'] and 'Phone alignment' not in items, lines
     assert min(w for _s, _a, w, _side in rig.holds if w) >= run.SEATED_WEAK_MIN - 1e-9
 
 
+@pytest.mark.parametrize('dead', [('strong',), ('weak',), ('strong', 'weak'), ('hd',)])
+def test_a_dead_output_fails_the_seated_check_whether_the_alignment_is_refused_or_not(dead):
+    _rig, items, _lines = seated_check(dead=dead)
+    assert not items['ERM motors' if dead != ('hd',) else 'LRA tones (played path)'] or items.get('Phone alignment') is False
+    assert not all(items.values())
+
+
+def test_a_refused_alignment_fails_the_seated_check(monkeypatch):
+    monkeypatch.setattr(ph, 'align_schedule', lambda data, windows, started, why=None, **kw: (why.append('refused for the test') if why is not None else None) or None)
+    _rig, items, lines = seated_check()
+    assert items['Phone alignment'] is False and any('refused' in l for l in lines)
+
+
+@pytest.mark.parametrize('dead', [('strong', 'weak'), ('hd',)])
+def test_a_dead_block_at_either_end_of_the_schedule_never_aligns_the_phone_wrongly_in_the_check_or_the_run(dead, monkeypatch):
+    fits, holder = [], []
+    real = ph.align_schedule
+
+    def spy(data, windows, started, **kw):
+        fit = real(data, windows, started, **kw)
+        fits.append((fit, holder[0].phone.offset))
+        return fit
+    monkeypatch.setattr(ph, 'align_schedule', spy)
+    for play in ('check', 'run'):
+        rig = logged(dead=dead)
+        rig.weak_min = run.SEATED_WEAK_MIN
+        fits.clear()
+        holder[:] = [rig]
+        try:
+            run.check(rig, out=lambda line: None, seated=True) if play == 'check' else run.run(rig, out=lambda line: None, seated=True)
+        except RuntimeError as e:                                   # (a run with a refused alignment stores nothing and says so)
+            assert 'phone' in str(e)
+        assert fits
+        for fit, truth in fits:
+            assert fit is None or abs(fit['offset'] - truth) < 0.05, (play, dead, fit, truth)
+
+
 def test_a_motor_the_controllers_sensors_cannot_measure_seated_is_no_fail_where_the_phone_reads_it(monkeypatch):
-    from tests.test_seat_shaker_seated import with_phone
-    rig = with_phone(Logged(top_hz=(40.0, 56.0), through=0.0, full=(0.001, 0.001)))     # (the body takes the pad's motion: its sensors see almost nothing)
+    rig = logged(through=0.0, full=(0.001, 0.001))
     rig.weak_min = run.SEATED_WEAK_MIN
-    # (the phone reads the steps: the fake record of the run's own sensor is as damped as it is, so the phone's reading is stood in for)
     monkeypatch.setattr(run, '_phone_steps', lambda rig_, log, out, minimum=None: {label: True for label, *_rest in log})
     items = {name: ok for name, ok, _t in run.check(rig, out=lambda line: None, seated=True)}
     assert items['ERM motors'] and items['LRA tones (played path)']
+    rig = logged(through=0.0, full=(0.001, 0.001))
+    rig.weak_min = run.SEATED_WEAK_MIN
     monkeypatch.setattr(run, '_phone_steps', lambda rig_, log, out, minimum=None: {label: False for label, *_rest in log})
-    assert not {name: ok for name, ok, _t in run.check(with_phone(Logged(top_hz=(40.0, 56.0), through=0.0, full=(0.001, 0.001))), out=lambda line: None, seated=True)}['ERM motors']
+    assert not {name: ok for name, ok, _t in run.check(rig, out=lambda line: None, seated=True)}['ERM motors']
+
+
+def test_the_feel_level_is_the_constant_whatever_the_noise_and_a_noise_over_4_mg_stores_nothing(seated_read):
+    results, _notes, lines, (rest, sweep, steps, drives, tones, freqs, _resp, _lev), _data = seated_read
+    assert cal.SEATED_FEEL_MG == 10.0 and results['erm']['feel']['mg'] == 10.0 and cal.seated_feel_mg(0.5) == cal.seated_feel_mg(0.001) == 10.0
+    assert any('the constant 10 mg' in l for l in lines)
+    got = ph.prepare(drive_record(drives, tones, drives[-1][1] - 199.7 + 5.0, 199.7, noise_mg=0.4), None, drives, (199.5, 200.5), out=lambda line: None)
+    quiet, _n = run._seated_read(got, rest, [dict(i) for i in sweep], [dict(i) for i in steps], freqs, stored_items(freqs), True, True, lambda line: None)
+    assert quiet['erm']['feel']['mg'] == 10.0                      # (a quieter phone: the same level)
+    with pytest.raises(RuntimeError, match="over 4 mg"):
+        run._noise_bounded(5.0 * cal.G / 1000.0)
+    run._noise_bounded(3.9 * cal.G / 1000.0)
+
+
+def test_the_weak_motor_plays_from_0_75_on_its_measured_shape_even_where_every_step_is_under_the_feel_level():
+    rows = [{'m': m, 'seat': mg} for m, mg in ((0.75, 5.8), (0.8, 7.5), (0.9, 9.4), (1.0, 12.5))]
+    curve, start, why = cal.seated_weak(rows)
+    assert why is None and start == 0.75 and [m for m, _mg in curve] == [0.75, 0.8, 0.9, 1.0] and curve[0][1] == 5.8
+    assert cal.seated_weak(rows[:1])[0] is None and cal.seated_weak(rows[:1])[1] == 0.75
+
+
+def test_a_floor_is_never_raised_by_the_seated_shape_unless_unread():
+    empty = [[100.0, 0.3], [200.0, 0.4]]
+    got = cal.seated_floors(empty, [[40.0, 0.2], [80.0, 0.2], [160.0, 0.2], [320.0, 0.01]], [40.0, 80.0, 160.0, 320.0])
+    by = {hz: a for hz, a, _f, _r in got}
+    assert by[100.0] <= 0.3 and by[200.0] <= 0.4
+
+
+def test_the_top_up_pass_refuses_a_seated_base_calibration(tmp_path, monkeypatch):
+    target = {'name': 'Pad', 'event': '/dev/input/event17', 'imu': '/dev/input/event24', 'ids': (0x054c, 0x05c4, 'aa'), 'key': 'k'}
+    monkeypatch.setattr(run, 'LOG', str(tmp_path / 'latest.log'))
+    monkeypatch.setattr(run, 'find', lambda *a: {'erm': target, 'hd': None})
+    monkeypatch.setattr(run, 'shaker_running', lambda: False)
+    opened = []
+    monkeypatch.setattr(run, 'open_rig', lambda *a, **k: opened.append(1))
+    cal.use(str(tmp_path / 'cal.json'))
+    import oversteer.seat_shaker_process as proc
+    monkeypatch.setattr(proc, '_calibration', lambda ids, uniq=None: {'motors': {}})
+    monkeypatch.setattr(cal, 'load', lambda fresh=False: {'devices': {'k': {'conditions': {'seated': True}}}})
+    monkeypatch.setattr(cal, 'entry_key', lambda *a, **k: 'k')
+    assert run.main(['--seated', '--phone', 'http://192.168.1.20:8080']) == 2
+    assert opened == [] and 'already a seated one' in (tmp_path / 'latest.log').read_text()
+    cal.use(None)
 
 
 def test_the_real_rig_logs_what_it_drives_and_refuses_a_weak_step_under_the_floor():
@@ -246,21 +380,16 @@ def test_the_real_rig_logs_what_it_drives_and_refuses_a_weak_step_under_the_floo
 
 
 def test_the_plan_lengths_are_the_plays_and_the_whole_is_within_twelve_minutes():
-    from tests.test_seat_shaker_seated import with_phone
     plan = run.plan_seconds()
-    assert plan['total'] <= 12 * 60.0 and 'check' in plan['text'] and 'interactions' in plan['text']
-    rig = with_phone(Logged(top_hz=(40.0, 56.0)))
+    assert plan['total'] <= 12 * 60.0 and 'check' in plan['text'] and 'interactions' not in plan['text']
+    rig = logged()
     rig.weak_min = run.SEATED_WEAK_MIN
     run.check(rig, out=lambda line: None, seated=True)
     check_s = sum(h[0] for h in rig.holds)
-    rig = with_phone(Logged(top_hz=(40.0, 56.0)))
-    rig.weak_min = run.SEATED_WEAK_MIN
-    run.interact(rig, out=lambda line: None, repeats=run.SEATED_INTERACT_REPEATS, seed=3)
-    interact_s = sum(h[0] for h in rig.holds)
-    rig = with_phone(Logged(top_hz=(40.0, 56.0)))
+    rig = logged()
     run.run(rig, out=lambda line: None, seated=True)
     run_s = sum(h[0] for h in rig.holds)
-    for name, played in (('check', check_s), ('interact', interact_s), ('run', run_s)):
+    for name, played in (('check', check_s), ('run', run_s)):
         assert played <= run.PLAN_S[name] <= 1.3 * played + 15.0, (name, played, run.PLAN_S[name])
     assert run.plan_seconds(True, False, False)['total'] == run.PLAN_S['check'] and run._minutes(610) == '10:10 min'
 
@@ -284,8 +413,8 @@ def test_the_default_run_is_the_seated_one_with_the_plan_and_the_countdown_and_e
     monkeypatch.setattr(cal, 'store', lambda *a, **k: {'devices': {}})
     assert run.main(['--no-store']) == 0
     text = (tmp_path / 'latest.log').read_text()
-    assert calls == [('check', True, run.SEATED_WEAK_MIN), ('interact', run.SEATED_INTERACT_REPEATS), ('run', True, True)]
-    assert 'Seated calibration plan' in text and 'Sit still on the chair, feet down, hands off' in text and 'starting in 0 s' in text
+    assert calls == [('check', True, run.SEATED_WEAK_MIN), ('run', True, True)]
+    assert 'Seated calibration plan' in text and 'Sit still on the chair, feet down, hands off' in text and 'not measured seated' in text and 'starting in 0 s' in text
     calls.clear()
     (tmp_path / 'check-passed').write_text('x')
     assert run.main(['--empty', '--no-store']) == 0

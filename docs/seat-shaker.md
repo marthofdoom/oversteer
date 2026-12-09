@@ -813,13 +813,13 @@ it yet). Old keys are untouched.
 ## The seated calibration (the default) and why the phone must be aligned by the schedule
 
 The shaker is used with a driver on the seat, so the calibration is made that way, once: `scripts/seat-shaker-calibrate.py` with nothing else
-checks, plays the interactions and calibrates with you seated. It prints the plan (check about 0:40, interactions and kick tests about 4:00, calibration
-about 5:30: about 10 minutes, at most 12) and "Sit still on the chair, feet down, hands off the controllers and the wheel; starting in 5 s". The phone
+checks, plays the interactions and calibrates with you seated. It prints the plan (check about 0:40, calibration
+about 5:30: about 6 minutes) and "Sit still on the chair, feet down, hands off the controllers and the wheel; starting in 5 s". The phone
 stays where it was (strapped to the bare seat under you); the shaker is switched off in the app. The chair-empty run is kept as a developer's
 diagnostic behind `--empty` (everything as described above, nothing seated); a file with only empty-chair data reads as before, and a seated
 calibration replaces the controller's entry (its wear history starts again: seated and empty levels are not compared).
 
-Every step is measured seated: the check, the ladders, the Switch's per-side sweep, the pitch steps, the kick tests, the pad's motor model. The same hardware
+Every step is measured seated: the check, the ladders, the Switch's per-side sweep, the pitch steps, the pad's motor model (the interactions and kick tests are not: see below). The same hardware
 rules hold: no continuous drive over 1.5 s (MAX_ON), a rest at least as long as an ERM drive, the weak motor never between 0 and 0.75 (the rig refuses it:
 its seated ladder is 0.75, 0.8, 0.9, 1.0, its pitch step starts at 0.75, its kick targets are lifted to 0.75), an overdrive at most 0.2 s per rise, nothing above
 the stored and encoded limits, silence in `finally`, every phone request bounded, nothing stored on a failure.
@@ -834,20 +834,27 @@ phone reads, a step that does not end, overruns, not hidden, a light on.
 cause was the alignment: the phone's record was laid on the run's clock by correlating its envelope with the controller's own sensor (correlation 0.61 seated, where
 the body damps that sensor) with a free clock scale, which fitted +0.46 % on a clock that is good to 0.05 %, and an offset about half a second out, so most
 1.1 s windows landed on rests or on a neighbour. Now the run logs every stretch it drives on its own clock (`Rig.drive_log`) and the phone's start
-(`Phone.started`), and `seat_shaker_phone.align_schedule` finds the offset (and a scale within +/- 0.2 %) at which the phone's high-passed envelope best follows
-that on/off pattern, with the offset limited to 1.5 s around when the phone was told to start (the sweep repeats every 2.3 s: without that prior a search takes the
-neighbouring step). On the ad-hoc recording it finds the offset to 10 ms and the scale to 0.01 %. The controller correlation stays as the fallback where there is no schedule.
+(`Phone.started`), and `seat_shaker_phone.align_schedule` finds the offset (and a scale within +/- 0.1 %) at which the phone's high-passed envelope best follows
+that on/off pattern. The offset is searched only in [asked - 0.3 s, answered + 0.7 s] of the phone's start (under half the shortest period, the check's 2.0 s: the
+sweep and the check repeat, and a free search takes the neighbouring step). The alignment is REFUSED, with the reason in the log, where the best fit does not beat the best one
+half a second or more away (inside that window widened by a second) by 0.05 in correlation, or where the phone's high-passed level in the drives is not 1.5 x its level between them (a dead
+block of the schedule, a phone that did not see the steps). Seated nothing falls back to the controller correlation: a check with a refused alignment FAILS ("Phone alignment"),
+a calibration with one stores nothing and says why. On the ad-hoc recording the schedule gives the offset to 0.1 ms, the scale 0.9997 and a gap of 0.33.
 
-**The feel level is relative.** The empty chair's 100 mg (`FEEL_MG`) is what the bare seat surface must show to be felt. With a driver on it the phone reads about a
-tenth of that (DualShock strong motor 6 to 57 mg at drive 0.3 to 1.0, x0.10 to 0.20 of the empty chair), and the driver clearly feels it. So seated nothing is
-discarded or called unfeelable by the 100 mg rule: the analysis runs against a seated feel level, 8 x the phone's high-passed noise at rest (about 10 to 12 mg,
-what the strong motor's 0.45 delivers seated), a reading counts from 3 x the phone's noise (the noise's power is taken off first, so it is good to a few percent;
-`SEATED_SNR_MIN`), floors are the amplitude that delivers the seated feel level at each frequency (the measured seated response shape), a motor's start is where it
-delivers it and its curve is the measured seated shape from there up. `unfeelable` now means the seat shows that frequency under the seated feel level even at the
-sweep's amplitude, and unread (under noise) frequencies keep their neighbours' floor or the stored one. The curves and `seat` levels are stored times
-`FEEL_UNIT / feel level` (the shaker's units, in which its level 1 is 100 mg), so the shaker's mapping needs no change; each entry's `conditions` says
-`{'seated': True, 'feel_mg', 'gain'}`. The linear shares are ratios and need no scaling. The feel level is an assumption about the driver (that the seated
-feel threshold is that many times the phone's noise); it can be changed in one place (`seat_shaker_cal.SEATED_FEEL_SNR`) and is logged.
+**The feel level is an absolute level at the body.** The empty chair's 100 mg (`FEEL_MG`) is what the bare seat surface must show to be felt. With a driver on it the phone lies
+between body and seat, so its reading is close to what is transferred into the body, and equal phone mg is equal felt (DualShock strong motor 6 to 57 mg at drive 0.3 to 1.0,
+x0.10 to 0.20 of the empty chair, and the driver clearly feels it). So seated the feel level is the constant `SEATED_FEEL_MG` = 10 mg (the order of the seated whole-body
+perception threshold, about 0.1 m/s2); it does not depend on the phone's noise, which only decides whether a reading is valid (from 3 x the noise, with the noise's power taken
+off first: good to a few percent; `SEATED_SNR_MIN`) and is refused over 4 mg at rest (`SEATED_NOISE_MAX_MG`: you were not still, or the phone is loose). Floors are the amplitude that delivers 10 phone mg at each
+frequency, a motor's start is where it delivers 10 mg and its curve the measured shape from there up, so equal requested levels give equal phone mg across actuators and frequencies, inside
+each actuator's limits. The weak motor plays from 0.75 to 1.0 whatever the seat shows (its seated levels, 6 to 13 mg, sit under the feel level and the driver feels it): its start is 0.75 and its curve its
+measured shape over 0.75 to 1.0. A Switch floor is never raised by the seated shape above the empty chair's at a frequency (it may only lower it or keep it); unread frequencies keep theirs. The
+log states the constant and each actuator's felt range (mg at its start .. at its top) on every run. The curves and `seat` levels are stored times `FEEL_UNIT / 10` (the shaker's units, in which its level 1 is 100 mg), so
+the shaker's mapping needs no change; each entry's `conditions` says `{'seated': True, 'feel_mg', 'gain', 'noise_mg'}`. The linear shares are ratios and need no scaling. The Switch's `response`,
+`sweep_response` and the pulses' `ticks` stay in true phone mg (not the shaker's units): they are the measurement, the shaker reads floors and curves.
+
+**Interactions are not measured seated.** The interaction pass (summing, timing, kick tests) reads the controllers' own sensors, which the body damps, and reading it from the phone is a larger change than
+this pass. The default seated calibration therefore does not play it: the stored interactions (measured with `--empty --interact`) stay, and the log says so. The run is about 6 minutes (check 0:40, calibration 5:30).
 
 **Raw records.** Every seated pass and calibration saves the phone's raw record and the schedule to `~/.cache/seat-shaker-calibrate/seated-<date>.npz`.
 `scripts/seat-shaker-calibrate.py --reanalyse FILE` aligns and reads it again with the current code and prints the readings (a top-up pass's record: the whole

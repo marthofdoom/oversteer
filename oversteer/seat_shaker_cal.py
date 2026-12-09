@@ -1586,15 +1586,28 @@ SEATED_NOISE_X = 3.0             # x the empty chair's phone noise: a rest noisi
 
 SEATED_SNR_MIN = 3.0             # x the phone's noise a seated reading counts from (SNR_MIN is 10: seated, the phone reads a DualShock's motors at 6 to 60 mg against 1.5 mg of noise,
 #                                  and the noise's power is taken off, so a reading at 3 x is good to a few percent)
-SEATED_FEEL_SNR = 8.0            # x the phone's high-passed noise at rest = what a seated driver feels as "just": the seated calibration's feel level (SEATED_FEEL_MG)
+SEATED_FEEL_MG = 10.0            # mg: the seated feel level, an ABSOLUTE level at the body (the order of the whole-body perception threshold, about 0.1 m/s2). With the driver on it the phone lies
+#                                  between body and seat, so its reading is close to what is transferred into the body: equal phone mg is equal felt, across actuators and frequencies.
+#                                  It does not depend on the phone's noise (that only decides whether a reading is valid: SEATED_SNR_MIN)
+SEATED_NOISE_MAX_MG = 4.0        # mg: the phone's noise at rest (high-passed) above this is a driver who is not still or a phone that is loose: the run refuses to store
 FEEL_UNIT = ss.FEEL_MG           # the shipped feel threshold in mg: what the shaker's curves are in (seat_shaker_process: units of FEEL_MG)
 
 
-def seated_feel_mg(noise_hp):
-    """The seated feel level in mg from the phone's high-passed noise at rest (m/s2): SEATED_FEEL_SNR x it (about 12 mg on the first seated hardware run: the
-    empty chair's 100 mg x the x0.12 the pad's strong motor read seated over empty). A driver's seat surface moves about a tenth of the bare seat's, so the
-    100 mg of the empty chair is not a seated level; the measured response shape and this level are the seated calibration."""
-    return SEATED_FEEL_SNR * float(noise_hp) / G * 1000.0
+def seated_feel_mg(noise_hp=None):
+    """The seated feel level in mg: SEATED_FEEL_MG, whatever the noise (`noise_hp` is accepted for the callers that had it). The empty chair's 100 mg is the bare seat
+    surface's; seated, the pad's strong motor reads 6 to 57 mg and the driver clearly feels it, so the level is a body's, not a seat's."""
+    return SEATED_FEEL_MG
+
+
+def seated_weak(rows, floor=0.75):
+    """(curve [[m, mg]] or None, start, why or None) of the pad's weak motor seated: it is used from `floor` (0.75) to 1.0 by the shaker's own rule whatever the seat
+    shows, so its start is the floor and its curve the measured shape of its steps from there (their seated levels, which may all be under the feel level: the
+    driver feels it), never confined to the steps over the feel level. None curve where fewer than two steps from the floor were read or they do not rise."""
+    points = [(float(r['m']), float(r['seat'])) for r in sorted(rows, key=lambda r: r['m']) if r['m'] >= floor - 1e-9 and r.get('seat')]
+    curve = ss.clean_curve(points) if len(points) >= 2 else None
+    if not curve:
+        return None, floor, "the weak motor's steps from {:.2f} were not read or do not rise: it plays from {:.2f} without a response curve".format(floor, floor)
+    return [list(p) for p in curve], floor, None
 
 
 def seated_units(feel_mg):
@@ -1678,7 +1691,8 @@ def seated_floors(empty, ratios, grid):
     bare seat's at every frequency, which is no reason for the floors to be ten times higher: that was the empty chair's 100 mg rule applied to a seat that
     never shows 100 mg). The floor at a frequency is the empty chair's divided by its ratio over the median, interpolated on log frequency between the two
     neighbouring tones of `grid` that were both read; a frequency without that keeps the empty chair's floor (so refused and unseen frequencies, and the
-    ladder's shape, stay). At most FLOOR_MAX ('unfeelable' in the flags where it would be more: a frequency the seat shows under a tenth of its usual).
+    ladder's shape, stay). The shape may only LOWER a floor or keep it (a frequency the seat shows less than usual keeps the empty chair's floor: a few mg read there do not raise it), so
+    'unfeelable' is only the empty chair's own. At most FLOOR_MAX.
     [[Hz, floor, flags, ratio over the median]]."""
     from .seat_shaker_hd import FLOOR_MAX
     have = dict((float(h), float(r)) for h, r in ratios or () if r)
@@ -1692,7 +1706,7 @@ def seated_floors(empty, ratios, grid):
                 x = math.log(hz / g0) / math.log(g1 / g0)
                 ratio = math.exp(math.log(have[g0]) + x * (math.log(have[g1]) - math.log(have[g0]))) / middle
                 break
-        need = floor / ratio if ratio else floor
+        need = min(floor / ratio, floor) if ratio else floor                 # (the seated shape lowers a floor or keeps it: where the seat shows a frequency less than usual the floor stays the empty chair's, it is not raised on a few mg)
         out.append([hz, round(min(need, FLOOR_MAX), 3), [] if need <= FLOOR_MAX else ['unfeelable'], round(ratio, 3) if ratio else None])
     return out
 

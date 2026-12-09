@@ -171,8 +171,8 @@ def _envelope(t, power, n, scale=1.0):
     return np.sqrt(total / np.maximum(count, 1))
 
 
-def _correlate(x, y, within=None):
-    """(best lag in bins of y against x, the normalised correlation there): x[i + lag] ~ y[i]; `within` (low, high): only lags in that range of bins."""
+def _cross(x, y):
+    """(lags in bins, the normalised correlation at each): x[i + lag] ~ y[i]."""
     import numpy as np
     x, y = x - x.mean(), y - y.mean()
     size = 1 << int(math.ceil(math.log2(len(x) + len(y))))
@@ -180,10 +180,17 @@ def _correlate(x, y, within=None):
     lags = np.concatenate([cross[:len(x)], cross[size - len(y) + 1:]])
     where = np.concatenate([np.arange(len(x)), np.arange(-len(y) + 1, 0)])
     norm = math.sqrt(float((x ** 2).sum() * (y ** 2).sum())) or 1.0
+    return where, lags / norm
+
+
+def _correlate(x, y, within=None):
+    """(best lag in bins of y against x, the normalised correlation there): x[i + lag] ~ y[i]; `within` (low, high): only lags in that range of bins."""
+    import numpy as np
+    where, lags = _cross(x, y)
     if within is not None:
         lags = np.where((where >= within[0]) & (where <= within[1]), lags, -np.inf)
     k = int(np.argmax(lags))
-    return int(where[k]), float(lags[k]) / norm
+    return int(where[k]), float(lags[k])
 
 
 def align(data, reference):
@@ -216,17 +223,22 @@ def align(data, reference):
     return {'offset': r0 + lag * ENV_DT, 'scale': scale, 'score': score}
 
 
-SCHEDULE_SCALE = (0.998, 1.002)  # the phone's clock against the run's when the schedule aligns it (measured 1.000 +/- 0.0005: a wider search fits noise)
-START_SLACK_S = 1.5              # s: the phone's own t = 0 is within this of the run's clock when its start was asked (the pattern of a pass repeats every few seconds: without it the search takes a neighbour)
+SCHEDULE_SCALE = (0.999, 1.001)  # the phone's clock against the run's when the schedule aligns it (measured 1.000 +/- 0.0005: a wider search fits noise)
+START_BEFORE_S, START_AFTER_S = 0.3, 0.7   # s: the phone's own t = 0 lies within [asked - 0.3, answered + 0.7] of the run's clock; the whole window is under half the shortest period of any schedule (the check's 2.0 s)
+WIDE_S = 1.0                     # s beyond either edge of the start window the runner-up is looked for in (a repeating pattern's next period lies about 2 s off)
+RUNNER_GAP = 0.05                # the best alignment must beat the best one half a second or more away by this much (correlation), else the schedule does not say where the record lies
+CONTRAST_MIN = 1.5               # and the phone's high-passed level in the drives must be this many times its level between them
 SCHEDULE_EDGE_S = 6.0            # s of the model either side of the first and last step
 
 
-def align_schedule(data, windows, started, scale_range=SCHEDULE_SCALE, slack=START_SLACK_S):
+def align_schedule(data, windows, started, scale_range=SCHEDULE_SCALE, why=None):
     """Where the phone's record lies on the run's clock, found from what the run played: `windows` [(t0, t1)] are the stretches of the run clock
     that something was driven, and the offset (and a scale within `scale_range`) is the one at which the envelope of the phone's high-passed record
-    follows that on/off pattern best, the offset within `slack` s of `started` (the run's clock when the phone was told to start, (before, after) or one time). {'offset',
-    'scale', 'score'} as align's, or None. The seated body damps the controllers' own sensors, so the
-    reference of align is weak there; the schedule is exact (the drive times are the run's own clock), and the phone's clock is good to 0.05 %."""
+    follows that on/off pattern best, the offset within [asked - START_BEFORE_S, answered + START_AFTER_S] of `started` (the run's clock when the phone was
+    told to start: (before, after) or one time). {'offset', 'scale', 'score', 'gap'} as align's, or None where the schedule does not say: the best fit does not
+    beat the best one over half a second away by RUNNER_GAP (a repeating pattern, or a block of it that nothing answered: the neighbouring period fits as
+    well), or the drives are not clearly over the rests (CONTRAST_MIN). `why` (a list) gets the reason. The seated body damps the controllers' own sensors,
+    so the reference of align is weak there; the schedule is exact (the drive times are the run's own clock), and the phone's clock is good to 0.05 %."""
     import numpy as np
     windows = sorted((float(a), float(b)) for a, b in windows or () if b > a)
     if not windows or data is None or len(data['t']) < 200 or started is None:
@@ -238,23 +250,39 @@ def align_schedule(data, windows, started, scale_range=SCHEDULE_SCALE, slack=STA
     for a, b in windows:
         model[max(int((a - r0) / ENV_DT), 0):max(int((b - r0) / ENV_DT), 0)] = 1.0
     power = _power(data['t'], data['a'])
+    low, high = int((first - START_BEFORE_S - r0) / ENV_DT), int((last + START_AFTER_S - r0) / ENV_DT)
     best = None
 
     def trial(scale):
         nonlocal best
         span = int(float(data['t'][-1]) * scale / ENV_DT) + 1
         env = np.sqrt(_envelope(data['t'], power, span, scale))
-        lag, score = _correlate(model, env, (int((first - slack - r0) / ENV_DT), int((last + slack - r0) / ENV_DT)))
+        lag, score = _correlate(model, env, (low, high))
         if best is None or score > best[0]:
-            best = (score, scale, lag)
-    lo, hi = scale_range
-    for scale in np.linspace(lo, hi, 9):
+            best = (score, scale, lag, env)
+    for scale in np.linspace(scale_range[0], scale_range[1], 9):
         trial(float(scale))
     centre = best[1]
-    for scale in np.linspace(centre - 0.0005, centre + 0.0005, 11):
+    for scale in np.linspace(centre - 0.0003, centre + 0.0003, 7):
         trial(float(scale))
-    score, scale, lag = best
-    return {'offset': r0 + lag * ENV_DT, 'scale': scale, 'score': score}
+    score, scale, lag, env = best
+
+    def refuse(text):
+        if why is not None:
+            why.append(text)
+        return None
+    where, scores = _cross(model, env)
+    wide = (where >= low - int(WIDE_S / ENV_DT)) & (where <= high + int(WIDE_S / ENV_DT)) & (np.abs(where - lag) >= int(0.5 / ENV_DT))
+    other = float(scores[wide].max()) if wide.any() else -1.0
+    if score - other < RUNNER_GAP:
+        return refuse("the schedule does not say where the record lies: the best fit {:.2f} is only {:.2f} over one half a second or more away".format(score, score - other))
+    i = np.arange(len(env))
+    inside = (i + lag >= 0) & (i + lag < n)
+    on = model[(i + lag)[inside]] > 0.5
+    level = env[inside]
+    if on.sum() < 10 or (~on).sum() < 10 or float(level[on].mean()) < CONTRAST_MIN * float(level[~on].mean()):
+        return refuse("the phone's level in the drives is not clearly over its level between them: the steps were not seen")
+    return {'offset': r0 + lag * ENV_DT, 'scale': scale, 'score': score, 'gap': score - other}
 
 
 def to_stream(data, fit):
@@ -285,23 +313,29 @@ def tone_line(hz, rate):
     return hz, bool(rate) and (abs(hz - rate / 2.0) < cal.NYQUIST_BAND or abs(hz - rate) < cal.RATE_BAND)
 
 
-def prepare(data, reference, drives, started, out=print):
+def prepare(data, reference, drives, started, out=print, strict=False):
     """A fetched record `data` aligned to the run's clock and read for its noise: {'stream', 'noise' (at its quietest stretch), 'scale', 'rate', 'fit':
     {'offset', 'scale', 'score'}, 'raw': data, 'drives', 'how'} or None (said). The offset and scale come from what the run played (`drives` [(start, end)],
     `started` the run's clock when the phone was told to start: align_schedule) where there is a schedule; from the correlation with `reference` (a
-    cal.Stream of a controller's motion sensor) where there is none or it does not fit."""
+    cal.Stream of a controller's motion sensor) where there is none or it does not fit; `strict` (seated): never from the controller's sensor, the body damps it:
+    a schedule that does not say where the record lies is refused, said with its reason."""
     try:
         fit, how = None, 'the controllers\' sensor'
         if drives and started is not None:
             # (what the run played is exact on the run's clock and needs no controller sensor: the seated body damps those, and a free scale fitted to
             # their envelope found +0.46 % on a clock that is good to 0.05 %, and an offset half a second out)
-            fit = align_schedule(data, drives, started)
+            reasons = []
+            fit = align_schedule(data, drives, started, why=reasons)
             how = 'the schedule'
-            if fit is not None and fit['score'] < SCORE_MIN:
-                fit = None
+            if fit is None and strict:
+                out("  phone: its record could not be aligned with the run: {}: refused (a controller's sensor is not asked seated)".format(reasons[0] if reasons else "no schedule fit"))
+                return None
+        elif strict:
+            out("  phone: no schedule to align its record by: refused")
+            return None
         if fit is None:
             fit, how = align(data, reference), 'the controllers\' sensor'
-        if fit is None or fit['score'] < SCORE_MIN:
+        if fit is None or (how != 'the schedule' and fit['score'] < SCORE_MIN):
             out("  phone: its record could not be aligned with the run (correlation {}): going on without it".format(
                 'none' if fit is None else '{:.2f}'.format(fit['score'])))
             return None
@@ -335,4 +369,4 @@ def attach(rig, reference, out=print):
     except Exception as e:
         out("  phone: its record could not be used ({}): going on without it".format(e))
         return None
-    return prepare(data, ref, drives, started, out)
+    return prepare(data, ref, drives, started, out, strict=bool(getattr(rig, 'weak_min', 0.0)))

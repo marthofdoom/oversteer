@@ -287,10 +287,10 @@ def test_the_seated_floor_is_the_empty_floor_shifted_by_the_shape_of_the_seated_
     # a seat that shows a tenth of the bare seat's everywhere keeps the empty floors (the 100 mg rule is not applied to it)
     flat = {hz: (a, flags) for hz, a, flags, _r in cal.seated_floors(empty, [[40.0, 0.1], [80.0, 0.1], [160.0, 0.1]], [40.0, 80.0, 160.0, 320.0])}
     assert flat[50.0][0] == pytest.approx(0.2) and flat[70.0][0] == pytest.approx(0.3) and flat[100.0] == (0.5, []) and flat[200.0] == (0.6, [])
-    # where the shape dips (80 Hz at half the median) the amplitude doubles, beyond FLOOR_MAX it is 'unfeelable'
+    # where the shape dips (80 Hz at half the median) the floor is NOT raised (the shape only lowers or keeps)
     dip = {hz: (a, flags) for hz, a, flags, _r in cal.seated_floors(empty, [[40.0, 0.1], [80.0, 0.05], [160.0, 0.1], [320.0, 0.1]], [40.0, 80.0, 160.0, 320.0])}
-    assert dip[100.0][0] > 0.5 and dip[200.0][0] == pytest.approx(0.6)                   # (100 Hz between the dip and 160: a ratio under the median; 200 Hz between 160 and 320: at it)
-    assert cal.seated_floors(empty, [[80.0, 0.001], [160.0, 0.1], [320.0, 0.1], [40.0, 0.1], [20.0, 0.1]], [20.0, 40.0, 80.0, 160.0, 320.0])[2][2] == ['unfeelable']
+    assert dip[100.0][0] <= 0.5 and dip[200.0][0] == pytest.approx(0.6)                   # (100 Hz between the dip and 160: a ratio under the median; 200 Hz between 160 and 320: at it)
+    assert all(f == [] for _hz, _a, f, _r in cal.seated_floors(empty, [[80.0, 0.001], [160.0, 0.1], [320.0, 0.1], [40.0, 0.1], [20.0, 0.1]], [20.0, 40.0, 80.0, 160.0, 320.0]))
     # (a frequency whose neighbours were not both read keeps the empty chair's)
     assert {hz: (a, f) for hz, a, f, _r in cal.seated_floors(empty, [[40.0, 0.1], [80.0, 0.1]], [40.0, 80.0, 160.0])}[200.0] == (0.6, [])
 
