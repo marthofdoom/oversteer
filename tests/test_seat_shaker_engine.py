@@ -764,3 +764,25 @@ def test_the_pad_reports_the_engines_share_of_its_drive_for_the_limiters_gate_an
         synth.update(f)
         ss.pad_feed(synth, xo, 64, 137.0, 'low')
     assert synth.pad_engine_share < 0.99                                                   # a wheelspin in the drive: the cut takes only the engine's share of it
+
+
+def test_a_weak_event_under_a_capped_engine_moves_to_a_carrier_in_the_well_felt_band_away_from_the_engine_tone():
+    m = mapper()
+    m._rand = lambda: 0.1
+    capped = parts(7000.0, engine=1.0)
+    plain = parts(2000.0, engine=0.0)
+    for engine_parts, expect_carrier in ((capped, True), (plain, False)):
+        mm = mapper()
+        mm._rand = lambda: 0.1
+        mm.floors = {'low': ((40.0, 0.5), (100.0, 0.5), (137.0, 0.23), (160.0, 0.085), (200.0, 0.2), (320.0, 0.5)), 'high': ((320.0, 0.5), (400.0, 0.5))}      # (a measured band: best felt near 160 Hz)
+        left, right = _steady(mm, dict(engine_parts, slide=0.2), passes=40)
+        hz_left = left[2] if left else None
+        if expect_carrier:
+            floor_320 = hd.feel_floor(hd.RESONANCE[1], mm.floors.get('high'), 'high')
+            assert hz_left != hd.RESONANCE[1] and left[3] > 0.0 and right[3] > 0.0           # (the 320 Hz would be clipped under its floor: the carrier plays on both)
+            assert abs(hz_left - left[0]) >= hd.CARRIER_APART - 1e-6                         # at least 20 Hz from the engine's tone
+            assert left[1] + left[3] <= hd.AMP_CEILING + 1e-9 and left[3] >= hd.feel_floor(hz_left, mm.floors.get('low'), 'low') - 1e-9      # felt: over the carrier's floor
+            assert left[1] >= (1.0 - hd.WEAK_YIELD) * mm.bands(engine_parts, 0.0, 'full')[0][1] - 1e-6   # the engine keeps 85 % or more
+        else:
+            assert hz_left == hd.RESONANCE[1]
+    assert m._carrier_mix(0.0, 0.6) == 0.0 and m._carrier_mix(1.0, 0.6) == 1.0 and 0.0 < m._carrier_mix(0.5, 0.6) < 1.0      # the blend is continuous in the room
