@@ -167,6 +167,94 @@ its heat is back under the limit x 0.9, so a motor asked for all the time cycles
 scales a spin's weak drive within 0.75..1.0 (0: off). The pad alone (route 'full') uses the same path (`pad_feed`, `full_gains`); its
 engine's high band is on the weak motor at 0.75 or more, so with a pad alone the weak guard cycles often in a long drive.
 
+## The Switch's engine: a tone of its own, at the felt level, on the right actuator
+
+The seated engine check (2026-12-09, 4 cylinders, the generic torque curve) showed the problem: the pad plays the engine from idle to about 4900 rpm at 18 to
+29 mg; the Switch took over at the 137 Hz crossover with the engine at its true firing frequency (140 to 270 Hz), where its actuators are weak (9 to 37 mg; one
+tone at 186 Hz 130 mg) and, felt as velocity a / 2 pi f, the top end was 5 to 10 times weaker than the rest ("the Switch drops out over 6200 rpm"). The engine on
+the Switch is therefore a tone of its own, in the band where the actuators work, at the level that FEELS like the engine does on the pad
+(`seat_shaker_engine.EngineLaw`, played by `HdMapper.bands_split`; used where the stored calibration has a per-side sweep with a usable band, else the old
+chain, said once in the log). Per game, which channel drives it (`docs/telemetry-channels.md`): the engine's rpm and `throttle` everywhere; `max_rpm` (ACR, FH6;
+RBR sends none: the limiter is learnt from the cuts, as before) and `idle_rpm` (FH6, DiRT; ACR and RBR: learnt from the settled idle) set the pitch's range;
+`cylinders` (FH6; else 4) the firing frequency; `torque` and `power` (FH6 only) the load and the rated power, the car table's curve (ACR, RBR) or the generic
+shape the load where none is sent.
+
+**Pitch.** The band is the contiguous run of frequencies around the response's best where the seated response, at the amplitude ceiling (the stored limit or
+`AMP_CEILING`), delivers at least `BAND_CLEAR` (2) feel thresholds, up to the last frequency the phone read at its own frequency (`usable_band`; the sweep's rows
+over about 200 Hz are aliased and the absolute mg uncertain, so they are not used: `cal.hd_responses`). On the 2026-12-09 seated calibration it is 127 to 178 Hz
+(the response rises steeply to 276 mg per unit of amplitude at 178 Hz). The played frequency is a power law of the firing frequency f between the idle's and the
+redline's, `hz = lo x (f / f_idle) ^ p` with `p = ln(hi / lo) / ln(f_top / f_idle)`, held to [lo, hi]: monotonic and continuous in rpm, the idle at the band's low end,
+the redline (the game's or the learnt `max_rpm`) at its high end, and every interval of rpm keeps its musical interval raised to p, so the revs stay readable (here p
+is about 0.15: the pitch climbs about 25 Hz over the Switch's own range). The pad keeps its own low-rpm pitch; above the crossover the Switch takes over by the
+crossover's amplitude shares (the 4th-order Linkwitz-Riley split at the physical firing frequency), a cross-fade in amplitude, with no jump at the handover.
+
+**Level.** The engine part (`engine_part`: idle floor, rpm share and load, the load being the throttle times the torque curve, the game's torque where sent) is the
+intended level x. The same vibration on every output: `1 + slope x` feel thresholds (the rig's line, `feel_slope` of the pad: what the pad plays below its knee) at about
+`PAD_EVENT_HZ` (33 Hz), in felt units; a tone at f needs f / 33 times the acceleration (`felt_ratio`), so the body's mg is `feel_mg x (1 + slope x) x f / 33`, and
+the amplitude is that over the seated response at f (mg per unit of amplitude, interpolated in log-log) of the way it is played, soft-capped at its limit (the line
+up to 0.8 of the limit, then a tanh that arrives at it, `soft_cap`). Where the band cannot reach the target it is capped and counted (`EngineLaw.held`, said once in
+the log) and nothing else changes. The pad is untouched, so the idle and the pad's balance stay as they were: the Switch's level is stated against the pad's.
+The shares in the crossover region add as powers (two transducers at two pitches), so they overlap to about 1.2 x of either alone at 4400 to 5400 rpm (the floor of 1
+threshold is not scaled by the share); not corrected.
+
+**Split.** The engine plays on the RIGHT actuator, and on the left too, the same tone tuple, while no traction or road event takes the left's low band. Whether both
+or the right alone gives more at the body is read from the sweep per frequency (`mode_at`): on the 2026-12-09 data both is at least the right alone at every
+frequency (right/both 0.77 at 178 Hz, 0.93 at 160), so both play; where the two partly cancelled the right alone would play. A strong event (`STRONG` and over, or a
+tread carrier: the events that take the low band) goes on the LEFT; the engine moves to the right alone and makes up the loss by the right response, within
+`hd_limits(item, side='right')`, over `SIDE_FADE_S` (50 ms): the left's engine goes down, the tone changes in a gap in the middle of the fade (`SIDE_GAP`), the event comes
+up: no step between two audible tones. The engine returns to the left `SIDE_HOLD_S` after the event is over (a pulsing one keeps it away). A weak event (the high band
+only) plays on the left's high band and leaves the engine on both. Each actuator has its own `DutyGuard` (`HD_SIDE_DUTY`, a mean square of 0.5, the borrowed 50 %
+duty figure of vibration motors: nothing is published for these actuators and this is a choice), and the Switch's watch reads the two sides merged
+(`seat_shaker_process.merge_sides`).
+
+**Where it is checked.** `scripts/seat-shaker-check.py --engine-sweep` (a synthetic engine) and `--engine-bands CAPTURE` (the engine's mm/s at the body per rpm band
+of a drive, pad and Switch, before and after, at the calibrated crossover; the Switch by the seated sweep, not a phone reading), and `scripts/seat-shaker-calibrate.py
+--engine-check`, which plays the new chain as 'both' (and 'right', the engine as it is with an event on the left) so it can be read seated on the phone;
+`--engine-legacy` plays the old one.
+
+### The torque curve
+
+The load of the engine part is the throttle times the engine's torque curve, relative to its peak, so the part of the power band with the most torque is the strongest.
+Per engine (`Synth._torque_shape`, keyed by car, cylinders and the rated power in 25 % steps, `power_key`: an engine swap in FH6 starts a new curve; kept across cars in the
+process), by source:
+
+- FH6 sends `torque`: used directly (load = torque / the highest seen) and learnt as the highest torque at over 0.9 throttle per 250 rpm (`TorqueShape.add_torque`).
+- ACR, RBR: the car table's `torque_curve` where the car is in it.
+- else learnt from the acceleration (`TorqueShape.add_accel`), ACR and RBR send no torque. Per sample, at full throttle, the brake and clutch off, a gear that has not changed for
+  0.4 s either side, no wheelspin and a speed over 4 m/s, y = a v / w (the longitudinal acceleration, the speed, the engine's angular speed) is the engine's torque (times a
+  constant: the gear ratio and the wheel radius drop out) less a drag: y = s G(rpm) + u(rpm) - d0 v / w - d2 v^3 / w, fitted by ridge least squares with the generic shape G as the
+  prior (u penalised by its size and roughness, d0, d2 >= 0), streaming (normal equations, solved every 5 s). The shape is used only where two halves of the drive (alternate
+  20 s blocks) agree within 0.10 rms over at least 8 bins that each have 15 samples, and only over the bins driven (a ratio to the generic shape, back to 1 over 1000 rpm beyond them).
+- the generic shape (0.55 at the ends rising to 1 in the middle of the range) is the fallback of all.
+
+How well the learnt shape matches (`scripts/seat-shaker-torque.py`, on copies of the FH6 captures 20261105-204107 and -202640 against the game's own torque channel, and an ACR
+Fabia capture against the car table): rms of the two shapes over their peaks, over the reference's bins (250 rpm), per car; the learnt shape is the acceleration's alone.
+
+| car | bins (covered) | halves agree | rms learnt | rms generic |
+|---|---|---|---|---|
+| FH6 2430 | 30 (0) | - (not used) | 0.063 | 0.063 |
+| FH6 2470 (204107) | 30 (23) | 0.024 | 0.182 | 0.183 |
+| FH6 323 | 29 (13) | 0.022 | 0.166 | 0.166 |
+| FH6 3629 | 38 (22) | 0.002 | 0.123 | 0.123 |
+| FH6 3670 | 23 (0) | - (not used) | 0.078 | 0.078 |
+| FH6 3827 | 85 (0) | - (not used) | 0.394 | 0.394 |
+| FH6 3852 | 36 (28) | 0.019 | 0.133 | 0.147 |
+| FH6 615 | 36 (0) | - (not used) | 0.168 | 0.168 |
+| FH6 2470 (202640) | 26 (17) | 0.020 | 0.162 | 0.165 |
+| FH6 3859 | 26 (15) | 0.044 | 0.165 | 0.149 |
+| ACR Fabia RS Rally2 (car table) | 32 (11) | 0.018 | 0.204 | 0.202 |
+
+The median over the 11 cars is 0.165 for both: **the acceleration does not teach the shape better than the generic one**. What it measures is real (the relation
+a v / w = T eta / m - drag v / w holds within about 40 % per sample, and the drag terms are what let the gears agree) but a car's pull is limited by shifts, wheelspin, slope
+and a turbo's spool as much as by its torque, the ridge prior (needed: with a weak one the fit wanders where a gear covers a few bins) keeps the result at the prior where
+the data is thin, and the generic shape is already within 0.06 to 0.17 of most of these cars' curves. So the learnt shape is a refinement the drive has to confirm (the halves
+gate), never a replacement; the cars that matter most for a shape (a car table entry, or FH6's own torque) do not use it.
+
+### The firing pattern hook
+
+`Synth.firing` is the engine's firing intervals over its cycle (`clean_firing`): `Sample.firing` (a list of the crank angles between successive firings, one per cylinder) where a
+game or a table provides one, else even (1 / cylinders each). Nothing renders from it yet: the waveform is the even one at the mean firing frequency (rpm / 60 x cylinders / 2).
+
 ## Gear changes and throttle reversals
 
 Only what the telemetry shows happened is played (`docs/seat-shaker-physics.md` has the inventory and each part's evidence).
@@ -934,6 +1022,12 @@ what is under the crossover and the Switch what is over it. Each rpm is played i
 amplitude as `both`, no compensation: what one side gives), the pad alone (its share of the mix), and the pad with both actuators (the full mix). A step that is silent in the mix (the Switch's share
 at 900 rpm is nil) is not played. Not modelled: the pad's kick-start, the Switch's onset hold, the hand-back between outputs, the sag watch.
 
+Since the engine law (above) the check plays the chain the shaker plays: 'both' is the two actuators with the engine as the law gives it (a tone of its own in the band,
+the same on both), 'right' the engine as it is while an event takes the left (the right alone at the amplitude that makes up the loss: its mg against 'both' is the
+split's cost, the aim being 80 % or more), 'left' the left at the amplitude of 'both'. `--engine-check --engine-legacy` plays the chain as it was (the engine at its own
+pitch, 'right' and 'left' at the amplitude of 'both') for the same table before and after. The table's `played` column is the tone now (the compressed one), `fire Hz` the
+engine's firing frequency.
+
 Hard rules, held in the plan (checked before anything is played, and again at each hold): every hold at most 1.4 s (under `MAX_ON`), a rest after it of at least 1.4 s (so the pad's motors rest at
 least as long as they ran), the weak motor 0 or 0.75 to 1.0, no Switch amplitude over the stored limit or `AMP_CEILING`, silence in a `finally`. The phone is asked only to start, to
 fetch and once for the stop (each with a timeout). The plan, its length (about 2 minutes 15, countdown included: a step where the pad or the Switch is zero is not played) and the app's settings are printed at the start, then the 5 s "sit still" countdown.
@@ -957,7 +1051,7 @@ the log says every time it does something.
 | Switch actuators, amplitude | 1.0 per band | published: the encoding's steps from 1.025 up "are not safe for the integrity of the linear resonant actuators" (dekuNukem, rumble_data_table.md); the kernel stops at 1.003 (`joycon_max_rumble_amp`). The last step used is 0.981 (`AMP_CEILING`, `MAX_STEP`; the ladder asks 1.0, which encodes to it) |
 | Switch actuators, amplitude per frequency | 0.7 of the amplitude from which the response is no longer linear | measured on the unit at calibration (above); the 0.7 is a choice |
 | Switch actuators, response while playing | a lasting sag of 15 % (or 3 x the unit's repeat spread) | measured on the unit while it plays (below); the figures are choices |
-| Switch actuators, duty | none | nothing is published: the part itself is not identified, and the kernel driver holds both bands for as long as a game's effect lasts. `seat_shaker_hd.DUTY_LIMIT` is there to set one |
+| Switch actuators, duty | 0.5, each actuator alone (`seat_shaker_engine.HD_SIDE_DUTY`) | nothing is published: the part itself is not identified, and the kernel driver holds both bands for as long as a game's effect lasts. The 0.5 is the vibration motors' 50 % duty figure, borrowed: a choice. `seat_shaker_hd.DUTY_LIMIT` overrides it |
 
 **The motors' duty, with the load shared.** `seat_shaker.DutyGuard`, one per pad motor: the mean of the delivered
 level squared over about 30 s (heating goes with the square of the drive). Under 90 % of the limit nothing is changed;

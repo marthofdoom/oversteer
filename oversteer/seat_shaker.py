@@ -226,7 +226,7 @@ FIELDS = ('rpm', 'max_rpm', 'idle_rpm', 'throttle', 'brake', 'gear', 'speed', 'd
           'running', 'handbrake', 'wheel_rot', 'wheels_speed', 'slip_ratio', 'slip_kind', 'slip_angle',
           'tyre_slip_angle', 'tyre_slip_ratio', 'combined_slip', 'surface_rumble', 'abs_active', 'car', 'yaw_rate', 'steer',
           'clutch', 'accel', 'game', 'vel', 'tyre_contact', 'steps', 'susp', 'susp_norm', 'tyre_load', 'susp_vel',
-          'tyre_fx', 'tyre_fy', 'power', 'pos', 'game_time')
+          'tyre_fx', 'tyre_fy', 'power', 'pos', 'game_time', 'firing')
 
 
 _LOCKS = {}
@@ -453,6 +453,21 @@ def engine_play_hz(hz):
     while hz > ENGINE_PLAY_HZ[1]:
         hz *= 0.5
     return max(hz, ENGINE_PLAY_HZ[0])
+
+
+def clean_firing(value, cylinders):
+    """The engine's firing intervals over its cycle (two revolutions), as fractions that add up to 1, one per cylinder, in firing order: `value` (Sample.firing, a
+    list of the crank angles between successive firings, any unit) where it has `cylinders` positive numbers, else even firing (1 / cylinders each). The hook for
+    uneven engines (V twins, flat-plane V8s, 5 cylinders): the synth keeps it as Synth.firing; today's waveform is the even one at the mean firing
+    frequency."""
+    try:
+        values = [float(v) for v in value]
+        if len(values) == cylinders and all(math.isfinite(v) and v > 0.0 for v in values):
+            total = sum(values)
+            return tuple(v / total for v in values)
+    except (TypeError, ValueError):
+        pass
+    return (1.0 / cylinders,) * int(cylinders)
 
 
 def onset(x):
@@ -962,6 +977,9 @@ class Synth:
         self._segments = _Segments()
         self._tyre_radius = None
         self._car = None
+        self._shapes = {}                  # (car, cylinders, rated power bin) -> its seat_shaker_engine.TorqueShape (kept across cars: a car met again keeps its curve)
+        self.firing = None                 # the engine's firing intervals over its cycle (clean_firing); even where the game sends none
+        self.hz_range = (0.0, 0.0)         # the firing frequency at the idle and at the redline now (Hz): what the Switch's pitch law maps between
         self._reset_car()
         self.line = _Shifts()
         self._gear = None
@@ -1008,6 +1026,7 @@ class Synth:
         self._segments = _Segments()
         self._tyre_radius = None
         self._torque_max = 0.0
+        self._shape, self._shape_key = None, None      # the engine's torque curve (seat_shaker_engine.TorqueShape) and its key
         self._power_max = 0.0              # W: the highest engine power seen (FH6's `power`, else torque x rpm)
         self._entry, self._looked = None, False       # the car table's entry (looked up once per car, on every path)
         self._rated = 0.0                  # W: the car table's rated power (0: none)
@@ -1112,14 +1131,23 @@ class Synth:
         throttle = _num(getattr(s, 'throttle', None)) or 0.0
         frac = min(rpm / top, 1.0) if top else min(rpm / 8000.0, 1.0)
         torque = _num(getattr(s, 'torque', None))
+        shape = self._torque_shape(s, cylinders)
+        if torque is not None:
+            shape.add_torque(rpm, torque, throttle)
+        else:
+            accel = getattr(s, 'accel', None)
+            shape.add_accel(self.idle_time(), rpm, _num(getattr(s, 'speed', None)), _num(accel[0]) if isinstance(accel, (tuple, list)) and accel else None,
+                            throttle, _num(getattr(s, 'brake', None)), _num(getattr(s, 'clutch', None)), getattr(s, 'gear', None), self.traction['spin'],
+                            idle, top)
         if torque is not None and torque > 0.0:
             self._torque_max = max(self._torque_max, torque, 50.0)
             load = min(torque / self._torque_max, 1.0)
         elif torque is not None:
             load = 0.0
         else:
-            curve = 0.55 + 0.45 * math.sin(math.pi * min(max((rpm - idle) / max(top - idle, 1.0), 0.0), 1.0)) if top else 0.8
-            load = throttle * curve
+            load = throttle * shape.shape(rpm, idle, top)
+        self.firing = clean_firing(getattr(s, 'firing', None), cylinders)
+        self.hz_range = (idle / 60.0 * cylinders / 2.0, (top or 8000.0) / 60.0 * cylinders / 2.0)
         self.idleness = _sat(1.0 - (rpm - idle) / (0.35 * idle)) if rpm < 1.35 * idle else 0.0
         t['hz'] = rpm / 60.0 * cylinders / 2.0
         t['engine'] = engine_part(self.idleness, frac, load)
@@ -1138,6 +1166,34 @@ class Synth:
             self._drive = load if throttle > 0.05 else -0.1             # off the throttle the engine brakes the car
         self._limit_now = limit
         self.engine_hz = t['hz']
+
+    def _torque_shape(self, s, cylinders):
+        """The engine's torque curve (seat_shaker_engine.TorqueShape), one per engine: the car, its cylinders and its rated power in POWER_STEP bins (an engine swap
+        is another curve; the rating is known after FULL_THROTTLE_N full-throttle updates, until then the engine is the car's and its cylinders'). Where a game sends
+        the torque (FH6) the curve is learnt from it; ACR and RBR take the car table's, else learn it from the acceleration (the generic shape till the drive
+        confirms it); the generic shape is the fallback of all.
+        Per game (docs/telemetry-channels.md): forza-fh sends `torque` (and `power`, `cylinders`, `max_rpm`, `idle_rpm`): the curve is learnt from the torque and the
+        load is the torque over the highest seen; acr sends `max_rpm`, no torque, power or idle: the car table's curve, else the acceleration (`accel`, `speed`, `gear`,
+        `clutch`), else generic; rbr sends none of them (no `max_rpm` either: the limiter and idle are learnt, see _learn_limit and _learn_idle): the same."""
+        from .seat_shaker_engine import TorqueShape, power_key
+        bin_ = power_key(self._power_max) if self._full_n >= FULL_THROTTLE_N else None
+        key = (self._car, cylinders, bin_)
+        if key != self._shape_key:
+            before = self._shape_key
+            if before is not None and before[:2] == key[:2] and before[2] is None and key not in self._shapes and self._shape is not None:
+                self._shapes[key] = self._shape                 # (the rating arrived: the same engine, its curve is kept)
+            elif key not in self._shapes:
+                if len(self._shapes) >= 32:
+                    self._shapes.pop(next(iter(self._shapes)))
+                entry = self._car_entry(s)
+                self._shapes[key] = TorqueShape((entry or {}).get('torque_curve'))
+                self._torque_max = 0.0
+            else:
+                self._torque_max = 0.0
+            self._shape, self._shape_key = self._shapes[key], key
+            if self._shape.source == 'torque':
+                self._torque_max = self._shape.peak
+        return self._shape
 
     def _car_entry(self, s):
         """The car table's entry and its rated power (max torque x angular speed), looked up once per car whatever the game sends."""
@@ -1614,7 +1670,7 @@ class Synth:
         if n > 0:
             self.pad = {k: now['pad_' + k] * (1.0 if tl > 0.0 else 0.0) for k in ('spin', 'lock', 'slide')}
             self.cue = {'spin': now['cue_spin'] * (1.0 if tl > 0.0 else 0.0)}
-            self.parts = {'hz': now['hz'], 'engine': amp_sum / n * el,
+            self.parts = {'hz': now['hz'], 'hz_idle': self.hz_range[0], 'hz_top': self.hz_range[1], 'engine': amp_sum / n * el,
                           'thump': (self._thump + self._surge) * ENGINE_PEAK * el if self._thump + self._surge > 0.01 else 0.0,
                           'surge': self._surge * ENGINE_PEAK * el if self._surge > 0.01 else 0.0, 'surge_hz': self._surge_hz,
                           'spin': now['spin'] * tl, 'lock': now['lock'] * tl, 'abs': now['abs'] * tl,

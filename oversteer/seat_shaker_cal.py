@@ -357,6 +357,48 @@ def hd_limits(item, side=None):
             return ()
 
 
+HD_RESPONSE_SOURCES = ('acc',)   # the sweep's rows a response is read from: a tone the phone read at its true frequency (not 'acc_alias': over half its rate, 'unseen', ...)
+
+
+def hd_responses(item, sources=HD_RESPONSE_SOURCES):
+    """The Switch's seated (else the empty chair's) response from its per-side sweep, for seat_shaker_engine.EngineLaw: {mode: ((Hz, mg at the body per
+    unit of amplitude), ...)} rising, modes 'both' (every actuator at that amplitude), 'right' and 'left'. Only rows the phone read at the tone's own
+    frequency count (HD_RESPONSE_SOURCES: over about 200 Hz the sweep's rows are aliased and the absolute mg uncertain). The response is linear in amplitude
+    up to the ceiling (the limits say where it stops being), so a row at the sweep's amplitude is divided by it. `sources`: with ('acc', 'acc_alias') the rows over
+    half the phone's rate too (an estimate of what was played there, never the law's). {} where there is no sweep."""
+    out = {}
+    for part in (_seated(item), item or {}):
+        sides = part.get('sweep_sides') if isinstance(part, dict) else None
+        if not isinstance(sides, dict) or not sides:
+            continue
+        try:
+            amp = float(part.get('sweep_amp') or part.get('sweep_response_amp') or 0.9)
+            for mode in ('both', 'right', 'left'):
+                rows = sorted((float(f), float(mg) / amp) for f, mg, source in (sides.get(mode) or {}).get('response') or ()
+                              if mg and source in sources)
+                table = []
+                for hz, gain in rows:
+                    if hz > 0.0 and gain > 0.0 and math.isfinite(gain) and (not table or hz > table[-1][0]):
+                        table.append((hz, gain))
+                if len(table) >= 2:
+                    out[mode] = tuple(table)
+        except (TypeError, ValueError, AttributeError):
+            out = {}
+            continue
+        if 'both' in out:
+            break
+    return out
+
+
+def hd_feel_mg(item):
+    """The seat's mg at the feel threshold of this controller's calibration (a seated one: SEATED_FEEL_MG, as stored in its conditions), else the shipped FEEL_MG."""
+    try:
+        value = float(((item or {}).get('conditions') or {}).get('feel_mg'))
+        return value if value > 0.0 else ss.FEEL_MG
+    except (TypeError, ValueError, AttributeError):
+        return ss.FEEL_MG
+
+
 def hd_own(item):
     """What a Switch controller's own sensor saw per unit of amplitude: ((Hz, m/s2), ...) rising, both bands, for the
     live watch on its response (seat_shaker_hd.SagWatch); None where it was not measured. 'spread': hd_spread."""

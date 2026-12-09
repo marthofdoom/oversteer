@@ -3304,6 +3304,7 @@ def main(argv=None, tools=None):
     parser.add_argument('--engine-check', action='store_true', help="the seated engine baseline (about 3 minutes, sit still, the phone under you, needs the Switch and a phone): the shaker's own engine synth at the app's settings "
                         "(rpm 900 to 8000 at full throttle, idle closed) played as the Switch both sides, right only, left only, the pad only and the pad with the Switch, read on the phone; nothing stored, "
                         "raw record in engine-check-<date>.npz (--reanalyse reads it again)")
+    parser.add_argument('--engine-legacy', action='store_true', help="with --engine-check: play the old chain (the engine at its own pitch on both actuators) instead of the engine law")
     parser.add_argument('--store', action='store_true', help="with --reanalyse: store the recomputed readings (as the pass would have)")
     parser.add_argument('--seated', action='store_true', help="the SEATED pass, started only once you sit on the chair (needs the empty-chair calibration of these controllers, and the phone): "
                         "the Switch's per-side sweep (1/4 octave, 40-340 Hz, no top tones) and the pad's ladder at the levels a drive plays, about 2 minutes, sit still; stored beside the empty chair's "

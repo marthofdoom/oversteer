@@ -7,9 +7,11 @@ torque is sent), through the same mapping the shaker's process uses with the app
 and the stored calibration (floors, limits, response curves, knees). The routing is today's: with a pad and the Switch both open, the
 pad plays what is under the crossover and the Switch what is over it (seat_shaker_process.route_outputs). Each rpm is played in:
 
-  both   the Switch's two actuators (its share of the mix)
-  right  the right actuator only, the same per-actuator amplitude (no compensation: what one side gives)
-  left   the left actuator only, the same
+  both   the Switch's two actuators (its share of the mix), as the chain plays them: with the engine law (a stored per-side sweep with a usable band: the
+         default) the engine tone of seat_shaker_engine, the same on both; without it (or --engine-legacy) the old chain, the engine at its own pitch
+  right  the right actuator alone: with the law the engine as it is while an event takes the left (the amplitude that makes up the loss, within the
+         right's limit); legacy: the same per-actuator amplitude as both (no compensation: what one side gives)
+  left   the left actuator alone, the amplitude of both
   pad    the pad alone (its share of the mix)
   mix    the pad and both actuators together, as in a game
 
@@ -27,10 +29,13 @@ import signal
 import time
 
 from . import seat_shaker as ss
+from .seat_shaker_engine import SideFade
 from . import seat_shaker_cal as cal
 from . import seat_shaker_calrun as run
 from . import seat_shaker_phone as phone_module
 
+_QUIET = logging.getLogger('seat_shaker_engchk.quiet')       # (the law's one-line notes are not repeated per row)
+_QUIET.propagate = False
 KIND = 'engine-check'
 CONFIGS = ('both', 'right', 'left', 'pad', 'mix')
 LABELS = {'both': "Switch both", 'right': "Switch right", 'left': "Switch left", 'pad': "pad only", 'mix': "pad + Switch"}
@@ -67,9 +72,9 @@ class Chain:
     weak motor rule and DutyGuards. `settings` (run.shaker_settings), `pad` a seat_shaker_process.PadOutput (or anything with its attributes) or None,
     `hd_item` the Switch controller's stored calibration or None (the shipped defaults then)."""
 
-    def __init__(self, settings, pad=None, hd_item=None):
+    def __init__(self, settings, pad=None, hd_item=None, legacy=False):
         from .seat_shaker_hd import AMP_CEILING, HdMapper, amp_limit
-        from .seat_shaker_process import clean_strengths, rig_slope, route_outputs
+        from .seat_shaker_process import clean_strengths, engine_law, rig_slope, route_outputs
         self.settings, self.pad = settings, pad
         self.split = float(settings['crossover'])
         strengths = clean_strengths(settings.get('strengths'))
@@ -77,14 +82,25 @@ class Chain:
         self.pad_scale, self.hd_scale = strengths.get(pad_id, 1.0), strengths.get('hd', 1.0)
         self.pad_route, self.hd_route = route_outputs(pad is not None, True)
         self.slope = rig_slope([pad]) if pad is not None else None
-        self.mapper = HdMapper(compensate=True, floors=cal.hd_floors(hd_item), limits=cal.hd_limits(hd_item))
-        self.mapper.shares = cal.hd_knees(hd_item)
-        self.mapper.cap = cal.demand_cap('hd', hd_item) if hd_item else 1.0
-        self.mapper.slope = self.slope
+        self.law = None if legacy or not hd_item else engine_law(hd_item, log=_QUIET)
+        self.mapper = self._mapper(hd_item)
+        self.solo = self._mapper(hd_item)                 # the same, the engine on the right actuator alone (what an event that takes the left leaves)
+        self.solo.fade.pinned = 0.0
         self.ceiling = AMP_CEILING
         self.limit = lambda hz: min(amp_limit(self.mapper.limits, hz), AMP_CEILING)
         right = cal.hd_limits(hd_item, side='right')
         self.limit_right = lambda hz: min(amp_limit(right, hz), AMP_CEILING)
+
+    def _mapper(self, hd_item):
+        from .seat_shaker_hd import HdMapper
+        mapper = HdMapper(compensate=True, floors=cal.hd_floors(hd_item), limits=cal.hd_limits(hd_item))
+        mapper.shares = cal.hd_knees(hd_item)
+        mapper.cap = cal.demand_cap('hd', hd_item) if hd_item else 1.0
+        mapper.slope = self.slope
+        if self.law is not None:
+            mapper.law = self.law
+            self.law.slope = self.slope or self.law.own_slope
+        return mapper
 
     def row(self, rpm, throttle):
         """{'rpm', 'throttle', 'hz' (the firing frequency), 'played' (Hz the low band plays or None), 'side' [low Hz, low amp, high Hz, high amp] or None (the
@@ -101,7 +117,9 @@ class Chain:
         if pad is not None:
             xo = ss.ErmMapper(split=self.split)
             xo.cap = pad.xmax or 1.0
-        sides, pads = [], []
+        sides, pads, pairs, solos = [], [], [], []
+        self.mapper.fade, self.solo.fade = SideFade(), SideFade()
+        self.solo.fade.pinned = 0.0
         for k in range(PASSES):
             if k % BLOCK == 0:
                 synth.update(frame)                                   # (a packet every 100 ms: a game sends faster; the targets are the same)
@@ -110,7 +128,9 @@ class Chain:
                 amplitudes = ss.pad_feed(synth, xo, BLOCK, self.split, self.pad_route, clunk_high)
             else:
                 synth.render(BLOCK)
-            side = self.mapper.bands(synth.parts, now, self.hd_route, self.split, self.hd_scale)[0]
+            pair = self.mapper.bands(synth.parts, now, self.hd_route, self.split, self.hd_scale)
+            solo = self.solo.bands(synth.parts, now, self.hd_route, self.split, self.hd_scale)[1] if self.law is not None else pair[1]
+            side = pair[1] if pair[1] is not None else pair[0]            # (the right: the engine's side; both are the same without the law)
             if pad is not None:
                 a = ss.route_magnitudes(amplitudes, self.pad_route)
                 m = [ss.ErmMapper.magnitude(a[i] * self.pad_scale, on[i], pad.starts[i], pad.curves[i], self.slope, pad.feel, pad.knee, pad.xmax) for i in (0, 1)]
@@ -122,6 +142,8 @@ class Chain:
                     pads.append(tuple(m))
             if k >= PASSES - KEEP:
                 sides.append(side)
+                pairs.append(pair)
+                solos.append(solo)
         out = {'rpm': rpm, 'throttle': throttle, 'hz': rpm / 60.0 * CYLINDERS / 2.0, 'played': None, 'side': None, 'cap': None, 'pad': None}
         live = [s for s in sides if s is not None]
         if live and len(live) * 2 >= len(sides):
@@ -132,12 +154,22 @@ class Chain:
             out['cap_right'] = round(self.limit_right(hz), 4)
             out['played'] = run.played_hz(hz, 'low')
             out['side'] = [hz, round(min(low, cap), 4), high_hz, round(min(high, self.limit(high_hz)), 4)]
+            if self.law is not None:                      # (without the law the two sides are the side)
+                out['left'], out['right'], out['solo'] = (_mean_side(items) for items in ([p[0] for p in pairs], [p[1] for p in pairs], solos))
         if pads:
             member = lambda i: sorted(m[i] for m in pads)[len(pads) // 2]       # (a member: the weak motor is 0 or 0.75 and up, never the mean of both)
             out['pad'] = [min(member(0), 1.0), min(member(1), 1.0)]
             if 0.0 < out['pad'][1] < ss.WEAK_MIN:
                 out['pad'][1] = 0.0
         return out
+
+
+def _mean_side(items):
+    """The mean of the sides (low Hz, low amplitude, high Hz, high amplitude) that play (the last one's tones), or None where fewer than half do."""
+    live = [i for i in items if i is not None]
+    if not live or len(live) * 2 < len(items):
+        return None
+    return [live[-1][0], round(sum(i[1] for i in live) / len(live), 4), live[-1][2], round(sum(i[3] for i in live) / len(live), 4)]
 
 
 def build_plan(chain, rpms=RPMS):
@@ -166,15 +198,17 @@ def commands(plan, step):
     row, config = plan['rows'][step['row']], step['config']
     side = tuple(row['side']) if row['side'] else None
     pad = row['pad'] or [0.0, 0.0]
+    both = tuple(tuple(x) if x else None for x in (row.get('left') or side, row.get('right') or side))      # (what the chain plays on the two actuators: the same without the law)
+    solo = tuple(row['solo']) if row.get('solo') else side                                                # (the right alone: the engine as it is with an event on the left)
     if config == 'both':
-        return 0.0, 0.0, (side, side)
+        return 0.0, 0.0, both
     if config == 'right':
-        return 0.0, 0.0, (None, side)
+        return 0.0, 0.0, (None, solo)
     if config == 'left':
-        return 0.0, 0.0, (side, None)
+        return 0.0, 0.0, (both[0], None)
     if config == 'pad':
         return pad[0], pad[1], None
-    return pad[0], pad[1], (side, side)
+    return pad[0], pad[1], both
 
 
 def validate(plan, limit=None, weak_min=ss.WEAK_MIN):
@@ -279,14 +313,16 @@ def report(plan, result, out=print):
             '-' if row['side'] is None else '{:.3f}'.format(row['side'][1]), ' '.join(_cell(result, (i, c)) for c in configs),
             ("  + over {:.0f} Hz: the phone's sensor filter makes the absolute mg uncertain (ratios within the row are fine)".format(FILTER_HZ) if high else '')
             + ("  * near the phone's Nyquist or its rate: the phone's reading of a tone there is unreliable" if near else '')))
-    out("Summary (per actuator amplitude is the same in both, right and left; no compensation):")
-    out("  {:>10} {:>11} {:>11}  {}".format('rpm', 'right/both', 'left/both', "right alone raised to its own stored limit (or AMP_CEILING): a conservative estimate, the line through zero"))
+    law = plan.get('law')
+    out("Summary ({}):".format("both: the engine law on both actuators; right: the right alone at the amplitude that makes up the loss, within its limit (the engine as it is while an event "
+                              "takes the left); left: the left at the amplitude of both" if law else "per actuator amplitude is the same in both, right and left; no compensation"))
+    out("  {:>10} {:>11} {:>11}  {}".format('rpm', 'right/both', 'left/both', '' if law else "right alone raised to its own stored limit (or AMP_CEILING): a conservative estimate, the line through zero"))
     short, made = [], []
     for i, row in enumerate(rows):
         a, b, c = (readings.get((i, k)) for k in ('both', 'right', 'left'))
         right, left = _ratio(b, a), _ratio(c, a)
         head = ''
-        if right is not None and row['side'] and row['side'][1] > 0.0 and row.get('cap_right') and b:
+        if not law and right is not None and row['side'] and row['side'][1] > 0.0 and row.get('cap_right') and b:
             factor = row['cap_right'] / row['side'][1]
             best = b * factor
             head = "cap {:.2f} over {:.3f}: x{:.2f} -> {:.1f} mg = {:.0f} % of both".format(row['cap_right'], row['side'][1], factor, best, 100.0 * best / a)
@@ -296,7 +332,9 @@ def report(plan, result, out=print):
             short.append((row['rpm'], right))
         out("  {:>10} {:>11} {:>11}  {}".format('{:.0f}{}'.format(row['rpm'], ' idle' if not row['throttle'] else ''), '-' if right is None else '{:.2f}'.format(right),
                                                 '-' if left is None else '{:.2f}'.format(left), head))
-    if short:
+    if short and law:
+        out("Right alone (with the loss made up) is under {:.0f} % of both at: {}".format(100.0 * LOW_SHARE, ', '.join('{:.0f} rpm ({:.0f} %)'.format(r, 100.0 * v) for r, v in short)))
+    elif short:
         out("Right alone is under {:.0f} % of both at: {}".format(100.0 * LOW_SHARE, ', '.join('{:.0f} rpm ({:.0f} %)'.format(r, 100.0 * v) for r, v in short)))
         full = [r for r, share in made if share >= LOW_SHARE]
         out("  Its amplitude headroom (to its own stored limit or {:.1f}; a conservative estimate through zero) would bring it to {:.0f} % of both or more at: {}; not at: {}".format(
@@ -313,7 +351,7 @@ def _meta(plan, played, t_rest, settings, cap):
     return {'kind': KIND, 'plan': plan, 't_rest': t_rest, 'played': played, 'settings': {k: settings.get(k) for k in ('engine', 'traction', 'crossover', 'strengths', 'outputs')}, 'ceiling': cap}
 
 
-def check(rig, settings, out=print, record=None, chain=None, countdown=None):
+def check(rig, settings, out=print, record=None, chain=None, countdown=None, legacy=False):
     """The engine check on `rig` (a run.Rig, or a test's): plan printed, the sit-still countdown, the phone started, the plan played, the record aligned by the
     schedule (strict) and read, the table printed. Nothing is stored in the calibration file. `record`: where the raw record and the schedule are saved.
     Returns (plan, result). RuntimeError (said by the caller) where the phone does not start, cannot be aligned, or the rest noise is over the limit."""
@@ -321,17 +359,20 @@ def check(rig, settings, out=print, record=None, chain=None, countdown=None):
         raise RuntimeError("the engine level is 0 % in the app: there is nothing to check")
     if not rig.has('hd'):
         raise RuntimeError("the engine check needs the Switch Pro Controller (its sides are the point)")
-    chain = chain or Chain(settings, getattr(rig, 'erm', None) if rig.has('erm') else None, getattr(rig, 'hd_item', None))
+    chain = chain or Chain(settings, getattr(rig, 'erm', None) if rig.has('erm') else None, getattr(rig, 'hd_item', None), legacy=legacy)
     plan = validate(build_plan(chain), chain.limit)
     plan['ceiling'] = chain.ceiling
+    plan['law'] = chain.law is not None
     if not plan['steps']:
         raise RuntimeError("the engine is silent at every step with these settings: nothing to play")
     seconds = plan_seconds(plan)
     out("Engine check plan: {} rpm steps (900 to 8000 at full throttle, and idle at closed throttle) x {} configurations ({}), {} holds of {:.1f} s: about {}".format(
         len(plan['rows']) - 1, len(plan['configs']), ', '.join(LABELS[c] for c in plan['configs']), len(plan['steps']), HOLD_S, run._minutes(seconds)))
-    out("  the app's settings: engine {} %, crossover {:.0f} Hz, strengths {}; routing: pad {}, Switch {}; the generic torque curve (no torque is sent), {} cylinders".format(
+    out("  the app's settings: engine {} %, crossover {:.0f} Hz, strengths {}; routing: pad {}, Switch {}; the generic torque curve (no torque is sent), {} cylinders; the Switch's engine: {}".format(
         settings['engine'], chain.split, ', '.join('{} {} %'.format(k, v) for k, v in sorted((settings.get('strengths') or {}).items())) or "all 100 %",
-        chain.pad_route if chain.pad is not None else "none", chain.hd_route, CYLINDERS))
+        chain.pad_route if chain.pad is not None else "none", chain.hd_route, CYLINDERS,
+        "the engine law (a tone of its own in {:.0f} to {:.0f} Hz at the felt level; the right actuator, the left too: 'both' is what the shaker plays, 'right' the engine as it is "
+        "with an event on the left)".format(*chain.law.band) if chain.law is not None else "the old chain (the engine at its own pitch on both actuators)"))
     out("Sit still on the chair, feet down, hands off the controllers and the wheel, the phone under you; starting in {:.0f} s".format(
         run.SEATED_COUNTDOWN_S if countdown is None else countdown))
     time.sleep(run.SEATED_COUNTDOWN_S if countdown is None else countdown)
@@ -430,7 +471,7 @@ def main(args, found, phone_url, tools, out):
         rig.phone = phone_module.Phone(phone_url, out=out)
         rig.weak_min = run.SEATED_WEAK_MIN
         rig.hd_item = hd_item
-        check(rig, settings, out, record=record)
+        check(rig, settings, out, record=record, legacy=getattr(args, 'engine_legacy', False))
     except run.Busy as e:
         out("Stopped: {}".format(e))
         return 2
