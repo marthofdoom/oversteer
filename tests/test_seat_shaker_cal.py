@@ -2529,3 +2529,12 @@ def test_a_rebind_of_the_controller_under_the_run_starts_it_over_once(tmp_path, 
         if code:
             assert got == 1 and 'giving up' in text
     assert run.rebound(OSError(errno.ENODEV, 'x')) and run.rebound(RuntimeError('no motion sensor sent samples')) and not run.rebound(OSError(errno.EACCES, 'x'))
+
+
+def test_a_share_just_under_one_is_continuous_at_the_knee():
+    top, slope = 6.0, ss.feel_slope(6.0)
+    at = (0.95 * (top - 1.0)) / slope
+    eps = 1e-6
+    assert ss.feel_curve(at - eps, top, slope, 0.95) == pytest.approx(ss.feel_curve(at + eps, top, slope, 0.95), abs=1e-4)
+    ys = [ss.feel_curve(x / 500.0, top, slope, 0.95) for x in range(0, 501)]
+    assert ys == sorted(ys) and ys[-1] == pytest.approx(top)

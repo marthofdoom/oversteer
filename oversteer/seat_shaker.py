@@ -133,7 +133,9 @@ def feel_curve(amplitude, top, slope=None, share=None, xmax=None):
     at, level, c = _knee(round(top, 4), round(slope, 4), round(share if share else KNEE, 4), round(xm, 4))
     if c is not None and x >= xm:
         return top
-    if c is None or x <= at:
+    if c is not None and x <= at:
+        return min(1.0 + slope * x, top)                 # (the line below the knee: a logarithm follows, the top is not near)
+    if c is None:
         # (no logarithm: the line reaches `top` before the end, as with a share of 1.0: it would have a corner there, so it is rounded
         # over SOFT_TOP of the range over the threshold either side of `top`: a parabola leaving the line at top - b with its slope and
         # arriving flat at `top` at top + b: continuous in value and slope, monotonic, never over `top`)
