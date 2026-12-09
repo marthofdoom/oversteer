@@ -276,6 +276,10 @@ def hd_limits(item, side=None):
         rows = {}
         for hz, limit in [row[:2] for row in (item or {}).get('limits') or ()]:
             rows[hz] = limit
+    except (TypeError, ValueError, AttributeError, IndexError):
+        return ()
+    ladder = dict(rows)
+    try:
         sides = (item or {}).get('sweep_sides') or {}
         for name in ((side,) if side else tuple(sides)):
             for row in (sides.get(name) or {}).get('limits') or ():
@@ -283,8 +287,11 @@ def hd_limits(item, side=None):
                 if limit is not None and (rows.get(hz) is None or limit < rows[hz]):
                     rows[hz] = limit
         return clean_limits(sorted(rows.items(), key=lambda kv: kv[0]))
-    except (TypeError, ValueError, AttributeError, IndexError):
-        return ()
+    except (TypeError, ValueError, AttributeError, IndexError):          # (a malformed sweep part leaves the ladder's own limits)
+        try:
+            return clean_limits(sorted(ladder.items(), key=lambda kv: kv[0]))
+        except (TypeError, ValueError):
+            return ()
 
 
 def hd_own(item):

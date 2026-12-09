@@ -341,3 +341,33 @@ def test_a_whole_calibration_run_with_the_phone_merges_the_sweep_the_pitch_and_t
     spun = [st for st in steps if st.get('hz')]
     assert any('spin on the phone' in l for l in lines) and spun
     assert [h for h in rig.holds if sum(1 for x in h[1:3] if x) > 1] == []                    # (one motor at a time)
+
+
+def test_no_top_tone_is_played_where_the_sweeps_own_amplitude_is_held_under_a_cleared_ladder_limit():
+    # the ladder plays cleared frequencies (rates 250 and 200 Hz): onsets at 110.7, 137.5, 160, 212, 263.3, not at the nominal ones
+    limits = [[41.0, None, None], [63.0, None, None], [80.0, None, None], [110.7, 0.63, 0.9], [137.5, 0.63, 0.9], [160.0, 0.63, 0.9], [212.0, 0.63, 0.9],
+              [263.3, 0.63, 0.9], [320.0, None, None]]
+    seat = Seat()
+    seat.hold(2.5)
+    sweep = run._tone_sweep(seat, limits, lambda line: None, 414.0)
+    top = {round(i['hz']) for i in sweep if i.get('top')}
+    for hz in (99.3, 126.1, 178.3, 252.2):
+        assert not any(abs(t / hz - 1.0) < 0.01 for t in top), (hz, top)
+    assert top                                                                 # (the others still are)
+    assert not any(i['amp'] == 0.9 for i in sweep if i.get('top'))
+
+
+def test_the_tops_expected_ratio_is_of_the_encoded_amplitudes(monkeypatch):
+    assert run._encoded(1.0) == pytest.approx(0.981) and run._encoded(0.9) == pytest.approx(0.9, abs=0.01)
+    base = {'hz': 99.0, 'mode': 'both', 'amp': 0.9, 'window': (0, 1)}
+    top = {'hz': 99.0, 'mode': 'both', 'amp': 1.0, 'top': True, 'window': (0, 1)}
+    for ratio, onset in ((1.09, None), (0.99, None), (0.97, 1.0), (0.5, 1.0)):      # (0.99 of the line: linear on the encoded steps, a sag on the nominal ones)
+        monkeypatch.setattr(run, '_read_tone', lambda item, phone, ratio=ratio: ((100.0 if not item.get('top') else 100.0 * ratio), 30.0, None))
+        assert run._sweep_limits([base, top], 'both', {}, lambda line: None)[0][2] == onset, ratio
+
+
+def test_a_malformed_sweep_part_leaves_the_ladders_limits():
+    ladder = [[100.0, None], [200.0, 0.8]]
+    assert cal.hd_limits({'limits': ladder, 'sweep_sides': {'both': {'limits': [['x']]}}}) == ((100.0, 1.0), (200.0, 0.8))
+    assert cal.hd_limits({'limits': ladder, 'sweep_sides': {'both': 5}}) == ((100.0, 1.0), (200.0, 0.8))
+    assert cal.hd_limits({'limits': ladder, 'sweep_sides': 'x'}) == ((100.0, 1.0), (200.0, 0.8))

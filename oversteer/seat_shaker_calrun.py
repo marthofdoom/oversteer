@@ -904,8 +904,8 @@ def _sweep_amp(limits, hz):
 def _tone_sweep(rig, limits, out, rate=None):
     """The Switch's low band at a fixed amplitude (SWEEP_AMP, under the ladder's limit near that frequency) at every _sweep_frequencies(rate), each of
     SWEEP_MODES (left alone, right alone, both), one tone of MAX_ON each with HD_OFF between. Then the top of the ladder per side: one tone of HD_ON at
-    AMP_CEILING at the ladder's frequencies and LIMIT_AT (is 0.9 to 1.0 linear on this unit?), except where the ladder already found an onset (`limits`
-    [[Hz, limit, onset]], both actuators). Returns [{'hz', 'mode', 'amp', 'window' (the part of the tone that is read: SWEEP_READ, TOP_READ), 'top'}]; the
+    AMP_CEILING at the ladder's frequencies and LIMIT_AT (is 0.9 to 1.0 linear on this unit?), except where the sweep's own amplitude is held under a
+    ladder limit (`limits` [[Hz, limit, onset]]: _sweep_amp, the nearest ladder frequency, the ladder plays cleared ones). Returns [{'hz', 'mode', 'amp', 'window' (the part of the tone that is read: SWEEP_READ, TOP_READ), 'top'}]; the
     phone reads them after the run. The outputs are silenced where anything raises."""
     from .seat_shaker_hd import AMP_CEILING, RESONANCE
     sweep = []
@@ -920,9 +920,8 @@ def _tone_sweep(rig, limits, out, rate=None):
         for hz in freqs:
             for mode in SWEEP_MODES:
                 play(hz, round(_sweep_amp(limits, hz), 3), mode, MAX_ON, SWEEP_READ)
-        known = [f for f, _l, onset in limits or () if onset is not None]
         wanted = [hz for hz in freqs if any(max(hz, h) / min(hz, h) < 1.04 for h in tuple(played_hz(x, 'low') for x in HD_LOW) + LIMIT_AT)
-                  and not any(max(hz, f) / min(hz, f) < 1.04 for f in known)]
+                  and _sweep_amp(limits, hz) >= SWEEP_AMP]           # (where the sweep's own tone is already held under a limit, the top is no question)
         for hz in wanted:
             for mode in SWEEP_MODES:
                 play(hz, AMP_CEILING, mode, HD_ON, TOP_READ, top=True)
@@ -946,6 +945,12 @@ def _read_tone(item, phone):
     return None, ratio, 'noise'
 
 
+def _encoded(amplitude):
+    """The amplitude the controller really plays for `amplitude` (its nearest step, never over AMP_CEILING)."""
+    from .seat_shaker_hd import amp_step, amp_step_amplitude
+    return amp_step_amplitude(amp_step(amplitude))
+
+
 def _sweep_limits(sweep, mode, phone, out):
     """[[Hz, amplitude limit or None, the amplitude the response stopped being linear from or None, [mg at SWEEP_AMP, mg at AMP_CEILING] or None]] of one
     way of playing: the response at AMP_CEILING against SWEEP_AMP's, on the line through 0: under it by more than cal.NONLINEAR, the onset is
@@ -959,7 +964,8 @@ def _sweep_limits(sweep, mode, phone, out):
         if not low or not high:
             table.append([hz, None, None, None])
             continue
-        onset = AMP_CEILING if high < (1.0 - cal.NONLINEAR) * low * AMP_CEILING / base[hz]['amp'] else None
+        expected = _encoded(AMP_CEILING) / _encoded(base[hz]['amp'])           # (the controller plays steps: 1.0 is 0.981)
+        onset = AMP_CEILING if high < (1.0 - cal.NONLINEAR) * low * expected else None
         table.append([hz, None if onset is None else round(LIMIT_MARGIN * onset, 3), onset, [round(low, 1), round(high, 1)]])
         out("  limit {} {:.0f} Hz: {:.0f} mg at {:.2f}, {:.0f} mg at {:.2f}: {}".format(
             mode, hz, low, base[hz]['amp'], high, AMP_CEILING, "linear to the top" if onset is None else "NOT linear from {:.2f}".format(onset)))
