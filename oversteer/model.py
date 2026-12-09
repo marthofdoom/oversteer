@@ -1315,9 +1315,9 @@ class Model:
             found = seat_shaker_cal.crossover()
         except Exception:
             pass
-        # (a stored value counts as the user's only if the user set it: marked 'seat_shaker_crossover_user'; one without the mark is an
-        # older calibration's write, or the user's from before the mark: the former equals what the calibration found and is not theirs)
-        if value is not None and not self._shaker_value('seat_shaker_crossover_user') and found and int(value) == int(found):
+        # (a stored value counts as the user's only if the user set it: marked 'seat_shaker_crossover_user'; one without the mark is
+        # not theirs, whatever its value: an older calibration wrote it, and it cannot be told from one set before the mark)
+        if value is not None and not self._shaker_value('seat_shaker_crossover_user'):
             value = None
         if value is None:
             source = 'default'

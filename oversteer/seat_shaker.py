@@ -115,6 +115,9 @@ def _knee(top, slope, share=KNEE, xmax=1.0):
     return at, level, 0.5 * (low + high)
 
 
+SOFT_TOP = 0.1                  # the share of the range over the threshold that the line's last stretch before `top` is rounded over
+
+
 def feel_curve(amplitude, top, slope=None, share=None, xmax=None):
     """What `amplitude` (0..1) delivers on an actuator whose most is `top`, both in thresholds (the text above):
     1 at 0, `top` at 1 at the most. `slope`: the rig's (feel_slope of its strongest actuator); None: this actuator's
@@ -131,7 +134,16 @@ def feel_curve(amplitude, top, slope=None, share=None, xmax=None):
     if c is not None and x >= xm:
         return top
     if c is None or x <= at:
-        return min(1.0 + slope * x, top)
+        # (no logarithm: the line reaches `top` before the end, as with a share of 1.0: it would have a corner there, so it is rounded
+        # over SOFT_TOP of the range over the threshold either side of `top`: a parabola leaving the line at top - b with its slope and
+        # arriving flat at `top` at top + b: continuous in value and slope, monotonic, never over `top`)
+        v = 1.0 + slope * x
+        b = SOFT_TOP * (top - 1.0)
+        if v <= top - b:
+            return v
+        if v >= top + b:
+            return top
+        return v - (v - (top - b)) ** 2 / (4.0 * b)
     return min(level + c * math.log1p(slope * (x - at) / c), top)
 
 

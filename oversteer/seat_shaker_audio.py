@@ -49,6 +49,20 @@ TEST_PULSE_S = 0.2
 TEST_PULSES = ((0.1, 0.7), (0.1, 0.5, 0.9))      # left: two pulses, right: three, so the channels cannot be mistaken
 
 
+def demand_curve(x, top=None):
+    """The synth's waveform value over the device's range (the traction targets reach about 1.5, seat_shaker_cal.DEMAND_TOP_AMP) through the
+    response curve (shipped defaults: its line to the knee, then logarithmic, ending at 1 at the top of the demand), before the soft
+    limiter, so a loud event is compressed, not flat-topped."""
+    from . import seat_shaker as ss
+    from . import seat_shaker_cal as cal
+    a = abs(x)
+    if a <= 0.5:
+        return x
+    xm = top or cal.DEMAND_TOP_AMP['erm_strong']
+    y = ss.feel_curve(a, 2.0, 1.0, None, xm) - 1.0           # (a line of slope 1 over a range of 1: the curve's shape alone)
+    return y if x > 0 else -y
+
+
 def soft_limit(x):
     """Linear to KNEE, then a smooth knee to CEILING: no value reaches full scale, no hard corner."""
     a = abs(x)
@@ -140,7 +154,7 @@ class AudioRenderer:
                 else:
                     raw = source[zone][i] * strength if zone in source else 0.0
                 (h1, h2), (l1, l2) = self._chains[c]
-                y = l2(l1(h2(h1(soft_limit(raw)))))
+                y = l2(l1(h2(h1(soft_limit(demand_curve(raw))))))
                 peak = max(peak, abs(y))
                 cols[c].append(max(-1.0, min(1.0, y * self.gain)))
         if test is not None:

@@ -833,7 +833,7 @@ def test_the_crossovers_default_is_the_measured_one_until_it_is_set():
     assert Model.get_seat_shaker_crossover(model) == 80
     cal.store({}, (('a', 'b'), {'crossover': 131, 'crossover_how': 'measured', 'strengths': {}}))
     assert Model.get_seat_shaker_crossover(model) == 131
-    model.data['seat_shaker_crossover'] = 95                          # the user's setting comes first
+    model.data.update(seat_shaker_crossover=95, seat_shaker_crossover_user=1)          # the user's setting comes first
     assert Model.get_seat_shaker_crossover(model) == 95
     assert Model.seat_shaker_crossover_source(model) == ('user', 95)
     del model.data['seat_shaker_crossover']
@@ -2445,8 +2445,8 @@ def test_a_crossover_an_older_calibration_wrote_is_not_the_users():
     model.data = {'seat_shaker_crossover': 131}                      # (an older run wrote it into the settings, unmarked)
     cal.store({}, (('a', 'b'), {'crossover': 131, 'crossover_how': 'measured', 'strengths': {}}))
     assert Model.seat_shaker_crossover_source(model) == ('calibration', 131)
-    model.data['seat_shaker_crossover'] = 90                         # a value that is not the calibration's: the user's, from before the mark
-    assert Model.seat_shaker_crossover_source(model) == ('user', 90)
+    model.data['seat_shaker_crossover'] = 90                         # unmarked, whatever its value: not the user's
+    assert Model.seat_shaker_crossover_source(model) == ('calibration', 131)
     model.data.update(seat_shaker_crossover=131, seat_shaker_crossover_user=1)          # set in the GUI: theirs, even if it is the same number
     assert Model.seat_shaker_crossover_source(model) == ('user', 131)
 
@@ -2482,3 +2482,19 @@ def test_the_curve_ends_at_the_device_max_at_the_top_of_the_demand_and_the_botto
     assert cal.demand_cap('erm_strong') == pytest.approx(1.476) and cal.demand_cap('hd') == pytest.approx(1.366) and cal.demand_cap('x') == 1.0
     m = ss.ErmMapper()
     assert m.cap == 1.0
+
+
+def test_the_line_meets_the_top_without_a_corner_and_the_audio_waveform_is_compressed():
+    top, slope = 3.0, 4.0                                             # the line reaches the top at amplitude 0.5
+    ys = [ss.feel_curve(x / 200.0, top, slope, 1.0) for x in range(0, 201)]
+    assert ys == sorted(ys) and max(ys) <= top and ys[-1] > top - 0.05
+    steps = [(b - a) * 200.0 for a, b in zip(ys, ys[1:])]
+    assert max(abs(b - a) for a, b in zip(steps, steps[1:])) < 0.5 * slope                # no corner
+    import oversteer.seat_shaker_audio as audio
+    assert audio.demand_curve(0.4) == 0.4 and audio.demand_curve(-0.4) == -0.4
+    xs = [0.5 + i * 0.01 for i in range(100)]
+    out = [audio.demand_curve(x) for x in xs]
+    assert out == sorted(out) and max(out) <= 1.0 + 1e-9 and audio.demand_curve(1.48) == pytest.approx(1.0, abs=0.02)
+    assert audio.demand_curve(-1.48) == -audio.demand_curve(1.48)
+    from oversteer import seat_shaker_hd as hdm
+    assert hdm.lift(0.2, 1.4, None) == pytest.approx(0.8)               # no top: never over full

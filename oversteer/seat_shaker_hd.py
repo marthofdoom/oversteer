@@ -217,7 +217,7 @@ def lift(floor, amplitude, top=None, slope=None, share=None, xmax=None):
     amplitude of n floors is n thresholds at the seat. A floor at or over `top` adds nothing over it (it is held at
     `top` after this)."""
     if top is None:
-        return (1.0 - floor) * amplitude
+        return (1.0 - floor) * min(amplitude, 1.0)
     return floor * (feel_curve(amplitude, top / floor, slope, share, xmax) - 1.0) if floor > 0.0 else 0.0
 
 
