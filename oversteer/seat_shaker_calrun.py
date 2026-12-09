@@ -36,6 +36,7 @@ import threading
 import time
 
 from . import seat_shaker_cal as cal
+from . import seat_shaker_phone as phone_module
 
 LOG = os.path.expanduser('~/.cache/seat-shaker-calibrate/latest.log')
 MAX_ON = 1.5                     # s: nothing is driven longer than this in one go
@@ -70,7 +71,8 @@ SWEEP_HZ, SWEEP_AMP, SWEEP_S = (40.0, 60.0, 80.0, 100.0, 120.0, 160.0), 0.9, 0.5
 SWEEP_BELOW = 100.0              # Hz: the tone near the motor's speed is looked for under this
 KICK_TARGETS = {'strong': (0.30, 0.45), 'weak': (0.6, 0.8)}         # per motor: where it starts slowly or not at all, and where the weak one starts
 KICK_LEVELS, KICK_SECONDS = (1.0,), (0.06, 0.10, 0.15, 0.20)         # long enough to change a spin-up of 160-360 ms
-KICK_ON, KICK_OFF, KICK_SETTLED_S = 0.5, 0.8, 0.25                  # s at the target, of rest, and of the end the settled level is read from
+KICK_ON, KICK_OFF, KICK_SETTLED_S = 1.5, 0.8, 0.3                   # s at the target (long enough for the plain motor to settle), of rest, and of the end the settled level is read from
+KICK_FULL_S = 0.6                # s of full drive in the spin-up burst (the crossing time is read from its start)
 INTERACT_REPEATS = 3             # times every condition is played
 DUTY_WINDOW, DUTY_NEAR, COOL_S = 30.0, 0.4, 8.0                    # the ERM motors' mean magnitude over this many s; a cool-down from here (the guard: 0.5)
 INTERACT_STEP = 0.7                                                  # s at each level of the step from a turning motor
@@ -520,6 +522,7 @@ class Rig:
         self.erm, self.hd, self.imus, self.clock = erm, hd, dict(imus or {}), clock
         self.mouse = mouse                               # a MouseReader or None (a developer's third sensor)
         self.hd_cap = None                               # (Hz, amplitude) -> the amplitude under this controller's measured limit
+        self.phone = None                                # a seat_shaker_phone.Phone or None (a developer's extra sensor)
 
     def has(self, which):
         return (self.erm if which == 'erm' else self.hd) is not None
@@ -918,6 +921,8 @@ def check(rig, out=print, state=None):
     def say(name, ok, text):
         items.append((name, bool(ok), text))
         out("{}  {}: {}".format("PASS" if ok else "FAIL", name, text))
+    _phone_begin(rig)
+    phone_log = []                                       # (label, Hz, t_on, t_off) of each step, for the phone's readings
     began = rig.hold(0.0)
     t0 = rig.hold(CHECK_REST)
     rest = {which: rig.stream(which) for which in ('erm', 'hd') if rig.stream(which) is not None}
@@ -956,6 +961,7 @@ def check(rig, out=print, state=None):
         delivers a few mg: under the sensors' whole noise, far over the noise at its own frequency)."""
         t_on = rig.hold(CHECK_ON, **drive)
         t_off = rig.hold(CHECK_OFF)
+        phone_log.append((label, hz, t_on, t_off))
         on = _views(rig, t_off - CHECK_MEASURE_S, t_off, cal.rms)
         t_end = t_off + CHECK_OFF - CHECK_LATE               # (the newest samples may not have been read yet)
         after = _views(rig, t_end - CHECK_MEASURE_S, t_end, cal.rms)
@@ -1070,6 +1076,8 @@ def check(rig, out=print, state=None):
         (hidden_ok, hidden_text), (lights_ok, lights_text) = state()
         say("Hidden from games", hidden_ok, hidden_text)
         say("Lights", lights_ok, lights_text)
+    if getattr(rig, 'phone', None) is not None:
+        _phone_steps(rig, phone_log, out)
     return items
 
 
@@ -1099,7 +1107,7 @@ def _pm(stat, digits=0, scale=1.0):
 
 
 def interact(rig, out=print, record=None, seed=None, repeats=None):
-    """How an ERM pad and an LRA controller act together, about four minutes, at in-game levels. Every condition is played
+    """How an ERM pad and an LRA controller act together, about six minutes, at in-game levels. Every condition is played
     `repeats` times (INTERACT_REPEATS) in an order drawn at random within its section (`seed`: said, for a rerun), so
     that warming and drift do not line up with one condition; what is reported is the mean and the spread over the
     repeats, and every decision needs a clear margin over the spread. Each burst is followed by a rest at least as
@@ -1127,6 +1135,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
     seed = int(time.time()) % 100000 if seed is None else seed
     rng = random.Random(seed)
     found = {'sum': {}, 'beat': {}, 'delay': {}, 'fill': {}, 'kick': {}, 'repeats': repeats, 'seed': seed}
+    _phone_begin(rig)
     began = rig.hold(0.0)
     t0 = rig.hold(CHECK_REST)
     noise = {which: cal.noise_of(rig.stream(which).cut(t0, t0 + CHECK_REST)) for which in ('erm', 'hd') if rig.stream(which) is not None}
@@ -1144,9 +1153,10 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
     def tone(hz, amp):
         return {'side': (hz, amp, RESONANCE[1], 0.0)}
 
-    def spent(parts):
+    def spent(parts, short=False):
+        """(s on, s of rest after): at least as long as it was on, and the rest of a kick or a sweep burst at least KICK_OFF, else INTERACT_OFF."""
         on = sum(seconds for seconds, _drive in parts)
-        return on, max(on, INTERACT_OFF if on > KICK_ON + max(KICK_SECONDS) + 1e-9 else KICK_OFF)
+        return on, max(on, KICK_OFF if short else INTERACT_OFF)
 
     def play(section, key, parts):
         """One burst: its parts one after the other, then a rest at least as long (a cool-down first where the
@@ -1162,14 +1172,16 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
         for seconds, drive in parts:
             times.append(rig.hold(seconds, **drive))
             played.append((times[-1], seconds, drive.get('strong', 0.0), drive.get('weak', 0.0)))
-        times.append(rig.hold(spent(parts)[1]))
+        times.append(rig.hold(spent(parts, section.startswith(('Kick', 'Sweep')))[1]))
         trials.setdefault(key, []).append(times)
         log.append({'section': section, 'key': str(key), 't': times, 'parts': [[seconds, {k: list(v) if isinstance(v, tuple) else v for k, v in drive.items()}] for seconds, drive in parts]})
 
     def section(title, conditions):
         order = [key for key in conditions for _ in range(repeats)]
         rng.shuffle(order)
-        out("{}: {} bursts, about {:.0f} s".format(title, len(order), repeats * sum(sum(spent(parts)) for parts in conditions.values())))
+        if getattr(rig, 'phone', None) is not None:
+            rig.phone.ping()                               # (a phone that stopped answering is said here, once)
+        out("{}: {} bursts, about {:.0f} s".format(title, len(order), repeats * sum(sum(spent(parts, title.startswith('Kick'))) for parts in conditions.values())))
         for key in order:
             play(title, key, conditions[key])
 
@@ -1178,7 +1190,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
     speed = None
     hz_away = played_hz(cal.clear_frequency(played_hz(INTERACT_AWAY, 'low'), list(rates.values())), 'low') if hd else None
     hz_near = None
-    swept = 0.0
+    swept, swept_hz = 0.0, []
     if erm and hd:
         t_on = rig.hold(INTERACT_ON, strong=INTERACT_STRONG)
         played.append((t_on, INTERACT_ON, INTERACT_STRONG, 0.0))
@@ -1192,7 +1204,8 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
             t = trials[('sweep', hz)][-1]
             snr = {w: cal.snr(cal.rms(rig.stream(w).cut(t[0] + 0.1, t[-1])), noise[w]['a']) for w in noise}
             seen = any(v is not None and v >= cal.SNR_MIN for v in snr.values())
-            swept += sum(spent([(SWEEP_S, None)]))
+            swept += sum(spent([(SWEEP_S, None)], True))
+            swept_hz.append((hz, sent))
             out("  {:.0f} Hz (played {:.0f}): {}{}".format(hz, sent, ', '.join('{} SNR {}'.format(w, _f(v, 0)) for w, v in sorted(snr.items())),
                                                            "" if seen else "  not measurable"))
             if seen:
@@ -1243,7 +1256,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
         return found_c
 
     def spin_up(motor):
-        return {(motor, 'full'): [(KICK_ON, {motor: 1.0})], **{(motor, 'pre', target): [(KICK_ON, {motor: target})] for target in KICK_TARGETS[motor]}}
+        return {(motor, 'full'): [(KICK_FULL_S, {motor: 1.0})], **{(motor, 'pre', target): [(KICK_ON, {motor: target})] for target in KICK_TARGETS[motor]}}
 
     def kick_plan(motor):
         """From the spin-up just played: per target that ran, how long full drive takes to bring the pad's vibration
@@ -1281,8 +1294,8 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
         plan += [("Kick-start, {} motor: spin-up".format(m), spin_up(m)), ("Kick-start, {} motor".format(m), (lambda m=m: kick_plan(m)))]
     plan = [(title, conditions) for title, conditions in plan if conditions]
     longest = {m: {t: max(KICK_SECONDS) for t in KICK_TARGETS[m]} for m in cal.MOTORS}
-    expected = CHECK_REST + swept + sum(repeats * sum(sum(spent(parts)) for parts in c.values()) for _title, c in plan if not callable(c))
-    expected += sum(repeats * sum(sum(spent(parts)) for parts in kick_conditions(m, longest[m]).values()) for m in (cal.MOTORS if erm else ()))
+    expected = CHECK_REST + swept + sum(repeats * sum(sum(spent(parts, title.startswith('Kick'))) for parts in c.values()) for title, c in plan if not callable(c))
+    expected += sum(repeats * sum(sum(spent(parts, True)) for parts in kick_conditions(m, longest[m]).values()) for m in (cal.MOTORS if erm else ()))
     out("This pass takes about {:.0f} min {:02.0f} s ({} sections, every burst {} times in a random order, seed {}). Keep the chair empty until it says it is done.".format(
         expected // 60, expected % 60, len(plan), repeats, seed))
     for number, (title, conditions) in enumerate(plan, 1):
@@ -1290,6 +1303,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
     ended = rig.hold(0.0)
     found['seconds'], found['duty'] = ended - began, duty['most']
     streams = {which: rig.stream(which) for which in noise}
+    phone_fit = phone_module.attach(rig, streams, noise, scales, rates, out)          # (developer's phone: one more sensor, aligned afterwards)
     out("Done playing after {:.0f} min {:02.0f} s; the motors' mean magnitude over any {:.0f} s was {:.2f} at most ({} cool-down{}).".format(
         (ended - began) // 60, (ended - began) % 60, DUTY_WINDOW, duty['most'], duty['cooled'], '' if duty['cooled'] == 1 else 's'))
 
@@ -1309,7 +1323,11 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
         return value is not None and value >= cal.SNR_MIN
 
     def seat(key):
-        """The seat's level from the sensors that measured the burst (cal.SNR_MIN); None where none did."""
+        """The seat's level from the sensors that measured the burst (cal.SNR_MIN); None where none did. The
+        developer's phone, where it measured the burst, is the absolute reference (the controllers' sensors are
+        relative over cal.TRUST_HZ): it alone."""
+        if 'phone' in noise and clear(key, 'phone'):
+            return cal.seat({'phone': _stat(nets(key, 'phone'))[0]}, scales)
         return cal.seat({which: _stat(nets(key, which))[0] for which in noise if clear(key, which)}, scales)
 
     # every burst's reading over its sensor's noise: only the measurable ones are used as numbers below
@@ -1322,6 +1340,19 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
             moved = _stat([cal.rms(mouse.cut(t[-1] - INTERACT_MEASURE_S, t[-1])) for t in trials[key]])[0]
             cells.append('mouse {} um{}'.format(_f(None if moved is None else moved * 1e6, 1), _snr(moved, mouse_floor) or ' -'))
         out("  {}: {}".format(key if isinstance(key, str) else ' '.join(str(v) for v in key), ', '.join(cells)))
+
+    if 'phone' in noise and swept_hz:
+        floor_rest = phone_module.quiet_window(streams['phone'])
+        cells = []
+        for requested, sent in swept_hz:
+            t = trials[('sweep', requested)][-1]
+            shown, lower = phone_module.tone_line(sent, rates['phone'])
+            cut = streams['phone'].cut(t[0] + 0.1, t[-1])
+            fitted = cal.tone(cut, shown, search=phone_module.TONE_SEARCH)
+            snr = cal.snr(fitted, cal.tone_noise(floor_rest, shown, SWEEP_S - 0.1, search=phone_module.TONE_SEARCH))
+            cells.append("{:.0f} Hz{}: {} mg, SNR {}{}".format(sent, "" if not lower else " (shows at {:.0f} Hz: a lower bound)".format(shown), _mg(fitted), _f(snr, 0),
+                                                              "" if snr is not None and snr >= cal.SNR_MIN else " (not measurable)"))
+        out("Phone (developer's sensor, absolute) on the LRA sweep at {:.1f}: {}".format(SWEEP_AMP, '; '.join(cells)))
 
     def together(key, name, a, b, both, what):
         """Say how the bursts `a` and `b` add in `both`. The law is judged on one sensor, the one that sees the two
@@ -1446,12 +1477,19 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
             which, repeats, 100.0 * (cal.KICK_OVER - 1.0), FEEL_MG()))
         for motor, conditions in kicks.items():
             rows = []
+
+            def settled_run(t):
+                return cal.above(cal.rms(streams[which].cut(t[-1] - KICK_SETTLED_S, t[-1])) or 0.0, floor)
+            # (the level each target settles at WITHOUT a kick, over the last KICK_SETTLED_S of its long burst: the
+            # reference for the overshoot and for the times to 63 % and 90 % of every start at that target)
+            reference = {target: _stat([settled_run(t) for t in trials[(motor, target, 0.0, 0.0)]])[0] for target in KICK_TARGETS[motor]}
             for (_motor, target, level, seconds) in conditions:
                 runs = []
                 for t in trials[(motor, target, level, seconds)]:
-                    settled = cal.above(cal.rms(streams[which].cut(t[-1] - KICK_SETTLED_S, t[-1])) or 0.0, floor)
+                    settled = settled_run(t)
                     started = cal.measurable(settled, floor)         # (it runs where its settled level is a number)
-                    rise = cal.envelope_times(streams[which], t[0], t[-1], settled, floor, marks=(0.63, 0.9))[0] if started else {}
+                    steady = reference[target] if reference[target] is not None and cal.measurable(reference[target], floor) else settled
+                    rise = cal.envelope_times(streams[which], t[0], t[-1], steady, floor, marks=(0.63, 0.9))[0] if started else {}
                     runs.append((started, settled, cal.peak_level(streams[which], t[0], t[-1], floor), rise.get(0.63), rise.get(0.9)))
                 ran = sum(1 for r in runs if r[0])
                 t63, t90 = _stat([r[3] for r in runs]), _stat([r[4] for r in runs])
@@ -1464,7 +1502,8 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
                              't63': t63[0] if ran == len(runs) else None, 't63_sd': t63[1], 't90': t90[0] if ran == len(runs) else None,
                              'cost': max(level - target, 0.0) * seconds})
                 r = rows[-1]
-                r['overshoot'] = (r['peak'] / r['settled'] - 1.0) if r['started'] and r['peak'] is not None and r['settled'] else None
+                ref = reference[target] * unit if reference[target] is not None and cal.measurable(reference[target], floor) else r['settled']
+                r['overshoot'] = (r['peak'] / ref - 1.0) if r['started'] and r['peak'] is not None and ref else None
                 out("  {} {:.2f}, {}: runs in {} of {}, settled {} mg, highest peak {} mg ({} over), 63 % after {} ms, 90 % after {} ms{}".format(
                     motor, target, "no kick" if not level else "{} {:.2f} for {:.0f} ms".format("overdrive" if over else "kick", level, 1000.0 * seconds), ran, len(runs),
                     _pm(settled, 0, unit), _f(r['peak'], 0), '-' if r['overshoot'] is None else '{:+.0f} %'.format(100.0 * r['overshoot']), _pm(t63, 0, 1000.0), _pm(t90, 0, 1000.0),
@@ -1490,7 +1529,9 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
                 arrays.update({which + '_t': stream.t, which + '_a': stream.a, which + '_g': stream.g})
             if getattr(rig, 'mouse', None) is not None:      # (the mouse's reports as read: times and counts)
                 arrays.update(zip(('mouse_t', 'mouse_x', 'mouse_y'), (np.asarray(v, float) for v in rig.mouse.raw())))
-            meta = {'seed': seed, 'mouse_cpi': getattr(getattr(rig, 'mouse', None), 'cpi', None), 'repeats': repeats, 'noise': noise, 'scales': scales, 'rates': rates, 'bursts': log, 'found': found,
+            if phone_fit:
+                arrays.update(phone_raw_t=phone_fit['raw']['t'], phone_raw_a=phone_fit['raw']['a'])
+            meta = {'seed': seed, 'phone': phone_fit and {k: phone_fit[k] for k in ('offset', 'scale', 'score')}, 'mouse_cpi': getattr(getattr(rig, 'mouse', None), 'cpi', None), 'repeats': repeats, 'noise': noise, 'scales': scales, 'rates': rates, 'bursts': log, 'found': found,
                     'hz': {'speed': speed, 'near': hz_near, 'away': hz_away}}
             np.savez_compressed(record, meta=json.dumps(meta, default=lambda v: list(v) if isinstance(v, (tuple, set)) else float(v)), **arrays)
             out("Raw samples of the whole pass: {}".format(record))
@@ -1514,6 +1555,34 @@ def _rest(rig, out):
         out("  {} at rest: a reading counts from {:.1f} um (SNR {:.0f} over its floor of {:.2f} um)".format(
             _mouse_step(rig, t0, t0 + CHECK_REST, None, None)[0], cal.SNR_MIN * floor * 1e6, cal.SNR_MIN, floor * 1e6))
     return noise, {which: stream for which, stream in rest.items() if which in noise}, floor, t0
+
+
+def _phone_begin(rig):
+    """Start the developer's phone (--phone) recording afresh, where there is one: False without it."""
+    phone = getattr(rig, 'phone', None)
+    return bool(phone) and phone.start()
+
+
+def _phone_steps(rig, log, out):
+    """After a check: each step's reading on the phone (developer's sensor; informational, no item of the check), the
+    steps of `log` [(label, hz, t_on, t_off)]. A tone over half the phone's rate is read at its folded line, a lower bound."""
+    streams, noise, scales, rates = {w: rig.stream(w) for w in ('erm', 'hd') if rig.stream(w) is not None}, {}, {}, {}
+    fit = phone_module.attach(rig, streams, noise, scales, rates, out)
+    if fit is None or 'phone' not in noise:
+        return
+    stream, floor = streams['phone'], noise['phone']['a']
+    rest = phone_module.quiet_window(stream)
+    for label, hz, _t_on, t_off in log:
+        cut = stream.cut(t_off - CHECK_MEASURE_S, t_off)
+        level = cal.rms(cut)
+        text = "{} mg, SNR {}".format(_mg(cal.above(level, floor) if level is not None else None), _f(cal.snr(level, floor), 0))
+        if hz is not None:
+            shown, lower = phone_module.tone_line(hz, rates['phone'])
+            fitted = cal.tone(cut, shown, search=phone_module.TONE_SEARCH)
+            noise_tone = cal.tone_noise(rest, shown, CHECK_MEASURE_S, search=phone_module.TONE_SEARCH)
+            text += "; the tone at {:.0f} Hz{}: {} mg, SNR {}{}".format(
+                shown, "" if not lower else " (the fold of {:.0f} Hz)".format(hz), _mg(fitted), _f(cal.snr(fitted, noise_tone), 0), " or more: a lower bound" if lower else "")
+        out("  phone  {}: {}".format(label, text))
 
 
 def ladder(rig, out=print):
@@ -1710,9 +1779,12 @@ def replay(rig, frames, marks, play, out=print, record=None, before=None, info=N
     noise, mouse_floor = before['noise'], before.get('mouse_floor')
     scales = {which: cal.scale_of(n) for which, n in noise.items()}
     out("Replay: {:.0f} s of the drive through the shaker's process, as in a game".format(frames[-1][0] if frames else 0.0))
+    _phone_begin(rig)
     t0, t1, rows = play(frames)
     rig.hold(CHECK_OFF)                                  # (the motors' spin-down belongs to the record)
     streams = {which: rig.stream(which) for which in noise}
+    noise, scales = dict(noise), dict(scales)
+    phone_fit = phone_module.attach(rig, streams, noise, scales, {}, out)      # (developer's phone: one more sensor)
     mouse = rig.stream('mouse')
     seconds = cal.replay_seconds(rows, t0, t1)
     pads = sorted({pid for row in seconds for pid in row['pads']})
@@ -1786,7 +1858,9 @@ def replay(rig, frames, marks, play, out=print, record=None, before=None, info=N
             for i, pid in enumerate(names):
                 arrays['cmd_pad{}'.format(i)] = np.asarray([(row.get('pads') or {}).get(pid) or (0.0, 0.0) for row in rows], float).reshape(-1, 2)
             arrays['cmd_parts'] = np.asarray([[(row.get('parts') or {}).get(p) or 0.0 for p in part_names] for row in rows], float).reshape(-1, len(part_names))
-            meta = {'t0': t0, 't1': t1, 'pads': names, 'parts': part_names, 'noise': noise, 'scales': scales, 'marks': marks, 'info': info,
+            if phone_fit:
+                arrays.update(phone_raw_t=phone_fit['raw']['t'], phone_raw_a=phone_fit['raw']['a'])
+            meta = {'phone': phone_fit and {k: phone_fit[k] for k in ('offset', 'scale', 'score')}, 't0': t0, 't1': t1, 'pads': names, 'parts': part_names, 'noise': noise, 'scales': scales, 'marks': marks, 'info': info,
                     'mouse_cpi': getattr(getattr(rig, 'mouse', None), 'cpi', None), 'mouse_floor': mouse_floor,
                     'ladder': before.get('rows'), 'seconds': seconds, 'events': events, 'snr_min': cal.SNR_MIN}
             np.savez_compressed(record, meta=json.dumps(meta, default=lambda v: list(v) if isinstance(v, (tuple, set)) else float(v)), **arrays)
@@ -2008,6 +2082,7 @@ def main(argv=None, tools=None):
     parser.add_argument('--replay-seconds', '--seconds', dest='replay_seconds', type=float, default=REPLAY_S, metavar='S', help="the stretch's length (default 45)")
     parser.add_argument('--mouse', metavar='VID:PID', help="developer's aid: read this mouse along as a third vibration sensor (docs/dev/sensor-mouse.md; scripts/dev-sensor-mouse.sh gives the access)")
     parser.add_argument('--mouse-cpi', type=float, metavar='N', help="the mouse's counts per inch (default: asked of the mouse where it can be, else 800, assumed)")
+    parser.add_argument('--phone', metavar='http://HOST:PORT', help="developer's aid: a phone running phyphox (remote access on) read along as one more, absolute vibration sensor in --check, --replay and --interact (docs/dev/sensor-phone.md)")
     parser.add_argument('--check-first', action='store_true', help="run the check, then the calibration if it passed")
     parser.add_argument('--interact', action='store_true', help="how the actuators act together (about 3 min, after a passed check): summing, beats, timing; stored for the synth")
     parser.add_argument('--off-method', choices=OFF_METHODS, help="how the pad's motors are switched off in this run (default: both, as the shaker does)")
@@ -2104,6 +2179,8 @@ def main(argv=None, tools=None):
             if not any(r is not None for r in rig.imus.values()):
                 out("No motion sensor could be opened (see above): nothing can be measured.")
                 return 2
+            if args.phone:
+                rig.phone = phone_module.Phone(args.phone, out=out)
             if args.off_method and rig.erm is not None:
                 rig.erm.OFF_METHOD = args.off_method
                 out("The pad's motors are switched off by: {}".format(args.off_method))
@@ -2131,7 +2208,7 @@ def main(argv=None, tools=None):
                 if args.check and not args.interact:
                     return 0
             if args.interact or args.check_first:
-                out("How the actuators act together (in-game levels; about four minutes):")
+                out("How the actuators act together (in-game levels; about six minutes):")
                 acting = interact(rig, out, record=None if args.no_store else os.path.join(
                     os.path.dirname(LOG), time.strftime('interact-%Y%m%d-%H%M%S.npz')))
                 if found.get('erm') and acting['sum'] and not args.no_store:

@@ -1,0 +1,200 @@
+"""A phone as one more vibration sensor for the seat-shaker tools (developer's aid: docs/dev/sensor-phone.md).
+
+The phyphox app serves its sensors over the LAN: GET /control?cmd=clear|start|stop, and GET
+/get?acc_time=full&accX=full&accY=full&accZ=full answers {"buffer": {name: {"buffer": [...]}}} (m/s2, gravity
+included, about 414 Hz, very low noise). The tools start it before a run and fetch it after: the phone's clock is its
+own (it runs slow by about a percent), so its record is aligned to the run's clock afterwards by cross-correlating the
+envelope of the high-passed phone against the controller's motion sensor, fitting an offset and a scale. Only urllib;
+every request has a timeout; a phone that stops answering is said once and the run goes on without it."""
+
+import json
+import math
+import urllib.request
+
+from . import seat_shaker_cal as cal
+
+ENV_DT = 0.01                    # s: the grid the envelopes are compared on
+ENV_HIGHPASS_S = 0.2             # s: the mean taken off before the envelope (gravity and slow drift)
+SCALE_RANGE = (0.97, 1.03)       # the phone's clock against the run's, searched
+SCORE_MIN = 0.3                  # a correlation under this is not an alignment
+TONE_SEARCH = 0.03               # the tone fit's frequency range on the phone (its clock, after the scale fit, is good to this)
+QUIET_S = 2.0                    # s: the quietest stretch of the phone's record is its rest
+NAMES = ('acc_time', 'accX', 'accY', 'accZ')
+
+
+class Phone:
+    """A phyphox phone at `base` ('http://HOST:PORT'). start(), then finish() -> {'t', 'a' (n x 3)} or None.
+    `opener(url, timeout=)` is urllib's urlopen (the tests': a fake)."""
+
+    def __init__(self, base, timeout=3.0, opener=None, out=print):
+        self.base = base.rstrip('/')
+        self.timeout, self.out = timeout, out
+        self.opener = opener or urllib.request.urlopen
+        self.warned = False
+
+    def _get(self, path, timeout=None):
+        with self.opener(self.base + path, timeout=timeout or self.timeout) as reply:
+            return reply.read()
+
+    def _warn(self, text):
+        if not self.warned:
+            self.warned = True
+            self.out("  phone: {}: going on without it".format(text))
+
+    def start(self):
+        """Clear and start the recording; False (said) where the phone does not answer."""
+        try:
+            self._get('/control?cmd=clear')
+            self._get('/control?cmd=start')
+        except (OSError, ValueError) as e:
+            self._warn("did not answer ({})".format(e))
+            return False
+        self.out("  phone (developer's sensor) recording: {}".format(self.base))
+        return True
+
+    def ping(self):
+        """Whether it still answers (said once where not): called between the sections of a long run."""
+        try:
+            self._get('/config', timeout=1.0)
+            return True
+        except (OSError, ValueError) as e:
+            self._warn("stopped answering ({})".format(e))
+            return False
+
+    def finish(self):
+        """Stop and fetch the record: {'t': phone seconds, 'a': n x 3 m/s2}, or None (said)."""
+        import numpy as np
+        try:
+            try:
+                self._get('/control?cmd=stop')
+            except (OSError, ValueError):
+                pass                                   # (a stop that is lost still leaves a record to fetch)
+            body = json.loads(self._get('/get?' + '&'.join('{}=full'.format(n) for n in NAMES), timeout=max(self.timeout, 15.0)))
+            columns = [np.asarray([float(v) for v in body['buffer'][n]['buffer'] if v is not None], float) for n in NAMES]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self._warn("its record could not be fetched ({})".format(e))
+            return None
+        n = min(len(c) for c in columns)
+        if n < 100:
+            self._warn("its record is empty")
+            return None
+        t, a = columns[0][:n], np.stack(columns[1:], axis=1)[:n]
+        ok = np.isfinite(t) & np.isfinite(a).all(axis=1)
+        return {'t': t[ok], 'a': a[ok]}
+
+
+def _power(t, a):
+    """The squared high-passed acceleration (three axes) per sample."""
+    import numpy as np
+    rate = max((len(t) - 1) / max(float(t[-1] - t[0]), 1e-9), 1.0)
+    width = max(int(round(ENV_HIGHPASS_S * rate)), 3)
+    kernel = np.ones(width) / width
+    high = a - np.stack([np.convolve(a[:, i], kernel, mode='same') for i in range(3)], axis=1)
+    return (high ** 2).sum(axis=1)
+
+
+def _envelope(t, power, n, scale=1.0):
+    """The RMS of `power` in bins of ENV_DT from time 0 (`t` taken times `scale`), n bins."""
+    import numpy as np
+    index = np.floor(t * scale / ENV_DT).astype(int)
+    keep = (index >= 0) & (index < n)
+    total = np.bincount(index[keep], weights=power[keep], minlength=n)[:n]
+    count = np.bincount(index[keep], minlength=n)[:n]
+    return np.sqrt(total / np.maximum(count, 1))
+
+
+def _correlate(x, y):
+    """(best lag in bins of y against x, the normalised correlation there): x[i + lag] ~ y[i]."""
+    import numpy as np
+    x, y = x - x.mean(), y - y.mean()
+    size = 1 << int(math.ceil(math.log2(len(x) + len(y))))
+    cross = np.fft.irfft(np.fft.rfft(x, size) * np.conj(np.fft.rfft(y, size)), size)
+    lags = np.concatenate([cross[:len(x)], cross[size - len(y) + 1:]])
+    where = np.concatenate([np.arange(len(x)), np.arange(-len(y) + 1, 0)])
+    norm = math.sqrt(float((x ** 2).sum() * (y ** 2).sum())) or 1.0
+    k = int(np.argmax(lags))
+    return int(where[k]), float(lags[k]) / norm
+
+
+def align(data, reference):
+    """Where the phone's record lies on the run's clock: {'offset', 'scale', 'score'} so that run time = offset +
+    scale x phone time, found by correlating the envelope of the phone's high-passed record with `reference`'s (a
+    cal.Stream of a controller's motion sensor over the whole run), the scale searched over SCALE_RANGE (the phone's
+    clock runs about a percent slow); None where the two cannot be compared."""
+    import numpy as np
+    if reference is None or len(reference) < 100 or data is None:
+        return None
+    r0 = float(reference.t[0])
+    n = int((float(reference.t[-1]) - r0) / ENV_DT) + 1
+    ref = _envelope(reference.t - r0, _power(reference.t, reference.a), n)
+    power = _power(data['t'], data['a'])
+    best = None
+
+    def trial(scale):
+        nonlocal best
+        span = int(float(data['t'][-1]) * scale / ENV_DT) + 1
+        env = _envelope(data['t'], power, span, scale)
+        lag, score = _correlate(ref, env)
+        if best is None or score > best[0]:
+            best = (score, scale, lag)
+    for scale in np.linspace(SCALE_RANGE[0], SCALE_RANGE[1], 61):
+        trial(float(scale))
+    centre = best[1]
+    for scale in np.linspace(centre - 0.001, centre + 0.001, 21):
+        trial(float(scale))
+    score, scale, lag = best
+    return {'offset': r0 + lag * ENV_DT, 'scale': scale, 'score': score}
+
+
+def to_stream(data, fit):
+    """The phone's record as a cal.Stream on the run's clock (no gyro)."""
+    import numpy as np
+    return cal.Stream(fit['offset'] + fit['scale'] * data['t'], data['a'], np.zeros((len(data['t']), 3)))
+
+
+def quiet_window(stream, seconds=QUIET_S):
+    """The quietest `seconds` of a record (the sensor at rest, whatever the clock): a cal.Stream, or None."""
+    import numpy as np
+    if stream is None or len(stream) < 200:
+        return None
+    t0, t1 = float(stream.t[0]), float(stream.t[-1])
+    best = None
+    for start in np.arange(t0, t1 - seconds, 0.5):
+        cut = stream.cut(start, start + seconds)
+        level = cal.rms(cut) if len(cut) >= 96 else None
+        if level is not None and (best is None or level < best[0]):
+            best = (level, cut)
+    return None if best is None else best[1]
+
+
+def tone_line(hz, rate):
+    """(where a tone of `hz` shows at the phone's sampling `rate`, whether that is a lower bound): over half the
+    rate the tone folds, and its level there is a lower bound (the phone's own filter and the fold)."""
+    shown = cal.fold(hz, rate) if rate else hz
+    return shown, bool(rate) and hz > rate / 2.0
+
+
+def attach(rig, streams, noise, scales, rates, out=print):
+    """The phone's record, fetched and aligned, as the sensor 'phone' among `streams` / `noise` / `scales` / `rates`
+    (its rest: its quietest stretch). Returns the alignment {'offset', 'scale', 'score', 'raw'} or None (said)."""
+    phone = getattr(rig, 'phone', None)
+    if phone is None:
+        return None
+    data = phone.finish()
+    if data is None:
+        return None
+    reference = streams.get('erm') or next((s for s in streams.values() if s is not None), None)
+    fit = align(data, reference)
+    if fit is None or fit['score'] < SCORE_MIN:
+        out("  phone: its record could not be aligned with the run (correlation {}): going on without it".format(
+            'none' if fit is None else '{:.2f}'.format(fit['score'])))
+        return None
+    stream = to_stream(data, fit)
+    n = cal.noise_of(quiet_window(stream))
+    if not n:
+        out("  phone: no quiet stretch in its record: going on without it")
+        return None
+    streams['phone'], noise['phone'], scales['phone'], rates['phone'] = stream, n, cal.scale_of(n), n['rate']
+    out("  phone: {:.0f} Hz, its clock {:+.2f} % against the run's (correlation {:.2f}), noise {:.2f} mg at rest".format(
+        n['rate'] or 0.0, 100.0 * (fit['scale'] - 1.0), fit['score'], 1000.0 * n['a'] / cal.G))
+    return dict(fit, raw=data)

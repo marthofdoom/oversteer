@@ -366,13 +366,14 @@ TONE_SEARCH = 0.015              # the fitted sine's frequency is looked for thi
 TONE_TRIES = 31
 
 
-def tone(stream, hz, what='a'):
+def tone(stream, hz, what='a', search=None):
     """The RMS (three axes) of the sine of `hz` in a window, fitted on the sample times with a mean and a slope: where
     `hz` is over Nyquist this is its folded line, exactly. The controller's clock, the sensor's and the time stamps
     (hid-nintendo makes its own up from the reports' mean interval) do not agree to better than a part in a hundred
     or so, so the best fit within TONE_SEARCH of `hz` is taken (the rest is fitted the same way, so the noise it is
     compared with is as large). None where the window is too short or the fit cannot tell the sine from the mean (a
-    fold onto 0 Hz or Nyquist: clear_frequency avoids those)."""
+    fold onto 0 Hz or Nyquist: clear_frequency avoids those). `search`: the frequency range to look in (default
+    TONE_SEARCH)."""
     import numpy as np
     if stream is None or len(stream) < 16:
         return None
@@ -381,7 +382,7 @@ def tone(stream, hz, what='a'):
     span = max(float(np.ptp(t)), 1e-9)
     best = None
     for k in range(TONE_TRIES):
-        w = 2.0 * math.pi * hz * (1.0 + TONE_SEARCH * (2.0 * k / (TONE_TRIES - 1) - 1.0))
+        w = 2.0 * math.pi * hz * (1.0 + (TONE_SEARCH if search is None else search) * (2.0 * k / (TONE_TRIES - 1) - 1.0))
         basis = np.stack([np.sin(w * t), np.cos(w * t), np.ones_like(t), t / span], axis=1)
         if k == TONE_TRIES // 2 and np.linalg.cond(basis) > 20.0:
             return None
@@ -552,7 +553,7 @@ def interaction_use(entry):
                 table = []
                 for t, v in times.items():
                     try:                                         # (a key that is no number drops only itself)
-                        if number(v) and 0.0 < float(t) <= 1.0 and 0.0 < v <= KICK_MAX_S:
+                        if number(v) and 0.0 < float(t) <= 1.0 and 0.0 <= v <= KICK_MAX_S:
                             table.append((float(t), float(v)))
                     except (TypeError, ValueError):
                         pass
@@ -612,11 +613,11 @@ def kick_verdict(rows, feel=None):
     magnitude commanded: seat_shaker_process.Kick), from the experiment's rows: each {'target', 'level' (0: no kick;
     1.0), 'seconds', 'overdrive' (the time was computed for this target), 'started' (it turned and held at the target),
     'settled', 'peak' (levels in the unit of `feel`; over several starts: the settled mean, the highest peak), 't63'
-    (s from the command to 63 % of the settled level, None: not reached), and from several starts 'ran' (how many
-    ran; 'started': all of them), 'peak_mid' and 't63_sd'}.
-    A candidate is a table {target: seconds}: the overdrive times each target was given, or one fixed time at every
-    target. It is taken only where it measurably helps and is not felt as something the telemetry did not ask for,
-    judged at EVERY target it has a time for:
+    (s from the command to 63 % of the PLAIN start's settled level, None: not reached), and from several starts 'ran'
+    (how many ran; 'started': all of them), 'peak_mid' and 't63_sd'}.
+    A candidate is a rule for the times: the overdrive times each target was given, or one fixed time. Judged
+    target by target, a target gets the candidate's time only where the kick measurably helps and is not felt as
+    something the telemetry did not ask for, and 0 (no kick there) everywhere else:
       helps: a target that does not start by itself starts and holds with it ('lowers'), or 63 % of a target's level
              comes KICK_GAIN sooner ('sooner': the most over the targets, s);
       not felt: the peak stays within KICK_OVER of the level without the kick (the PLAIN starts' settled level, or
@@ -624,8 +625,9 @@ def kick_verdict(rows, feel=None):
              kicked start's own settled level is no reference, a long kick raises it), or under `feel` (the 100 mg
              threshold) where the level is small;
       never worse: a target that runs every time by itself still runs every time with it.
-    Of the candidates that pass, the one with the least total time. Returns ({'times': {target: s}, 'level': 1.0,
-    'kind', 'lowers', 'sooner'} or None, why)."""
+    The candidate that helps the most targets (then the least time in all) is taken, as {target: seconds} over every
+    target tested: the synth reads between the targets linearly, so a 0 is where the kick ends. Returns ({'times':
+    {target: s}, 'level': 1.0, 'kind', 'lowers', 'sooner'} or None, why)."""
     plain = {r['target']: r for r in rows if not r['level']}
     kicked = [r for r in rows if r['level']]
     candidates = {}
@@ -633,46 +635,49 @@ def kick_verdict(rows, feel=None):
         candidates.setdefault(('fixed', r['seconds']), {})[r['target']] = r
         if r.get('overdrive'):
             candidates.setdefault(('overdrive', None), {})[r['target']] = r
-    # (a table needs a time for every target that runs by itself: one that skips a target is no candidate for the motor)
-    candidates = {k: g for k, g in candidates.items() if {t for t, b in plain.items() if b['started']} <= set(g)}
     if not candidates or not plain:
         return None, "not measured"
     passed, felt, useless, stopped = [], 0, 0, 0
-    for (kind, _s), group in sorted(candidates.items(), key=lambda kv: sum(r['seconds'] for r in kv[1].values()) / len(kv[1])):
-        lowers, sooner, ok, stops = False, 0.0, True, False
+    for (kind, _s), group in candidates.items():
+        times, lowers, sooner = {t: 0.0 for t in plain}, False, 0.0
         for target, r in group.items():
             base = plain.get(target)
             if base is None:
                 continue
             by_itself = base['started']
             if by_itself and not r['started']:                  # (a kick that stops a target from running is a failure)
-                stops = True
+                stopped += 1
                 continue
             if not r['started']:
+                useless += 1
                 continue
             allowed = KICK_OVER * max(base['settled'] or 0.0, (base.get('peak_mid', base['peak']) or 0.0) if by_itself else 0.0)
             if r['peak'] is not None and r['peak'] > allowed and not (feel and r['peak'] < feel):
-                ok = False
+                felt += 1
+                continue
+            gain = 0.0
             if not base.get('ran', 1 if by_itself else 0):      # (it never ran by itself, and runs every time with the kick)
-                lowers = True
-            elif by_itself and r['t63'] is not None and base['t63'] is not None:
-                # (sooner by more than the two means' spreads)
-                sooner = max(sooner, base['t63'] - r['t63'] - (base.get('t63_sd') or 0.0) - (r.get('t63_sd') or 0.0))
-        if stops:
-            stopped += 1
-        elif not ok:
-            felt += 1
-        elif lowers or sooner >= KICK_GAIN:
-            passed.append({'times': {t: r['seconds'] for t, r in group.items()}, 'level': 1.0, 'kind': kind, 'lowers': lowers, 'sooner': sooner})
-        else:
-            useless += 1
+                lowers_here = True
+            else:
+                lowers_here = False
+                if by_itself and r['t63'] is not None and base['t63'] is not None:
+                    # (sooner by more than the two means' spreads)
+                    gain = base['t63'] - r['t63'] - (base.get('t63_sd') or 0.0) - (r.get('t63_sd') or 0.0)
+            if lowers_here or gain >= KICK_GAIN:
+                times[target] = r['seconds']
+                lowers, sooner = lowers or lowers_here, max(sooner, gain)
+            else:
+                useless += 1
+        helped = [t for t, v in times.items() if v > 0.0]
+        if helped:
+            passed.append(({'times': times, 'level': 1.0, 'kind': kind, 'lowers': lowers, 'sooner': sooner}, len(helped), sum(times.values())))
     if passed:
-        best = passed[0]
+        best = min(passed, key=lambda c: (-c[1], c[2]))[0]
         return best, "{}{}{}".format("starts a level that does not start by itself" if best['lowers'] else "",
                                      "; " if best['lowers'] and best['sooner'] >= KICK_GAIN else "",
                                      "63 % comes {:.0f} ms sooner".format(1000.0 * best['sooner']) if best['sooner'] >= KICK_GAIN else "")
-    return None, "no kick: {} of {} overshoot (a bump nobody asked for), {} stop a target running, {} neither lower the start nor bring 63 % {:.0f} ms sooner".format(
-        felt, len(candidates), stopped, useless, 1000.0 * KICK_GAIN)
+    return None, "no kick: {} overshoot (a bump nobody asked for), {} stop a target running, {} neither lower the start nor bring 63 % {:.0f} ms sooner".format(
+        felt, stopped, useless, 1000.0 * KICK_GAIN)
 
 
 TRUST_HZ = 100.0                 # Hz up to which a motion sensor's level is taken as absolute: over it the sensors' own low-pass
@@ -750,7 +755,7 @@ def noise_of(stream, pieces=6):
             'rate': sample_rate(stream), 'n': len(stream)}
 
 
-def tone_noise(stream, hz, piece_s):
+def tone_noise(stream, hz, piece_s, search=None):
     """The noise a fitted sine of `hz` must clear in a window of `piece_s`: the largest fit over the rest cut in
     pieces that long (a fit over the whole rest averages the noise down, by the root of how many times longer it is).
     None where no piece can be fitted."""
@@ -758,7 +763,7 @@ def tone_noise(stream, hz, piece_s):
         return None
     t0, t1 = float(stream.t[0]), float(stream.t[-1])
     pieces = max(int((t1 - t0 + 1e-6) / piece_s), 1)
-    fits = [tone(stream.cut(t0 + i * piece_s, t0 + (i + 1) * piece_s + (1e-6 if i == pieces - 1 else 0.0)), hz)
+    fits = [tone(stream.cut(t0 + i * piece_s, t0 + (i + 1) * piece_s + (1e-6 if i == pieces - 1 else 0.0)), hz, search=search)
             for i in range(pieces)]
     fits = [f for f in fits if f is not None]
     return max(fits) if fits else None

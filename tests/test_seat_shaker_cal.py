@@ -1655,7 +1655,7 @@ def _gentle(holds, most=0.8):
             on += seconds
             i += 1
         if on:
-            assert on <= run.MAX_ON and i < len(holds) and holds[i][0] >= on - 1e-9
+            assert on <= run.MAX_ON + max(run.KICK_SECONDS) + 1e-9 and i < len(holds) and holds[i][0] >= on - 1e-9
         i += 1
 
 
@@ -1676,7 +1676,7 @@ def test_interact_measures_how_the_actuators_add_and_when_they_start(tmp_path):
     assert "gentle" not in text and "Keep the chair empty" in head and "seed 7" in head and '40 Hz (played' in text
     assert [l[:5] for l in lines if l.startswith('[')] == ['[1/5]', '[2/5]', '[3/5]', '[4/5]', '[5/5]'] and any(l.startswith("Done playing after") for l in lines)
     assert sum(line.startswith('  -> ') for line in lines) >= 7      # a verdict for each
-    assert 180.0 <= found['seconds'] <= 270.0 and found['duty'] < run.DUTY_NEAR and found['repeats'] == 3
+    assert 300.0 <= found['seconds'] <= 420.0 and found['duty'] < run.DUTY_NEAR and found['repeats'] == 3
     _gentle(rig.holds)
     assert 0.7 <= max(side[1] for *_r, side in rig.holds if side) <= 0.9 < 1.0       # LRA at 0.7-0.9, under the cap
     assert max(a for _s, a, _b, _side in rig.holds if a < 1.0) <= 0.8 and any('Hz, 0.9 s' not in l and l.startswith('  ') and ' Hz (played ' in l for l in lines)       # the sweep
@@ -1687,20 +1687,23 @@ def test_interact_measures_how_the_actuators_add_and_when_they_start(tmp_path):
     assert order[2] - order[0] > 2
     other = FakeRig(tau=(0.16, 0.12), full=(2.0, 3.0))
     run.interact(other, lambda line: None, seed=8)
-    fixed = lambda holds: sorted(str(h) for h in holds if not (1.0 in h[1:3] and h[0] not in run.KICK_SECONDS + (run.KICK_ON,)))      # (an overdrive's time is measured)
+    fixed = lambda holds: sorted(str(h) for h in holds if any(h[1:]) and h[0] in (run.INTERACT_ON, run.INTERACT_STEP, run.SWEEP_S))      # (the driven holds before the kick-starts, whose overdrive times are measured)
     assert other.holds != rig.holds and fixed(other.holds) == fixed(rig.holds)      # another order, the same bursts
     # the kick-start: every motor's rows and a verdict
     for motor in cal.MOTORS:
         kick = found['kick'][motor]
         target = run.KICK_TARGETS[motor][-1]
         assert all(r['n'] == 3 for r in kick['rows']) and kick['why'] and kick['spin']['full'] and kick['spin']['overdrive']
-        assert len(kick['rows']) == len(run.KICK_TARGETS[motor]) * (1 + len(run.KICK_SECONDS)) + len(kick['spin']['overdrive'])
+        assert len(kick['rows']) == len(run.KICK_TARGETS[motor]) * (1 + len(run.KICK_SECONDS)) + len([v for v in kick['spin']['overdrive'].values() if v not in run.KICK_SECONDS])
         plain = next(r for r in kick['rows'] if r['target'] == target and not r['level'])
         hard = next(r for r in kick['rows'] if r['target'] == target and r['level'] == 1.0 and r['seconds'] == 0.2)
         assert plain['started'] and hard['t63'] < plain['t63'] and hard['peak'] > plain['peak']       # sooner, and a bump
         od = next(r for r in kick['rows'] if r['overdrive'] and r['target'] == target)
         assert od['level'] == 1.0 and 0.02 <= od['seconds'] <= cal.KICK_MAX_S and od['overshoot'] is not None and od['t63'] < plain['t63']
         assert kick['start'] == min(r['target'] for r in kick['rows'] if not r['level'] and r['started'])
+    # every kick burst holds the target long enough for the plain motor to settle (its settled level is the reference)
+    assert sum(1 for h in rig.holds if h[0] == run.KICK_ON and (h[1] in (0.3, 0.45) or h[2] in (0.6, 0.8))) >= 3 * 6 * 2 and run.KICK_ON >= 1.5
+    assert all(r['overshoot'] is None or isinstance(r['overshoot'], float) for m in cal.MOTORS for r in found['kick'][m]['rows'])
     stall = next(r for r in found['kick']['strong']['rows'] if r['target'] == 0.30 and not r['level'])
     assert stall['ran'] == 0 and not stall['started']                 # (this chair's motor does not hold 0.30, kicked or not)
     assert {r['target'] for r in found['kick']['weak']['rows']} == {0.6, 0.8}      # the weak motor is tried where it runs
@@ -1747,14 +1750,21 @@ def test_the_kick_verdict_needs_a_gain_beyond_the_spread_and_no_bump():
     # it starts the low level and holds it, without a bump: taken, the shortest total, as a table of times
     use, why = cal.kick_verdict(plain + [row(0.30, 0.04, 3, 60.0, 70.0, 0.05), row(0.45, 0.04, 3, 150.0, 160.0, 0.110),
                                          row(0.30, 0.06, 3, 60.0, 90.0, 0.03), row(0.45, 0.06, 3, 150.0, 170.0, 0.060)], 100.0)
-    assert use['times'] == {0.30: 0.04, 0.45: 0.04} and use['lowers'] and use['level'] == 1.0 and 'does not start by itself' in why
+    assert use['times'] == {0.30: 0.06, 0.45: 0.06} and use['lowers'] and use['level'] == 1.0 and 'does not start by itself' in why     # (the one that helps most targets)
+    # a target the kick does not help gets no kick (0 s), and the table keeps it as the point where the kick ends
+    use, _why = cal.kick_verdict(plain + [row(0.30, 0.04, 3, 60.0, 70.0, 0.05), row(0.45, 0.04, 3, 150.0, 160.0, 0.110)], 100.0)
+    assert use['times'] == {0.30: 0.04, 0.45: 0.0}
+    # one that starts by itself and is only a little sooner, with +17 % at the peak (the weak motor's 0.8): 0, while 0.6 is started
+    weak = [row(0.6, 0.0, 0, 33.0, 38.0, None), dict(row(0.8, 0.0, 3, 42.0, 46.0, 0.118, 0.005), peak_mid=46.0)]
+    use, _why = cal.kick_verdict(weak + [row(0.6, 0.2, 3, 39.0, 45.0, 0.096), row(0.8, 0.2, 3, 49.0, 57.0, 0.108, 0.005)], 100.0)
+    assert use['times'] == {0.6: 0.2, 0.8: 0.0}
     # sooner, but within the spread: not taken; clearly sooner: taken
     assert cal.kick_verdict(plain + [row(0.45, 0.04, 3, 150.0, 160.0, 0.090, 0.010)], 100.0)[0] is None
     use, why = cal.kick_verdict(plain + [row(0.45, 0.04, 3, 150.0, 160.0, 0.060, 0.010)], 100.0)
     assert use['sooner'] == pytest.approx(0.045) and not use['lowers'] and '45 ms sooner' in why
     # a bump over 15 % of the level (and over the feel threshold): never, however much sooner
     use, why = cal.kick_verdict(plain + [row(0.45, 0.06, 3, 150.0, 200.0, 0.020)], 100.0)
-    assert use is None and '1 of 1 overshoot' in why
+    assert use is None and '1 overshoot' in why
     # under the feel threshold a peak is not felt; a motor that ran only sometimes by itself was not 'lowered'
     assert cal.kick_verdict([row(0.30, 0.0, 3, 20.0, 21.0, 0.100), row(0.30, 0.02, 3, 20.0, 60.0, 0.040)], 100.0)[0] is not None
     assert cal.kick_verdict([row(0.30, 0.0, 1, 20.0, 21.0, None), row(0.30, 0.02, 3, 20.0, 22.0, 0.040)], 100.0)[0] is None
@@ -1770,11 +1780,14 @@ def test_the_kick_verdict_needs_a_gain_beyond_the_spread_and_no_bump():
     good = [row(0.6, 0.07, 3, 100.0, 108.0, 0.100, od=True), row(0.8, 0.12, 3, 200.0, 210.0, 0.100, od=True)]
     use, _why = cal.kick_verdict(two + good, 100.0)
     assert use['kind'] == 'overdrive' and use['times'] == {0.6: 0.07, 0.8: 0.12}
-    assert cal.kick_verdict(two + good[:1], 100.0)[0] is None        # (a table without a time for a target that runs is no candidate)
-    assert cal.kick_verdict(two + [good[0], row(0.8, 0.12, 3, 200.0, 260.0, 0.100, od=True)], 100.0)[0] is None
+    assert cal.kick_verdict(two + good[:1], 100.0)[0]['times'] == {0.6: 0.07, 0.8: 0.0}        # (no time for a target: no kick there)
+    use, _why = cal.kick_verdict(two + [good[0], row(0.8, 0.12, 3, 200.0, 260.0, 0.100, od=True)], 100.0)
+    assert use['times'] == {0.6: 0.07, 0.8: 0.0}                       # (a bump at 0.8: no kick there, and it is not read as one that helps)
+    assert cal.kick_verdict(two[1:] + [row(0.8, 0.12, 3, 200.0, 260.0, 0.100, od=True)], 100.0)[0] is None
     # a kick that stops a target running is a failure, not a skipped row
-    use, why = cal.kick_verdict(two + [good[0], row(0.8, 0.12, 0, 5.0, 8.0, None, od=True)], 100.0)
-    assert use is None and '1 stop a target running' in why
+    use, why = cal.kick_verdict(two[1:] + [row(0.8, 0.12, 0, 5.0, 8.0, None, od=True)], 100.0)
+    assert use is None and '0 stop' not in why and 'stop a target running' in why
+    assert cal.kick_verdict(two + [good[0], row(0.8, 0.12, 0, 5.0, 8.0, None, od=True)], 100.0)[0]['times'] == {0.6: 0.07, 0.8: 0.0}
     # why no start is held, for the log
     assert "motor already turning only +5 ms" in cal.delay_why({'delay': {'gap': 0.03, 'running': 0.005}})
     assert "was not measured" in cal.delay_why({'delay': {'gap': 0.03}})
@@ -1881,6 +1894,10 @@ def test_the_synth_uses_the_measured_laws_delay_and_fill():
     rising = sp.Kick(((0.45, 0.06), (0.8, 0.13)))
     assert [rising.step(m, t) for m, t in ((0.0, 0.0), (0.45, 0.01), (0.8, 0.02), (0.8, 0.1), (0.8, 0.13), (0.8, 0.15))] == [0.0, 1.0, 1.0, 1.0, 1.0, 0.8]    # (the longest asked so far holds)
     assert rising.step(0.8, 0.25) == 0.8                              # (a later rise starts no kick)
+    # a table that ends in 0 s (a target that needs no kick): the kick tapers between the points, and none from there up
+    taper = sp.Kick(((0.6, 0.2), (0.8, 0.0)))
+    assert [taper.seconds(m) for m in (0.5, 0.6, 0.7, 0.8, 0.9)] == pytest.approx([0.0, 0.2, 0.1, 0.0, 0.0])
+    assert [sp.Kick(((0.6, 0.2), (0.8, 0.0))).step(m, 0.0) for m in (0.9,)] == [0.9]
     # a magnitude that falls ends the kick at the time for the magnitude then (now, if that is past)
     falling = sp.Kick(((0.45, 0.06), (0.8, 0.13)))
     assert [falling.step(m, t) for m, t in ((0.0, 0.0), (0.8, 0.01), (0.45, 0.03), (0.45, 0.05), (0.45, 0.07))] == [0.0, 1.0, 1.0, 1.0, 0.45]    # (till 0.06)
