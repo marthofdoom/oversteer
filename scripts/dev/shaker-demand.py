@@ -67,9 +67,9 @@ def amplitudes(path, seconds, raw):
             if value > 0.02:
                 parts_seen[part].append(value)
         waves, gains_ = synth.render_parts(n), ss.part_gains(synth.parts, ss.SPLIT_HZ)
-        mix = [[sum(gains_[p][k] * waves[p][i] for p in names) for i in range(n)]
-               for names in (ss.ENGINE_PARTS, ss.TRACTION_PARTS) for k in (0, 1)]
-        low = ss.route_magnitudes(xo.feed_split(*mix), 'low')
+        mix = [[sum(gains_[p][k] * waves[p][i] for p in ss.ENGINE_PARTS) for i in range(n)] for k in (0, 1)]
+        mix += ss.pad_traction(gains_, waves, n)
+        low = ss.route_magnitudes(xo.feed_split(*mix), 'low', xo.own)
         if raw:                                           # (the pad's power mix before its min(., 1))
             low = [math.sqrt(2.0 * (xo.p[i] + xo._pt[i])) for i in (0, 1)]
             low = ss.route_magnitudes(tuple(low), 'low')

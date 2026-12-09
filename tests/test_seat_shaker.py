@@ -396,6 +396,58 @@ def test_a_slide_rises_from_zero_at_the_peak_to_near_full_by_1_3_units_without_a
     assert low > 0.9 and high == 0.0                               # the Switch's high share is under minor_fade's floor
 
 
+def _pad_waves(synth, seconds=1.0):
+    waves = synth.render_parts(int(seconds * synth.rate))
+    return waves['pad_strong'], waves['pad_weak']
+
+
+def test_the_pads_own_levels_rise_from_zero_at_the_peak_and_are_clear_by_1_5_units():
+    levels = [ss.pad_level(1.0 + i / 100.0) for i in range(300)]
+    assert levels[0] == 0.0 and levels == sorted(levels) and max(b - a for a, b in zip(levels, levels[1:])) < 0.05
+    assert ss.pad_level(1.5) >= 0.85 and ss.pad_level(1.1) < 0.4          # a clear event is near max, a gentle one modest
+    assert ss.weak_drive(0.2) == 0.0 and ss.weak_drive(0.35) == 0.75 and ss.weak_drive(1.0) == 1.0
+    assert ss.route_magnitudes((0.6, 0.4), 'low', 0.9) == (0.6, 0.9)
+
+
+def test_a_spin_plays_both_pad_motors_and_leads_over_a_slide():
+    synth = ss.Synth()
+    wheelspin = dict(rpm=6000.0, throttle=1.0, speed=20.0, drivetrain='rwd', slip_kind='normalised', slip_ratio=(0.0, 0.0, 3.0, 3.0))
+    synth.update(frame(**wheelspin, slip_angle=(1.1,) * 4))
+    strong, weak = _pad_waves(synth)
+    assert max(strong) > 1.0 and max(weak) > 0.8 and synth.target['pad_slide'] == 0.0     # the spin leads: the slide is not summed
+    synth = ss.Synth()
+    synth.update(frame(rpm=3000.0, speed=30.0, slip_angle=(2.0,) * 4, slip_kind='normalised'))
+    strong, weak = _pad_waves(synth)
+    assert max(weak) == 0.0 and synth.target['pad_slide'] == 1.0
+
+
+def test_a_lock_shudders_at_the_lock_cycle_full_depth_up_to_3_hz_shallower_above():
+    def depth(rate):
+        synth = ss.Synth()
+        synth.update(frame(rpm=3000.0, brake=1.0, speed=30.0, slip_kind='normalised', slip_ratio=(-3.0,) * 4))
+        synth.motion['lock_rate'] = rate
+        synth.render_parts(200)
+        strong, _ = _pad_waves(synth, 1.0)
+        env = [max(abs(x) for x in strong[i:i + 20]) for i in range(0, len(strong) - 20, 20)]
+        return 1.0 - min(env) / max(env)
+    assert depth(None) < 0.05 and depth(2.0) > 0.9 and 0.1 < depth(15.0) < 0.35
+
+
+def test_the_slides_rhythm_is_the_axles_load_hop_and_steady_without_one():
+    import math
+    synth = ss.Synth()
+    z = []
+    for i in range(400):
+        load = 3000.0 * (1.0 + 0.3 * math.sin(2 * math.pi * 1.5 * i * 0.01))
+        synth._clock += 0.01
+        synth.update(frame(rpm=3000.0, speed=30.0, tyre_slip_angle=(0.5, 0.5, 0.1, 0.1), tyre_load=(load, load, 3000.0, 3000.0)))
+        z.append(synth.rhythm['slide'])
+    assert min(z[200:]) < 0.55 and max(z[200:]) > 0.95                # it follows the hop
+    steady = ss.Synth()
+    steady.update(frame(rpm=3000.0, speed=30.0, tyre_slip_angle=(0.5, 0.5, 0.1, 0.1)))
+    assert steady.rhythm['slide'] == 1.0
+
+
 def _units(**kw):
     kw.setdefault('car', 'rbr/unknown')
     return ss.Synth._derived_angle_units(ss.Frame(ss.frame_of(frame(**kw))))

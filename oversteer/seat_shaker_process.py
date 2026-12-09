@@ -1349,9 +1349,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 rows = range(n)
                 engine_low = [sum(gains[p][0] * waves[p][i] for p in ss.ENGINE_PARTS) for i in rows]
                 engine_high = [sum(gains[p][1] * waves[p][i] for p in ss.ENGINE_PARTS) for i in rows]
-                traction_low = [sum(gains[p][0] * waves[p][i] for p in ss.TRACTION_PARTS) for i in rows]
-                traction_high = [sum(gains[p][1] * waves[p][i] for p in ss.TRACTION_PARTS) for i in rows]
-                amplitudes = xo_mapper.feed_split(engine_low, engine_high, traction_low, traction_high)
+                traction_low, traction_high, traction_weak = ss.pad_traction(gains, waves, n)
+                amplitudes = xo_mapper.feed_split(engine_low, engine_high, traction_low, traction_high, traction_weak)
             else:
                 amplitudes = mapper.feed(synth.render(n))
             if use_hd and hd is None and now - (hd_checked if 'hd' in pads else failed.get('hd', -1e9)) > 2.0:
@@ -1468,9 +1467,11 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             shares, sent = {}, {}                            # pad -> what its guards did this pass; -> what was written to it
             for pid, pad in list(pads.items()):
                 try:
-                    a = ss.route_magnitudes(amplitudes, hd_route if pid == 'hd' else erm_route)   # ('hd': the Switch as a plain pad)
+                    a = ss.route_magnitudes(amplitudes, hd_route if pid == 'hd' else erm_route, xo_mapper.own if xo_mapper is not None and pid != 'hd' else 0.0)   # ('hd': the Switch as a plain pad)
                     scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
                     m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i], slope, pad.feel, pad.knee, pad.xmax) for i in (0, 1)]
+                    if pid != 'hd' and erm_route == 'low':          # (beside the Switch: the weak motor plays the spin's own, in its top quarter)
+                        m[1] = ss.weak_drive(a[1] * scale)
                     m = [k.step(v, now) if k else v for k, v in zip(getattr(pad, 'kicks', None) or (None, None), m)]
                     cold = cold or (pid != 'hd' and m[0] > 0.0 and not on[0])      # (its strong motor starts from off)
                     on[:] = [v > 0.0 for v in m]

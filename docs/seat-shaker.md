@@ -114,6 +114,23 @@ much of the time each motor is on, and where traction fires (launch, braking, cr
 ratios, the class counts, the amplitudes, how many shifts rang; `--shifts` lists each). Log
 `~/.cache/seat-shaker-check/latest.log`.
 
+## The pad's own events: spin, lock and slide
+
+Where a pad plays beside the Switch controller, the Switch keeps its tread-frequency shares of spin and lock (hundreds of
+Hz: the pad's low share of them is nearly nothing), and the pad plays the three apart on its own motors, in addition, at the
+same scale (`pad_level`: 0 at the peak slip, 0.86 at 1.5 units; the strong motor's wave is `PAD_GAIN` x the level, because
+the response curve reaches its top only at the demand's top). Only the strongest plays (`Synth._lead`, 1.2 x hysteresis), so
+they never sum to mush. Each has the car's own rhythm, from telemetry (no fixed pattern):
+- **Wheelspin** (strong + weak motor): the level follows the driven wheels' slip itself (wheel surface speed minus real
+  speed; ACR `tyre_slip_ratio`, Forza `slip_ratio`, RBR's wheel turning), so the glimpses of grip, where the slip drops as the
+  tyre hooks up, and the re-spins after are the motor's. The weak motor is only reliable in its top quarter: from a spin of
+  1.1 units it is driven at 0.75, rising to 1.0 with the spin, never between 0 and 0.75 (`weak_drive`).
+- **Lock** (strong motor): modulated at the measured lock cycle (`motion['lock_rate']`, ABS or pumping, 4 to 25 Hz): full depth
+  up to 3 Hz (`LOCK_FULL_HZ`, the strong motor's rise), shallower above (depth 3 / rate); steady where no cycle is measured.
+- **Slide** (strong motor): the sliding axle's load hop (stick-slip) from `tyre_load` (ACR, RBR, Forza), else `susp_vel`,
+  `susp`, `susp_norm`; band-passed 0.5 to 3 Hz (`HOP_BAND`), dips the level by up to `HOP_DEPTH` where the axle is
+  unloaded; steady where a game sends none. Its carrier is the strong motor's own 42 Hz, so the pad takes 93 % of it.
+
 ## Gear changes and throttle reversals
 
 Only what the telemetry shows happened is played (`docs/seat-shaker-physics.md` has the inventory and each part's evidence).

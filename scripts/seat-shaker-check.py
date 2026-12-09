@@ -142,12 +142,13 @@ class Shared:
         if not n:
             return
         waves, gains = synth.render_parts(n), ss.part_gains(synth.parts, ss.SPLIT_HZ)
-        mix = [[sum(gains[p][k] * waves[p][i] for p in names) for i in range(n)]
-               for names in (ss.ENGINE_PARTS, ss.TRACTION_PARTS) for k in (0, 1)]
-        amplitudes = ss.route_magnitudes(self.xo.feed_split(*mix), 'low')
+        mix = [[sum(gains[p][k] * waves[p][i] for p in ss.ENGINE_PARTS) for i in range(n)] for k in (0, 1)]
+        mix += ss.pad_traction(gains, waves, n)
+        amplitudes = ss.route_magnitudes(self.xo.feed_split(*mix), 'low', self.xo.own)
         parts = synth.parts
         wanted = [ss.ErmMapper.magnitude(a, self.on[i], rig.starts[i], rig.curves[i], rig.slope, rig.feel)
                   for i, a in enumerate(amplitudes)]
+        wanted[1] = ss.weak_drive(amplitudes[1])          # (the weak motor plays the spin's own, in its top quarter)
         self.on[:] = [v > 0.0 for v in wanted]
         if wanted[0] > 0.0 and rig.curves[0] and rig.slope:        # under its knee: on the line every actuator shares
             knee = 1.0 + ss.KNEE * (ss.curve_top(rig.curves[0], rig.feel) - 1.0)

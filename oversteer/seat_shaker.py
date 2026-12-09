@@ -208,6 +208,7 @@ TRACTION_HZ = {'spin': 38.0, 'lock': 17.0, 'abs': 14.0, 'slide': 42.0, 'road': 6
 ENGINE_PARTS = ('engine', 'clunk', 'surge')
 TRACTION_PARTS = ('spin', 'lock', 'abs', 'slide', 'road')
 PARTS = ENGINE_PARTS + TRACTION_PARTS
+PAD_PARTS = ('pad_strong', 'pad_weak')      # the pad's own events: waves for its strong and its weak motor (render_parts)
 TREAD = 0.030                    # m: a road tyre's tread pitch; assumed (about 64 blocks round 1.9 m), not from a checked source
 BELIEVABLE = 20.0                # Hz: a tread frequency under this (hardly any speed) is not used
 CLUNK_HZ = 32.0                  # the driveline's torque step (gear change, lash)
@@ -218,7 +219,7 @@ SURGE_TAU = 0.45                 # s: 2 to 3 visible cycles
 FIELDS = ('rpm', 'max_rpm', 'idle_rpm', 'throttle', 'brake', 'gear', 'speed', 'drivetrain', 'cylinders', 'torque',
           'running', 'handbrake', 'wheel_rot', 'wheels_speed', 'slip_ratio', 'slip_kind', 'slip_angle',
           'tyre_slip_angle', 'tyre_slip_ratio', 'combined_slip', 'surface_rumble', 'abs_active', 'car', 'yaw_rate', 'steer',
-          'clutch', 'accel', 'game', 'vel', 'tyre_contact', 'steps')
+          'clutch', 'accel', 'game', 'vel', 'tyre_contact', 'steps', 'susp', 'susp_norm', 'tyre_load', 'susp_vel', 'susp_forces')
 
 
 _LOCKS = {}
@@ -357,6 +358,27 @@ SLIP_MAX = 100.0
 # A slide is felt as a slide, not a hint of one: its level rises five times as fast past the peak as the spin's and lock's
 # slip_target (full at 1.3 units, not 2.5), from 0 at the peak with no step, so the pad's strong motor plays it near max
 SLIDE_RISE = 5.0
+# The pad's own events (the DualShock plays the three apart; the Switch keeps its tread-frequency shares of spin and lock): each
+# one's level from its slip in units of the peak is 1 - exp(-(x - 1) / PAD_TAU) (0 at the peak, 0.86 at 1.5 units), and the
+# rhythm on it is the car's: the slip itself (spin), the lock cycle (lock), the axle's load or travel hop (slide).
+PAD_TAU = 0.25
+PAD_GAIN = 1.3                               # the strong motor's wave over the level: the response curve reaches its top only at the demand's top (1.0)
+PAD_STRONG_HZ, PAD_WEAK_HZ = 42.0, 45.0      # the motors' own frequencies (strong 27-42, weak 33-56): carriers of the pad's events
+PAD_WEAK_ON, PAD_WEAK_TOP = 0.35, 0.75       # the weak motor is used in its top quarter only: a spin from this level (1.1 units) drives it at 0.75, rising to 1.0, never between 0 and 0.75
+LOCK_FULL_HZ = 3.0                           # the strongest rate the strong motor renders at full depth (rise 280 ms to 63 %)
+HOP_BAND = (0.5, 3.0)                        # Hz: the slide's load/travel fluctuation the strong motor can render
+HOP_DEPTH = 0.6                              # the deepest dip of a slide's level with the axle unloaded
+
+
+def weak_drive(level):
+    """The pad's weak motor's magnitude for the spin's level 0..1 (route_magnitudes' `own`): 0 under PAD_WEAK_ON, else
+    PAD_WEAK_TOP rising to 1.0 with the level (the motor is only reliable in its top quarter)."""
+    return PAD_WEAK_TOP + (1.0 - PAD_WEAK_TOP) * (min(level, 1.0) - PAD_WEAK_ON) / (1.0 - PAD_WEAK_ON) if level >= PAD_WEAK_ON else 0.0
+
+
+def pad_level(x):
+    """A pad event's level 0..1 from its slip in units of the peak."""
+    return 1.0 - math.exp(-(x - 1.0) / PAD_TAU) if x > 1.0 else 0.0
 
 
 def slip_target(x):
@@ -828,10 +850,15 @@ class Synth:
         # targets (set by update), the smoothed values (moved by render)
         self.engine_hz = 0.0               # Hz: the firing frequency now
         self.target = {'hz': 0.0, 'engine': 0.0, 'spin': 0.0, 'lock': 0.0, 'abs': 0.0, 'slide': 0.0, 'road': 0.0}
+        self.target.update({'pad_spin': 0.0, 'pad_lock': 0.0, 'pad_slide': 0.0})
         self._now = dict(self.target)
+        self._lead = None                  # which event the pad plays now (spin, lock, slide): the strongest, with hysteresis
+        self.rhythm = {'spin': 1.0, 'lock': 1.0, 'slide': 1.0}      # the pad's rhythm factors now (diagnostics)
+        self._hop = {'last': 0.0, 'lo': [0.0] * 4, 'mid': [0.0] * 4, 'mean': [None] * 4, 'rms': 0.0, 'z': 0.0, 'have': False}
+        self._lock_phase = 0.0
         self.idleness = 0.0
         self.limiter = False
-        self._phase = {'engine': 0.0, 'spin': 0.0, 'lock': 0.0, 'abs': 0.0, 'lope': 0.0, 'limit': 0.0}
+        self._phase = {'engine': 0.0, 'spin': 0.0, 'lock': 0.0, 'abs': 0.0, 'lope': 0.0, 'limit': 0.0, 'pad_s': 0.0, 'pad_w': 0.0, 'lock_mod': 0.0}
         self._noise = 0x2545F491
         self._lp = 0.0
         self.traction = {'spin': 0.0, 'lock': 0.0, 'slide': 0.0}      # the last update's units of peak (diagnostics)
@@ -1023,10 +1050,60 @@ class Synth:
         t['spin'] = slip_target(spin) * TRACTION_PEAK
         t['lock'] = slip_target(lock) * TRACTION_PEAK * 0.8
         t['slide'] = slip_target(1.0 + SLIDE_RISE * (slide - 1.0)) * TRACTION_PEAK * 0.7 if slide > 1.0 else 0.0
+        hop = self._hop_rhythm(s)
+        self.rhythm['slide'] = 1.0 - HOP_DEPTH * _sat(0.5 - 0.25 * hop) if hop is not None else 1.0
+        # The pad plays the strongest of the three, each its own way (a mix of them would be mush): levels by pad_level
+        levels = {'spin': pad_level(spin), 'lock': pad_level(lock), 'slide': pad_level(1.0 + SLIDE_RISE * (slide - 1.0))
+                  if slide > 1.0 else 0.0}
+        lead = max(levels, key=levels.get)
+        if self._lead is None or levels[self._lead] <= 0.0 or levels[lead] > 1.2 * levels[self._lead]:
+            self._lead = lead if levels[lead] > 0.0 else None
+        lead = self._lead
+        t['pad_spin'] = levels['spin'] if lead == 'spin' else 0.0
+        t['pad_lock'] = levels['lock'] if lead == 'lock' else 0.0
+        t['pad_slide'] = 1.0 if lead in (None, 'slide') else 0.0
+        t['slide'] *= self.rhythm['slide']
         t['abs'] = 0.5 if getattr(s, 'abs_active', None) is True else 0.0
         rumble = _worst(getattr(s, 'surface_rumble', None)) if isinstance(getattr(s, 'surface_rumble', None), (tuple, list)) \
             else _num(getattr(s, 'surface_rumble', None))
         t['road'] = _sat(abs(rumble or 0.0)) * 0.35 * _sat(((v or 0.0) - 1.0) / 5.0)
+
+    def _hop_rhythm(self, s):
+        """The sliding axle's vertical rhythm (the stick-slip and hop under a slide), as a signed z (about -3..3, 0 at its
+        own rms): the sum of the two wheels' load over their mean (tyre_load: ACR, RBR, FH; susp_forces: RBR's strut force), else
+        their suspension's velocity or travel (susp_vel, susp, susp_norm), band-passed to HOP_BAND (what the strong
+        motor renders). The axle is the one with the larger slip angle. None where the game sends none of them or no slip
+        angle (the slide stays steady)."""
+        h = self._hop
+        for name in ('tyre_load', 'susp_forces', 'susp_vel', 'susp', 'susp_norm'):
+            ch = getattr(s, name, None)
+            if isinstance(ch, (tuple, list)) and len(ch) == 4 and all(_num(c) is not None for c in ch):
+                break
+        else:
+            h['have'] = False
+            return None
+        dt = self._clock - h['last']
+        h['last'] = self._clock
+        angles = getattr(s, 'tyre_slip_angle', None) or getattr(s, 'slip_angle', None)
+        if not isinstance(angles, (tuple, list)) or len(angles) != 4 or None in angles:
+            axle = (0, 1, 2, 3)                                   # (RBR sends no slip angle: all four wheels)
+        else:
+            axle = (0, 1) if abs(angles[0]) + abs(angles[1]) >= abs(angles[2]) + abs(angles[3]) else (2, 3)
+        if dt <= 0.0 or dt > 0.5 or not h['have']:
+            h['have'] = True
+            for i in range(4):
+                h['mean'][i], h['lo'][i], h['mid'][i] = ch[i], 0.0, 0.0
+            return None
+        band, a_lo, a_mid = 0.0, 1.0 - math.exp(-dt * 2.0 * math.pi * HOP_BAND[1]), 1.0 - math.exp(-dt * 2.0 * math.pi * HOP_BAND[0])
+        for i in axle:
+            h['mean'][i] += (ch[i] - h['mean'][i]) * (1.0 - math.exp(-dt / 2.0))
+            x = (ch[i] - h['mean'][i]) / abs(h['mean'][i]) if name in ('tyre_load', 'susp_forces') and h['mean'][i] else ch[i] - h['mean'][i]
+            h['lo'][i] += (x - h['lo'][i]) * a_lo                 # (the band: below 3 Hz, minus below 0.5 Hz)
+            h['mid'][i] += (x - h['mid'][i]) * a_mid
+            band += h['lo'][i] - h['mid'][i]
+        h['rms'] += (band * band - h['rms']) * (1.0 - math.exp(-dt / 3.0))
+        h['z'] = max(-3.0, min(3.0, band / math.sqrt(h['rms']))) if h['rms'] > 1e-18 else 0.0
+        return h['z']
 
     def _lock_cycle(self, lock):
         """The rate (Hz) at which a braked wheel locks and is released again (ABS, or the driver's own pumping), from
@@ -1183,7 +1260,7 @@ class Synth:
         """{part: wave}: the same n points as render() split into the engine, the gear clunk, the surge and each traction
         part (spin, lock, abs, slide, road), each at its level: for an output that weighs each part by its own
         frequency (the pad beside the Switch controller)."""
-        split = {k: [] for k in PARTS}
+        split = {k: [] for k in PARTS + PAD_PARTS}
         self._render(n, False, split)
         return split
 
@@ -1197,14 +1274,18 @@ class Synth:
         tau = 2.0 * math.pi
         out, seat, pedals = [], [], []
         amp_sum = 0.0
+        rate = self.motion.get('lock_rate')                       # the lock cycle: at most LOCK_FULL_HZ at full depth, faster shallower
+        lock_hz, lock_depth = (rate, min(1.0, LOCK_FULL_HZ / rate)) if rate else (0.0, 0.0)
+        self.rhythm['lock'] = 1.0 - lock_depth * 0.5
         w = ZONE_WEIGHTS
         el, tl = self.engine_level, self.traction_level
         for _ in range(n):
-            for key in ('engine', 'spin', 'lock', 'abs', 'slide', 'road'):
+            for key in ('engine', 'spin', 'lock', 'abs', 'slide', 'road', 'pad_spin', 'pad_lock', 'pad_slide'):
                 now[key] += (tgt[key] - now[key]) * k
             now['hz'] += (tgt['hz'] - now['hz']) * kf
             hz = min(now['hz'], 0.45 * self.rate)
-            for key, f in (('engine', hz), ('spin', 38.0), ('lock', 17.0), ('abs', 14.0), ('lope', 2.7), ('limit', 11.0)):
+            for key, f in (('engine', hz), ('spin', 38.0), ('lock', 17.0), ('abs', 14.0), ('lope', 2.7), ('limit', 11.0),
+                           ('pad_s', PAD_STRONG_HZ), ('pad_w', PAD_WEAK_HZ), ('lock_mod', lock_hz)):
                 ph[key] = (ph[key] + tau * f * dt) % tau
             amp = now['engine']
             if self.idleness > 0.0:
@@ -1237,8 +1318,11 @@ class Synth:
             traction = spin + lock + absw + slide + road
             out.append(engine * el + traction * tl)
             if split is not None:
-                for key, value in (('engine', base * el), ('clunk', clunk * el), ('surge', surge * el), ('spin', spin), ('lock', lock), ('abs', absw), ('slide', slide), ('road', road)):
+                for key, value in (('engine', base * el), ('clunk', clunk * el), ('surge', surge * el), ('spin', spin), ('lock', lock), ('abs', absw), ('slide', slide * now['pad_slide']), ('road', road)):
                     split[key].append(value if key in ENGINE_PARTS else value * tl)
+                lm = 1.0 - lock_depth * 0.5 * (1.0 - math.cos(ph['lock_mod'])) if lock_depth else 1.0
+                split['pad_strong'].append(PAD_GAIN * (now['pad_spin'] + now['pad_lock'] * lm) * math.sin(ph['pad_s']) * tl)
+                split['pad_weak'].append(now['pad_spin'] * math.sin(ph['pad_w']) * tl)
             if zones:
                 for i, dest in ((0, seat), (1, pedals)):
                     dest.append(el * (w['engine'][i] * base + w['clunk'][i] * clunk + w['surge'][i] * surge)
@@ -1331,6 +1415,15 @@ def content_hz(parts, split=SPLIT_HZ):
     return at
 
 
+def pad_traction(gains, waves, n):
+    """(low, high, weak) traction waves for the pad's two motors: each traction part by its share (part_gains), and the pad's
+    own events (spin: both motors; lock: the strong one, at the lock cycle; slide: the strong one, by the slide part at
+    its low share) added in power; `weak` is the pad's own weak-motor content alone (feed_split's own_weak)."""
+    low = [sum(gains[p][0] * waves[p][i] for p in TRACTION_PARTS) + waves['pad_strong'][i] for i in range(n)]
+    high = [sum(gains[p][1] * waves[p][i] for p in TRACTION_PARTS) for i in range(n)]
+    return low, high, waves['pad_weak']
+
+
 def part_gains(parts, split=SPLIT_HZ, clunk_high=False):
     """{part: (low device gain, high device gain)} for two outputs that share the content by frequency. Each part's level
     is split linearly (low(f), high(f), f its own frequency), and the device that carries the smaller share of THAT part
@@ -1350,11 +1443,12 @@ def part_gains(parts, split=SPLIT_HZ, clunk_high=False):
     return out
 
 
-def route_magnitudes(magnitudes, route='full'):
+def route_magnitudes(magnitudes, route='full', own=0.0):
     """An ERM pad's (strong, weak) magnitudes for its place among the outputs: 'full' unchanged, 'low' only the strong
-    (heavy, slow) motor, which reproduces the content under the crossover, 'high' only the weak one."""
+    (heavy, slow) motor, which reproduces the content under the crossover (and `own`, the pad's own events, on the weak
+    one), 'high' only the weak one."""
     strong, weak = magnitudes
-    return (strong, 0.0) if route == 'low' else (0.0, weak) if route == 'high' else (strong, weak)
+    return (strong, own) if route == 'low' else (0.0, weak) if route == 'high' else (strong, weak)
 
 
 class ErmMapper:
@@ -1368,6 +1462,8 @@ class ErmMapper:
 
     def __init__(self, rate=RATE, split=SPLIT_HZ, window=0.04):
         self.rate, self.split, self._pt = rate, split, [0.0, 0.0]
+        self._pw = 0.0                  # the pad's own weak-motor events' power (feed_split's `own`)
+        self.own = 0.0                  # and its amplitude: what the pad's weak motor plays beside another output (route 'low')
         self.k = 1.0 - math.exp(-1.0 / (window * rate))
         self.low = (_Biquad(split, rate, False), _Biquad(split, rate, False))
         self.high = (_Biquad(split, rate, True), _Biquad(split, rate, True))
@@ -1377,15 +1473,18 @@ class ErmMapper:
 
     GLIDE_OCTAVES_PER_S = 2.0           # the crossover moves at most this fast (glide_split)
 
-    def feed_split(self, low_block, high_block, traction_low, traction_high):
+    def feed_split(self, low_block, high_block, traction_low, traction_high, own_weak=None):
         """Two outputs share the content by frequency. `low_block` and `high_block`: the engine-like parts (each already
         faded for its device) through the crossover's low and high filters; `traction_low` and `traction_high`: the
         traction parts weighted and faded per part (they bypass the filters), their power added to the strong and the
-        weak motor. (strong, weak) amplitudes 0..1; the ERM motor power is the sum of the parts' powers."""
+        weak motor. `own_weak`: the pad's own events for its weak motor (pad_traction), kept apart (`own`: their amplitude)
+        for route_magnitudes. (strong, weak) amplitudes 0..1; the ERM motor power is the sum of the parts' powers."""
         k, p = self.k, self.p
         pl, ph = self._pt
         l1, l2, h1, h2 = self.low[0], self.low[1], self.high[0], self.high[1]
-        for x, y, tl, th in zip(low_block, high_block, traction_low, traction_high):
+        pw = self._pw
+        for x, y, tl, th, ow in zip(low_block, high_block, traction_low, traction_high, own_weak or [0.0] * len(low_block)):
+            pw += (ow * ow - pw) * k
             low = l2(l1(x))
             high = h2(h1(y))
             p[0] += (low * low - p[0]) * k
@@ -1393,6 +1492,8 @@ class ErmMapper:
             pl += (tl * tl - pl) * k
             ph += (th * th - ph) * k
         self._pt = [pl, ph]
+        self._pw = pw
+        self.own = min(math.sqrt(2.0 * pw), self.cap)
         return min(math.sqrt(2.0 * (p[0] + pl)), self.cap), min(math.sqrt(2.0 * (p[1] + ph)), self.cap)
 
     def set_split(self, split):
