@@ -75,6 +75,11 @@ G = 9.80665
 DETECT = 2.0                     # x the largest noise seen at rest: a vibration that is there
 SCALE_RANGE = (0.7, 1.4)         # a gravity reading outside this is not a sensor's scale (it moved, or it is broken): 1 then
 TONE_DETECT = 3.0                # the same for a fitted sine (its noise is far smaller, and its spread larger)
+SNR_MIN = 10.0                   # x a sensor's own noise (amplitude: an RMS against the rest's RMS, a fitted sine against the
+                                 # same fit on the rest): a reading is used as a NUMBER (stored, or decided on) only from here.
+                                 # Under it it is "not measurable at this level". DETECT and TONE_DETECT only say that
+                                 # something still moves (silence after a step, a line that left its fit): never a level.
+                                 # (2026-12-08: at gentle levels the Switch's own sensor read 1 mg of its actuators on 1.2 mg of noise.)
 ENVELOPE_S = 0.06                # s: the running RMS a rise and a fall are timed on
 BAD_ALIAS_HZ = 10.0              # a drive frequency this near a fold onto 0 Hz or onto Nyquist is moved (clear_frequency)
 HARMONIC_HZ = 4.0                # a harmonic that folds this near the tone itself cannot be told from it (a 0.3 s window)
@@ -735,6 +740,19 @@ def tone_noise(stream, hz, piece_s):
     return max(fits) if fits else None
 
 
+def snr(value, noise):
+    """A reading over the noise it is read on (amplitudes); None where either is missing or the noise is 0."""
+    if value is None or not noise or noise <= 0.0:
+        return None
+    return value / noise
+
+
+def measurable(value, noise):
+    """Whether a reading may be used as a number: SNR_MIN x the noise or more."""
+    ratio = snr(value, noise)
+    return ratio is not None and ratio >= SNR_MIN
+
+
 def above(value, floor):
     """A measured RMS with the noise's power taken off (0 where it is under it)."""
     return math.sqrt(max(value * value - floor * floor, 0.0))
@@ -844,23 +862,28 @@ def feel_reference(scales):
 def erm_motor(steps, noise, repeat=None):
     """One ERM motor from its steps, each {'m', 'own', 'own_g', 'far', 'hz', 'sure', 'rise', 'fall', 'clunk'} (RMS
     values as measured; None where that sensor is missing), and the sensors' noise ({'own': noise_of, 'far': ...}).
-    Returns the motor's entry: 'turns' (the smallest step from which every larger one shows above the noise; None: it
-    never showed), 'start' (the magnitude that delivers FEEL_MG at the seat, between two steps; 'turns' where it is
+    Returns the motor's entry: 'turns' (the smallest step from which every larger one is measurable: SNR_MIN x the
+    sensor's noise at rest; None: it never was), 'start' (the magnitude that delivers FEEL_MG at the seat, between two steps; 'turns' where it is
     over that already or it never gets there, the latter with no curve: 'flags'), 'reached' (the first step at or over
     FEEL_MG), 'curve' ((magnitude, mg at the seat) from the start up), 'steps' (each with 'seat'), 'sensors' (those
-    the seat's level is from: the ones the motor shows on at its top step) and 'full'."""
+    the seat's level is from: the ones the motor is measurable on at its top step) and 'full'. A reading under
+    SNR_MIN x its sensor's noise is no number: its 'own_net' / 'far_net' is None ('own_snr', 'far_snr' say how far
+    it was), and a step where one of those sensors has none has no seat level and is not on the curve."""
     own, far = noise.get('own'), noise.get('far')
     scales = {k: scale_of(n) for k, n in (('own', own), ('far', far)) if n}
     rows = []
     for step in sorted(steps, key=lambda s: s['m']):
         seen = False
         if own and step.get('own') is not None:
-            seen = step['own'] > DETECT * own['a_max'] or (step.get('own_g') or 0.0) > DETECT * own['g_max']
+            seen = measurable(step['own'], own['a'])
         elif far and step.get('far') is not None:
-            seen = step['far'] > DETECT * far['a_max']
+            seen = measurable(step['far'], far['a'])
+        clear = {k: bool(n) and step.get(k) is not None and measurable(step[k], n['a']) for k, n in (('own', own), ('far', far))}
         rows.append(dict(step, seen=bool(seen),
-                         own_net=above(step['own'], own['a']) if own and step.get('own') is not None else None,
-                         far_net=above(step['far'], far['a']) if far and step.get('far') is not None else None))
+                         own_snr=snr(step.get('own'), own['a']) if own else None,
+                         far_snr=snr(step.get('far'), far['a']) if far else None,
+                         own_net=above(step['own'], own['a']) if clear['own'] else None,
+                         far_net=above(step['far'], far['a']) if clear['far'] else None))
     turns = None
     for row in reversed(rows):                          # the smallest step from which every larger one shows too
         if not row['seen']:
@@ -910,24 +933,27 @@ def erm_motor(steps, noise, repeat=None):
 def hd_point(ladder, noise_tone):
     """One frequency of the Switch's ladder: `ladder` is [(amplitude, {sensor: fitted RMS or None})], `noise_tone`
     {sensor: the same fit on the rest}. Returns {'gain': {sensor: response per unit of amplitude, a line through 0
-    over the steps that show; None where none does}, 'seen_from': the smallest amplitude from which every step shows on
-    some sensor, 'detect': {sensor: the amplitude at which the line clears the noise}}."""
+    over the steps that are measurable (SNR_MIN x the tone's noise); None where fewer than two are}, 'seen_from': the
+    smallest amplitude from which every step is measurable on some sensor, 'detect': {sensor: the amplitude at which
+    the line clears SNR_MIN x the noise}, 'snr': {sensor: the top step's fit over the noise}}."""
     sensors = sorted({s for _a, views in ladder for s in views})
     gain, detect = {}, {}
     for s in sensors:
         floor = (noise_tone or {}).get(s) or 0.0
-        seen = [(a, v[s]) for a, v in ladder if v.get(s) is not None and v[s] > TONE_DETECT * floor and v[s] > 0.0]
+        seen = [(a, v[s]) for a, v in ladder if v.get(s) is not None and v[s] >= SNR_MIN * floor and v[s] > 0.0]
         if len(seen) >= 2:
             gain[s] = sum(a * r for a, r in seen) / sum(a * a for a, _r in seen)
-            detect[s] = TONE_DETECT * floor / gain[s] if gain[s] > 0.0 else None
+            detect[s] = SNR_MIN * floor / gain[s] if gain[s] > 0.0 else None
         else:
             gain[s], detect[s] = None, None
     seen_from = None
     for a, views in sorted(ladder, reverse=True):
-        if not any(v is not None and v > TONE_DETECT * ((noise_tone or {}).get(s) or 0.0) for s, v in views.items()):
+        if not any(v is not None and v > 0.0 and v >= SNR_MIN * ((noise_tone or {}).get(s) or 0.0) for s, v in views.items()):
             break
         seen_from = a
-    return {'gain': gain, 'seen_from': seen_from, 'detect': detect}
+    top = max(ladder, key=lambda row: row[0])[1] if ladder else {}
+    return {'gain': gain, 'seen_from': seen_from, 'detect': detect,
+            'snr': {s: snr(top.get(s), (noise_tone or {}).get(s)) for s in sensors}}
 
 
 NONLINEAR = 0.1                  # a response this far under the line through the steps before it: no longer linear
@@ -939,6 +965,7 @@ LINEAR_STEPS = 3                 # steps that show before the line through them 
 def hd_onset(rows, floor_tone, floor_rms, spread=None):
     """The amplitude from which the actuators' response is no longer linear at one frequency, or None while it is.
     `rows`: [(amplitude, fitted sine RMS, whole RMS)] of one sensor, rising; `floor_tone`, `floor_rms`: the rest's.
+    A step counts only where its sine is measurable (SNR_MIN x `floor_tone`).
     Linear: the sine grows with the amplitude (within NONLINEAR, or 3 x `spread`, the controller's repeat spread, where
     that is more, of the line through the steps before it) and what
     there is beside the sine (harmonics and knocks: they fold, but their power stays in the whole RMS) stays the
@@ -959,7 +986,7 @@ def hd_onset(rows, floor_tone, floor_rms, spread=None):
             if line - sine > max(under * line, TONE_DETECT * floor_tone) \
                     or (rest > DETECT * floor_rms and beside > usual + BESIDE):
                 return amp
-        if sine > TONE_DETECT * floor_tone and sine > 0.0:
+        if sine >= SNR_MIN * floor_tone and sine > 0.0:        # (a step is on the line only as a number: measurable)
             seen.append((amp, sine, beside))
     return None
 
@@ -1184,3 +1211,153 @@ def store(results, pair=None, now=None):
     data['pending'] = pending
     save(data)
     return data
+
+
+# -- a mouse as a vibration sensor (a developer's aid: scripts/dev-sensor-mouse.sh, docs/dev/sensor-mouse.md) --
+
+MOUSE_RATE = 1000.0              # Hz a full-speed USB mouse with a 1 ms interval reports at: nothing folds under 500 Hz
+MOUSE_CPI = 800                  # counts per inch assumed where the mouse does not say and none is given
+INCH = 0.0254
+
+
+def mouse_stream(times, xs, ys, cpi, t0, t1):
+    """A mouse's reports as a Stream on an even MOUSE_RATE grid from t0 to t1: `a` its position in metres (x, y, 0:
+    the counts summed, each 1 / cpi inch; held between reports, a mouse that does not move sends none), `g` the
+    counts that came in each cell (x, y, 0). `times`, `xs`, `ys`: each report's time and counts. So rms() of it is
+    a displacement and tone() the sine of a frequency in it, as for a motion sensor's acceleration."""
+    import numpy as np
+    n = max(int((t1 - t0) * MOUSE_RATE), 0)
+    grid = t0 + np.arange(n) / MOUSE_RATE
+    times = np.asarray(times, float)
+    moved = np.stack([np.asarray(xs, float), np.asarray(ys, float)], axis=1).reshape(-1, 2)
+    total = np.concatenate([np.zeros((1, 2)), np.cumsum(moved, axis=0)])
+    position = total[np.searchsorted(times, grid, side='right')]
+    counts = np.diff(np.concatenate([total[np.searchsorted(times, grid[:1] if n else [], side='left')], position]), axis=0) if n else np.zeros((0, 2))
+    zero = np.zeros((n, 1))
+    return Stream(grid, np.concatenate([position * INCH / cpi, zero], axis=1), np.concatenate([counts, zero], axis=1))
+
+
+def accel_of(displacement, hz):
+    """The acceleration (the unit of `displacement` per s2) of a sine of `hz` with that displacement: (2 pi f)^2 d."""
+    return (2.0 * math.pi * hz) ** 2 * displacement
+
+
+def mouse_figures(cut, hz=None):
+    """What a mouse saw in a window (a mouse_stream's cut): {'counts': counts per second (both axes, either way),
+    'um': the RMS of its displacement in micrometres about a straight line, 'tone_um': the RMS of the sine of `hz`
+    fitted to the displacement, 'accel': that sine's acceleration in m/s2 RMS, (2 pi f)^2 x its displacement}; None
+    for what cannot be said (too few samples, no `hz`)."""
+    import numpy as np
+    out = {'counts': None, 'um': None, 'tone_um': None, 'accel': None}
+    if cut is None or len(cut) < 16:
+        return out
+    span = max(float(cut.t[-1] - cut.t[0]) + 1.0 / MOUSE_RATE, 1e-9)
+    out['counts'] = float(np.abs(cut.g).sum()) / span
+    level = rms(cut)
+    out['um'] = None if level is None else level * 1e6
+    if hz:
+        fitted = tone(cut, hz)
+        if fitted is not None:
+            out['tone_um'], out['accel'] = fitted * 1e6, accel_of(fitted, hz)
+    return out
+
+
+def attenuation(hz, imu_tone, mouse_accel):
+    """How much of a vibration of `hz` a motion sensor reads against the mouse, the reference above TRUST_HZ: the
+    sensor's fitted sine over the mouse's acceleration (a = (2 pi f)^2 d from its fitted sine), both RMS in m/s2.
+    1.0: it reads it as it is; 0.1: it reads a tenth. None where either has none. Both have to be measurable
+    (SNR_MIN) by the caller: this does the division only."""
+    if not hz or not imu_tone or not mouse_accel or mouse_accel <= 0.0:
+        return None
+    return imu_tone / mouse_accel
+
+
+def attenuation_curve(points):
+    """The per-sensor curve from [(hz, sensor, ratio)]: {sensor: [(hz, median ratio, n)]} by rising frequency (a
+    frequency measured more than once gives its median), the table a per-IMU-model correction would ship as."""
+    import statistics
+    grouped = {}
+    for hz, sensor, ratio in points:
+        if ratio is not None:
+            grouped.setdefault(sensor, {}).setdefault(round(hz, 1), []).append(ratio)
+    return {s: [(hz, statistics.median(v), len(v)) for hz, v in sorted(by.items())] for s, by in grouped.items()}
+
+
+def mouse_cross(mouse_tone_m, imu_tone, hz, cpi):
+    """A mouse's scale from a vibration both it and a motion sensor saw as a sine of `hz` (under TRUST_HZ, where the
+    sensor's level is absolute): the sensor's acceleration RMS `imu_tone` is a displacement of a / (2 pi f)^2, the
+    mouse's fitted sine `mouse_tone_m` (metres at `cpi`) so many counts. Returns {'um_per_count', 'cpi'} that would
+    make the two agree, or None where either saw nothing. It holds only as far as both sit on the same moving part."""
+    if not mouse_tone_m or not imu_tone or not hz or not cpi:
+        return None
+    counts = mouse_tone_m * cpi / INCH
+    metres = imu_tone / (2.0 * math.pi * hz) ** 2
+    return {'um_per_count': metres / counts * 1e6, 'cpi': INCH / (metres / counts)}
+
+
+# -- a drive played back through the shaker's own process (seat_shaker_calrun.replay) --
+
+EVENT_LEVEL = 0.05               # a part of the synth at this level or more is there
+EVENT_QUIET = 0.4                # s a part was under that before, for its coming to be an event
+EVENT_BEFORE = (0.35, 0.05)      # s before an event: what the seat did without it
+EVENT_AFTER = 0.5                # s after it its peak is looked for in
+EVENT_RISE = 1.5                 # x the level before: the seat shows it
+EVENT_PARTS = ('thump', 'spin', 'lock', 'abs', 'slide')
+
+
+def replay_events(rows, marks=()):
+    """The events of a played stretch, in order: [(t, name)]. From the trace's rows ({'t', 'parts'}): each coming of
+    a part of EVENT_PARTS (at EVENT_LEVEL or more after EVENT_QUIET under it; 'thump' is the gear change's clunk),
+    and `marks` ((t, name): what the telemetry itself said, the gear changes) as they are."""
+    events, last_on = list(marks), {}
+    for row in rows:
+        for part in EVENT_PARTS:
+            level = (row.get('parts') or {}).get(part) or 0.0
+            if level >= EVENT_LEVEL:
+                if row['t'] - last_on.get(part, -1e9) >= EVENT_QUIET:
+                    events.append((row['t'], part))
+                last_on[part] = row['t']
+    return sorted(events)
+
+
+def event_seen(stream, t, floor):
+    """What a sensor saw of an event at `t`: {'before': the RMS of EVENT_BEFORE, 'peak': the largest running RMS
+    (ENVELOPE_S) within EVENT_AFTER, 'delay': s from `t` to it, 'snr': the peak over the sensor's noise at rest
+    `floor`, 'shows': the peak is measurable (SNR_MIN) and EVENT_RISE x the level before}; None: too few samples.
+    All with the noise's power taken off."""
+    import numpy as np
+    times, envelope = _envelope(stream, t - EVENT_BEFORE[0], t + EVENT_AFTER, floor or 0.0)
+    if times is None:
+        return None
+    after, before = (times >= t), (times < t - EVENT_BEFORE[1])
+    if not after.any() or not before.any():
+        return None
+    k = int(np.argmax(np.where(after, envelope, -1.0)))
+    level, peak = float(np.sqrt(np.mean(envelope[before] ** 2))), float(envelope[k])
+    ratio = snr(peak, floor)
+    return {'before': level, 'peak': peak, 'delay': float(times[k] - t), 'snr': ratio,
+            'shows': bool(ratio is not None and ratio >= SNR_MIN and peak >= EVENT_RISE * level)}
+
+
+def replay_seconds(rows, t0, t1):
+    """What the shaker's process commanded in each whole second from t0 to t1, from its trace's rows: [{'t': s from
+    t0, 'pads': {output: [mean strong, mean weak, the largest of either]}, 'hd': [mean low amplitude, mean high, the
+    largest] or None, 'parts': {part: mean level}, 'hz': the engine's mean frequency, 'n': passes}]."""
+    out = []
+    for k in range(int(t1 - t0)):
+        mine = [r for r in rows if t0 + k <= r['t'] < t0 + k + 1]
+        n = max(len(mine), 1)
+        pads = {}
+        for row in mine:
+            for pid, (strong, weak) in (row.get('pads') or {}).items():
+                acc = pads.setdefault(pid, [0.0, 0.0, 0.0])
+                acc[0] += strong / n
+                acc[1] += weak / n
+                acc[2] = max(acc[2], strong, weak)
+        sides = [r['hd'] for r in mine if r.get('hd')]
+        hd = [sum(s[1] for s in sides) / n, sum(s[3] for s in sides) / n, max(max(s[1], s[3]) for s in sides)] if sides else None
+        names = sorted({p for r in mine for p in (r.get('parts') or {}) if p != 'hz'})
+        out.append({'t': k, 'pads': pads, 'hd': hd, 'n': len(mine),
+                    'parts': {p: sum((r.get('parts') or {}).get(p) or 0.0 for r in mine) / n for p in names},
+                    'hz': sum((r.get('parts') or {}).get('hz') or 0.0 for r in mine) / n})
+    return out

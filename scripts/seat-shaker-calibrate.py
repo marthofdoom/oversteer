@@ -3,10 +3,21 @@
 oversteer/seat_shaker_cal.py the analysis and the stored file).
 
     scripts/seat-shaker-calibrate.py [--list] [--check [--interact] | --interact | --check-first | --no-check] [--pad NAME] [--no-pad] [--no-hd] [--no-store]
+    scripts/seat-shaker-calibrate.py --replay [CAPTURE] [--replay-from S] [--replay-seconds S]   (or --replay --capture PATH --start S --seconds N)
+    (a developer's third sensor with any of them: --mouse VID:PID [--mouse-cpi N], docs/dev/sensor-mouse.md)
 
---check: the check a calibration needs first, about 20 s, gentle, nothing stored: both sensors at rest (rate, noise,
-gravity), the pad's strong motor at 0.30, 0.45, 0.60 and its weak at 0.45, 0.70, the Switch at about 60, 120, 160
-and 250 Hz at 0.4 through the daemon's relay (the path the shaker plays), then PASS or FAIL per item: the Switch's input
+Every reading is logged with its SNR (over its sensor's noise at rest) and used as a number only at 10 or more
+(seat_shaker_cal.SNR_MIN); under it it is "not measurable at this level".
+--replay: what a drive delivers, about 80 s, chair empty, nothing stored. A strength ladder at the levels a drive
+plays (each motor at 0.45, 0.6, 0.8; the Switch at 160 Hz, a low and a high frequency at 0.4, 0.7, 0.9), then 45 s of
+a capture (default: the newest; from 4 s before its first launch from a standstill) fed to the seat shaker's own
+process with the app's settings, as in a game, while both sensors record: per second what was commanded per output
+and per part against the mg at each sensor, and per event (gear change, clunk, spin, lock, slide) whether the seat
+shows it, its peak and its delay. Raw samples and the commanded stream: replay-<date>.npz beside the log.
+--check: the check a calibration needs first, about 35 s, nothing stored: both sensors at rest (rate, noise,
+gravity), the pad's strong motor at 0.30, 0.45, 0.60, 0.80 and its weak at 0.45, 0.60, 0.80, the Switch at about 60,
+120, 160 and 250 Hz at 0.4 and up to 0.9 through the daemon's relay (the path the shaker plays), then PASS or FAIL
+per item: each actuator has a step a sensor measures (SNR 10), the Switch's input
 reports kept coming, no sensor overruns, silence after every step, the controllers hidden, their lights off. A
 calibration starts only within ten minutes of a passed check (--check-first runs both; --no-check overrides).
 --interact (after a passed check; --check --interact runs both): about 3 minutes, chair empty, every burst three times
@@ -28,5 +39,16 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from oversteer.seat_shaker_calrun import main  # noqa: E402
 
+
+def tools():
+    """What --replay takes from the analysis scripts: the captures' reader and the app's folders."""
+    from types import SimpleNamespace
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import ffb_benchmark
+    import ffb_tools
+    return SimpleNamespace(walk=ffb_benchmark._walk, capture_path=ffb_tools.capture_path, captures_dir=ffb_tools.captures_dir,
+                           config_dir=ffb_tools.config_dir)
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(main(tools=tools))

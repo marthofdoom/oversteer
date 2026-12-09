@@ -53,7 +53,7 @@ PR_SET_PDEATHSIG = 1
 PR_SET_NAME = 15
 
 CHILD_CODE = ("import sys, pickle, base64; sys.path[:] = pickle.loads(base64.b64decode(sys.argv[1])); "
-              "from oversteer.seat_shaker_process import _child_entry; _child_entry(int(sys.argv[2]), int(sys.argv[3]))")
+              "from oversteer.seat_shaker_process import _child_entry; _child_entry(int(sys.argv[2]), int(sys.argv[3]), *sys.argv[4:5])")
 
 
 # -- the pad --
@@ -708,7 +708,10 @@ class PadOutput:
 class ShakerProcess:
     """What the GUI holds: settings in, samples in (offer), nothing out. A child exists only while enabled."""
 
-    def __init__(self, executable=None):
+    def __init__(self, executable=None, trace=None, output=None):
+        # `trace`: a file the process writes what it commands to, pass by pass (Trace: the calibration's --replay);
+        # `output`: where its log goes instead of this process's (a file object)
+        self._trace, self._output = trace, output
         self._lock = threading.Lock()
         self._test_lock, self._test_id = threading.Lock(), 0       # one Test at a time; its request number
         # enabled, pad name, engine %, traction %, output (the older single choice), sink, the output set
@@ -886,9 +889,10 @@ class ShakerProcess:
         import subprocess
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         argv = [self._executable, '-c', CHILD_CODE, base64.b64encode(pickle.dumps(list(sys.path))).decode(),
-                str(child.fileno()), str(os.getpid())]
+                str(child.fileno()), str(os.getpid())] + ([self._trace] if self._trace else [])
         try:
-            proc = subprocess.Popen(argv, pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL, close_fds=True)
+            proc = subprocess.Popen(argv, pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL, close_fds=True,
+                                    stdout=self._output, stderr=self._output)
         except OSError:
             logging.exception("Seat shaker: could not start the process")
             parent.close()
@@ -1082,9 +1086,31 @@ def _share_log(logged, key, short):
     return logged
 
 
-def _child_entry(fd, parent):
+class Trace:
+    """What the loop commanded, pass by pass, one JSON line each, for the calibration's --replay to set against what
+    the sensors saw: the time (this machine's monotonic clock, the sensors' too), the synth's parts (each one's level
+    and the engine's frequency), the crossover in force, each pad's (strong, weak) as written to it, the Switch's
+    (low Hz, amplitude, high Hz, amplitude) as written or None, and its watch's scale. Never in the app: only a
+    process started with a trace file writes one."""
+
+    def __init__(self, path):
+        self._file = open(path, 'w')
+
+    def row(self, now, parts, split, pads, side, scale):
+        import json
+        self._file.write(json.dumps({'t': now, 'parts': parts, 'split': split, 'pads': pads,
+                                     'hd': list(side) if side is not None else None, 'scale': scale}) + '\n')
+
+    def close(self):
+        try:
+            self._file.close()
+        except OSError:
+            pass
+
+
+def _child_entry(fd, parent, trace=None):
     sock = socket.socket(fileno=fd)
-    _child_main(sock, parent)
+    _child_main(sock, parent, trace=Trace(trace) if trace else None)
 
 
 def _open_hd(candidate, opener, raw_opener=None):
@@ -1102,13 +1128,14 @@ def _hd_candidate(device):
 
 
 def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=None, hd_opener=None, hd_finder=None,
-                gate=None, motion_opener=None):
+                gate=None, motion_opener=None, trace=None):
     """The child's loop until EOF, SIGTERM or the GUI's death; the motors are stopped on the way out.
     Devices are opened through `gate` (seat_shaker_gate.Gate: the proxy daemon's descriptor where it hides the
     controller, the node itself otherwise), which also writes the controllers' lights. The loop never waits for the
     daemon: an output is opened on the pass after the gate has its answer (`want`), tried again GATE_WAIT later until
     then. `opener` (the tests') opens them instead, and then there is no gate unless one is given
-    (`motion_opener`: theirs for the Switch's motion sensor, in place of the output's own descriptor)."""
+    (`motion_opener`: theirs for the Switch's motion sensor, in place of the output's own descriptor). `trace`: a
+    Trace that is told what each pass wrote to the outputs."""
     _prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
     _prctl(PR_SET_NAME, b'countersteer-shaker')
     if parent and os.getppid() != parent:
@@ -1408,7 +1435,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                             back = side[1] * math.sqrt(1.0 - hd_scale * hd_scale) * transfer(pad.transfer, side[0])
                             break
                     side = (side[0], side[1] * hd_scale, side[2], side[3] * hd_scale)
-            shares = {}                                      # pad -> what its guards did this pass
+            shares, sent = {}, {}                            # pad -> what its guards did this pass; -> what was written to it
             for pid, pad in list(pads.items()):
                 try:
                     a = ss.route_magnitudes(amplitudes, hd_route if pid == 'hd' else erm_route)   # ('hd': the Switch as a plain pad)
@@ -1424,6 +1451,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     if info['engaged']:
                         shares[pid] = (pad, info)
                     pad.set(m[0], m[1], now)
+                    sent[pid] = (m[0], m[1])
                     far = math.hypot(far, *(ss.curve_response(c, v) if c else 0.0 for c, v in zip(pad.far, m)))
                 except OSError as e:                  # unplugged: the other outputs play on
                     logging.warning("Seat shaker: %s lost: %s", pad.path, e)
@@ -1460,9 +1488,13 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     hd.close()
                     hd, failed['hd'] = None, now
                     reasons['hd'] = "Lost: {}.".format(e.strerror or e)
+            if trace is not None:
+                trace.row(now, dict(synth.parts), split_now, sent, side if hd is not None else None, hd_scale)
     except (SystemExit, KeyboardInterrupt):
         pass
     finally:
+        if trace is not None:
+            trace.close()
         if hd_watch is not None:
             hd_watch.close()                            # (the sensor's fuzz put back, while the output still holds the node)
         if hd is not None:

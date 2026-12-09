@@ -2010,3 +2010,29 @@ def test_pad_output_off_reaches_the_motors_whenever_the_kernels_tick_comes():
     dev = Memless()
     out = sp.PadOutput(dev.path, opener=lambda path: dev)
     assert out.set(0.0, 0.0, now=99.0) is False and not dev.uploads and not dev.writes
+
+
+def test_the_process_writes_a_trace_of_what_it_commanded_only_when_asked_to(monkeypatch, tmp_path):
+    """The calibration's --replay reads what the process wrote to the outputs, pass by pass: the real loop (synth,
+    routing, guards, PadOutput) with a fake device, a Trace beside it; without one nothing is written."""
+    import json
+    s = ('s', ss.frame_of(frame(rpm=6000.0, throttle=1.0, max_rpm=7000.0)))
+    devices = []
+
+    def opener(path):
+        devices.append(FakeDev(path, 'pad', (ecodes.FF_RUMBLE,)))
+        return devices[-1]
+    path = str(tmp_path / 'trace.jsonl')
+    trace = sp.Trace(path)
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'controller', None), s], 0.5, opener=opener, trace=trace)
+    rows = [json.loads(line) for line in open(path) if line.strip()]
+    assert rows and all({'t', 'parts', 'split', 'pads', 'hd', 'scale'} <= set(row) for row in rows)
+    assert any(row['pads'] and any(max(v) > 0.0 for v in row['pads'].values()) for row in rows)      # (what was written to the pad)
+    assert any(row['parts'].get('engine') for row in rows) and all(row['hd'] is None for row in rows)
+    assert [row['t'] for row in rows] == sorted(row['t'] for row in rows)
+    assert trace._file.closed                                                 # (closed on the way out)
+    devices.clear()
+    _run_child(monkeypatch, [('cfg', True, None, 100, 100, 'controller', None), s], 0.2, opener=opener)    # no trace: as the app runs it
+    assert devices and not os.path.exists(str(tmp_path / 'other.jsonl'))
+    proc = sp.ShakerProcess(trace='x.jsonl')
+    assert proc._trace == 'x.jsonl' and sp.ShakerProcess()._trace is None

@@ -7,6 +7,7 @@ import math
 import os
 import re
 import struct
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -133,13 +134,13 @@ FEEL = 10.0 / 1000.0 * cal.G                                          # the smal
 
 
 def test_erm_motor_finds_the_start_and_a_rising_curve():
-    noise = {'own': {'a': 0.02, 'a_max': 0.025, 'g': 0.1, 'g_max': 0.12}, 'far': None}
-    quiet, loud = 0.021, lambda m: 0.02 + 3.0 * (m - 0.2) ** 2
+    noise = {'own': {'a': 0.002, 'a_max': 0.0025, 'g': 0.1, 'g_max': 0.12}, 'far': None}
+    quiet, loud = 0.0021, lambda m: 0.02 + 3.0 * (m - 0.2) ** 2      # (a reading counts at 10 x the noise: 0.02)
     steps = [{'m': m, 'own': quiet if m < 0.35 else loud(m), 'own_g': 0.1, 'far': None, 'hz': None} for m in
              (0.1, 0.2, 0.3, 0.325, 0.35, 0.375, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)]
     steps[1]['own'] = 0.2                                             # a knock at 0.2: not where it turns (0.3 is quiet again)
     motor = cal.erm_motor(steps, noise)
-    net = lambda m: cal.above(loud(m), 0.02)                          # (the noise's power is taken off)
+    net = lambda m: cal.above(loud(m), 0.002)                        # (the noise's power is taken off)
     assert motor['turns'] == 0.35 and motor['reached'] == 0.375       # it shows from 0.35 and is felt from 0.375
     assert net(0.35) < FEEL < net(0.375)
     assert motor['start'] == pytest.approx(0.35 + 0.025 * (FEEL - net(0.35)) / (net(0.375) - net(0.35)), abs=1e-3)
@@ -149,8 +150,8 @@ def test_erm_motor_finds_the_start_and_a_rising_curve():
     assert motor['sensors'] == ['own'] and motor['flags'] == []
     # the noise only says which steps count: a step that is over the threshold but does not show is not the start
     steps[1]['own'] = quiet
-    steps[2]['own_g'] = steps[3]['own_g'] = 0.5                       # the gyro alone shows it too (a rotor rocks the pad)
-    assert cal.erm_motor(steps, noise)['turns'] == 0.3 and cal.erm_motor(steps, noise)['reached'] == 0.375
+    steps[2]['own_g'] = steps[3]['own_g'] = 0.5                       # (the gyro alone is not a reading: only the acceleration is held to SNR_MIN)
+    assert cal.erm_motor(steps, noise)['turns'] == 0.35 and cal.erm_motor(steps, noise)['reached'] == 0.375
     never = cal.erm_motor([dict(s, own=quiet, own_g=0.1) for s in steps], noise)
     assert never['start'] is None and never['turns'] is None and never['curve'] is None
     # no sensor of its own: the other controller's
@@ -161,8 +162,8 @@ def test_erm_motor_finds_the_start_and_a_rising_curve():
 def test_the_start_is_where_the_seat_gets_100_mg_on_one_scale_for_both_sensors(monkeypatch):
     monkeypatch.setattr(ss, 'FEEL_MG', 100.0)
     # the two sensors as on the chair on 2026-12-08: the DualShock reads gravity 0.838 g, the Switch 1.023 g
-    own = {'a': 0.02, 'a_max': 0.03, 'g': 0.1, 'g_max': 0.12, 'gravity': [-0.02, -0.81, -0.21]}
-    far = {'a': 0.005, 'a_max': 0.008, 'g': 0.1, 'g_max': 0.12, 'gravity': [0.0, 0.0, 1.023]}
+    own = {'a': 0.002, 'a_max': 0.003, 'g': 0.1, 'g_max': 0.12, 'gravity': [-0.02, -0.81, -0.21]}
+    far = {'a': 0.0005, 'a_max': 0.0008, 'g': 0.1, 'g_max': 0.12, 'gravity': [0.0, 0.0, 1.023]}
     assert cal.scale_of(own) == pytest.approx(1.0 / 0.837, rel=2e-3) and cal.scale_of(far) == pytest.approx(1.0 / 1.023)
     assert cal.scale_of(None) == 1.0 and cal.scale_of({'gravity': [0.0, 0.0, 0.3]}) == 1.0      # no sensor's scale: left alone
     mg = lambda v: v / 1000.0 * cal.G
@@ -186,10 +187,10 @@ def test_the_start_is_where_the_seat_gets_100_mg_on_one_scale_for_both_sensors(m
     assert strong['start'] == 0.3 and strong['curve'][0][1] > 100.0 and 'over the feel threshold from its first turn' in strong['flags']
     weak = cal.erm_motor([dict(s, own=0.1 * s['own'], far=0.1 * s['far']) for s in steps], {'own': own, 'far': far})
     # (held at its most it would run at full for any level: it plays from its first turn as an uncalibrated motor)
-    assert weak['start'] == weak['turns'] == 0.4 and weak['reached'] is None and weak['curve'] is None
+    assert weak['start'] == weak['turns'] == 0.3 and weak['reached'] is None and weak['curve'] is None
     assert weak['flags'] == ['under the feel threshold at its most: plays from its first turn, without the response curve']
-    assert cal.erm_starts({'motors': {'strong': weak}})[0] == 0.4 and cal.erm_curves({'motors': {'strong': weak}})[0] is None
-    assert ss.ErmMapper.magnitude(0.1, start=0.4) < ss.ErmMapper.magnitude(0.5, start=0.4) < 1.0
+    assert cal.erm_starts({'motors': {'strong': weak}})[0] == 0.3 and cal.erm_curves({'motors': {'strong': weak}})[0] is None
+    assert ss.ErmMapper.magnitude(0.1, start=0.3) < ss.ErmMapper.magnitude(0.5, start=0.3) < 1.0
     lone = cal.erm_motor([dict(s, far=0.004) for s in steps], {'own': own, 'far': far})    # nothing reaches the other sensor
     assert lone['sensors'] == ['own'] and "seen by one sensor only: the seat's level is that sensor's" in lone['flags']
 
@@ -199,7 +200,7 @@ def test_hd_point_fits_the_ladder_and_says_from_where_it_shows():
     point = cal.hd_point(ladder, {'hd': 0.002, 'erm': 0.002})
     assert point['gain']['hd'] == pytest.approx(0.5) and point['gain']['erm'] is None
     assert point['seen_from'] == 0.2
-    assert point['detect']['hd'] == pytest.approx(cal.TONE_DETECT * 0.002 / 0.5) and point['detect']['erm'] is None
+    assert point['detect']['hd'] == pytest.approx(cal.SNR_MIN * 0.002 / 0.5) and point['detect']['erm'] is None
     nothing = cal.hd_point([(a, {'hd': 0.001}) for a in (0.1, 1.0)], {'hd': 0.002})
     assert nothing['gain']['hd'] is None and nothing['seen_from'] is None
 
@@ -288,7 +289,7 @@ class FakeRig:
     resonance at 160 Hz. Each sensor sees its own controller whole and the other's through the seat (`through`);
     `lowpass` {sensor: Hz} is a sensor's own filter. hold() advances the simulated time and makes the samples."""
 
-    def __init__(self, erm=True, hd_out=True, sensors=('erm', 'hd'), rates=None, noise=0.01, stall=(0.33, 0.22),
+    def __init__(self, erm=True, hd_out=True, sensors=('erm', 'hd'), rates=None, noise=0.001, stall=(0.33, 0.22),
                  tau=(0.08, 0.04), full=(1.0, 3.0), top_hz=(40.0, 170.0), through=0.3, lowpass=None, seed=3, clip=None):
         self.clip = clip                                              # the actuators' travel: their vibration is cut off at this (m/s2)
         self._erm, self._hd, self.sensors = erm, hd_out, sensors
@@ -454,7 +455,7 @@ def test_a_sensors_own_filter_never_raises_a_floor_over_the_shipped_one():
 
 
 def test_run_with_noise_a_missing_sensor_or_one_output():
-    noisy = run.run(FakeRig(noise=0.06), out=lambda line: None)[0]
+    noisy = run.run(FakeRig(noise=0.003), out=lambda line: None)[0]
     quiet = run.run(FakeRig(), out=lambda line: None)[0]['erm']['motors']['strong']
     strong = noisy['erm']['motors']['strong']
     assert 0.4 <= strong['turns'] <= 0.5                              # the smallest steps drown: it shows later, never earlier
@@ -1383,7 +1384,7 @@ def test_every_way_out_of_the_run_silences_the_motors_and_stores_nothing(monkeyp
     monkeypatch.setattr(run, 'LOG', str(tmp_path / 'latest.log'))
     monkeypatch.setattr(run, 'find', lambda *a: {'erm': target, 'hd': None})
     monkeypatch.setattr(run, 'shaker_running', lambda: False)
-    monkeypatch.setattr(run, 'open_rig', lambda found: rig)
+    monkeypatch.setattr(run, 'open_rig', lambda found, **_kw: rig)
     monkeypatch.setattr(run, 'CHECK_STAMP', str(tmp_path / 'check-passed'))
     before = signal.getsignal(signal.SIGTERM)
     assert run.main([]) == 3 and rig.calls == []                      # no check passed: not even opened
@@ -1582,10 +1583,12 @@ def test_the_check_passes_on_a_healthy_chair_and_is_short_and_gentle():
     assert all(ok for _name, ok, _text in items), [i for i in items if not i[1]]
     assert all(line.startswith('PASS  ') for line in lines) and 'gravity 1.000 g' in lines[0] and 'mg at the seat' in lines[1]
     driven = [(s, a, b, side) for s, a, b, side in rig.holds if a or b or side]
-    assert sum(s for s, *_r in rig.holds) < 30.0 and max(s for s, *_r in driven) == run.CHECK_ON
-    assert [(a, b) for _s, a, b, side in driven if not side] == [(0.30, 0.0), (0.45, 0.0), (0.60, 0.0), (0.0, 0.45), (0.0, 0.70)]
+    assert sum(s for s, *_r in rig.holds) < 40.0 and max(s for s, *_r in driven) == run.CHECK_ON
+    assert [(a, b) for _s, a, b, side in driven if not side] == [(0.30, 0.0), (0.45, 0.0), (0.60, 0.0), (0.80, 0.0), (0.0, 0.45), (0.0, 0.60), (0.0, 0.80)]
     tones = [side for _s, _a, _b, side in driven if side]
-    assert len(tones) == 4 and all(side[1] == run.CHECK_HD_AMP <= 0.4 and side[3] == 0.0 for side in tones)
+    # the gentle tones first, then up to what a drive plays (0.9, under the 1.0 cap)
+    assert len(tones) == 4 + len(run.CHECK_HD_UP) and all(side[3] == 0.0 for side in tones)
+    assert all(side[1] == run.CHECK_HD_AMP <= 0.4 for side in tones[:4]) and max(side[1] for side in tones) == 0.9 < 1.0
     assert all(abs(side[0] - hz) < 15.0 for side, hz in zip(tones, run.CHECK_HD))    # (moved off the sensors' folds)
     for (s, a, b, side), after in zip(rig.holds, rig.holds[1:]):      # a rest as long as each step
         if a or b or side:
@@ -1616,7 +1619,7 @@ def test_the_check_fails_by_item():
                 raise OSError(32, 'Broken pipe')
             return FakeRig.hold(self, seconds, strong, weak, side)
     assert "LRA tones (played path)" in failed(Dead())
-    assert failed(FakeRig(lowpass={'erm': 1.0, 'hd': 1.0})) >= {"ERM motors", "LRA tones (played path)"}      # nothing shows
+    assert failed(FakeRig(lowpass={'erm': 0.01, 'hd': 0.01})) >= {"ERM motors", "LRA tones (played path)"}      # nothing shows
     rig = FakeRig()
     rig.imus = {'erm': SimpleNamespace(dropped=2), 'hd': SimpleNamespace(dropped=0)}
     assert failed(rig, lambda: ((False, "open to others: Pad"), (False, "lit: Pro player-1"))) == {
@@ -1858,7 +1861,7 @@ def test_main_runs_the_check_alone_and_the_interaction_only_after_it(tmp_path, m
     monkeypatch.setattr(run, 'CHECK_STAMP', str(tmp_path / 'check-passed'))
     monkeypatch.setattr(run, 'find', lambda *a: {'erm': target('pad', (0x045e, 0x0b12, 'aa')), 'hd': target('hd', (0x057e, 0x2009, 'bb'))})
     monkeypatch.setattr(run, 'shaker_running', lambda: False)
-    monkeypatch.setattr(run, 'open_rig', lambda found: Rig())
+    monkeypatch.setattr(run, 'open_rig', lambda found, **_kw: Rig())
     state = [((True, "every node root-only"), (False, "lit with the shaker off: hd player-1"))]
     monkeypatch.setattr(run, '_sysfs_state', lambda found: state[0])
     monkeypatch.setattr(run, 'INTERACT_REPEATS', 1)
@@ -1918,7 +1921,7 @@ def test_the_check_measures_each_sensors_lag_and_fails_a_clock_out_of_step():
     # after the off, and a faint step in the tail of a strong one does not time the sensor
     slow = {name: ok for name, ok, _text in run.check(FakeRig(full=(2.0, 3.0), tau=(0.2, 0.15)), lambda line: None)}
     assert slow["Silent after each step"] and slow["Sensor timing"] and slow["LRA tones (played path)"]
-    (ok, text), _silent = timing(FakeRig(lowpass={'erm': 1.0, 'hd': 1.0}))
+    (ok, text), _silent = timing(FakeRig(lowpass={'erm': 0.01, 'hd': 0.01}))
     assert not ok and text == "no step showed: not measured"
 
 
@@ -1991,7 +1994,8 @@ def test_the_check_finds_a_gentle_tone_under_the_sensors_whole_noise_by_its_own_
     def tones(rig):
         return {name: (ok, text) for name, ok, text in run.check(rig, lambda line: None)}["LRA tones (played path)"]
     ok, text = tones(FakeRig(full=(2.0, 3.0), noise=0.06))            # noisy sensors (6 mg): the tones' RMS does not clear them
-    assert ok and "160 Hz at 0.4: plays (relative only over 100 Hz)" in text and "3 of 4 play" in text and "to clear" in text
+    assert ok and "160 Hz at 0.40: erm" in text and "SNR 21" in text and "of 8 steps are measurable" in text
+    assert "not measurable at this level" in text                     # (the weak steps are said, never used)
 
     class Mute(FakeRig):                                              # the path plays nothing at all
         def hold(self, seconds, strong=0.0, weak=0.0, side=None):
@@ -2001,9 +2005,9 @@ def test_the_check_finds_a_gentle_tone_under_the_sensors_whole_noise_by_its_own_
         def hold(self, seconds, strong=0.0, weak=0.0, side=None):
             return FakeRig.hold(self, seconds, strong, weak, side if side is None or 150.0 < side[0] < 170.0 else None)
     ok, text = tones(Low(full=(2.0, 3.0)))
-    assert ok and "1 of 4 play" in text and "too weak to show at this amplitude" in text
+    assert ok and "3 of 8 steps are measurable" in text and "not measurable at this level" in text
     ok, text = tones(Mute(full=(2.0, 3.0)))
-    assert not ok and "0 of 4 play" in text
+    assert not ok and "0 of 8 steps are measurable" in text
 
 
 def test_the_ways_of_switching_off_are_compared_in_one_session(tmp_path, monkeypatch):
@@ -2039,3 +2043,229 @@ def test_a_floor_over_the_sensors_band_is_unanchored_not_weak():
     assert 'unanchored' in by[160.0][1] and 'weak' not in by[160.0][1]
     assert by[160.0][0] <= hd.feel_floor(160.0, band='low')           # it can only lower the shipped floor
     assert cal.TRUST_HZ == 100.0
+
+
+# -- the SNR rule, the strength ladder, the replay and the developer's sensor mouse --
+
+def test_a_reading_is_a_number_only_at_ten_times_its_sensors_noise():
+    assert cal.SNR_MIN == 10.0
+    assert cal.snr(0.5, 0.05) == pytest.approx(10.0) and cal.snr(None, 0.05) is None and cal.snr(0.5, 0.0) is None
+    assert cal.measurable(0.5, 0.05) and not cal.measurable(0.49, 0.05) and not cal.measurable(None, 0.05)
+    assert 'not measurable at this level' in run._snr(0.2, 0.05) and 'not measurable' not in run._snr(0.6, 0.05)
+    # a motor under the rule is not "seen": its first turn is where a step clears it, never a level under it
+    noise = {'own': {'a': 0.05, 'a_max': 0.06, 'g': 0.1, 'g_max': 0.12}, 'far': None}
+    steps = [{'m': m, 'own': 0.05 * (1.0 + 10.0 * m * m), 'own_g': 0.1, 'far': None, 'hz': None} for m in (0.1, 0.2, 0.3, 0.4, 0.6, 1.0)]
+    motor = cal.erm_motor(steps, noise)
+    assert motor['turns'] is not None and motor['turns'] >= 0.3
+    assert all(r['own_net'] is None for r in motor['steps'] if r['m'] < motor['turns'])
+    assert all(r['own_net'] is not None for r in motor['steps'] if r['m'] >= motor['turns'])
+
+
+def test_the_check_fails_an_actuator_only_if_no_step_clears_the_rule_on_any_sensor():
+    def failed(rig):
+        return {name for name, ok, _t in run.check(rig, lambda line: None) if not ok}
+    assert not failed(FakeRig(full=(2.0, 3.0)))
+    # sensors so noisy that no step clears 10 x the noise: the actuators fail, and say it
+    loud = failed(FakeRig(full=(2.0, 3.0), noise=2.0))
+    assert {"ERM motors", "LRA tones (played path)"} <= loud
+    lines = []
+    run.check(FakeRig(full=(2.0, 3.0), noise=0.02), lines.append)
+    assert any('SNR' in line and 'not measurable at this level' in line for line in lines)      # (every reading says its SNR)
+
+
+def test_the_ladder_plays_the_in_game_levels_in_short_steps_with_rests_as_long(monkeypatch):
+    rig = FakeRig(full=(2.0, 3.0))
+    lines = []
+    result = run.ladder(rig, lines.append)
+    driven = [(s, a, b, side) for s, a, b, side in rig.holds if a or b or side]
+    assert [a for _s, a, b, _side in driven if a] == [0.45, 0.6, 0.8] and [b for _s, a, b, _side in driven if b] == [0.45, 0.6, 0.8]
+    sides = [side for _s, _a, _b, side in driven if side]
+    assert sorted({round(max(side[1], side[3]), 2) for side in sides}) == [0.4, 0.7, 0.9] and max(max(side[1], side[3]) for side in sides) < 1.0
+    assert len({round(side[0] if side[1] else side[2]) for side in sides}) == 3 and any(abs(side[0] - 160.0) < 15.0 for side in sides)
+    assert all(s <= run.MAX_ON for s, *_r in driven)
+    for (s, a, b, side), after in zip(rig.holds, rig.holds[1:]):      # a rest at least as long as the step
+        if a or b or side:
+            assert after[1:] == (0.0, 0.0, None) and after[0] >= s
+    assert result['clear']['strong'] and result['clear']['weak'] and result['clear']['LRA']
+    assert any('SNR' in line for line in lines)
+    silent = run.ladder(FakeRig(full=(2.0, 3.0), noise=2.0), lines.append)
+    assert not any(silent['clear'].values()) and any('NOT measurable on any sensor' in line for line in lines)
+
+
+def test_replay_measures_a_stretch_played_through_the_process_and_saves_the_raw_data(tmp_path):
+    from oversteer.seat_shaker_cal import replay_events
+    rig = FakeRig(full=(2.0, 3.0))
+    frames = [(float(i) / 4, SimpleNamespace(speed=float(i), gear=1 + (i > 12))) for i in range(40)]
+    marks = [(3.0, 'gear 1>2')]
+    played = {}
+
+    def play(given):                                                  # (stands in for the shaker's own process: what it
+        played['frames'] = given                                      # commands is in its trace, what the outputs did is
+        start = rig.now                                               # what the sensors measure)
+        rows = []
+        for sec in range(6):
+            level = 0.8 if sec in (3, 4) else 0.1
+            rig.hold(0.7, strong=level)
+            rig.hold(0.3)
+            rows.append({'t': start + sec + 0.1, 'parts': {'engine': level, 'thump': 0.6 if sec == 3 else 0.0}, 'split': 0.5,
+                         'pads': {'pad': [level, 0.0]}, 'hd': None, 'scale': 1.0})
+        return start, rig.now, rows
+    lines = []
+    record = str(tmp_path / 'replay-test.npz')
+    result = run.replay(rig, frames, marks, play, out=lines.append, record=record, info={'capture': 'x'})
+    assert played['frames'] is frames and len(result['seconds']) == 6
+    text = '\n'.join(lines)
+    assert 'Per second' in text and 'seat mg' in text and 'SNR' in text and 'Events (' in text
+    assert any(e['name'] == 'gear 1>2' for e in result['events']) and any(e['name'] == 'thump' for e in result['events'])
+    assert result['seconds'][3]['pads']['pad'][0] > result['seconds'][1]['pads']['pad'][0]
+    assert all('delivered' in row for row in result['seconds'])
+    data = np.load(record, allow_pickle=False)
+    assert {'erm_t', 'erm_a', 'hd_t', 'hd_a', 'cmd_t', 'cmd_parts', 'cmd_pad0', 'meta'} <= set(data.files)
+    meta = json.loads(str(data['meta']))
+    assert meta['pads'] == ['pad'] and 'engine' in meta['parts'] and meta['snr_min'] == cal.SNR_MIN
+    assert replay_events(result and [{'t': 1.0, 'parts': {'lock': 0.5}}, {'t': 5.0, 'parts': {'lock': 0.5}}]) == [(1.0, 'lock'), (5.0, 'lock')]
+
+
+def test_a_mouse_stream_converts_counts_to_displacement_and_acceleration():
+    cpi, hz, amp_um = 800.0, 50.0, 400.0                               # (one count is 31.75 um: a 400 um sine is about 13 counts)
+    t = np.arange(0.0, 1.0, 1.0 / 1000.0)
+    steps = np.diff(np.concatenate([[0.0], np.round(amp_um * 1e-6 * np.sin(2.0 * math.pi * hz * t) / (cal.INCH / cpi))]))
+    s = cal.mouse_stream(list(t[steps != 0] + 0.0005), list(steps[steps != 0]), [0.0] * int((steps != 0).sum()), cpi, 0.0, 1.0)
+    assert len(s) == 1000 and s.a.shape == (1000, 3)
+    figures = cal.mouse_figures(s, hz)
+    assert figures['counts'] > 0 and figures['um'] == pytest.approx(amp_um / math.sqrt(2.0), rel=0.2)
+    assert figures['tone_um'] == pytest.approx(amp_um / math.sqrt(2.0), rel=0.2)
+    assert figures['accel'] == pytest.approx(cal.accel_of(figures['tone_um'] * 1e-6, hz))      # a = (2 pi f)^2 d
+    assert cal.accel_of(1e-6, 100.0) == pytest.approx((2.0 * math.pi * 100.0) ** 2 * 1e-6)
+    assert cal.mouse_figures(None, 50.0)['um'] is None and cal.mouse_figures(s.cut(0.0, 0.005), 50.0)['counts'] is None
+    # nothing sent: nothing moved, nothing there
+    quiet = cal.mouse_stream([], [], [], cpi, 0.0, 1.0)
+    assert cal.mouse_figures(quiet, 50.0)['counts'] == 0.0
+
+
+def test_the_mouses_scale_is_cross_calibrated_and_a_sensors_attenuation_is_read_against_it():
+    hz, accel = 60.0, 0.5                                              # m/s2 RMS the sensor read at 60 Hz
+    metres = accel / (2.0 * math.pi * hz) ** 2
+    found = cal.mouse_cross(metres, accel, hz, 800.0)                  # the mouse's sine read in metres at 800 cpi: agrees
+    assert found['cpi'] == pytest.approx(800.0) and found['um_per_count'] == pytest.approx(cal.INCH / 800.0 * 1e6)
+    assert cal.mouse_cross(metres * 2.0, accel, hz, 800.0)['cpi'] == pytest.approx(1600.0, rel=1e-6)    # (half the sensor's: twice the counts)
+    assert cal.mouse_cross(None, accel, hz, 800.0) is None and cal.mouse_cross(metres, accel, 0.0, 800.0) is None
+    assert cal.attenuation(160.0, 0.2, 0.8) == pytest.approx(0.25) and cal.attenuation(160.0, None, 0.8) is None
+    curve = cal.attenuation_curve([(160.0, 'erm', 0.2), (160.0, 'erm', 0.4), (320.0, 'erm', 0.05), (160.0, 'hd', 0.01), (60.0, 'hd', None)])
+    assert curve['erm'] == [(160.0, pytest.approx(0.3), 2), (320.0, pytest.approx(0.05), 1)] and curve['hd'] == [(160.0, 0.01, 1)]
+    rig = SimpleNamespace(mouse=SimpleNamespace(cpi=800.0))
+    kept, lines = [], []
+    figures = {'accel': 1.0}
+    run._attenuation(rig, kept, 'LRA', 160.0, None, {'hd': (0.3, 0.01), 'erm': (0.05, 0.01)}, figures, 12.0, out=lines.append)
+    assert kept == [(160.0, 'hd', pytest.approx(0.3))] and 'hd reads 0.30' in lines[0]      # (the erm reading is under the rule)
+    run._attenuation(rig, kept, 'LRA', 160.0, None, {'hd': (0.3, 0.01)}, figures, 5.0, out=lines.append)
+    assert len(kept) == 1                                              # (the mouse under the rule: no number from it)
+
+
+def test_the_mouse_reader_keeps_the_counts_of_each_report_unclaimed_and_ungrabbed():
+    r, w = os.pipe()
+    os.set_blocking(r, False)
+    now = [100.0]
+    ev = lambda kind, code, value: run.EVENT.pack(7, 250000, kind, code, value)          # noqa: E731
+    reader = run.MouseReader(r, 1600.0, "given", clock=lambda: now[0])
+    assert not reader.kernel_clock                                     # (another clock than ours: read-time stamps)
+    os.write(w, ev(2, 0, 3) + ev(2, 1, -2) + ev(0, 0, 0) + ev(1, 0x110, 1) + ev(2, 0, 1) + ev(0, 0, 0) + ev(0, 3, 0) + ev(2, 0, 9) + ev(0, 0, 0))
+    deadline = time.monotonic() + 3.0
+    while len(reader.raw()[0]) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    t, x, y = reader.raw()
+    assert x == [3, 1] and y == [-2, 0] and reader.dropped == 1        # (a report's axes together; SYN_DROPPED counted; its half report not kept)
+    assert reader.cpi == 1600.0
+    reader.close()
+    os.close(w)
+
+
+def test_find_mouse_takes_the_mouse_interface_and_never_a_keyboard(tmp_path):
+    def node(n, bus, name, rel, key, absolute='0', vid='1532', pid='006b'):
+        d = tmp_path / 'sys' / 'devices' / bus / 'input' / 'input{}'.format(n)
+        (d / 'id').mkdir(parents=True)
+        (d / 'capabilities').mkdir()
+        for f, v in (('vendor', vid), ('product', pid)):
+            (d / 'id' / f).write_text(v + '\n')
+        (d / 'name').write_text(name + '\n')
+        (d / 'capabilities' / 'rel').write_text(rel + '\n')
+        (d / 'capabilities' / 'key').write_text(key + '\n')
+        (d / 'capabilities' / 'abs').write_text(absolute + '\n')
+        (d / 'event{}'.format(n)).mkdir()
+        cls = tmp_path / 'sys' / 'class' / 'input'
+        cls.mkdir(parents=True, exist_ok=True)
+        os.symlink(str(d / 'event{}'.format(n)), str(cls / 'event{}'.format(n)))
+        return d
+    node(5, 'mouseif', 'Razer Abyssus Essential', '903', '10000 0 0 0 0')               # (BTN_LEFT 0x110: bit 16 of the fifth word)
+    node(6, 'kbdif', 'Razer Abyssus Essential Keyboard', '0', 'ffff ffffffff ffffffff ffffffff')
+    (tmp_path / 'sys' / 'devices' / 'mouseif' / 'hidraw').mkdir(parents=True)
+    (tmp_path / 'sys' / 'devices' / 'mouseif' / 'hidraw' / 'hidraw4').mkdir()
+    found = run.find_mouse('1532:006b', sysroot=str(tmp_path / 'sys'), devroot='/dev')
+    assert found['event'] == '/dev/input/event5' and found['hidraw'] == '/dev/hidraw4' and found['ids'] == (0x1532, 0x006b)
+    assert run.find_mouse('1532:0001', sysroot=str(tmp_path / 'sys')) is None
+    with pytest.raises(ValueError):
+        run.find_mouse('mouse')
+
+
+def test_the_razer_dpi_query_is_a_get_and_its_answer_is_parsed():
+    report = run.razer_report(0xFF, 0x04, 0x85, 0x07)
+    assert len(report) == run.RAZER_LEN == 90 and report[1] == 0xFF and report[5] == 7 and report[6] == 0x04 and report[7] == 0x85
+    crc = 0
+    for b in report[2:88]:
+        crc ^= b
+    assert report[88] == crc and report[89] == 0
+    with pytest.raises(ValueError):                                    # never a set: the command id's "get" bit (0x80) is required
+        run.razer_report(0xFF, 0x04, 0x05, 0x07, b'\0\x03\x20\x03\x20')
+    sent = []
+
+    def ioctl(fd, request, data):
+        if request & 0xff == 6:
+            sent.append(bytes(data))
+            return data
+        answer = bytearray(run.RAZER_LEN + 1)
+        answer[1:8] = bytes((run.RAZER_OK, 0xFF, 0, 0, 0, 7, 0x04))
+        answer[8] = 0x85
+        answer[9:14] = bytes((0, 0x06, 0x40, 0x06, 0x40))             # 1600 x 1600
+        return bytes(answer)
+    assert run.razer_dpi(3, 0x006b, sleep=lambda s: None, ioctl=ioctl) == (1600, 1600)
+    assert len(sent) == 1 and sent[0][8] == 0x85 and sent[0][0] == 0           # (feature report 0, the "get" id only)
+    assert run.RAZER_DPI[0x006b] == 0xFF
+
+    def silent(fd, request, data):
+        return data if request & 0xff == 6 else bytes(run.RAZER_LEN + 1)
+    with pytest.raises(OSError):
+        run.razer_dpi(3, 0x006b, sleep=lambda s: None, ioctl=silent)
+
+
+def test_open_mouse_uses_a_given_cpi_over_the_mouses_own_and_assumes_one_only_said(tmp_path, monkeypatch):
+    path = tmp_path / 'event'
+    os.mkfifo(str(path))
+    target = {'name': 'm', 'event': str(path), 'hidraw': None, 'ids': (0x046d, 0xc077)}
+    lines = []
+    reader = run.open_mouse(target, cpi=1200, out=lines.append)
+    assert reader.cpi == 1200 and 'given' in reader.said
+    reader.close()
+    reader = run.open_mouse(target, out=lines.append)
+    assert reader.cpi == cal.MOUSE_CPI and 'ASSUMED' in reader.said
+    reader.close()
+    assert run.open_mouse(dict(target, event=str(tmp_path / 'missing')), out=lines.append) is None
+    assert 'dev-sensor-mouse.sh' in lines[-1]
+
+
+def test_the_dev_mouse_script_installs_a_read_acl_for_one_mouse_interface_only():
+    import subprocess
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts', 'dev-sensor-mouse.sh')
+    text = open(path).read()
+    assert subprocess.run(['sh', '-n', path]).returncode == 0
+    assert '/etc/udev/rules.d/90-oversteer-dev-sensor-mouse.rules' in text
+    rule = text.split('<<RULES')[1].split('\nRULES')[0]
+    assert 'ATTRS{bInterfaceProtocol}=="02"' in rule and 'ATTRS{bInterfaceClass}=="03"' in rule     # the mouse interface (boot protocol 2)
+    assert 'ENV{ID_INPUT_KEYBOARD}!="1"' in rule and 'ATTRS{idVendor}=="$VID"' in rule and 'ATTRS{idProduct}=="$PID"' in rule
+    assert 'KERNEL=="event*"' in rule and 'KERNEL=="hidraw*"' in rule
+    assert '-m u:$WHO:r ' in rule and 'rw' not in rule.replace('rules', '') and 'uaccess' not in rule and 'MODE=' not in rule   # read only, one user
+    assert 'udevadm trigger --action=change' in text and '--parent-match=' in text            # only that device is looked at again
+    assert 'oversteer.proxy.install install --specs' in text and '--with-proxy' in text         # one password for both
+    if os.geteuid() != 0:
+        done = subprocess.run(['sh', path, '1532:006b'], capture_output=True, text=True)
+        assert done.returncode == 1 and 'run as root' in done.stdout
+    assert subprocess.run(['sh', path, 'mouse'], capture_output=True, text=True).returncode == 2

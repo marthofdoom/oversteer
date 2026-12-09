@@ -28,7 +28,8 @@ The three steps, all from the window's Calibrate button (`scripts/seat-shaker-ca
 
 | Step | Time | What it measures | Stored |
 | --- | --- | --- | --- |
-| Check (`--check`) | 20 s | Both sensors' rate, noise and gravity; that each ERM motor and the LRA's tones show; that the LRA controller keeps reporting, no sensor overruns, silence after every step; hiding and lights | nothing (a time stamp: a calibration needs a pass within ten minutes) |
+| Check (`--check`) | 35 s | Both sensors' rate, noise and gravity; each ERM motor and the LRA's tones in steps up to what a drive plays, each reading with its SNR: an actuator passes with one step at 10 x its sensor's noise or more; that the LRA controller keeps reporting, no sensor overruns, silence after every step; hiding and lights | nothing (a time stamp: a calibration needs a pass within ten minutes) |
+| Replay (`--replay`, the script only) | 80 s | A strength ladder up to what a drive plays, then 45 s of a recorded drive through the shaker's own process with the app's settings: per second what was commanded and what each sensor measured, and whether each gear change, lock, spin and slide shows at the seat | nothing (the raw samples and the commanded stream, npz) |
 | Interaction (`--interact`) | about 3 min | How the rig's actuators add (amplitudes, powers, or cancel) and beat; each controller's delay from command to motion, from rest and with the motor already turning; whether the ERM's light motor fills in under an LRA tone; whether a kick-start helps each ERM motor. Every condition three times in a random order | the summing laws, the delay, the fill result, the kick per motor; the raw samples beside the log |
 | Calibration | minutes | Each ERM motor's first turn, 100 mg start and response curve, its speeds; the LRA's response per frequency and its linear limit; the transfer between the two; a crossover | all of it, per unit |
 
@@ -497,14 +498,27 @@ outputs are only compared as ratios on the same sensors (a sensor's gain cancels
 so does where they sit), and a figure that had to use a folded view, or one sensor only, is marked and can only LOWER
 a floor under its shipped default.
 
+**A reading is a number only at ten times its sensor's noise** (`seat_shaker_cal.SNR_MIN` = 10, amplitudes: an
+RMS against the sensor's RMS at rest, a fitted sine against the same fit on the rest). On the hardware the gentle
+steps were not measurable: the Switch's own sensor read about 1 mg of its actuators on 1.2 mg of noise. So in the
+check, the interaction pass, the replay and the calibration every reading is logged with its SNR; one under 10 is
+"not measurable at this level" and is never stored or decided on: it is on no response curve, gives no response
+per unit, times no onset and judges no summing law. A motor's first turn (`turns`) and the amplitude an actuator
+is measurable from are found by stepping up until a reading clears it. `DETECT` (2 x) and `TONE_DETECT` (3 x) only
+say that something still moves (the silence after a step, a response that left its line): never a level. The
+ladders go up to what a drive plays (the pad's motors to 0.8 in the check and 1.0 in the calibration, the Switch
+to 0.9 and 0.98, under its measured limit), so each actuator has a step that clears it; the check fails an
+actuator only where none does.
+
 **The check first** (`--check`, and the window's button runs it before anything else: `--check-first`). About
-20 s, gentle, nothing stored but the time it passed (`~/.cache/seat-shaker-calibrate/check-passed`); a calibration
+35 s, nothing stored but the time it passed (`~/.cache/seat-shaker-calibrate/check-passed`); a calibration
 and an interaction pass start only within ten minutes of it (`--no-check` overrides). 2 s of rest (both sensors'
-rate, noise and gravity), the ERM pad's strong motor at 0.30, 0.45, 0.60 and its weak at 0.45, 0.70, the LRA
-controller at about 60, 120, 160 and 250 Hz at 0.4 through the path the shaker plays (the Switch: the daemon's relay at
+rate, noise and gravity), the ERM pad's strong motor at 0.30, 0.45, 0.60, 0.80 and its weak at 0.45, 0.60, 0.80, the LRA
+controller at about 60, 120, 160 and 250 Hz at 0.4, then 160 Hz at 0.7 and 0.9 and 60 and 250 Hz at 0.9 (never over
+this controller's measured limit), through the path the shaker plays (the Switch: the daemon's relay at
 its 20 ms pace, not FF_RUMBLE); 0.7 s each with a 1.3 s rest (a motor's spin-down and the seat's ringing take about 0.6 s on the hardware: 31 mg at 0.1-0.4 s after the off, 10 at 0.3-0.6, under 2 at 0.6-0.9, the same for every way of switching off; silence is read 0.9 to 1.2 s after the off). PASS or FAIL per item with the numbers, in the log:
-the sensors stream (100 Hz or more, gravity within 0.7 to 1.4 g); each motor's largest step and at least one tone
-show; the LRA controller's input reports kept coming (no gap of 0.25 s in its sensor's samples, which arrive in
+the sensors stream (100 Hz or more, gravity within 0.7 to 1.4 g); each motor and the LRA controller have at least
+one step that a sensor measures (SNR 10 or more; every step's SNR is in the line); the LRA controller's input reports kept coming (no gap of 0.25 s in its sensor's samples, which arrive in
 those reports, nor between the last sample and the end of the check, and its output did not fail); no sensor overruns (SYN_DROPPED); silence after every step, measured;
 every node of the controllers root-only; every light off as the driver has it; and each sensor's timing against
 the commands ("Sensor timing": the median time from a command to 10 % of the motion it makes, at most 250 ms, the
@@ -513,6 +527,26 @@ its largest or more): a sensor whose clock is not the commands'
 shows the motion late or before it was asked for). The samples are timed by the kernel's own event time on
 CLOCK_MONOTONIC (`EVIOCSCLOCKID`), the clock the commands use, not by when the reading thread got to them; the
 "silent" window ends 100 ms before its hold does, for samples still on their way.
+
+**The replay** (`scripts/seat-shaker-calibrate.py --replay [CAPTURE] [--replay-from S] [--replay-seconds S]`; chair
+empty, shaker off in the app, no game; about 80 s; nothing stored). The check's steps are short and alone; a drive
+runs the pad to about 0.8 and the Switch harder, for hours, through the synth, the crossover, the guards and the
+response curves. The replay shows that. First a strength ladder at those levels (each motor at 0.45, 0.6, 0.8; the
+Switch at 160 Hz, one low and one high frequency at 0.4, 0.7, 0.9 under its measured limit; 0.7 s each with 1.3 s
+of rest, the motors' mean magnitude under a tenth). Then the tool closes its outputs and starts the seat shaker's
+own process, the one the app starts (`seat_shaker_process.ShakerProcess`: nothing of it is written again), with the
+app's stored settings (outputs, strengths, crossover, levels; no sound output), which opens the controllers through
+the daemon and takes the installed calibration as in a game, and feeds it a stretch of a capture sample by sample
+at the capture's own times: by default 45 s from 4 s before the first launch from a standstill. The process writes
+what it commanded each pass to a trace (`Trace`: the synth's parts, each pad's magnitudes as written, the Switch's
+frequencies and amplitudes); both sensors record throughout. The log has, per second, the commanded means and
+peaks per output and the parts' levels beside the mg at each sensor with its SNR and the seat's level from the
+sensors that measured it; then each event (the telemetry's gear changes; each coming of a clunk, spin, lock, ABS or
+slide in the synth) with the level before it, the peak within 0.5 s, its delay and whether it shows (measurable,
+and 1.5 x the level before). The raw samples and the commanded stream are in
+`~/.cache/seat-shaker-calibrate/replay-<date>.npz`. Two limits, said here because they are not the game's: the
+tool holds both motion sensors, so the process's own watch on the Switch's response (`SagWatch`) gets no samples
+and never backs off; and a capture stored at a lower rate than the game sent feeds the synth at that rate.
 
 A pad's motors are switched off by the effect uploaded at magnitude 0 and its stop 20 ms later, in a later pass
 (`PadOutput.set`). The kernel's rumble layer (ff-memless) takes a playing effect out of play when it is uploaded

@@ -53,8 +53,15 @@ HD_HIGH = (160.0, 320.0, 640.0)
 CHECK_STAMP = os.path.expanduser('~/.cache/seat-shaker-calibrate/check-passed')
 CHECK_VALID = 600.0              # s a passed check lets a calibration start
 CHECK_REST, CHECK_ON, CHECK_OFF, CHECK_MEASURE_S = 2.0, 0.7, 1.3, 0.3      # (the rest: a motor's spin-down and the seat's ringing take 0.6 s; silence is read from 0.9 s on)
-CHECK_ERM = ((0, 0.30), (0, 0.45), (0, 0.60), (1, 0.45), (1, 0.70))       # (motor, magnitude)
+# (motor, magnitude): up to what a drive plays (0.8), so that each motor has a step every sensor can measure (cal.SNR_MIN)
+CHECK_ERM = ((0, 0.30), (0, 0.45), (0, 0.60), (0, 0.80), (1, 0.45), (1, 0.60), (1, 0.80))
 CHECK_HD, CHECK_HD_AMP = (60.0, 120.0, 160.0, 250.0), 0.4            # (160 Hz: the actuators' resonance, where they show best)
+CHECK_HD_UP = ((160.0, 0.7), (160.0, 0.9), (60.0, 0.9), (250.0, 0.9))     # and up to what a drive plays (under the measured limit where there is one)
+LADDER_ERM = (0.45, 0.6, 0.8)                                        # --replay's ladder: each motor, as a drive plays it
+LADDER_HD, LADDER_HD_AMPS = (160.0, 60.0, 320.0), (0.4, 0.7, 0.9)    # the resonance, one low, one high
+REPLAY_S, REPLAY_LEAD = 45.0, 4.0  # s of a capture played back; s of standstill kept before the launch it starts at
+REPLAY_OPEN = 8.0                 # s the shaker's process gets to open its outputs
+REPLAY_EVENTS = 14                # events listed one by one (all of them are counted)
 CHECK_GAP = 0.25                 # s without a sample from the LRA controller's sensor: its input reports stopped
 INTERACT_ON, INTERACT_OFF, INTERACT_MEASURE_S = 0.9, 0.9, 0.6       # (long enough for a beat of 2 Hz to show)
 INTERACT_STRONG, INTERACT_WEAK, INTERACT_LOW = 0.6, 0.7, 0.45       # magnitudes: each motor, and the strong one for the split
@@ -73,7 +80,7 @@ CHECK_EARLY = (0.25, 0.05)       # s before a command: the stretch that has to b
 CHECK_LATE = 0.1                 # s the newest samples may still be on their way when a window is read
 CHECK_RATE = 100.0               # Hz a motion sensor sends at least (the DualShock 250, the Switch about 200)
 
-EV_SYN, EV_ABS, EV_MSC = 0x00, 0x03, 0x04
+EV_SYN, EV_REL, EV_ABS, EV_MSC = 0x00, 0x02, 0x03, 0x04
 SYN_REPORT, SYN_DROPPED, MSC_TIMESTAMP = 0, 3, 5
 EVENT = struct.Struct('llHHi')
 ABSINFO = struct.Struct('6i')                    # value, minimum, maximum, fuzz, flat, resolution
@@ -308,19 +315,225 @@ class ImuTap:
                 pass
 
 
+class MouseReader:
+    """A mouse's event node read on a thread as a vibration sensor (a developer's aid: docs/dev/sensor-mouse.md): each
+    report's counts with the kernel's own time of it on our clock. The node is NOT grabbed and nothing is written to
+    it: the mouse stays the desktop's, this reads along. `fd`: an open read-only, non-blocking descriptor; closed
+    here. `cpi`: its counts per inch; `said`: where that figure is from."""
+
+    def __init__(self, fd, cpi=cal.MOUSE_CPI, said="assumed", clock=time.monotonic):
+        self.fd, self.clock, self.cpi, self.said = fd, clock, float(cpi), said
+        self._lock = threading.Lock()
+        self._t, self._x, self._y = [], [], []
+        self._stop, self.dropped = False, 0
+        self.kernel_clock = False
+        if clock is time.monotonic:
+            try:
+                fcntl.ioctl(fd, EVIOCSCLOCKID, struct.pack('i', CLOCK_MONOTONIC))
+                self.kernel_clock = True
+                while select.select([fd], [], [], 0)[0] and os.read(fd, EVENT.size * 64):
+                    pass                                 # (the clock's change leaves a SYN_DROPPED: read away)
+            except (OSError, ValueError):
+                pass
+        self.began = clock()
+        self._thread = threading.Thread(target=self._run, name='seat-shaker-mouse', daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        dx = dy = 0
+        lost = False                                     # after a SYN_DROPPED the report in progress is not kept
+        while not self._stop:
+            try:
+                if not select.select([self.fd], [], [], 0.2)[0]:
+                    continue
+                data = os.read(self.fd, EVENT.size * 256)
+            except (OSError, ValueError):
+                break
+            now = self.clock()
+            rows = []
+            for sec, usec, kind, code, value in EVENT.iter_unpack(data[:len(data) - len(data) % EVENT.size]):
+                if kind == EV_SYN and code == SYN_DROPPED:
+                    self.dropped += 1
+                    lost, dx, dy = True, 0, 0
+                elif kind == EV_REL and code == 0 and not lost:
+                    dx += value
+                elif kind == EV_REL and code == 1 and not lost:
+                    dy += value
+                elif kind == EV_SYN and code == SYN_REPORT:
+                    if (dx or dy) and not lost:
+                        rows.append((sec + usec * 1e-6 if self.kernel_clock else now, dx, dy))
+                    dx = dy = 0
+                    lost = False
+            with self._lock:
+                for t, x, y in rows:
+                    self._t.append(t)
+                    self._x.append(x)
+                    self._y.append(y)
+
+    def stream(self):
+        with self._lock:
+            return cal.mouse_stream(list(self._t), list(self._x), list(self._y), self.cpi, self.began, self.clock())
+
+    def raw(self):
+        """(times, x counts, y counts) of every report so far, as read."""
+        with self._lock:
+            return list(self._t), list(self._x), list(self._y)
+
+    def close(self):
+        self._stop = True
+        self._thread.join(1.0)
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+BTN_MISC, BTN_LEFT = 0x100, 0x110
+# Razer mice whose resolution can be asked for: product -> the transaction id its "get DPI" takes (openrazer's
+# razermouse_driver.c, razer_attr_read_dpi: the Abyssus Essential is with the 0xFF models, razer_chroma_misc_get_dpi_xy)
+RAZER_VENDOR, RAZER_DPI = 0x1532, {0x006b: 0xFF}
+RAZER_LEN, RAZER_GET, RAZER_OK, RAZER_BUSY = 90, 0x80, 0x02, 0x01
+
+
+def _sys_bits(path):
+    """A sysfs capability bitmask (hex words of a long each, the highest first) as one number; 0 where unreadable."""
+    try:
+        with open(path) as f:
+            words = f.read().split()
+        value = 0
+        for word in words:
+            value = value << (8 * struct.calcsize('l')) | int(word, 16)
+        return value
+    except (OSError, ValueError):
+        return 0
+
+
+def find_mouse(spec, sysroot='/sys', devroot='/dev'):
+    """The mouse `spec` ('vvvv:pppp') names, from sysfs (nothing is opened): {'name', 'event', 'hidraw', 'ids'} of
+    its plain-mouse input device (relative X and Y, a left button, no keyboard key, no absolute axis: never a
+    combined device's keyboard interface) and that interface's raw node, or None. ValueError where `spec` is no id."""
+    try:
+        vendor, product = (int(part, 16) for part in spec.split(':'))
+    except (AttributeError, ValueError):
+        raise ValueError("--mouse takes vendor:product in hex, as in 1532:006b")
+    root = os.path.join(sysroot, 'class', 'input')
+    for node in sorted(os.listdir(root) if os.path.isdir(root) else ()):
+        if not node.startswith('event') or not node[5:].isdigit():
+            continue
+        folder = os.path.dirname(os.path.realpath(os.path.join(root, node)))
+        try:
+            with open(os.path.join(folder, 'id', 'vendor')) as f:
+                v = int(f.read().strip(), 16)
+            with open(os.path.join(folder, 'id', 'product')) as f:
+                q = int(f.read().strip(), 16)
+            with open(os.path.join(folder, 'name')) as f:
+                name = f.read().strip()
+        except (OSError, ValueError):
+            continue
+        key = _sys_bits(os.path.join(folder, 'capabilities', 'key'))
+        if (v, q) != (vendor, product) or _sys_bits(os.path.join(folder, 'capabilities', 'rel')) & 3 != 3 \
+                or not key >> BTN_LEFT & 1 or key & ((1 << BTN_MISC) - 2) or _sys_bits(os.path.join(folder, 'capabilities', 'abs')):
+            continue
+        base = os.path.dirname(os.path.dirname(folder))             # (the HID device: .../<it>/input/inputN)
+        raws = sorted(n for n in (os.listdir(os.path.join(base, 'hidraw')) if os.path.isdir(os.path.join(base, 'hidraw')) else ())
+                      if n.startswith('hidraw'))
+        return {'name': name, 'event': os.path.join(devroot, 'input', node), 'ids': (vendor, product),
+                'hidraw': os.path.join(devroot, raws[0]) if len(raws) == 1 else None}
+    return None
+
+
+def razer_report(transaction, command_class, command_id, size, arguments=b''):
+    """A Razer report to send (RAZER_LEN bytes: status, transaction id, two of remaining packets, protocol, size,
+    class, id, 80 arguments, the xor of bytes 2..87, 0). Only a query: an id without the protocol's "get" bit is
+    refused, so nothing on the mouse is ever set from here."""
+    if not command_id & RAZER_GET:
+        raise ValueError("only a query is ever sent to the mouse")
+    body = bytes((0, transaction, 0, 0, 0, size, command_class, command_id)) + bytes(arguments).ljust(80, b'\0')[:80]
+    crc = 0
+    for value in body[2:]:
+        crc ^= value
+    return body + bytes((crc, 0))
+
+
+def razer_dpi(fd, product, sleep=time.sleep, ioctl=fcntl.ioctl):
+    """(x, y) counts per inch a Razer mouse is set to, asked through its raw HID node `fd`: one "get DPI" (class
+    0x04, id 0x85, the setting in use) sent as feature report 0 and read back (HIDIOCSFEATURE, HIDIOCGFEATURE). OSError
+    where the mouse does not answer it."""
+    request = razer_report(RAZER_DPI[product], 0x04, 0x85, 0x07)
+    feature = lambda number: 3 << 30 | (RAZER_LEN + 1) << 16 | ord('H') << 8 | number      # (_IOC(read | write, 'H', number, length))
+    answer = b''
+    for attempt in range(3):
+        ioctl(fd, feature(6), b'\0' + request)
+        sleep(0.02 * (attempt + 1))
+        answer = bytes(ioctl(fd, feature(7), bytes(RAZER_LEN + 1)))[1:]
+        if len(answer) >= RAZER_LEN and answer[0] == RAZER_OK and answer[6:8] == request[6:8]:
+            x, y = answer[9] << 8 | answer[10], answer[11] << 8 | answer[12]
+            if not 50 <= x <= 50000:
+                break
+            return x, y
+        if not answer or answer[0] != RAZER_BUSY:
+            break
+    raise OSError("the mouse did not answer the query (status {})".format(answer[0] if answer else 'none'))
+
+
+def open_mouse(target, cpi=None, out=print):
+    """A MouseReader on `target` (find_mouse), its node opened directly and read-only (the access is the developer's
+    own: scripts/dev-sensor-mouse.sh). Its counts per inch: `cpi` where given, else asked of the mouse (a Razer of
+    RAZER_DPI), else MOUSE_CPI, assumed. None, with the reason said, where the node cannot be opened."""
+    try:
+        fd = os.open(target['event'], os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as e:
+        out("  mouse sensor: {} cannot be opened ({}); run scripts/dev-sensor-mouse.sh {:04x}:{:04x} once as root".format(
+            target['event'], e.strerror or e, *target['ids']))
+        return None
+    asked = None
+    vendor, product = target['ids']
+    if vendor == RAZER_VENDOR and product in RAZER_DPI and target.get('hidraw'):
+        try:
+            raw = os.open(target['hidraw'], os.O_RDONLY | os.O_CLOEXEC)      # (a raw HID node's requests do not need it writable)
+            try:
+                asked = razer_dpi(raw, product)
+            finally:
+                os.close(raw)
+        except OSError as e:
+            out("  mouse sensor: its resolution could not be asked for ({})".format(e.strerror or e))
+    if cpi:
+        said = "given (--mouse-cpi)" + ("; the mouse itself says {} x {}".format(*asked) if asked else "")
+    elif asked:
+        cpi, said = asked[0], "asked of the mouse ({} x {})".format(*asked)
+    else:
+        cpi, said = cal.MOUSE_CPI, "ASSUMED: the mouse was not asked and no --mouse-cpi was given"
+    reader = MouseReader(fd, cpi, said)
+    out("  mouse sensor: {} ({}), read along and not grabbed, {:.0f} counts per inch ({}): one count is {:.1f} um; timed by {}".format(
+        target['name'], target['event'], reader.cpi, said, cal.INCH / reader.cpi * 1e6,
+        "the kernel's event time" if reader.kernel_clock else "its reading"))
+    return reader
+
+
 class Rig:
     """The real controllers: `erm` a PadOutput or None, `hd` an HdOutput or None, `imus` {'erm': ImuReader or None,
     'hd': ...}. What `run` needs of it: has(), hold(), stream(), silence()."""
 
-    def __init__(self, erm=None, hd=None, imus=None, clock=time.monotonic):
+    def __init__(self, erm=None, hd=None, imus=None, clock=time.monotonic, mouse=None):
         self.erm, self.hd, self.imus, self.clock = erm, hd, dict(imus or {}), clock
+        self.mouse = mouse                               # a MouseReader or None (a developer's third sensor)
+        self.hd_cap = None                               # (Hz, amplitude) -> the amplitude under this controller's measured limit
 
     def has(self, which):
         return (self.erm if which == 'erm' else self.hd) is not None
 
     def stream(self, which):
-        reader = self.imus.get(which)
+        reader = self.mouse if which == 'mouse' else self.imus.get(which)
         return reader.stream() if reader is not None else None
+
+    def release_outputs(self):
+        """Silence and close the outputs, keeping the sensors: the shaker's own process plays them next (--replay)."""
+        self.silence()
+        if self.erm is not None:
+            self.erm.close()
+        if self.hd is not None:
+            self.hd.close(wait=True)
+        self.erm = self.hd = None
 
     def hold(self, seconds, strong=0.0, weak=0.0, side=None):
         """Drive for `seconds`: the ERM motors at (strong, weak), the Switch's actuators at `side` ((low Hz, amplitude,
@@ -356,7 +569,7 @@ class Rig:
             self.erm.close()
         if self.hd is not None:
             self.hd.close(wait=True)
-        for reader in self.imus.values():
+        for reader in list(self.imus.values()) + [self.mouse]:
             if reader is not None:
                 reader.close()
 
@@ -379,6 +592,71 @@ def _views(rig, t0, t1, measure):
     return out
 
 
+def _snr(value, floor):
+    """' SNR 12' for a line of the log: a reading over its sensor's noise; with what it means where it is under
+    cal.SNR_MIN."""
+    ratio = cal.snr(value, floor)
+    if ratio is None:
+        return ''
+    return ' SNR {:.0f}'.format(ratio) if ratio >= cal.SNR_MIN else ' SNR {:.1f}: not measurable at this level'.format(ratio)
+
+
+def _mouse_floor(rig, t0, t1):
+    """The displacement (m RMS) a mouse's reading has to be measured against: what it did at rest from t0 to t1, and
+    never under what one count's rounding is (a count / sqrt 12). None without a mouse."""
+    stream = rig.stream('mouse')
+    if stream is None:
+        return None
+    rest = cal.rms(stream.cut(t0, t1)) or 0.0
+    return max(rest, cal.INCH / rig.mouse.cpi / math.sqrt(12.0)) if getattr(rig, 'mouse', None) is not None else max(rest, 1e-9)
+
+
+def _mouse_step(rig, t0, t1, hz, floor):
+    """What the mouse saw from t0 to t1: (text for the log, its SNR or None, cal.mouse_figures). `hz`: the frequency
+    played (or the motor's, resolved by the motion sensors), whose sine is fitted to the counts; None: the whole
+    displacement only. The SNR is the displacement (the sine's where there is one) over `floor` (_mouse_floor)."""
+    stream = rig.stream('mouse')
+    if stream is None:
+        return None, None, None
+    figures = cal.mouse_figures(stream.cut(t0, t1), hz)
+    value = figures['tone_um'] if figures['tone_um'] is not None else figures['um']
+    ratio = cal.snr(None if value is None else value * 1e-6, floor)
+    text = "mouse {} counts/s, {} um RMS".format(_f(figures['counts'], 0), _f(figures['um'], 1))
+    if hz and figures['tone_um'] is not None:
+        text += ", at {:.0f} Hz {} um = {} mg".format(hz, _f(figures['tone_um'], 2), _mg(figures['accel']))
+    return text + _snr(None if value is None else value * 1e-6, floor), ratio, figures
+
+
+def _attenuation(rig, curve, label, hz, window, readings, figures, mouse_ratio, out=None):
+    """One tone step's contribution to each sensor's attenuation curve against the mouse (cal.attenuation): where
+    the mouse's fitted sine and the sensor's are both measurable. `readings`: {sensor: (its sine, its noise)}.
+    Appended to `curve` as (Hz, sensor, ratio); one line in the log."""
+    if curve is None or not figures or not hz or figures.get('accel') is None or mouse_ratio is None or mouse_ratio < cal.SNR_MIN:
+        return
+    said = []
+    for w, (v, f) in sorted(readings.items()):
+        if not cal.measurable(v, f):
+            continue
+        ratio = cal.attenuation(hz, v, figures['accel'])
+        if ratio is not None:
+            curve.append((hz, w, ratio))
+            said.append("{} reads {:.2f} of it".format(w, ratio))
+    if said and out is not None:
+        out("    attenuation at {:.0f} Hz (against the mouse): {}".format(hz, ', '.join(said)))
+
+
+def _attenuation_table(curve, out):
+    """The curve of each sensor against frequency (what the mouse is for), from the steps `_attenuation` kept."""
+    table = cal.attenuation_curve(curve)
+    if not table:
+        out("Attenuation against the mouse: no tone was measurable on both a sensor and the mouse (SNR {:.0f}).".format(cal.SNR_MIN))
+        return table
+    out("Attenuation against the mouse (sensor's sine / mouse's acceleration; 1.0 = read as it is), per frequency:")
+    for sensor, rows in sorted(table.items()):
+        out("  {}: {}".format(sensor, '; '.join("{:.0f} Hz {:.2f} (n={})".format(hz, r, n) for hz, r, n in rows)))
+    return table
+
+
 def _erm_step(rig, index, magnitude, noise, rates, out):
     levels = (magnitude, 0.0) if index == 0 else (0.0, magnitude)
     t_on = rig.hold(ERM_ON, *levels)
@@ -397,15 +675,16 @@ def _erm_step(rig, index, magnitude, noise, rates, out):
         lines.append((cal.peak_hz(cut, rates.get('hd')), rates.get('hd')))
     timed, floor = (own, noise.get('erm')) if own is not None else (far, noise.get('hd'))
     settled = step['own'] if own is not None else step['far']
-    if timed is not None and settled and floor and settled > cal.DETECT * floor['a_max']:
+    if timed is not None and settled and floor and cal.measurable(settled, floor['a']):      # (timed and resolved only as a number)
         step['hz'], step['sure'] = cal.resolve_hz(lines)
         net = cal.above(settled, floor['a'])
         rise, fall = cal.envelope_times(timed, t_on, t_off, net, floor['a'])
         step['rise'] = {str(k): v for k, v in rise.items()}
         step['fall'] = fall
         step['clunk'] = cal.envelope_at(timed, t_on, cal.clunk_window()[0], net, floor['a'])
-    out("  {} {:.3f}: own {} far {} m/s2, gyro {} deg/s, {} Hz{}, rise 63 % {} s, fall {} s".format(
-        cal.MOTORS[index], magnitude, _f(step['own']), _f(step['far']), _f(step['own_g']), _f(step['hz'], 1),
+    out("  {} {:.3f}: own {}{} far {}{} m/s2, gyro {} deg/s, {} Hz{}, rise 63 % {} s, fall {} s".format(
+        cal.MOTORS[index], magnitude, _f(step['own']), _snr(step['own'], (noise.get('erm') or {}).get('a')),
+        _f(step['far']), _snr(step['far'], (noise.get('hd') or {}).get('a')), _f(step['own_g']), _f(step['hz'], 1),
         '' if step['sure'] or step['hz'] is None else ' (one sensor: may be folded)',
         _f((step.get('rise') or {}).get('0.63')), _f(step.get('fall'))))
     return step
@@ -478,9 +757,10 @@ def _hd_band(rig, band, frequencies, rest, noise, rates, spread, out):
                 if onset is not None:
                     break
         point = cal.hd_point(ladder[:-1] if onset is not None else ladder, floor)
-        out("  {} band {:.0f} Hz: response per unit {}  shows from {}  {}".format(
+        out("  {} band {:.0f} Hz: response per unit {}  measurable from {}  top step {}  {}".format(
             band, hz, ' '.join('{} {}'.format(s, _f(g, 4)) for s, g in sorted(point['gain'].items())),
             _f(point['seen_from'], 2),
+            ' '.join('{}{}'.format(s, _snr(ladder[-1][1].get(s), floor.get(s)) or ' -') for s in sorted(point['gain'])),
             "linear to the top" if onset is None else "NOT linear from {:.2f}: stopped there".format(onset)))
         rows.append((hz, point, [[a, v] for a, v in ladder], onset))
     return rows
@@ -569,6 +849,32 @@ def run(rig, out=print):
     return results, pair, notes
 
 
+def _mouse_cross(rig, cross, out):
+    """Say the mouse's scale as the motion sensors give it: `cross` is [(step, Hz, the mouse's sine in m, {sensor: its
+    sine in m/s2})] of the steps under cal.TRUST_HZ that both measured (cal.mouse_cross), beside the counts per inch
+    the mouse is read with."""
+    rows = []
+    for label, hz, mouse, sines in cross:
+        for which, value in sorted(sines.items()):
+            found = cal.mouse_cross(mouse, value, hz, rig.mouse.cpi)
+            if found:
+                rows.append((label, hz, which, found))
+    if not rows:
+        out("  mouse scale against the motion sensors: no step under {:.0f} Hz was measurable on both (SNR {:.0f}): not cross-checked".format(
+            cal.TRUST_HZ, cal.SNR_MIN))
+        return None
+    values = sorted(found['cpi'] for _l, _hz, _w, found in rows)
+    middle = values[len(values) // 2]
+    out("  mouse scale against the motion sensors (same vibration assumed at both; steps under {:.0f} Hz): {}".format(
+        cal.TRUST_HZ, '; '.join("{} at {:.0f} Hz, {} sensor: {:.1f} um per count = {:.0f} counts per inch".format(
+            label, hz, which, found['um_per_count'], found['cpi']) for label, hz, which, found in rows)))
+    out("  -> median {:.0f} counts per inch against {:.0f} ({}): {}".format(
+        middle, rig.mouse.cpi, rig.mouse.said,
+        "they agree within a third" if 0.75 <= middle / rig.mouse.cpi <= 1.33
+        else "they do NOT agree: the mouse and the sensors do not move alike on this mount, or the figure is wrong"))
+    return middle
+
+
 def _mg(value):
     return '-' if value is None else '{:.1f}'.format(value / cal.G * 1000.0)
 
@@ -598,9 +904,11 @@ def _sysfs_state(found):
 
 
 def check(rig, out=print, state=None):
-    """The check before a calibration, about 20 s, gentle, nothing stored: the sensors at rest, a few steps of each
-    ERM motor, three tones of the LRA controller through the path the shaker plays it by, and the
-    health of it all. Returns [(item, passed, text)]; each is also said through `out` as PASS or FAIL. `state`:
+    """The check before a calibration, about 35 s, nothing stored: the sensors at rest, each ERM motor in steps up
+    to what a drive plays (0.8), the LRA controller's tones through the path the shaker plays it by, up to 0.9 (under
+    its measured limit), and the health of it all. Every reading is said with its SNR (over its sensor's noise); an
+    actuator passes where at least one of its steps is measurable (cal.SNR_MIN) on at least one sensor, a mouse
+    read along (rig.mouse) among them. Returns [(item, passed, text)]; each is also said through `out` as PASS or FAIL. `state`:
     () -> ((hidden ok, text), (lights ok, text)), the hiding and the lights (None: not looked at)."""
     from .seat_shaker_hd import RESONANCE
     items = []
@@ -630,13 +938,20 @@ def check(rig, out=print, state=None):
     noise = {which: n for which, n in noise.items() if n}
     scales = {which: cal.scale_of(n) for which, n in noise.items()}
     quiet = []                                           # steps after which a sensor still saw the motor
+    mouse_floor = _mouse_floor(rig, t0, t0 + CHECK_REST)
+    if mouse_floor is not None:
+        out("  {} (its floor: {:.2f} um)".format(_mouse_step(rig, t0, t0 + CHECK_REST, None, None)[0] + " at rest", mouse_floor * 1e6))
+    cross = []                                           # (Hz, the mouse's sine in m, {sensor: its sine in m/s2}) of the steps both measured
+    rates_now = {which: n['rate'] for which, n in noise.items() if n.get('rate')}
     tones = {}                                           # tone -> {sensor: (the fitted sine, the noise it has to clear)}
+    curve = []                                           # (Hz, sensor, sensor's sine over the mouse's) of the tones both measured
     lags = {}                                            # sensor -> [(step, s command to motion, s stop to gone, moving before the command, its level)]
 
     def step(label, hz=None, **drive):
-        """Play one step and rest; ({sensor: net m/s2 while it played}, whether any sensor saw it). `hz`: a tone, which
-        is looked for as a sine of that frequency fitted to the window, as the calibration does (an LRA at a gentle
-        amplitude delivers a few mg: under the sensors' whole noise, far over the noise at its own frequency)."""
+        """Play one step and rest; ({sensor: net m/s2 while it played, of the sensors that measured it}, whether any
+        sensor measured it (cal.SNR_MIN), the readings' text with each one's SNR). `hz`: a tone, which is looked for
+        as a sine of that frequency fitted to the window, as the calibration does (an LRA at a gentle amplitude
+        delivers a few mg: under the sensors' whole noise, far over the noise at its own frequency)."""
         t_on = rig.hold(CHECK_ON, **drive)
         t_off = rig.hold(CHECK_OFF)
         on = _views(rig, t_off - CHECK_MEASURE_S, t_off, cal.rms)
@@ -644,58 +959,75 @@ def check(rig, out=print, state=None):
         after = _views(rig, t_end - CHECK_MEASURE_S, t_end, cal.rms)
         # when each sensor saw the motion start and go, against the commands: the clocks' alignment (below)
         for which, level in on.items():
-            if level is not None and which in noise and level > cal.DETECT * noise[which]['a_max']:
+            if level is not None and which in noise and cal.measurable(level, noise[which]['a']):     # (timed only as a number)
                 net = cal.above(level, noise[which]['a'])
                 rise, fall = cal.envelope_times(rig.stream(which), t_on, t_off, net, noise[which]['a'])
                 # (and just before the command: a sensor whose clock runs ahead shows the motion there already)
                 before = cal.rms(rig.stream(which).cut(t_on - CHECK_EARLY[0], t_on - CHECK_EARLY[1]))
                 lags.setdefault(which, []).append((label, rise.get(0.1), fall, before is not None and before > 0.5 * level, level))
-        seen = any(v is not None and which in noise and v > cal.DETECT * noise[which]['a_max'] for which, v in on.items())
+        ratios = {which: (v, noise[which]['a']) for which, v in on.items() if v is not None and which in noise}
         loud = [which for which, v in after.items() if v is not None and which in noise and v > cal.DETECT * noise[which]['a_max']]
         net = {which: cal.above(v, noise[which]['a']) for which, v in on.items() if v is not None and which in noise}
+        mouse_hz = hz
+        if hz is None and rates_now:                     # (a motor: its speed as the sensors resolve it, for the mouse's sine)
+            lines = [(cal.peak_hz(rig.stream(w).cut(t_off - CHECK_MEASURE_S, t_off), r), r) for w, r in rates_now.items()
+                     if w in ratios and cal.measurable(*ratios[w])]
+            mouse_hz = cal.resolve_hz(lines)[0] if lines else None
         if hz is not None:
             floor = {which: cal.tone_noise(stream, hz, CHECK_MEASURE_S) for which, stream in rest.items()}
             fit = _views(rig, t_off - CHECK_MEASURE_S, t_off, lambda cut: cal.tone(cut, hz))
             left = _views(rig, t_end - CHECK_MEASURE_S, t_end, lambda cut: cal.tone(cut, hz))
             shows = lambda views: [w for w, v in views.items() if v is not None and floor.get(w) is not None and v > cal.TONE_DETECT * floor[w]]
-            seen = seen or bool(shows(fit))
+            ratios = {which: (fit[which], floor[which]) for which in fit if fit[which] is not None and floor.get(which)}
             loud = sorted(set(loud) | set(shows(left)))
             after = {w: max(v for v in (after.get(w), left.get(w)) if v is not None) for w in loud}
             net = {which: fit[which] for which in net if fit.get(which) is not None}      # (the tone itself)
             tones[label] = {which: (fit.get(which), floor.get(which)) for which in sorted(fit)}
         if loud:
             quiet.append("{} ({} mg after)".format(label, ', '.join('{} {}'.format(w, _mg(after[w])) for w in loud)))
-        return net, seen
+        seen = any(cal.measurable(v, f) for v, f in ratios.values())
+        text = ', '.join('{} {} mg{}'.format(w, _mg(v), _snr(v, f)) for w, (v, f) in sorted(ratios.items()))
+        said, ratio, figures = _mouse_step(rig, t_off - CHECK_MEASURE_S, t_off, mouse_hz, mouse_floor)
+        if said:
+            text += ', ' + said
+            seen = seen or (ratio is not None and ratio >= cal.SNR_MIN)
+            if hz is not None:
+                _attenuation(rig, curve, label, hz, None, ratios, figures, ratio, out=out)
+            if mouse_hz and mouse_hz <= cal.TRUST_HZ and ratio is not None and ratio >= cal.SNR_MIN and figures['tone_um']:
+                sines = {w: cal.tone(rig.stream(w).cut(t_off - CHECK_MEASURE_S, t_off), mouse_hz) for w in ratios if cal.measurable(*ratios[w])}
+                cross.append((label, mouse_hz, figures['tone_um'] * 1e-6, {w: v for w, v in sines.items() if v}))
+        return {which: v for which, v in net.items() if which in ratios and cal.measurable(*ratios[which])}, seen, text
     if rig.has('erm'):
         top, parts = {}, []
         for motor, magnitude in CHECK_ERM:
             label = '{} {:.2f}'.format(cal.MOTORS[motor], magnitude)
-            net, seen = step(label, **{cal.MOTORS[motor]: magnitude})
-            top[motor] = seen                            # (the last, largest step of each motor must show)
-            parts.append("{}: {} mg at the seat ({})".format(label, _f(cal.seat(net, scales), 0),
-                                                           ', '.join('{} {}'.format(w, _mg(v)) for w, v in sorted(net.items()))))
-        say("ERM motors", all(top.get(m) for m in (0, 1)), '; '.join(parts))
+            net, seen, text = step(label, **{cal.MOTORS[motor]: magnitude})
+            top[motor] = top.get(motor) or seen          # (each motor needs one step that some sensor measures)
+            parts.append("{}: {} mg at the seat ({})".format(label, _f(cal.seat(net, scales), 0), text))
+        say("ERM motors", all(top.get(m) for m in (0, 1)), '; '.join(parts) + "; a motor passes with one step at SNR {:.0f} or more on a sensor{}".format(
+            cal.SNR_MIN, '' if all(top.get(m) for m in (0, 1)) else ": the {} motor has none".format(
+                ' and '.join(cal.MOTORS[m] for m in (0, 1) if not top.get(m)))))
     if rig.has('hd'):
         parts, shown, failed = [], 0, None
         rates = [n['rate'] for n in noise.values() if n.get('rate')]
-        for wanted_hz in CHECK_HD:
+        cap = getattr(rig, 'hd_cap', None) or (lambda _hz, amp: amp)
+        for wanted_hz, wanted_amp in [(hz, CHECK_HD_AMP) for hz in CHECK_HD] + list(CHECK_HD_UP):
             hz = played_hz(cal.clear_frequency(played_hz(wanted_hz, 'low'), rates), 'low') if rates else played_hz(wanted_hz, 'low')
+            amp = round(min(wanted_amp, cap(hz, wanted_amp)), 3)
             try:
-                label = 'LRA {:.0f} Hz'.format(hz)
-                net, seen = step(label, hz=hz, side=(hz, CHECK_HD_AMP, RESONANCE[1], 0.0))
+                label = 'LRA {:.0f} Hz at {:.2f}'.format(hz, amp)
+                net, seen, text = step(label, hz=hz, side=(hz, amp, RESONANCE[1], 0.0))
             except OSError as e:
                 failed = e
                 break
             shown += seen
-            parts.append("{:.0f} Hz at {:.1f}: {}{}".format(
-                hz, CHECK_HD_AMP, ("plays (relative only over {:.0f} Hz)".format(cal.TRUST_HZ) if hz > cal.TRUST_HZ else "plays") if seen else "too weak to show at this amplitude (an LRA is weak away from its resonance)",
-                ''.join(', {} {} mg (to clear: {})'.format(w, _mg(v), '-' if f is None else '{:.1f}'.format(cal.TONE_DETECT * f / cal.G * 1000.0))
-                        for w, (v, f) in tones.get(label, {}).items())))
-        # (the tone as a fitted sine against the noise at its frequency x TONE_DETECT; most of the tones have to show)
-        # (a tone that does not show is a fact about the actuator, weak far from its resonance, and is said; the
-        # path fails only where none shows at all)
+            parts.append("{:.0f} Hz at {:.2f}{}: {}".format(hz, amp, '' if amp == wanted_amp else " (its measured limit; {:.1f} asked)".format(wanted_amp),
+                                                         text or "no sensor read it"))
+        # (each tone as a fitted sine against the noise at its frequency. One that is not measurable is a fact about
+        # the actuator, weak far from its resonance and at a gentle amplitude, and is said; the path fails only where
+        # no step is measurable at all)
         say("LRA tones (played path)", failed is None and shown > 0,
-            "the output failed: {}".format(failed) if failed is not None else '; '.join(parts) + "; {} of {} play. Over {:.0f} Hz the sensors' own low-pass takes the level down: the mg there say that it plays, not how strongly".format(shown, len(parts), cal.TRUST_HZ))
+            "the output failed: {}".format(failed) if failed is not None else '; '.join(parts) + "; {} of {} steps are measurable (SNR {snr:.0f} or more on a sensor; one is enough). Over {:.0f} Hz the sensors' own low-pass takes the level down: the mg there say that it plays, not how strongly".format(shown, len(parts), cal.TRUST_HZ, snr=cal.SNR_MIN))
         stream = rig.stream('hd')
         if stream is None or len(stream) < 2:
             say("LRA input reports", False, "its sensor sent nothing: not measured")
@@ -729,6 +1061,9 @@ def check(rig, out=print, state=None):
         "" if not kernel else "; samples timed by {}".format(', '.join('{}: {}'.format(w, "the kernel's event time" if k else "their reading") for w, k in sorted(kernel.items()))))
         if parts else "no step showed: not measured")
     say("Silent after each step", not quiet, "all" if not quiet else "still moving after: " + '; '.join(quiet))
+    if rig.stream('mouse') is not None:
+        _mouse_cross(rig, cross, out)
+        _attenuation_table(curve, out)
     if state is not None:
         (hidden_ok, hidden_text), (lights_ok, lights_text) = state()
         say("Hidden from games", hidden_ok, hidden_text)
@@ -736,7 +1071,8 @@ def check(rig, out=print, state=None):
     return items
 
 
-LAWS = {'amplitude': "they add in amplitude (in step)", 'power': "their powers add", 'less': "less than their powers together",
+LAWS_UNMEASURED = "not measurable at this level"
+LAWS = {'unmeasured': LAWS_UNMEASURED, 'amplitude': "they add in amplitude (in step)", 'power': "their powers add", 'less': "less than their powers together",
         'cancel': "less than the stronger alone: they cancel", 'unclear': "one is too small against the other to tell",
         None: "not measured"}
 
@@ -880,8 +1216,28 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
     def nets(key, which):
         return [cal.above(cal.rms(cut) or 0.0, noise[which]['a']) for cut in cuts(key, which)]
 
+    def ratio(key, which):
+        """The burst's mean reading over that sensor's noise (None: not played, or not read)."""
+        return cal.snr(_stat([cal.rms(cut) for cut in cuts(key, which)])[0], noise[which]['a'])
+
+    def clear(key, which):
+        value = ratio(key, which)
+        return value is not None and value >= cal.SNR_MIN
+
     def seat(key):
-        return cal.seat({which: _stat(nets(key, which))[0] for which in noise}, scales)
+        """The seat's level from the sensors that measured the burst (cal.SNR_MIN); None where none did."""
+        return cal.seat({which: _stat(nets(key, which))[0] for which in noise if clear(key, which)}, scales)
+
+    # every burst's reading over its sensor's noise: only the measurable ones are used as numbers below
+    mouse = rig.stream('mouse')
+    mouse_floor = _mouse_floor(rig, t0, t0 + CHECK_REST)
+    out("Readings over the sensors' noise (SNR; under {:.0f} a reading is not measurable at this level and is not used):".format(cal.SNR_MIN))
+    for key in sorted(trials, key=str):
+        cells = ['{}{}'.format(which, _snr(_stat([cal.rms(cut) for cut in cuts(key, which)])[0], noise[which]['a']) or ' -') for which in sorted(noise)]
+        if mouse is not None:
+            moved = _stat([cal.rms(mouse.cut(t[-1] - INTERACT_MEASURE_S, t[-1])) for t in trials[key]])[0]
+            cells.append('mouse {} um{}'.format(_f(None if moved is None else moved * 1e6, 1), _snr(moved, mouse_floor) or ' -'))
+        out("  {}: {}".format(key if isinstance(key, str) else ' '.join(str(v) for v in key), ', '.join(cells)))
 
     def together(key, name, a, b, both, what):
         """Say how the bursts `a` and `b` add in `both`. The law is judged on one sensor, the one that sees the two
@@ -893,9 +1249,15 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
         def balance(which):
             x, y = level[a][which][0] or 0.0, level[b][which][0] or 0.0
             return min(x, y) / max(x, y) if max(x, y) > 0.0 else 0.0
-        judge = max(sorted(noise), key=balance)
+        judges = [which for which in sorted(noise) if clear(a, which) and clear(b, which)]
+        if not judges:                                   # (no sensor measured both parts: no law is read from noise)
+            found['sum'][key], found['beat'][key] = ['unmeasured', None, False], {}
+            out("{}: {}: {} on any sensor ({}): nothing decided".format(name, what, LAWS_UNMEASURED, ', '.join(
+                '{} {}/{}'.format(w, _f(ratio(a, w), 1), _f(ratio(b, w), 1)) for w in sorted(noise))))
+            return 'unmeasured', None
+        judge = max(judges, key=balance)
         x, y = level[a][judge][0], level[b][judge][0]
-        law, ratio = cal.summing(x, y, level[both][judge][0])
+        law, summed = cal.summing(x, y, level[both][judge][0])
         said = ''
         if law == 'amplitude':
             each = nets(both, judge)
@@ -903,7 +1265,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
                 said = " (clearly, in each of {})".format(len(each))
             else:
                 law, said = 'power', " (the mean looked like amplitudes, but not clearly in every repeat: powers kept)"
-        found['sum'][key] = [law, ratio, law == 'amplitude']
+        found['sum'][key] = [law, summed, law == 'amplitude']
         depth = {k: {which: [cal.beat(cut, rates[which]) for cut in cuts(k, which)] for which in noise} for k in (a, b, both)}
         deep = {}
         for which in noise:
@@ -916,10 +1278,10 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
             name, what, _f(seat(a), 0), _f(seat(b), 0), _f(seat(both), 0),
             ', '.join('{} {} + {} -> {} mg'.format(w, _pm(level[a][w], 1, 1000.0 / cal.G), _pm(level[b][w], 1, 1000.0 / cal.G),
                                                     _pm(level[both][w], 1, 1000.0 / cal.G)) for w in sorted(noise)),
-            LAWS[law] + said, '' if ratio is None else ", {:.2f} +/- {:.2f} of the power sum on the {} sensor".format(
-                ratio, (level[both][judge][1] or 0.0) / math.hypot(x, y), judge),
+            LAWS[law] + said, '' if summed is None else ", {:.2f} +/- {:.2f} of the power sum on the {} sensor".format(
+                summed, (level[both][judge][1] or 0.0) / math.hypot(x, y), judge),
             "No beat." if not deep else "Beat: " + ', '.join('{:.1f} Hz, depth {:.2f} ({} sensor)'.format(hz, d, w) for w, (hz, d) in sorted(deep.items())) + "."))
-        return law, ratio
+        return law, summed
     if erm:
         law, _r = together('motors', "ERM strong + weak", 'strong', 'weak', 'motors', "strong {:.2f}, weak {:.2f}".format(INTERACT_STRONG, INTERACT_WEAK))
         out("  -> " + {'amplitude': "the two motors add as amplitudes: the load sharing between them counts with that (exponent 1)",
@@ -938,16 +1300,17 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
                        if found['beat'].get('near') or law_near == 'cancel'
                        else "the ERM pad and the LRA add as unrelated vibrations at both frequencies" if law_near == law_away == 'power'
                        else "near: {}; away: {}".format(LAWS[law_near], LAWS[law_away])))
-        law, ratio = together('split', "Crossover split (a share on each)", 'low', 'half', 'split',
+        law, split_ratio = together('split', "Crossover split (a share on each)", 'low', 'half', 'split',
                               "strong {:.2f}, LRA {:.0f} Hz at {:.1f}".format(INTERACT_LOW, hz_near, INTERACT_HALF))
-        out("  -> " + ("not measured" if ratio is None else
+        out("  -> " + ("not measured" if split_ratio is None else
                        "a split between the two controllers delivers {:.0f} % of what the sharing counts on (powers added){}".format(
-                           100.0 * ratio, ": it holds" if 0.85 <= ratio <= 1.2 else ": more than counted" if ratio > 1.2
+                           100.0 * split_ratio, ": it holds" if 0.85 <= split_ratio <= 1.2 else ": more than counted" if split_ratio > 1.2
                            else ": the crossover region is weaker than either controller alone would be")))
         # timing: each one's onset on its own sensor, from rest; and the motor's answer when it already turns, as it
         # mostly does while driving (a step up from a low level)
         def onsets(key, which, mark):
             return [cal.envelope_times(streams[which], t[0], t[-1], net, noise[which]['a'])[0].get(mark)
+                    if cal.measurable(net, noise[which]['a']) else None      # (an onset is timed only on a measurable burst)
                     for t, net in zip(trials[key], nets(key, which))]
         first = {'erm': _stat(onsets('strong', own['erm'], 0.1)), 'hd': _stat(onsets('away', own['hd'], 0.1))}
         late = {'erm': _stat(onsets('strong', own['erm'], 0.63)), 'hd': _stat(onsets('away', own['hd'], 0.63))}
@@ -970,12 +1333,15 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
                 "the synth holds the LRA's start back {:.0f} ms, only when the motor starts from off".format(1000.0 * held) if held
                 else "nothing is held back (it takes both gaps to be {:.0f} ms or more beyond their spread: a motor that already turns answers in time, and a hold would part the two more often than join them)".format(1000.0 * cal.DELAY_MIN)))
         # the ERM pad's light motor beside the LRA's tone: more vibration, and is the tone still the tone?
-        law, ratio = together('fill', "ERM weak motor filling the LRA", 'weak', 'away', 'fill',
+        law, fill_ratio = together('fill', "ERM weak motor filling the LRA", 'weak', 'away', 'fill',
                               "weak {:.2f}, LRA {:.0f} Hz at {:.1f}".format(INTERACT_WEAK, hz_away, INTERACT_AMP))
         which = own['hd']
-        base, alone = seat('away'), _stat([cal.tone(cut, hz_away) for cut in cuts('away', which)])[0]
-        gain = _stat([cal.seat({w: v for w, v in zip(sorted(noise), row)}, scales) / base
-                      for row in zip(*(nets('fill', w) for w in sorted(noise)))] if base else [])
+        # (on the sensors that measured the tone alone, and its sine only where that sensor measured it)
+        heard = [w for w in sorted(noise) if clear('away', w)]
+        base = seat('away')
+        alone = _stat([cal.tone(cut, hz_away) for cut in cuts('away', which)])[0] if which in heard else None
+        together_mg = [cal.seat({w: v for w, v in zip(heard, row)}, scales) for row in zip(*(nets('fill', w) for w in heard))] if base else []
+        gain = _stat([v / base for v in together_mg if v is not None])
         kept = _stat([cal.tone(cut, hz_away) / alone for cut in cuts('fill', which)] if alone else [])
         line = _stat([cal.peak_hz(cut, rates[which]) for cut in cuts('away', which)])[0]
         same = line is not None and all(v is not None and abs(v - line) <= 3.0 for v in (cal.peak_hz(cut, rates[which]) for cut in cuts('fill', which)))
@@ -1000,7 +1366,7 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
                 runs = []
                 for t in trials[(motor, target, level, seconds)]:
                     settled = cal.above(cal.rms(streams[which].cut(t[-1] - KICK_SETTLED_S, t[-1])) or 0.0, floor)
-                    started = settled > cal.DETECT * noise[which]['a_max']
+                    started = cal.measurable(settled, floor)         # (it runs where its settled level is a number)
                     rise = cal.envelope_times(streams[which], t[0], t[-1], settled, floor, marks=(0.63, 0.9))[0] if started else {}
                     runs.append((started, settled, cal.peak_level(streams[which], t[0], t[-1], floor), rise.get(0.63), rise.get(0.9)))
                 ran = sum(1 for r in runs if r[0])
@@ -1032,13 +1398,311 @@ def interact(rig, out=print, record=None, seed=None, repeats=None):
             arrays = {}
             for which, stream in streams.items():
                 arrays.update({which + '_t': stream.t, which + '_a': stream.a, which + '_g': stream.g})
-            meta = {'seed': seed, 'repeats': repeats, 'noise': noise, 'scales': scales, 'rates': rates, 'bursts': log, 'found': found,
+            if getattr(rig, 'mouse', None) is not None:      # (the mouse's reports as read: times and counts)
+                arrays.update(zip(('mouse_t', 'mouse_x', 'mouse_y'), (np.asarray(v, float) for v in rig.mouse.raw())))
+            meta = {'seed': seed, 'mouse_cpi': getattr(getattr(rig, 'mouse', None), 'cpi', None), 'repeats': repeats, 'noise': noise, 'scales': scales, 'rates': rates, 'bursts': log, 'found': found,
                     'hz': {'speed': speed, 'near': hz_near, 'away': hz_away}}
             np.savez_compressed(record, meta=json.dumps(meta, default=lambda v: list(v) if isinstance(v, (tuple, set)) else float(v)), **arrays)
             out("Raw samples of the whole pass: {}".format(record))
         except (OSError, TypeError, ValueError) as e:
             out("The raw samples were not written ({})".format(e))
     return found
+
+
+def _rest(rig, out):
+    """The sensors at rest for CHECK_REST: (noise {sensor: noise_of}, rest {sensor: Stream}, the mouse's floor or None,
+    when it began), each said."""
+    t0 = rig.hold(CHECK_REST)
+    rest = {which: rig.stream(which).cut(t0, t0 + CHECK_REST) for which in ('erm', 'hd') if rig.stream(which) is not None}
+    noise = {which: cal.noise_of(stream) for which, stream in rest.items()}
+    noise = {which: n for which, n in noise.items() if n}
+    for which, n in sorted(noise.items()):
+        out("  {} sensor at rest: {:.0f} Hz, noise {} mg: a reading counts from {} mg (SNR {:.0f})".format(
+            which, n['rate'] or 0.0, _mg(n['a']), _mg(cal.SNR_MIN * n['a']), cal.SNR_MIN))
+    floor = _mouse_floor(rig, t0, t0 + CHECK_REST)
+    if floor is not None:
+        out("  {} at rest: a reading counts from {:.1f} um (SNR {:.0f} over its floor of {:.2f} um)".format(
+            _mouse_step(rig, t0, t0 + CHECK_REST, None, None)[0], cal.SNR_MIN * floor * 1e6, cal.SNR_MIN, floor * 1e6))
+    return noise, {which: stream for which, stream in rest.items() if which in noise}, floor, t0
+
+
+def ladder(rig, out=print):
+    """--replay's strength ladder, up to what a drive plays: each ERM motor at LADDER_ERM, the LRA controller at
+    LADDER_HD x LADDER_HD_AMPS (under its measured limit where it has one), CHECK_ON s each with CHECK_OFF s of rest
+    (the motors' mean magnitude stays under a tenth). Every reading with its SNR; under cal.SNR_MIN it is "not
+    measurable at this level". Returns {'rows': [{'label', 'drive', 't_on', 't_off', 'hz', 'readings': {sensor:
+    [value in m/s2, its noise, SNR]}, 'mouse': cal.mouse_figures or None, 'seen'}], 'noise', 'rest', 'mouse_floor',
+    'clear': {actuator: whether a step of it was measurable on some sensor}}."""
+    from .seat_shaker_hd import RESONANCE
+    noise, rest, mouse_floor, _t0 = _rest(rig, out)
+    rates = {which: n['rate'] for which, n in noise.items() if n.get('rate')}
+    scales = {which: cal.scale_of(n) for which, n in noise.items()}
+    rows, clear, cross, curve = [], {}, [], []
+    cap = getattr(rig, 'hd_cap', None) or (lambda _hz, amp: amp)
+    plan = []
+    if rig.has('erm'):
+        plan += [(cal.MOTORS[motor], '{} {:.2f}'.format(cal.MOTORS[motor], m), None, {cal.MOTORS[motor]: m}) for motor in (0, 1) for m in LADDER_ERM]
+    if rig.has('hd'):
+        for wanted in LADDER_HD:
+            band = 'low' if wanted <= RESONANCE[0] else 'high'
+            hz = played_hz(cal.clear_frequency(played_hz(wanted, band), list(rates.values())), band) if rates else played_hz(wanted, band)
+            for wanted_amp in LADDER_HD_AMPS:
+                amp = round(min(wanted_amp, cap(hz, wanted_amp)), 3)
+                side = (hz, amp, RESONANCE[1], 0.0) if band == 'low' else (RESONANCE[0], 0.0, hz, amp)
+                plan.append(('LRA', 'LRA {:.0f} Hz at {:.2f}{}'.format(hz, amp, '' if amp == wanted_amp else ' (its measured limit; {:.1f} asked)'.format(wanted_amp)),
+                             hz, {'side': side}))
+    out("Strength ladder, up to what a drive plays: {} steps of {:.1f} s, about {:.0f} s".format(len(plan), CHECK_ON, len(plan) * (CHECK_ON + CHECK_OFF)))
+    for actuator, label, hz, drive in plan:
+        t_on = rig.hold(CHECK_ON, **drive)
+        t_off = rig.hold(CHECK_OFF)
+        window = (t_off - CHECK_MEASURE_S, t_off)
+        if hz is None:
+            values = _views(rig, window[0], window[1], cal.rms)
+            readings = {w: (v, noise[w]['a']) for w, v in values.items() if v is not None and w in noise}
+            lines = [(cal.peak_hz(rig.stream(w).cut(*window), rates[w]), rates[w]) for w in readings if w in rates and cal.measurable(*readings[w])]
+            tone_hz = cal.resolve_hz(lines)[0] if lines else None
+        else:
+            values = _views(rig, window[0], window[1], lambda cut: cal.tone(cut, hz))
+            floors = {w: cal.tone_noise(stream, hz, CHECK_MEASURE_S) for w, stream in rest.items()}
+            readings = {w: (v, floors[w]) for w, v in values.items() if v is not None and floors.get(w)}
+            tone_hz = hz
+        said, mouse_ratio, figures = _mouse_step(rig, window[0], window[1], tone_hz, mouse_floor)
+        seen = any(cal.measurable(v, f) for v, f in readings.values()) or (mouse_ratio is not None and mouse_ratio >= cal.SNR_MIN)
+        clear[actuator] = clear.get(actuator, False) or seen
+        net = {w: (cal.above(v, f) if hz is None else v) for w, (v, f) in readings.items() if cal.measurable(v, f)}
+        text = ', '.join('{} {} mg{}'.format(w, _mg(v), _snr(v, f)) for w, (v, f) in sorted(readings.items()))
+        out("  {}: {} mg at the seat{}; {}{}".format(
+            label, _f(cal.seat(net, scales), 0) if net else '-',
+            '' if hz is None else (" (relative only over {:.0f} Hz)".format(cal.TRUST_HZ) if hz > cal.TRUST_HZ else ''),
+            text or "no motion sensor read it", '' if not said else ', ' + said))
+        if hz is not None:
+            _attenuation(rig, curve, label, hz, window, readings, figures, mouse_ratio, out=out)
+        if figures and tone_hz and tone_hz <= cal.TRUST_HZ and mouse_ratio is not None and mouse_ratio >= cal.SNR_MIN and figures['tone_um']:
+            sines = {w: cal.tone(rig.stream(w).cut(*window), tone_hz) for w in readings if cal.measurable(*readings[w])}
+            cross.append((label, tone_hz, figures['tone_um'] * 1e-6, {w: v for w, v in sines.items() if v}))
+        rows.append({'label': label, 'drive': {k: list(v) if isinstance(v, tuple) else v for k, v in drive.items()}, 't_on': t_on, 't_off': t_off,
+                     'hz': tone_hz, 'readings': {w: [v, f, cal.snr(v, f)] for w, (v, f) in readings.items()}, 'mouse': figures, 'seen': seen})
+    for actuator, ok in sorted(clear.items()):
+        out("  -> {}: {}".format(actuator, "measurable (SNR {:.0f} or more on a sensor) at a step of this ladder".format(cal.SNR_MIN) if ok
+                                 else "NOT measurable on any sensor even at the levels a drive plays"))
+    if rig.stream('mouse') is not None:
+        _mouse_cross(rig, cross, out)
+        _attenuation_table(curve, out)
+    return {'rows': rows, 'noise': noise, 'rest': rest, 'mouse_floor': mouse_floor, 'clear': clear}
+
+
+def shaker_settings(config_dir):
+    """The seat shaker's settings as the app last had them (its app-wide store, seat_shaker.ini in `config_dir`, read
+    through the model's own getters), for the process: {'device', 'engine', 'traction', 'output', 'outputs' (the
+    pads and the Switch only: no sound output is played here), 'crossover', 'strengths'}."""
+    from .model import Model
+    Model.load_shaker_store(os.path.join(config_dir, 'seat_shaker.ini'))
+    model = Model()
+    outputs = tuple(o for o in model.get_seat_shaker_outputs() if o != 'audio')
+    return {'device': model.get_seat_shaker_device(), 'engine': model.get_seat_shaker_engine(), 'traction': model.get_seat_shaker_traction(),
+            'output': model.get_seat_shaker_output(), 'outputs': outputs, 'crossover': model.get_seat_shaker_crossover(),
+            'strengths': model.get_seat_shaker_output_strengths()}
+
+
+def pick_stretch(samples, seconds=REPLAY_S, start=None):
+    """A stretch of a capture to play back: (frames [(s from its start, Sample)], marks [(s, text)], where it starts
+    in the capture, what it holds). `samples`: (t, Sample) in order, read only as far as the stretch's end. `start`
+    None: REPLAY_LEAD s before the first launch from a standstill (speed over 1 m/s after 2 s under 0.5), so an
+    idle, the launch and what follows are in it; the capture's first `seconds` where there is none. The marks are
+    the gear changes."""
+    kept, head, still, first = [], [], None, None        # the last REPLAY_LEAD s; the capture's first `seconds`; since when it stands
+    for t, sample in samples:
+        first = t if first is None else first
+        if start is None:
+            if t < first + seconds:
+                head.append((t, sample))
+            kept.append((t, sample))
+            while kept and kept[0][0] < t - REPLAY_LEAD:
+                kept.pop(0)
+            speed = getattr(sample, 'speed', None) or 0.0
+            if speed < 0.5:
+                still = t if still is None else still
+            elif speed > 1.0:
+                if still is not None and t - still >= 2.0:
+                    start = kept[0][0]
+                else:
+                    still = None
+        elif t >= start + seconds:
+            break
+        elif t >= start:
+            kept.append((t, sample))
+    if start is None:
+        start, kept = (first or 0.0), head
+    frames = [(t - start, sample) for t, sample in kept if start <= t < start + seconds]
+    marks, gear, top, brake, handbrake = [], None, 0.0, 0.0, 0.0
+    for t, sample in frames:
+        now = getattr(sample, 'gear', None)
+        if gear is not None and now is not None and now != gear:
+            marks.append((t, 'gear {}>{}'.format(gear, now)))
+        gear = now if now is not None else gear
+        top = max(top, getattr(sample, 'speed', None) or 0.0)
+        brake = max(brake, getattr(sample, 'brake', None) or 0.0)
+        handbrake = max(handbrake, getattr(sample, 'handbrake', None) or 0.0)
+    holds = {'seconds': frames[-1][0] if frames else 0.0, 'samples': len(frames), 'gear_changes': len(marks), 'top_speed': top,
+             'brake': brake, 'handbrake': handbrake, 'game': getattr(frames[0][1], 'game', None) if frames else None,
+             'standstill': sum(1 for _t, sample in frames if (getattr(sample, 'speed', None) or 0.0) < 0.5) / max(len(frames), 1) * (frames[-1][0] if frames else 0.0)}
+    return frames, marks, start, holds
+
+
+def live_player(settings, log=None, out=print, clock=time.monotonic, sleep=time.sleep):
+    """() -> play(frames) for `replay`: the stretch through the seat shaker's own process, the one the app starts
+    (seat_shaker_process.ShakerProcess: its synth, routing, guards, PadOutput and HdOutput, its calibration and its
+    devices opened through the daemon as in a drive), fed each sample at its time as the telemetry listener feeds
+    it, with `settings` (shaker_settings). The process writes what it commanded to a trace (seat_shaker_process.Trace).
+    play returns (when the stretch started, when it ended, the trace's rows)."""
+    import json
+    from .seat_shaker_process import ShakerProcess
+
+    def play(frames):
+        trace = os.path.join(os.path.dirname(LOG), 'replay-trace-{}.jsonl'.format(os.getpid()))
+        process = ShakerProcess(trace=trace, output=log)
+        process.set_crossover(settings['crossover'])
+        process.set_strengths(settings['strengths'])
+        process.set_config(True, settings['device'], settings['engine'], settings['traction'], settings['output'], None, settings['outputs'])
+        process.start()
+        try:
+            waited, states = clock(), {}
+            while clock() - waited < REPLAY_OPEN:
+                states = process.output_states()
+                if states and all(states.get(o, (False,))[0] for o in settings['outputs']):
+                    break
+                sleep(0.1)
+            closed = [o for o in settings['outputs'] if not states.get(o, (False,))[0]]
+            out("  the shaker's process plays {}{}".format(
+                ', '.join(o for o in settings['outputs'] if o not in closed) or "nothing",
+                '' if not closed else "; NOT open: " + '; '.join('{} ({})'.format(o, (states.get(o) or (False, 'no answer'))[1] or 'no reason given') for o in closed)))
+            start = clock()
+            for t, sample in frames:
+                wait = start + t - clock()
+                if wait > 0.0:
+                    sleep(wait)
+                process.offer(clock(), sample)
+            end = clock()
+            sleep(0.6)                                   # (the last sample goes stale: the process fades to silence itself)
+        finally:
+            process.stop()
+        if process.dropped:
+            out("  {} samples were not taken by the process in time".format(process.dropped))
+        rows = []
+        try:
+            with open(trace) as f:
+                for line in f:
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        break                            # (a last line cut short)
+            os.remove(trace)
+        except OSError as e:
+            out("  the process left no trace of what it commanded ({})".format(e))
+        return start, end, rows
+    return play
+
+
+def replay(rig, frames, marks, play, out=print, record=None, before=None, info=None):
+    """A stretch of a real drive played through the shaker's own live path (`play`: live_player's, or the tests') and
+    measured by every sensor of `rig` throughout: what each second delivered at each sensor (with its SNR) against
+    what the process commanded per output and per part, and for each event (the gear changes of `marks`, each coming
+    of a clunk, a spin, a lock, ABS or a slide in the synth: cal.replay_events) whether the seat shows it, its peak
+    and when. `before`: the ladder's result (its rest is the sensors' noise; none: a rest is measured here).
+    `record`: a path the raw samples of every sensor, the mouse's reports and the commanded stream are written to
+    (npz). Returns {'seconds': rows, 'events': rows, 'rows': the trace, 't0', 't1'}."""
+    import json
+    import numpy as np
+    if before is None:
+        noise, _rest_streams, mouse_floor, _t = _rest(rig, out)
+        before = {'noise': noise, 'mouse_floor': mouse_floor, 'rows': []}
+    noise, mouse_floor = before['noise'], before.get('mouse_floor')
+    scales = {which: cal.scale_of(n) for which, n in noise.items()}
+    out("Replay: {:.0f} s of the drive through the shaker's process, as in a game".format(frames[-1][0] if frames else 0.0))
+    t0, t1, rows = play(frames)
+    rig.hold(CHECK_OFF)                                  # (the motors' spin-down belongs to the record)
+    streams = {which: rig.stream(which) for which in noise}
+    mouse = rig.stream('mouse')
+    seconds = cal.replay_seconds(rows, t0, t1)
+    pads = sorted({pid for row in seconds for pid in row['pads']})
+    parts = [p for p in ('engine', 'thump', 'road', 'spin', 'lock', 'abs', 'slide') if any(row['parts'].get(p) for row in seconds)]
+    out("Per second: commanded (mean; peak) per output and the synth's parts (mean level), then delivered at each sensor (mg RMS, SNR):")
+    out("    s | {}{} | {} | {}{}".format(
+        ' | '.join('{} strong weak peak'.format(p) for p in pads), ' | hd low high peak' if any(row['hd'] for row in seconds) else '',
+        ' '.join(parts) or 'no part played', ' | '.join('{} mg SNR'.format(w) for w in sorted(streams)) + ' | seat mg',
+        ' | mouse counts/s um SNR' if mouse is not None else ''))
+    for row in seconds:
+        a, b = t0 + row['t'], t0 + row['t'] + 1.0
+        levels = {w: cal.rms(streams[w].cut(a, b)) for w in streams}
+        net = {w: cal.above(v, noise[w]['a']) for w, v in levels.items() if v is not None and cal.measurable(v, noise[w]['a'])}
+        row['delivered'] = {w: [v, cal.snr(v, noise[w]['a'])] for w, v in levels.items()}
+        row['seat'] = cal.seat(net, scales) if net else None
+        cells = ['{:5d}'.format(row['t'])]
+        cells += ['{:.2f} {:.2f} {:.2f}'.format(*row['pads'].get(p, (0.0, 0.0, 0.0))) for p in pads]
+        if any(r['hd'] for r in seconds):
+            cells.append('{:.2f} {:.2f} {:.2f}'.format(*(row['hd'] or (0.0, 0.0, 0.0))))
+        cells.append(' '.join('{:.2f}'.format(row['parts'].get(p) or 0.0) for p in parts))
+        cells += ['{} {}'.format(_mg(levels[w]), _f(cal.snr(levels[w], noise[w]['a']), 0)) for w in sorted(streams)]
+        cells.append(_f(row['seat'], 0) if row['seat'] is not None else 'not measurable')
+        if mouse is not None:
+            figures = cal.mouse_figures(mouse.cut(a, b))
+            row['mouse'] = figures
+            cells.append('{} {} {}'.format(_f(figures['counts'], 0), _f(figures['um'], 1),
+                                           _f(cal.snr(None if figures['um'] is None else figures['um'] * 1e-6, mouse_floor), 0)))
+        out('  ' + ' | '.join(cells))
+    used = [row for row in seconds if row['seat'] is not None]
+    out("  -> {} of {} s measurable at the seat (SNR {:.0f} or more on a sensor){}; commanded at most: {}{}".format(
+        len(used), len(seconds), cal.SNR_MIN,
+        '' if not used else ", {:.0f} mg mean, {:.0f} mg at most".format(sum(r['seat'] for r in used) / len(used), max(r['seat'] for r in used)),
+        ', '.join('{} strong {:.2f} weak {:.2f}'.format(p, max((r['pads'].get(p) or [0, 0, 0])[0] for r in seconds), max((r['pads'].get(p) or [0, 0, 0])[1] for r in seconds)) for p in pads) or "no pad",
+        '' if not any(r['hd'] for r in seconds) else ", hd {:.2f}".format(max(r['hd'][2] for r in seconds if r['hd']))))
+    if not rows:
+        out("  -> the process commanded nothing (no trace): the outputs did not open, see its lines above")
+    events = []
+    listed = cal.replay_events(rows, [(t0 + t, name) for t, name in marks])
+    out("Events ({}: gear changes from the telemetry, the rest from the synth's parts; the first {} one by one):".format(len(listed), REPLAY_EVENTS))
+    for t, name in listed:
+        seen = {w: cal.event_seen(streams[w], t, noise[w]['a']) for w in streams}
+        seen = {w: v for w, v in seen.items() if v is not None}
+        best = max(seen.values(), key=lambda v: v['snr'] or 0.0) if seen else None
+        events.append({'t': t - t0, 'name': name, 'seen': seen, 'shows': any(v['shows'] for v in seen.values())})
+        if len(events) <= REPLAY_EVENTS:
+            out("  {:6.2f} s {}: {}".format(t - t0, name, "no sensor read it" if not seen else '; '.join(
+                "{} {} -> peak {} mg after {:.0f} ms, SNR {}{}".format(
+                    w, _mg(v['before']), _mg(v['peak']), 1000.0 * v['delay'], _f(v['snr'], 0),
+                    ": shows" if v['shows'] else ": does not show" if (v['snr'] or 0.0) >= cal.SNR_MIN else ": not measurable at this level")
+                for w, v in sorted(seen.items()))))
+    for name in sorted({e['name'].split(' ')[0] for e in events}):
+        mine = [e for e in events if e['name'].split(' ')[0] == name]
+        delays = sorted(v['delay'] for e in mine for v in e['seen'].values() if v['shows'])
+        peaks = [max(v['peak'] for v in e['seen'].values() if v['shows']) for e in mine if e['shows']]
+        out("  -> {}: shows at the seat in {} of {}{}".format(
+            'gear changes' if name == 'gear' else {'thump': 'clunk'}.get(name, name), sum(1 for e in mine if e['shows']), len(mine),
+            '' if not peaks else "; peak {} mg (median), {:.0f} ms after it (median)".format(_mg(sorted(peaks)[len(peaks) // 2]), 1000.0 * delays[len(delays) // 2])))
+    if record:
+        try:
+            arrays = {}
+            for which, stream in streams.items():
+                arrays.update({which + '_t': stream.t, which + '_a': stream.a, which + '_g': stream.g})
+            if getattr(rig, 'mouse', None) is not None:
+                arrays.update(zip(('mouse_t', 'mouse_x', 'mouse_y'), (np.asarray(v, float) for v in rig.mouse.raw())))
+            names = sorted({pid for row in rows for pid in (row.get('pads') or {})})
+            part_names = sorted({p for row in rows for p in (row.get('parts') or {})})
+            arrays['cmd_t'] = np.asarray([row['t'] for row in rows], float)
+            arrays['cmd_split'] = np.asarray([row.get('split') or 0.0 for row in rows], float)
+            arrays['cmd_scale'] = np.asarray([row.get('scale') or 0.0 for row in rows], float)
+            arrays['cmd_hd'] = np.asarray([row.get('hd') or (0.0, 0.0, 0.0, 0.0) for row in rows], float).reshape(-1, 4)
+            for i, pid in enumerate(names):
+                arrays['cmd_pad{}'.format(i)] = np.asarray([(row.get('pads') or {}).get(pid) or (0.0, 0.0) for row in rows], float).reshape(-1, 2)
+            arrays['cmd_parts'] = np.asarray([[(row.get('parts') or {}).get(p) or 0.0 for p in part_names] for row in rows], float).reshape(-1, len(part_names))
+            meta = {'t0': t0, 't1': t1, 'pads': names, 'parts': part_names, 'noise': noise, 'scales': scales, 'marks': marks, 'info': info,
+                    'mouse_cpi': getattr(getattr(rig, 'mouse', None), 'cpi', None), 'mouse_floor': mouse_floor,
+                    'ladder': before.get('rows'), 'seconds': seconds, 'events': events, 'snr_min': cal.SNR_MIN}
+            np.savez_compressed(record, meta=json.dumps(meta, default=lambda v: list(v) if isinstance(v, (tuple, set)) else float(v)), **arrays)
+            out("Raw samples of every sensor and the commanded stream: {}".format(record))
+        except (OSError, TypeError, ValueError) as e:
+            out("The raw samples were not written ({})".format(e))
+    return {'seconds': seconds, 'events': events, 'rows': rows, 't0': t0, 't1': t1}
 
 
 OFF_METHODS = ('both', 'upload', 'stop')
@@ -1196,8 +1860,9 @@ def find(pad=None, use_pad=True, use_hd=True):
     return found
 
 
-def open_rig(found, gate=None):
-    """The outputs and the sensors of `found`, opened as the shaker opens them."""
+def open_rig(found, gate=None, mouse=None, cpi=None, out=print):
+    """The outputs and the sensors of `found`, opened as the shaker opens them. `mouse`: find_mouse's, read along as a
+    third sensor where its node opens (open_mouse; `cpi`: its counts per inch where given)."""
     from .seat_shaker_gate import Gate
     from .seat_shaker_hd import HdOutput
     from .seat_shaker_process import PadOutput
@@ -1218,6 +1883,13 @@ def open_rig(found, gate=None):
             rig.erm = PadOutput(erm['event'], gate.open_event, hold=True)
         if hd:
             rig.hd = HdOutput(hd['hidraw'], hd['event'], gate.open_event, gate.open_raw)
+            from .seat_shaker_hd import amp_limit
+            from .seat_shaker_process import _calibration
+            limits = cal.hd_limits(_calibration(hd['ids'], hd['ids'][2]))
+            if limits:                                   # (a step never asks for more than this controller's measured limit)
+                rig.hd_cap = lambda hz, amp: min(amp, amp_limit(limits, hz))
+        if mouse:
+            rig.mouse = open_mouse(mouse, cpi, out)
     except BaseException:
         rig.close()
         gate.close()
@@ -1226,7 +1898,10 @@ def open_rig(found, gate=None):
     return rig
 
 
-def main(argv=None):
+def main(argv=None, tools=None):
+    """`tools`: () -> an object with walk(path) -> (meta, (t, Sample) in order), capture_path(name), captures_dir()
+    and config_dir(), the analysis scripts' own (scripts/seat-shaker-calibrate.py gives them): --replay reads a
+    capture and the app's settings with them."""
     import argparse
     parser = argparse.ArgumentParser(description="Calibrate the seat shaker with the controllers' own motion sensors (chair empty).")
     parser.add_argument('--pad', help="the rumble pad's name (default: the seat shaker's hidden pad)")
@@ -1234,7 +1909,14 @@ def main(argv=None):
     parser.add_argument('--no-hd', action='store_true')
     parser.add_argument('--list', action='store_true', help="say which controllers and sensors would be used; nothing is opened")
     parser.add_argument('--no-store', action='store_true', help="measure and report only")
-    parser.add_argument('--check', action='store_true', help="the 20 s check only: sensors, a few gentle steps, the Switch's path, hiding, lights")
+    parser.add_argument('--check', action='store_true', help="the 35 s check only: sensors, each actuator in steps up to what a drive plays, the Switch's path, hiding, lights")
+    parser.add_argument('--replay', nargs='?', const='', metavar='CAPTURE', help="a strength ladder, then about 45 s of a recorded drive played through the shaker's own process with the app's settings, "
+                        "measured by every sensor (chair empty; nothing stored; raw samples in replay-<date>.npz). CAPTURE: a capture's name or path (default: the newest)")
+    parser.add_argument('--capture', dest='replay', metavar='PATH', help="the capture --replay plays from (the same as giving it to --replay)")
+    parser.add_argument('--replay-from', '--start', dest='replay_from', type=float, metavar='S', help="where in the capture the stretch starts (default: 4 s before the first launch from a standstill)")
+    parser.add_argument('--replay-seconds', '--seconds', dest='replay_seconds', type=float, default=REPLAY_S, metavar='S', help="the stretch's length (default 45)")
+    parser.add_argument('--mouse', metavar='VID:PID', help="developer's aid: read this mouse along as a third vibration sensor (docs/dev/sensor-mouse.md; scripts/dev-sensor-mouse.sh gives the access)")
+    parser.add_argument('--mouse-cpi', type=float, metavar='N', help="the mouse's counts per inch (default: asked of the mouse where it can be, else 800, assumed)")
     parser.add_argument('--check-first', action='store_true', help="run the check, then the calibration if it passed")
     parser.add_argument('--interact', action='store_true', help="how the actuators act together (about 3 min, after a passed check): summing, beats, timing; stored for the synth")
     parser.add_argument('--off-method', choices=OFF_METHODS, help="how the pad's motors are switched off in this run (default: both, as the shaker does)")
@@ -1257,6 +1939,15 @@ def main(argv=None):
                 target['name'], target['event'], target['imu'] or "none", target['key'],
                 "measured on this model over {}".format(info['verified']) if info['verified']
                 else "this model was never measured by us: it is calibrated by what it plays, from its own sensor")))
+        mouse = None
+        if args.mouse:
+            try:
+                mouse = find_mouse(args.mouse)
+            except ValueError as e:
+                out(str(e))
+                return 2
+            out("Mouse sensor (developer's aid): {}".format("no mouse {} with a plain mouse interface is plugged in".format(args.mouse) if mouse is None
+                else "{} ({}), raw node {}".format(mouse['name'], mouse['event'], mouse['hidraw'] or "none")))
         if args.list:
             return 0
         if not any(found.values()):
@@ -1268,7 +1959,41 @@ def main(argv=None):
         if shaker_running():
             out("The seat shaker is running: switch it off in the app first (the calibration plays the controllers itself).")
             return 2
-        if not (args.check or args.check_first or args.no_check or args.off_ab or check_passed()):
+        stretch = None
+        if args.replay is not None:
+            if tools is None:
+                out("--replay reads a capture with the analysis scripts: run it as scripts/seat-shaker-calibrate.py --replay")
+                return 2
+            kit = tools()
+            path = kit.capture_path(args.replay) if args.replay else None
+            if path is None:
+                import glob
+                names = sorted(glob.glob(os.path.join(kit.captures_dir(), '*.ovcap.gz')))
+                path = names[-1] if names else None
+            if path is None or not os.path.exists(path):
+                out("No capture to play back ({}): name one after --replay.".format(path or kit.captures_dir()))
+                return 2
+            try:
+                _meta, samples = kit.walk(path)
+                frames, marks, start, holds = pick_stretch(samples, max(min(args.replay_seconds, 120.0), 5.0), args.replay_from)
+            except (OSError, ValueError) as e:
+                out("The capture could not be read ({}).".format(e))
+                return 2
+            if len(frames) < 100:
+                out("{} has no stretch to play from {} s.".format(path, _f(args.replay_from, 0)))
+                return 2
+            settings = shaker_settings(kit.config_dir())
+            out("Replay of {} from {:.1f} s: {:.0f} s, {} samples ({}), {} gear changes, {:.1f} s at a standstill, top speed {:.0f} km/h, brake to {:.2f}, handbrake to {:.2f}".format(
+                path, start, holds['seconds'], holds['samples'], holds['game'] or "game not said", holds['gear_changes'], holds['standstill'],
+                3.6 * holds['top_speed'], holds['brake'], holds['handbrake']))
+            out("The app's settings: outputs {}, engine {} %, traction {} %, crossover {} Hz, strengths {}".format(
+                ', '.join(settings['outputs']) or "none", settings['engine'], settings['traction'], settings['crossover'],
+                ', '.join('{} {} %'.format(k, v) for k, v in sorted(settings['strengths'].items())) or "all 100 %"))
+            if not settings['outputs']:
+                out("No pad or Switch output is ticked in the app: nothing would play.")
+                return 2
+            stretch = (frames, marks, settings, dict(holds, path=path, start=start))
+        if not (args.check or args.check_first or args.no_check or args.off_ab or stretch or check_passed()):
             out("Stopped: no check passed in the last {:.0f} minutes. Run it first (--check, or --check-first to go on "
                 "by itself), or --no-check to calibrate anyway.".format(CHECK_VALID / 60.0))
             return 3
@@ -1281,7 +2006,7 @@ def main(argv=None):
         except ValueError:                               # (not the main thread: no handler can be set)
             before = None
         try:
-            rig = open_rig(found)
+            rig = open_rig(found, mouse=mouse, cpi=args.mouse_cpi, out=out)
             for which in ('erm', 'hd'):
                 reader = rig.imus.get(which)
                 out("  {} sensor: {}".format(which, "not read" if reader is None else "open, fuzz {} set to 0".format(reader.fuzz or "none")))
@@ -1294,8 +2019,16 @@ def main(argv=None):
             if args.off_ab:
                 off_ab(rig, out)
                 return 0
+            if stretch:
+                frames, marks, settings, info = stretch
+                before = ladder(rig, out)
+                rig.release_outputs()                    # (the shaker's own process opens and plays them next)
+                time.sleep(1.0)
+                replay(rig, frames, marks, live_player(settings, log, out), out, before=before, info=info,
+                       record=None if args.no_store else os.path.join(os.path.dirname(LOG), time.strftime('replay-%Y%m%d-%H%M%S.npz')))
+                return 0
             if args.check or args.check_first:
-                out("Check before the calibration (gentle, about 20 s; nothing is stored):")
+                out("Check before the calibration (up to what a drive plays, about 35 s; nothing is stored):")
                 items = check(rig, out, lambda: _sysfs_state(found))
                 failed = [name for name, ok, _text in items if not ok]
                 if failed:
