@@ -2,6 +2,7 @@
 motors, no device, no phone."""
 import itertools
 import math
+import sys
 
 import numpy as np
 import pytest
@@ -320,12 +321,12 @@ def test_the_step_fits_the_motors_and_learns_each_rate(stepped):
         m = cal.erm_model({'erm_model': result}, name)
         assert m is not None
         assert m.tau_up == pytest.approx(plant[name].tau_up, rel=0.25) and m.tau_down == pytest.approx(plant[name].tau_down, rel=0.25)
-        assert m.delay == pytest.approx(plant[name].delay, abs=0.1)        # (the schedule's alignment takes part of the pad's latency into the offset: the delay reads low)
-        assert m.rates and set(m.rates) <= set(run.ERM_RATES)       # (aligned by the schedule, a rate whose trial both sensors put off the model is left out)
+        assert m.delay == pytest.approx(plant[name].delay, abs=0.02)            # (from the pad's own sensor: on the run's clock)
+        assert sorted(m.rates) == list(run.ERM_RATES)
         for rate, row in m.rates.items():
             assert 0.0 <= row['depth'] <= 1.0 and 1 <= row['iterations'] <= run.ERM_ITERATIONS
             assert row['sim_depth'] >= row['sim_plain_depth'] - 0.02
-    assert max(r['depth'] for r in result['strong']['rates'].values()) > 0.2
+    assert result['strong']['rates']['4.0']['depth'] > 0.2
 
 
 def _runs(events):
@@ -677,15 +678,16 @@ def test_the_seated_step_models_the_strong_motor_and_refuses_the_weak_one_said_a
     text = '\n'.join(lines)
     assert result is not None and set(result) == {'strong'}, text
     assert "strong: the seat's response is the seated chair's, rhythms up to drive 1.00; felt from 20 % of the vibration there" in text
-    assert 'weak model: not believed (' in text and 'too weak' in text
+    assert 'weak model: not believed (its vibration is only' in text and 'too weak' in text
     got = cal.erm_model({'erm_model': result, 'conditions': {'seated': True}, 'seated': {'motors': {'strong': {'steps': _seated(SEATED_STRONG)}}}, 'motors': _seated_motors()}, 'strong')
-    assert got.u_top == 1.0 and got.fit['felt'] == pytest.approx(0.196, abs=0.001) and len(got.rates) >= 1
-    assert 'the pad sensor\'s is used for the lead' in text       # (the model's delay fits under the plant's, so the pad sensor's lateness sits 30 to 45 ms off the model's: trials of the phone's too are left out)
+    assert got.u_top == 1.0 and got.fit['felt'] == pytest.approx(0.196, abs=0.001) and sorted(got.rates) == list(run.ERM_RATES)
+    assert 'from the pad sensor' in text and 'not used' not in text and 'is off' not in text and 'lateness' not in text         # (no phone warning, no trial left out)
+    assert got.fit['delay'] == 'pad sensor' and got.delay == pytest.approx(_seated_plant()['strong'].delay, abs=0.02)
     assert got.tau_down == pytest.approx(0.405, rel=0.3) and got.tau_up == pytest.approx(0.126, rel=0.4)
     assert any('on/off drive: depth' in l and 'kick pattern:' in l for l in lines)
     for rate, row in got.rates.items():
         assert 0.0 <= row['depth'] <= 1.0 and 'sim_onoff' in row and row['sim_onoff']['gap'] is not None
-    assert any(row.get('pattern') for row in got.rates.values())
+    assert all(got.rates[r].get('pattern') for r in (4.0, 10.0)) and got.rates[10.0]['sim_kick']['on'] <= 0.05 + 1e-9
 
 
 def test_the_stored_model_step_reads_the_stored_ladder_and_stores_the_model_beside_the_rest(tmp_path, monkeypatch):
@@ -727,7 +729,7 @@ def test_the_schedule_aligns_the_simulated_seated_record_within_20_ms_by_the_exp
     monkeypatch.setattr(ph, 'prepare', spy)
     assert run.erm_model_step(_rig(_seated_plant()), _seated_motors(), out=lambda line: None, own_seated=True) is not None
     assert errors and abs(errors[0][0]) < 0.02                                    # (the steps' record: the one the delay is fitted from)
-    assert all(abs(e) < 0.04 for e, _ in errors)                                  # (the rhythms': periodic, the correlation's peak is flatter)
+    assert all(abs(e) < 0.02 for e, _ in errors)                                  # (the rhythms': periodic, the correlation's peak is flatter)
     assert abs(errors[0][1]) > 0.1                                                # (the plain windows: early by the coast-down)
 
 
@@ -803,16 +805,19 @@ def test_the_lead_follows_the_pad_sensor(stepped):
                 assert lag == pytest.approx(float(pad), abs=1.0), l
 
 
-def test_a_trial_both_sensors_put_far_from_the_models_prediction_is_not_used(monkeypatch):
-    """A deliberately misaligned record: the model's predictions are 100 ms away from what both sensors read."""
-    real = erm.model_trial
+def test_a_trial_the_phone_reads_far_from_the_rest_of_its_record_is_not_used(monkeypatch):
+    """A drifting phone: one trial's phone reading is 100 ms off the others' of the same record (a constant gap to the model, as the pad's latency is, is not flagged)."""
+    real = erm.measure_trial
+    calls = []
 
-    def shifted(*a, **k):
-        got = real(*a, **k)
-        return dict(got, lag=got['lag'] + 0.1) if got else got
-    monkeypatch.setattr(erm, 'model_trial', shifted)
+    def drifted(t, env, c, *a, **k):
+        got = real(t, env, c, *a, **k)
+        if sys._getframe(1).f_code.co_name != '_erm_learn':
+            return got
+        calls.append(1)                                       # (per trial: the phone's reading, then the pad sensor's)
+        return dict(got, lag=got['lag'] + 0.1) if got and len(calls) == 5 else got
+    monkeypatch.setattr(erm, 'measure_trial', drifted)
     lines = []
     result = run.erm_model_step(_rig(_seated_plant()), _seated_motors(), out=lines.append, own_seated=True)
     text = '\n'.join(lines)
-    assert 'the alignment or the model is off, the trial is not used' in text
-    assert len((result or {}).get('strong', {}).get('rates', {})) < len(run.ERM_RATES)        # (where only one sensor's residual stays over, the pad sensor's lag is used: not every rate is lost)
+    assert 'from the other trials' in text and 'the trial is not used' in text

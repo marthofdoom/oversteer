@@ -2251,7 +2251,7 @@ ERM_LEAD_S, ERM_START_S = 0.5, 1.0   # s of rest before the first drive of a pho
 ERM_RATES, ERM_RHYTHM_S = (2.0, 4.0, 6.0, 8.0, 10.0), 1.4         # Hz of the rhythms the learning tries; s of each (under MAX_ON; a rest as long follows)
 ERM_ITERATIONS, ERM_GAIN_MIN = 4, 1.05                       # recordings of the learning at most; a rate stops once its depth gains less than 5 %
 ERM_DELAY_WARN = -0.05           # s: a fitted delay under this is an alignment error worth saying
-ERM_LAG_DIFF = 0.03              # s: a sensor's lateness of a trial this far (modulo a beat) from the model's prediction for that sensor; both sensors over it: the trial is not used
+ERM_LAG_DIFF = 0.03              # s: the pad sensor's lateness this far (modulo a beat) from the model's prediction is said; the phone's this far from its record's other trials: the trial is not used
 ERM_SCORE_MIN = 0.7              # an alignment of the phone's record under this correlation is not trusted for timing: the pad's own sensor's lateness is used
 
 
@@ -2281,7 +2281,7 @@ def _erm_sequence(rig, index, holds):
     return log, rest + on
 
 
-def _erm_record(rig, play, out, taus=None):
+def _erm_record(rig, play, out, taus=None, delay=0.0):
     """`play()` between the start and the end of a phone recording (after the phone reports samples, then ERM_LEAD_S of rest); returns the frames (t, envelope)
     of the Hilbert envelope of the band-passed record on the run's clock with the rest's noise taken off, or None (said): the phone's record is aligned to
     the run's clock by the pad's sensor; a phone under seat_shaker_erm.PHONE_RATE_MIN refuses. Returns {'t', 'env' (the phone's), 'noise' (its envelope at rest, the
@@ -2305,7 +2305,7 @@ def _erm_record(rig, play, out, taus=None):
     play()
     t1 = rig.clock()
     refs = {w: rig.stream(w).cut(t0 - 0.5, t1 + 1.0) for w in ('erm', 'hd') if rig.stream(w) is not None}
-    got = phone_module.attach(rig, refs, out, taus=taus)
+    got = phone_module.attach(rig, refs, out, taus=taus, delay=delay)
     if got is None:
         return None
     if got.get('rate') and got['rate'] < erm.PHONE_RATE_MIN:
@@ -2347,14 +2347,26 @@ def _erm_fit(rig, protos, out):
     fitted = {}
     for name, proto in protos.items():
         sequences = [{'holds': log, 'frames': _erm_frames(got, log[0][0] - 0.1, end)} for log, end in logs[name]]
+        # the delay from the pad's own sensor (on the run's clock, the speed squared: no seat map), where its record is strong enough to fit; the phone gives the taus and
+        # the level (its fit takes the schedule's offset into its delay, which the taus need: that shift stays in the phone's lateness, which is judged against its own record's
+        # other trials). Else the phone's delay is the model's, relative to this record's alignment (the schedule cannot tell the pad's latency from its offset).
+        delay, absolute = None, False
+        if got.get('imu') is not None:
+            pad = erm.ErmModel(proto.tau_up, proto.tau_down, proto.g, proto.floor, proto.delay, proto.c, proto.rates, None, proto.motor, None, proto.u_top)
+            seq_pad = [{'holds': log, 'frames': _erm_frames(got['imu'], log[0][0] - 0.1, end)} for log, end in logs[name]]
+            mp = erm.fit_steps(seq_pad, pad)
+            if mp is not None and erm.fit_problem(mp) is None and erm.DELAY_MIN * 0.98 < mp.delay < erm.DELAY_MAX * 0.98:
+                delay, absolute = mp.delay, True
         m = erm.fit_steps(sequences, proto)
         why = erm.fit_problem(m, got.get('noise') or 0.0)
-        if not why and m.delay < ERM_DELAY_WARN:
+        if not why and absolute:
+            m = erm.ErmModel(m.tau_up, m.tau_down, m.g, m.floor, delay, m.c, m.rates, dict(m.fit, delay='pad sensor'), m.motor, m.s, m.u_top)
+        if not why and not absolute and m.delay < ERM_DELAY_WARN:
             out("  {} model: ALIGNMENT WARNING: the fitted delay {:.0f} ms is under {:.0f} ms (the phone's clock in this record is that far ahead of the run's): the lead learning that follows relies on the pad's own sensor".format(
                 name, 1000.0 * m.delay, 1000.0 * ERM_DELAY_WARN))
         out("  {} model: {}".format(name, "not believed ({})".format(why) if why else
-                                    "rise {} s, fall {} s, delay {} s (the pad's latency and this recording's alignment error), vibration at the top {} mg (drive up to {:.2f}), error {:.1f} % of it".format(
-                                        _f(m.tau_up), _f(m.tau_down), _f(m.delay), _f(m.c / cal.G * 1000.0, 0), m.u_top, 100.0 * m.fit['rms'])))
+                                    "rise {} s, fall {} s, delay {} s ({}), vibration at the top {} mg (drive up to {:.2f}), error {:.1f} % of it".format(
+                                        _f(m.tau_up), _f(m.tau_down), _f(m.delay), "from the pad sensor" if absolute else "delay relative to the alignment, not absolute", _f(m.c / cal.G * 1000.0, 0), m.u_top, 100.0 * m.fit['rms'])))
         fitted[name] = None if why else m
     return fitted
 
@@ -2399,10 +2411,12 @@ def _erm_learn(rig, models, out, felts=None):
                     _silence(rig)
                 rig.hold(on)                             # (a rest as long as it ran)
         got = _erm_record(rig, play, out, taus={'erm': (sum(m.tau_up for m in models.values()) / len(models), sum(m.tau_down for m in models.values()) / len(models)),
-                                                'lra': phone_module.SCHEDULE_TAUS['lra']})        # (the template follows the motors just fitted)
+                                                'lra': phone_module.SCHEDULE_TAUS['lra']},
+                          delay=sum(m.delay for m in models.values()) / len(models) if all(m.fit.get('delay') == 'pad sensor' for m in models.values()) else 0.0)        # (the template follows the motors just fitted)
         if got is None:
             out("  rhythms: no phone record{}".format(" in try {}".format(iteration + 1) if iteration else ""))
             break
+        measured = {}
         for key in active:
             name, rate = key
             s = state[key]
@@ -2420,24 +2434,36 @@ def _erm_learn(rig, models, out, felts=None):
                 top = float(sorted(ie)[int(0.95 * len(ie))]) if len(ie) else 0.0
                 own = erm.measure_trial(it, ie, top, t0, rate, ERM_RHYTHM_S) if top > 0.0 else None
                 imu_lag = own['lag'] if own else None
-            score = got.get('score')
             trial['phone_lag'] = trial['lag']
+            # each sensor against what the model predicts it reads (the pad's: the speed squared, no seat map; the phone's: through the map), modulo the beat
+            period = 1.0 / rate
+            off = lambda got_lag, says: None if not says else (got_lag - says['lag'] + 0.5 * period) % period - 0.5 * period
+            pad_says = erm.model_trial(models[name], drives[key], t0, rate, ERM_RHYTHM_S, seat=False) if imu_lag is not None else None
+            measured[key] = (trial, model_says, imu_lag, off(imu_lag, pad_says) if imu_lag is not None else None, off(trial['phone_lag'], model_says))
+        # the phone's lateness is judged against the other trials of its own record (a constant gap to the model is the pad's latency or the schedule's offset, the same in
+        # all of them): one that sits off the record's median is a misaligned or drifting phone. Under three trials there is nothing to compare.
+        phone_offs = sorted(m[4] for m in measured.values() if m[4] is not None)
+        common = phone_offs[len(phone_offs) // 2] if len(phone_offs) >= 3 else None
+        for key in active:
+            if key not in measured:
+                continue
+            name, rate = key
+            s = state[key]
+            trial, model_says, imu_lag, pad_off, phone_off = measured[key]
+            score = got.get('score')
             if imu_lag is not None:
                 trial['lag'] = imu_lag                   # (the pad's sensor is on the run's clock: its lateness is the one used; the phone's reading is for the depth)
-                # each sensor against what the model predicts it reads (the pad's: the speed squared, no seat map; the phone's: through the map), modulo the beat
+            if common is not None and phone_off is not None:
                 period = 1.0 / rate
-                pad_says = erm.model_trial(models[name], drives[key], t0, rate, ERM_RHYTHM_S, seat=False)
-                off = lambda got_lag, says: None if not says else (got_lag - says['lag'] + 0.5 * period) % period - 0.5 * period
-                pad_off, phone_off = off(imu_lag, pad_says), off(trial['phone_lag'], model_says)
-                far = [(label, o) for label, o in (('pad sensor', pad_off), ('phone', phone_off)) if o is not None and abs(o) > ERM_LAG_DIFF]
-                if len(far) == 2:
-                    out("  {} {:.0f} Hz, try {}: the pad sensor's lateness is {:+.0f} ms and the phone's {:+.0f} ms from what the model predicts (over {:.0f}): the alignment or the model is off, the trial is not used".format(
-                        name, rate, iteration + 1, 1000.0 * pad_off, 1000.0 * phone_off, 1000.0 * ERM_LAG_DIFF))
+                spread = (phone_off - common + 0.5 * period) % period - 0.5 * period
+                if abs(spread) > ERM_LAG_DIFF:
+                    out("  {} {:.0f} Hz, try {}: the phone's lateness is {:+.0f} ms from the other trials' of its record (over {:.0f}): the alignment is off, the trial is not used".format(
+                        name, rate, iteration + 1, 1000.0 * spread, 1000.0 * ERM_LAG_DIFF))
                     s['done'] = True
                     continue
-                for label, o in far:
-                    out("  {} {:.0f} Hz, try {}: the {}'s lateness is {:+.0f} ms from what the model predicts (over {:.0f}); the pad sensor's is used for the lead".format(
-                        name, rate, iteration + 1, label, 1000.0 * o, 1000.0 * ERM_LAG_DIFF))
+            if imu_lag is not None and pad_off is not None and abs(pad_off) > ERM_LAG_DIFF:
+                out("  {} {:.0f} Hz, try {}: the pad sensor's lateness is {:+.0f} ms from what the model predicts (over {:.0f}); the pad sensor's is used for the lead".format(
+                    name, rate, iteration + 1, 1000.0 * pad_off, 1000.0 * ERM_LAG_DIFF))
             s['tries'].append((s['lead'], s['gain'], trial))
             out("  {} {:.0f} Hz, try {}: depth {:.2f} (model {}), lag {:.0f} ms (phone {:.0f}, pad sensor {}, model {}), alignment {}; lead {:+.0f} ms, gain {:.2f}, error {:.2f}".format(
                 name, rate, iteration + 1, trial['depth'], _f(model_says and model_says['depth'], 2), 1000.0 * trial['lag'], 1000.0 * trial['phone_lag'],
