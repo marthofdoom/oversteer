@@ -778,7 +778,7 @@ def test_guard_side_scales_both_bands_of_the_actuators():
     assert sp.guard_side(guard, (160.0, 0.5, 320.0, 0.0), 0.01) == (160.0, 0.5, 320.0, 0.0)
 
 
-def test_protection_engages_on_a_held_limiter_and_not_on_a_lap():
+def test_protection_engages_on_a_held_limiter_and_not_on_a_lap(monkeypatch):
     """The synth itself: three minutes with the throttle flat on the limiter and the wheels spinning hold the strong
     motor down; ordinary driving (part throttle, changing revs) never does."""
     def drive(frame_at, seconds):
@@ -790,6 +790,7 @@ def test_protection_engages_on_a_held_limiter_and_not_on_a_lap():
                 guards[i].feed(m[i], 0.02)
         return guards
     from tests.test_seat_shaker import frame
+    monkeypatch.setattr(ss, 'felt_ratio', lambda *_: 20.0)      # (a pad driven as hard as a car at 10 x its power would: events are levelled in felt units, far under the guard's limit otherwise)
     abuse = drive(lambda t: frame(rpm=7000, max_rpm=7000, throttle=1.0, gear=1, speed=20.0, slip_ratio=(0, 0, 6.0, 6.0),
                                   slip_kind='normalised', drivetrain='rwd'), 180.0)
     assert max(g.held for g in abuse) > 0

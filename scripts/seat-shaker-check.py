@@ -41,6 +41,7 @@ RING_RATE = 0.25            # and after at least this share of them
 MIN_SHIFTS, MIN_ROAD = 8, 20
 ENGINE_FELT = 0.2           # the engine part's amplitude from which a pass counts as the engine playing (under it the engine is a background)
 PAD_SEATED = ((0.40, 10.0), (1.0, 51.0))    # the seated DS4 strong motor, mg at the seat at two magnitudes (2026-12-09 seated run)
+STAND_IN_SPEEDS = ((0.3, 24.4), (0.5, 30.9), (0.7, 36.4), (1.0, 42.8))     # the seated pad's strong motor speeds (the calibration's, for a stand-in)
 PAD = (0x054c, 0x09cc)        # the motor starts the magnitudes are reported with: the recommended setup's DualShock 4
 STARTS = (ss.erm_start(PAD, 0), ss.erm_start(PAD, 1))
 
@@ -49,9 +50,13 @@ class Rig:
     """A pad as the sharing sees it (curves in mg at the seat, transfer), the Switch's floors and limits, and where
     they come from."""
 
-    def __init__(self, starts, curves, transfer, limits, source, floors=None):
+    def __init__(self, starts, curves, transfer, limits, source, floors=None, split=None, speeds=None, gain=1.0, feel_mg=None):
         self.starts, self.curves, self.transfer, self.limits, self.source = starts, curves, transfer, limits, source
         self.floors = floors or {}
+        self.split = split or ss.SPLIT_HZ                     # the crossover in effect (Hz): the calibrated one, else the shipped
+        self.speeds = speeds or STAND_IN_SPEEDS                # the strong motor's ((magnitude, Hz), ...)
+        self.gain = gain                                      # the curves' mg are this many times the seat's own (the calibration's gain)
+        self.feel_mg = feel_mg if feel_mg is not None else ss.FEEL_MG / gain       # the seat's mg at the feel threshold (what a floor delivers)
         self.feel = ss.FEEL_MG if any(curves) else None
         self.top = max([ss.curve_top(c, self.feel) for c in curves if c], default=0.0)
         self.slope = sp.rig_slope([self])
@@ -118,8 +123,36 @@ def calibrated(stand_in=False, weak_full=WEAK_FULL):
             return Rig(tuple(c[0][0] if c else (v if v is not None else d) for c, v, d in zip(curves, starts, STARTS)), curves,
                        seat_shaker_cal.pair_ratios(data, key), seat_shaker_cal.hd_limits(hd) if hd else (),
                        'the stored calibration of %s (%s)' % (item.get('name'), item.get('date')),
-                       seat_shaker_cal.hd_floors(hd) if hd else None)
+                       seat_shaker_cal.hd_floors(hd) if hd else None, seat_shaker_cal.crossover(data) or ss.SPLIT_HZ,
+                       seat_shaker_cal.erm_speeds(item), float((item.get('conditions') or {}).get('gain') or 1.0),
+                       (item.get('conditions') or {}).get('feel_mg'))
     return plausible(weak_full)
+
+
+def pad_felt(rig, magnitude):
+    """Felt level (mm/s, ss.seat_felt) of the pad's strong motor at `magnitude`: the calibration's mg at the seat at that magnitude
+    (curves are `gain` times the seat's), at the motor's own speed there. The weak motor (0 or 0.75..1.0) is not counted."""
+    if magnitude <= 0.0 or not rig.curves[0]:
+        return 0.0
+    speeds = rig.speeds
+    hz = speeds[0][1] if magnitude <= speeds[0][0] else speeds[-1][1]
+    for (m0, h0), (m1, h1) in zip(speeds, speeds[1:]):
+        if m0 <= magnitude <= m1:
+            hz = h0 + (h1 - h0) * (magnitude - m0) / (m1 - m0)
+    return ss.seat_felt(ss.curve_response(rig.curves[0], magnitude) / rig.gain, hz)
+
+
+def switch_felt(rig, side):
+    """Felt level (mm/s) of the Switch's command `side` (low Hz, low amplitude, high Hz, high amplitude): an amplitude of n floors is n
+    feel thresholds at the seat (the actuators' response is a line through 0 up to its knee), the two bands added as power."""
+    if side is None:
+        return 0.0
+    total = 0.0
+    for band, (hz, amp) in (('low', side[0:2]), ('high', side[2:4])):
+        if amp > 0.0:
+            floor = max(sh.feel_floor(hz, rig.floors.get(band), band), 1e-3)
+            total += ss.seat_felt(rig.feel_mg * amp / floor, hz) ** 2
+    return total ** 0.5
 
 
 class Shared:
@@ -132,7 +165,7 @@ class Shared:
         self.route = route
         self.rig, self.guards, self.on = rig, (ss.DutyGuard(), ss.DutyGuard(minimum=ss.WEAK_MIN)), [False, False]
         self.weak_time = [0.0, 0.0]               # s the weak motor was asked for, and played
-        self.synth, self.xo = ss.Synth(), ss.ErmMapper(split=ss.SPLIT_HZ)
+        self.synth, self.xo = ss.Synth(), ss.ErmMapper(split=rig.split)
         self.weak = ss.WeakDrive()
         self.synth.set_levels(engine, traction)
         self.mapper = sh.HdMapper(compensate=True, floors=rig.floors, limits=rig.limits, slope=rig.slope)
@@ -140,6 +173,7 @@ class Shared:
         self.time = self.playing = self.engaged = self.whole = self.short = 0.0
         self.line = [0.0, 0.0, 0.0, 0.0]          # s the strong motor and the Switch's low band played, and of that on the straight line
         self.hd_square = self.hd_moved = 0.0
+        self.felt = {}                            # event kind -> ([pad mm/s], [Switch mm/s]) per pass
         self.amps = {}                            # event kind -> the synth's amplitude before any mapping (engine part, thump, pad event level)
         self.kinds = {}                           # event kind -> ([pad strong magnitudes], [Switch amplitudes]) per pass it played
 
@@ -154,7 +188,7 @@ class Shared:
             return
         n, self.pending = self.pending, 0
         dt = n / ss.RATE
-        amplitudes = ss.route_magnitudes(ss.pad_feed(synth, self.xo, n, ss.SPLIT_HZ, self.route), self.route)
+        amplitudes = ss.route_magnitudes(ss.pad_feed(synth, self.xo, n, rig.split, self.route), self.route)
         parts = synth.parts
         wanted = [ss.ErmMapper.magnitude(a, self.on[i], rig.starts[i], rig.curves[i], rig.slope, rig.feel)
                   for i, a in enumerate(amplitudes)]
@@ -167,7 +201,7 @@ class Shared:
         m, info = ss.share_load(wanted, self.guards, (rig.curves[0], ss.weak_curve(rig.curves[1])), dt, weak_min=ss.WEAK_MIN)
         self.weak_time[0] += dt * (wanted[1] > 0.0)
         self.weak_time[1] += dt * (m[1] > 0.0)
-        side = self.mapper.bands(parts, t, 'high', ss.SPLIT_HZ)[0] if self.route == 'low' else None
+        side = self.mapper.bands(parts, t, 'high', rig.split)[0] if self.route == 'low' else None
         self.time += dt
         if any(wanted):
             self.playing += dt
@@ -187,6 +221,9 @@ class Shared:
             self.amps.setdefault(kind, []).append(synth.parts['engine'] if kind == 'engine' else
                                                   synth.parts['thump'] if kind == 'thump' else synth.pad[kind])
             pad.append(m[0])
+            fp, fs = self.felt.setdefault(kind, ([], []))
+            fp.append(pad_felt(rig, m[0]))
+            fs.append(switch_felt(rig, side))
             hd.append(max(side[1], side[3]) if side is not None else 0.0)
         for i in (0, 1):
             self.heat[i] = max(self.heat[i], self.guards[i].heat)
@@ -226,6 +263,18 @@ class Shared:
                        % (kind, med[kind][0], np.percentile(pad, 95), mg(med[kind][0]), mg(np.percentile(pad, 95)),
                           med[kind][1], np.percentile(hd, 95), np.median(amp), np.percentile(amp, 95), len(pad)))
                 amps[kind] = np.median(amp)
+        yield '  felt level at the seat (mm/s, velocity a / 2 pi f above 16 Hz; the strong motor at its own speed, the Switch by its floors): median, p95'
+        total = {}
+        for kind in ('engine', 'thump', 'spin', 'lock', 'slide'):
+            if kind in self.felt:
+                fp, fs = (np.array(x) for x in self.felt[kind])
+                both = np.hypot(fp, fs)
+                total[kind] = np.median(both)
+                yield ('    %-7s pad %.2f %.2f  Switch %.2f %.2f  together %.2f %.2f'
+                       % (kind, np.median(fp), np.percentile(fp, 95), np.median(fs), np.percentile(fs, 95), total[kind], np.percentile(both, 95)))
+        for kind in ('slide', 'lock', 'spin'):
+            if kind in total and 'engine' in total:
+                yield '    %s to engine, felt together (median / median): %.2f' % (kind, total[kind] / max(total['engine'], 1e-9))
         for kind in ('slide', 'lock', 'spin'):
             if kind in med and 'engine' in med:
                 yield ('    %s median to engine: synth amplitude (median over median) %.2f; to engine p95: pad %.2f  Switch %.2f'

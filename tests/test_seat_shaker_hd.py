@@ -110,7 +110,7 @@ def test_synth_reports_what_the_block_was_made_of():
     assert parts['spin'] == parts['lock'] == parts['abs'] == 0.0
     spin = parts_of(sample(rpm=6000.0, throttle=1.0, speed=20.0, drivetrain='rwd', slip_kind='normalised',
                            slip_ratio=(0.0, 0.0, 3.0, 3.0)))
-    assert spin['spin'] > 0.3
+    assert spin['spin'] > 0.15
     synth = ss.Synth()
     synth.set_levels(0.5, 0.0)
     synth.update(sample(rpm=6000.0, throttle=1.0, max_rpm=8000.0, speed=20.0, drivetrain='rwd', slip_kind='normalised',

@@ -111,7 +111,7 @@ Layers (the boundary is Synth -> waveform, so an audio shaker or the Switch Pro'
 
 `scripts/seat-shaker-check.py CAPTURE ...` runs the synth over recordings (no device): the engine's frequency range, how
 much of the time each motor is on, and where traction fires (launch, braking, cruise), then the shifts (the gears' learnt
-ratios, the class counts, the amplitudes, how many shifts rang; `--shifts` lists each), and per event kind (engine, thump, spin, lock, slide) the median and p95 of the pad's and the Switch's commanded levels with each traction kind's median against the engine's p95. Log
+ratios, the class counts, the amplitudes, how many shifts rang; `--shifts` lists each), and per event kind (engine, thump, spin, lock, slide) the median and p95 of the pad's and the Switch's commanded levels and, in felt units (mm/s at the seat: the calibration's mg at the output's playing frequency over 2 pi f above 16 Hz), what each output and both together play, each traction kind's median against the engine's. The protection simulation runs at the calibrated crossover (the one in effect), not the shipped 80 Hz. Log
 `~/.cache/seat-shaker-check/latest.log`.
 
 ## The pad's own events: spin, lock and slide
@@ -120,24 +120,29 @@ A DualShock plays the three apart on its own motors, beside the Switch controlle
 its tread-frequency shares of spin and lock (hundreds of Hz: the pad's low share of them is nearly nothing) and the pad's events
 come in addition. Each event's level is its onset (`onset` of its slip in units of the tyre's peak: 0 at the peak, 0.86 at 1.5
 units, 0.33 at 1.1) times `power_amplitude` of the power its tyres dissipate: the sum over the wheels past their peak of friction
-force x slip speed (W). Physics sets the events' sizes against one another; one law gives the amplitude of a power (the vibration's
-power follows the source's, so the amplitude goes with the square root); one anchor, `TRACTION_ANCHOR`, sets the traction events'
-overall level against the engine: a source at the car's rated power plays `TRACTION_ANCHOR` x `ENGINE_FULL` (the engine part at full
-load, 0.41, not `ENGINE_PEAK`). The anchor is a choice (events are transients that stand out of a continuous engine), set so that a
-median slide or lock plays about 1.4 x under what it did before power (the seated DS4's strong motor is 10 mg at 0.40, 51 mg at
-1.0) and stays over the engine's p95 on the pad and the Switch. The force, per game (`docs/telemetry-channels.md`): ACR sends
+force x slip speed (W). One law gives the amplitude of a power (the vibration's power follows the source's, so the amplitude goes
+with the square root); one physical anchor sets the level against the engine: slip power equal to the car's rated engine power
+plays as the engine at full load does (`ENGINE_FULL`, 0.41, from the same expression `_engine` plays, not `ENGINE_PEAK`), in felt
+units. Outputs are levelled in felt units, not acceleration: seated, equal acceleration feels the less the higher the frequency
+(above about 16 Hz the sensation follows velocity a / 2 pi f; ISO 2631-1's Wk weighting falls about 1/f there; Morioka and
+Griffin 2006), so a pad's strong motor (about 33 Hz, `PAD_EVENT_HZ`) and the Switch (events around 160 Hz, `SWITCH_EVENT_HZ`; the
+engine at its own firing frequency, `engine_play_hz`) are only comparable in mm/s at the seat (`felt_weight`, `seat_felt`,
+`felt_ratio`). Each output plays an event at the amplitude that feels as much as the engine does at that power: the pad's
+amplitude is the law's x `felt_ratio(engine Hz, 33)`, the Switch's plain parts' x `felt_ratio(engine Hz, 160)`. The anchor is the
+engine at its rated power, not its power now (the engine part's own load shape, an idle floor and an rpm share, is not a square
+root of the power). The pad cannot play under its motor's start, so its events sit at the start's level (about 0.8 mm/s) until
+the power asks for more; a spin whose power is small plays its weak-motor cue only. The force, per game (`docs/telemetry-channels.md`): ACR sends
 `tyre_fx` and `tyre_fy` per wheel, used as sent (past the peak |F| / Fz has a median of 0.79); RBR and FH6 send none: Newton's
-total, mass x |accel| (`accel[0]` longitudinal for spin and lock, `accel[1]` lateral for a slide), shared by load over the wheels
-past their peak; a frame with neither: `MU_PAST_PEAK` x the load. Mass: the car table's `mass_kg` (ACR, RBR; looked up on every
-path), FH6 the mass `ffb_forza.MassLearner` derives from `power`, `rpm` and `pos`, else 1400 kg. Load: ACR and RBR `tyre_load`;
+total, mass x |accel| (`accel[0]` longitudinal for spin and lock, `accel[1]` lateral for a slide), shared by load over the wheels that carry
+that force (all four for a slide and a foot-brake lock, the rears for a handbrake alone, the driven for spin) and summed over those past their peak; a frame with neither: `MU_PAST_PEAK` x the load. Mass: the car table's `mass_kg` (ACR, RBR; looked up on every
+path), FH6 the mass `ffb_forza.MassLearner` derives from `power`, `rpm` and `pos` (seeded with the car's stored mass, `ffb_carprops`, where there is one), else 1400 kg. Load: ACR and RBR `tyre_load`;
 FH6 none: the weight over four. Slip speed: spin and lock, the slip ratio's units x `PEAK_RATIO` x the ground speed (ACR
-`tyre_slip_ratio`, FH6 `slip_ratio`, RBR's wheel turning); slide, v tan of the slip angle's units x `PEAK_ANGLE` (ACR
+`tyre_slip_ratio`, FH6 `slip_ratio`, RBR's wheel turning); slide, v sin of the slip angle's units x `PEAK_ANGLE` (ACR
 `tyre_slip_angle` and FH6 `slip_angle` per wheel; RBR derives the worse axle's only, taken at its force, `AXLE_SHARE`). FH6's slip
 is normalised (1 = the peak): the units are read as they are and converted with ACR's raw peaks, an assumption. Rated power: FH6
 `power` (else `torque` x rpm), the highest seen and no less than 150 kW until the throttle has been held over 0.9; ACR and RBR the
-car table's torque curve (max torque x angular speed), else 150 kW. A spin never dissipates more than `ETA` x the engine's power
-now. Without a ground speed the old logarithm of the slip plays (`pad_level`, `PAD_TOP`). The Switch's spin, lock and slide parts
-use the same amplitude (the ramp from the peak to 2.5 units, the waveform factors 1 / 0.8 / 0.7). The engine's own part is
+car table's torque curve (max torque x angular speed), else 150 kW. A spin never dissipates more than `ETA` x max(the engine's power now, 0.1 x rated). Without a ground speed the old logarithm of the slip plays (`pad_level`, `PAD_TOP`). The Switch's spin, lock and slide parts
+use the Switch's amplitude (the ramp from the peak to 2.5 units, the waveform factors 1 / 0.8 / 0.7). The engine's own part is
 unchanged. The weak motor's rule (0 or 0.75..1.0, `WeakDrive` from level 0.35) is driven by the spin's onset alone
 (`Synth.cue['spin']`), not its power-scaled strength, so a spin keeps its cue.
 Only the strongest plays (`Synth._lead`, 1.2 x hysteresis), and while it plays the plain spin, lock and
