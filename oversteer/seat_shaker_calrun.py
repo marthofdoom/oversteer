@@ -917,7 +917,7 @@ def _hd_knees(bands, erm_knee, strong, out):
     out = out or print
     knees = {}
     for band, rows in bands.items():
-        shares, caps, maxima = [], [], []
+        shares, caps, maxima, by_hz = [], [], [], []
         for hz, point, ladder, onset in rows:
             true = [g for g in (point.get('true') or {}).values() if g]
             if not true:
@@ -927,14 +927,15 @@ def _hd_knees(bands, erm_knee, strong, out):
             if not amps:
                 continue
             caps.append(amps[-1] * gain / cal.G * 1000.0)
+            by_hz.append((hz, caps[-1]))
             maxima.append(min(max(a for a, _v in ladder), 1.0) * gain / cal.G * 1000.0)
         if not caps:
             knees[band] = cal.knee_entry('hd_' + band, None, None)
             continue
         top_slope = slope or cal.ss.feel_slope(max(maxima) / cal.ss.FEEL_MG)
-        caps.sort()
-        entry = cal.knee_entry('hd_' + band, caps[len(caps) // 2], max(maxima), slope=top_slope)
-        entry['by_hz'] = [[hz, round(c, 1)] for (hz, _p, _l, _o), c in zip(rows, caps)] if len(caps) == len(rows) else None
+        middle = sorted(caps)[len(caps) // 2]
+        entry = cal.knee_entry('hd_' + band, middle, max(maxima), slope=top_slope)
+        entry['by_hz'] = [[hz, round(c, 1)] for hz, c in by_hz]
         knees[band] = entry
         out("Response curve's linear share, Switch {} band: {} {}".format(band, '-' if entry['share'] is None else '{:.2f}'.format(entry['share']), entry['why']))
     return knees
@@ -997,6 +998,11 @@ def run(rig, out=print):
     # the phone's reading of every step (the absolute reference: calibration needs it, run() is only called with one in the
     # tool; a rig without one, a test's, keeps to the controllers' sensors and the shipped table, said)
     phone = _live_phone(rig, noise, models, out) if getattr(rig, 'phone', None) is not None else None
+    if getattr(rig, 'phone', None) is not None and phone is None:
+        raise RuntimeError("the phone gave no usable record (it never answered, its record could not be fetched, or it could not be "
+                           "aligned with the run: see the lines above): a calibration without the phone's levels would store "
+                           "guesses, so nothing is stored. Check that phyphox is running with remote access on, the phone awake, "
+                           "and strapped to the seat, then run again")
     live = (phone or {}).get('live') or {}
     scales = {which: cal.scale_of(n) for which, n in noise.items()}
     if phone is None:

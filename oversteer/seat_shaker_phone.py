@@ -22,6 +22,7 @@ QUIET_S = 2.0                    # s: the quietest stretch of the phone's record
 NAMES = ('acc_time', 'accX', 'accY', 'accZ')
 
 
+MAX_READ = 64 << 20                          # bytes of an answer read at most
 ALLOWED = ('/control?cmd=clear', '/control?cmd=start', '/control?cmd=stop', '/config', '/get?')       # what is ever asked of the phone
 
 
@@ -51,6 +52,17 @@ def check_url(base):
     return base.strip()
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None                                  # (an answer that redirects is an error, not a place to go)
+
+
+def _open(url, timeout=None):
+    """urlopen without proxies (the phone is on this network: an environment's proxy is never asked) and without redirects."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    return opener.open(url, timeout=timeout)
+
+
 class Phone:
     """A phyphox phone at `base` ('http://HOST:PORT'). start(), then finish() -> {'t', 'a' (n x 3)} or None.
     `opener(url, timeout=)` is urllib's urlopen (the tests': a fake)."""
@@ -59,14 +71,17 @@ class Phone:
         base = check_url(base)
         self.base = base.rstrip('/')
         self.timeout, self.out = timeout, out
-        self.opener = opener or urllib.request.urlopen
+        self.opener = opener or _open
         self.warned = False
 
     def _get(self, path, timeout=None):
         if not path.startswith(ALLOWED):
             raise ValueError("not an endpoint this tool uses: {}".format(path))
         with self.opener(self.base + path, timeout=timeout or self.timeout) as reply:
-            return reply.read()
+            body = reply.read(MAX_READ + 1)
+        if len(body) > MAX_READ:
+            raise ValueError("the phone's answer is over {} MiB".format(MAX_READ >> 20))
+        return body
 
     def _warn(self, text):
         if not self.warned:

@@ -262,3 +262,29 @@ def test_the_calibration_run_reads_every_level_on_the_phone_and_measures_the_pul
     again = []
     run.run(plain, out=again.append)
     assert any('No phone reading' in l for l in again)
+
+
+def test_the_client_reads_at_most_the_cap_and_never_follows_a_redirect_or_a_proxy(monkeypatch):
+    monkeypatch.setattr(ph, 'MAX_READ', 100)
+    big = ph.Phone('http://192.168.1.20:8080', opener=lambda url, timeout=None: Reply(b'x' * 500), out=lambda line: None)
+    with pytest.raises(ValueError):
+        big._get('/config')
+    assert ph.Phone('http://192.168.1.20:8080', opener=lambda url, timeout=None: Reply(b'x' * 50), out=lambda line: None)._get('/config') == b'x' * 50
+    import urllib.request
+    handlers = []
+    real = urllib.request.build_opener
+    monkeypatch.setattr(urllib.request, 'build_opener', lambda *h: handlers.extend(h) or real(*h))
+    ph._open
+    try:
+        ph._open('http://127.0.0.1:9/', timeout=0.2)
+    except Exception:
+        pass
+    assert any(isinstance(h, urllib.request.ProxyHandler) and not h.proxies for h in handlers)
+    assert any(h is ph._NoRedirect for h in handlers) and ph._NoRedirect().redirect_request(None, None, 302, '', {}, 'http://x') is None
+
+
+def test_the_calibration_stores_nothing_when_the_phone_gave_no_record():
+    rig = FakeRig()
+    rig.phone = ph.Phone('http://192.168.1.20:8080', opener=FakePhone(None, fail_after=0), out=lambda line: None)
+    with pytest.raises(RuntimeError, match='nothing is stored'):
+        run.run(rig, out=lambda line: None)

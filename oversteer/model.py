@@ -107,6 +107,7 @@ class Model:
         'seat_shaker_left_zone': None,
         'seat_shaker_left_level': None,
         'seat_shaker_crossover': None,
+        'seat_shaker_crossover_user': None,
         'seat_shaker_strengths': None,
         'seat_shaker_phone': None,
         'seat_shaker_right_zone': None,
@@ -193,6 +194,7 @@ class Model:
         'seat_shaker_left_zone': 'string',
         'seat_shaker_left_level': 'integer',
         'seat_shaker_crossover': 'integer',
+        'seat_shaker_crossover_user': 'integer',
         'seat_shaker_strengths': 'string',
         'seat_shaker_phone': 'string',
         'seat_shaker_right_zone': 'string',
@@ -1064,7 +1066,7 @@ class Model:
     SHAKER_LEVEL = 100
     SHAKER_KEYS = ('seat_shaker', 'seat_shaker_device', 'seat_shaker_engine', 'seat_shaker_traction', 'seat_shaker_output',
                    'seat_shaker_audio_device', 'seat_shaker_outputs', 'seat_shaker_left_zone', 'seat_shaker_left_level',
-                   'seat_shaker_right_zone', 'seat_shaker_right_level', 'seat_shaker_crossover',
+                   'seat_shaker_right_zone', 'seat_shaker_right_level', 'seat_shaker_crossover', 'seat_shaker_crossover_user',
                    'seat_shaker_strengths', 'seat_shaker_phone')
     SHAKER_CROSSOVER = (80, 40, 200)      # Hz: default, lowest, highest (seat_shaker.SPLIT_HZ: the Linkwitz-Riley split between a pad and the Switch controller)
     SHAKER_ZONES = ('both', 'seat', 'pedals', 'off')      # what an audio channel plays (seat_shaker.ZONES, the mono mix, nothing)
@@ -1092,7 +1094,7 @@ class Model:
             for key in ('seat_shaker_left_zone', 'seat_shaker_right_zone'):
                 if key in section:
                     cls.shaker_global[key] = section[key]
-            for key in ('seat_shaker_left_level', 'seat_shaker_right_level', 'seat_shaker_crossover'):
+            for key in ('seat_shaker_left_level', 'seat_shaker_right_level', 'seat_shaker_crossover', 'seat_shaker_crossover_user'):
                 if key in section:
                     cls.shaker_global[key] = int(section[key])
         except (OSError, ValueError, configparser.Error) as e:
@@ -1277,6 +1279,7 @@ class Model:
         """The crossover (Hz, 40 to 200) between the outputs that reproduce the low end (a rumble pad) and the high end
         (the Switch controller), Linkwitz-Riley 4th order; used only where both play."""
         default, low, high = self.SHAKER_CROSSOVER
+        self._set_shaker('seat_shaker_crossover_user', 1)         # (set here: the user's own; an older calibration wrote it without this mark)
         if self._set_shaker('seat_shaker_crossover', min(max(int(value), low), high)) and self.ui is not None:
             self.ui.controller.apply_seat_shaker()
 
@@ -1306,16 +1309,21 @@ class Model:
         default, low, high = self.SHAKER_CROSSOVER
         value = self._shaker_value('seat_shaker_crossover')
         source = 'user'
+        found = None
+        try:
+            from . import seat_shaker_cal
+            found = seat_shaker_cal.crossover()
+        except Exception:
+            pass
+        # (a stored value counts as the user's only if the user set it: marked 'seat_shaker_crossover_user'; one without the mark is an
+        # older calibration's write, or the user's from before the mark: the former equals what the calibration found and is not theirs)
+        if value is not None and not self._shaker_value('seat_shaker_crossover_user') and found and int(value) == int(found):
+            value = None
         if value is None:
             source = 'default'
-            try:
-                from . import seat_shaker_cal
-                found = seat_shaker_cal.crossover()
-                if found:
-                    value, source = found, 'calibration'
-            except Exception:
-                pass
-            if value is None:
+            if found:
+                value, source = found, 'calibration'
+            else:
                 value = default
         return source, min(max(int(value), low), high)
 

@@ -2422,11 +2422,11 @@ def test_a_phone_reading_replaces_the_sensors_in_the_motors_levels_and_the_share
     live = cal.erm_motor(steps, noise)
     assert 'phone' not in plain['sensors'] and live['sensors'] == ['phone']
     assert live['full']['seat'] == pytest.approx(plain['full']['seat'] * 3.0, rel=0.05) and live['full']['phone']
-    want = ss.FEEL_MG * 2.6
-    hd_knee = cal.knee_entry('hd_low', 0.3 * want, 2.0 * want, slope=2.0)       # the shipped demand 0.8 -> FEEL x (1 + 2 x 0.8)
+    want = ss.FEEL_MG * (1.0 + 2.0 * 16.874)
+    hd_knee = cal.knee_entry('hd_high', 0.3 * want, 2.0 * want, slope=2.0)       # the shipped demand 16.874 -> FEEL x (1 + 2 x 16.874)
     assert hd_knee['share'] == pytest.approx(0.5) and hd_knee['demand'] == pytest.approx(want)
     assert cal.hd_knees({'knee': {'low': hd_knee, 'high': {'share': 7}}}) == {'low': pytest.approx(0.5)}
-    assert cal.DEMAND_P99_AMP['erm_strong'] == 0.943 and cal.DEMAND_P99_AMP['hd_low'] == 0.8
+    assert cal.DEMAND_P99_AMP['erm_strong'] == 4.45 and cal.DEMAND_P99_AMP['hd_low'] == 0.371
     assert cal.phone_factor('057e:2009', 160.0, {'057e:2009': ((160.0, 20.0),)}) == 20.0                # this run's own factor wins
     assert cal.phone_factor('057e:2009', 137.0, {'057e:2009': ((160.0, 20.0),)}) == pytest.approx(17.86)  # a frequency it did not read: the table
 
@@ -2437,3 +2437,15 @@ def test_the_hd_mapper_takes_the_calibrated_share_per_band():
     wide = hdm.feel(120.0, 0.7, [(120.0, 0.1), (200.0, 0.1)], 'low', 6.0, 2.0, 1.0)
     narrow = hdm.feel(120.0, 0.7, [(120.0, 0.1), (200.0, 0.1)], 'low', 6.0, 2.0, 0.5)
     assert wide >= base >= narrow
+
+
+def test_a_crossover_an_older_calibration_wrote_is_not_the_users():
+    from oversteer.model import Model
+    model = Model.__new__(Model)
+    model.data = {'seat_shaker_crossover': 131}                      # (an older run wrote it into the settings, unmarked)
+    cal.store({}, (('a', 'b'), {'crossover': 131, 'crossover_how': 'measured', 'strengths': {}}))
+    assert Model.seat_shaker_crossover_source(model) == ('calibration', 131)
+    model.data['seat_shaker_crossover'] = 90                         # a value that is not the calibration's: the user's, from before the mark
+    assert Model.seat_shaker_crossover_source(model) == ('user', 90)
+    model.data.update(seat_shaker_crossover=131, seat_shaker_crossover_user=1)          # set in the GUI: theirs, even if it is the same number
+    assert Model.seat_shaker_crossover_source(model) == ('user', 131)

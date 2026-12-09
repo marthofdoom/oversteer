@@ -176,13 +176,16 @@ def erm_curves(item):
     return tuple(ss.clean_curve(_motor(item, i).get('curve')) for i in (0, 1))
 
 
-# The demand: what the telemetry asks of each output at its 99th percentile, from shipped real captures (RBR and ACR through the
-# synth at strengths 100 %): the commanded amplitude (0..1, before any calibration) while the output is commanded, the larger of the
-# two games' p99s. scripts/dev/shaker-demand.py, 2026-12-08, 8 captures per game (the first 180 s of each, spread over the
-# folder; the files of the one rig and the one driver); paste its last line here to renew. None: not commanded in the captures
-# (the weak motor: the synth commands it in none of them), the shipped linear share then stays. The Switch's 0.8 is the synth's
-# own ceiling (TRACTION_PEAK) reached in both games.
-DEMAND_P99_AMP = {'erm_strong': 0.943, 'erm_weak': None, 'hd_low': 0.8, 'hd_high': 0.8}
+# The demand: what the telemetry asks of each output at its 99th percentile BEFORE any ceiling, cap or curve, from shipped real
+# captures (RBR and ACR through the synth at strengths 100 %): the commanded amplitude (0..1 is the device's range; above 1 is
+# asked for and not deliverable), the larger of the two games' p99s. scripts/dev/shaker-demand.py (output in shaker-demand.txt),
+# 2026-12-08, 8 captures per game (the first 180 s of each, spread over the folder; one rig, one driver). The Switch's low band
+# carries the engine part (hd_engine: firing, clunk and surge over the crossover), its high band the traction pulses (hd_traction).
+# The traction figures are large because the synth's targets saturate at a slip of 2.5 x the tyre's peak (spin, lock and slide sit
+# there for 46, 50 and 37 % of the time they play) and unsaturated the slip ratio runs to 10 and more: the share they give is the
+# floor, 0.5, and the synth's saturation (not the curve) is what keeps the shipped Switch at its 0.8 for 19 % of its traction time.
+# None: not commanded in the captures (the weak motor), the shipped linear share then stays.
+DEMAND_P99_AMP = {'erm_strong': 4.45, 'erm_weak': None, 'hd_low': 0.371, 'hd_high': 16.874}
 
 
 def demand_mg(amplitude, slope):

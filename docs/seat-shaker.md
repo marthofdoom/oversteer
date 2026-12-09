@@ -460,7 +460,7 @@ driver's own LED writes. So:
 
 ## The phone on the seat: calibration needs one
 
-The calibration (and `--interact`'s stored results) needs a phone running phyphox strapped to the seat: its accelerometer
+The calibration needs a phone running phyphox strapped to the seat (so does `--interact`, which the tool refuses without one; what it stores, the actuators' summing, timing and kick laws, is decided from the controllers' sensors and the phone is only reported in it): its accelerometer
 is the absolute reference for every level at the seat, for the pad's motors and the Switch Pro alike (and for a tactile
 transducer later); the controllers' own motion sensors stay for the health check, the timing (kernel-timed: 3 ms for the
 LRA against 140 ms for the ERM), the silence check, and anything over the phone's Nyquist (about 207 Hz, reported as a
@@ -492,8 +492,8 @@ peak and energy per pulse: measured only, nothing is routed from it. The calibra
 transducer can play in addition).
 
 The address must be on your own network: a private (10.x, 172.16-31.x, 192.168.x), link-local or loopback IP address over plain
-http; a name or a public address is refused. The tool only asks the phone to clear, start, stop and return its acceleration, every
-request with a timeout; a phone that stops answering is said once. The phone's clock is aligned to the run by cross-correlating the
+http; a name or a public address is refused. The tool only asks the phone to clear, start and stop the recording (`/control?cmd=...`), to return its acceleration (`/get?acc_time=...`) and for its `/config` (a
+ping between sections), every request with a timeout, through no proxy and no redirect, reading at most 64 MiB; a phone that stops answering is said once. The phone's clock is aligned to the run by cross-correlating the
 envelopes (scale 1.000 +/- 0.0005 on real data, 3 % searched; a correlation under 0.3 leaves the phone out, said). A tone over
 207 Hz shows folded and its level is a lower bound. The raw record is stored with the run's npz (`phone_t`, `phone_a`).
 
