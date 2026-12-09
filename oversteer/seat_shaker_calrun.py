@@ -1344,7 +1344,7 @@ def _run(rig, out, units, record=None):
                 motors = dict(motors, weak=weak)
         if gain != 1.0:                                  # (the knee above is a ratio of mg at the seat in the seated units; what is stored is in the shaker's)
             motors = {name: cal.scale_levels(m, gain) for name, m in motors.items()}
-        model = erm_model_step(rig, motors, out) if phone is not None else None
+        model = erm_model_step(rig, motors, out, own_seated=conditions is not None) if phone is not None else None
         results['erm'] = {'kind': 'erm', 'imu': noise.get('erm'), 'phone_noise': phone_noise, 'motors': motors, 'knee': knee, **({'erm_model': model} if model else {}),
                           'clunk': cal.clunk_view(strong.get('clunk_share'), strong.get('rise_63'), strong.get('fall_37')),
                           'coupling': {name: cal.coupling(m['full'].get('own'), m['full'].get('far')) for name, m in motors.items()}}
@@ -2248,7 +2248,7 @@ def ladder(rig, out=print):
 # -- the ERM motors' model and rhythms (seat_shaker_erm): step recordings, then iterative learning per rhythm rate; needs the phone --
 # (the calibration's own plays bypass the shaker's duty guard: the duty is kept by the schedule, a rest as long as each drive ran, 50 % at most)
 ERM_LEAD_S, ERM_START_S = 0.5, 1.0   # s of rest before the first drive of a phone recording (the noise window); s at most waited for the phone to report samples
-ERM_RATES, ERM_RHYTHM_S = (2.0, 4.0, 6.0, 8.0), 1.4          # Hz of the rhythms the learning tries; s of each (under MAX_ON; a rest as long follows)
+ERM_RATES, ERM_RHYTHM_S = (2.0, 4.0, 6.0, 8.0, 10.0), 1.4         # Hz of the rhythms the learning tries; s of each (under MAX_ON; a rest as long follows)
 ERM_ITERATIONS, ERM_GAIN_MIN = 4, 1.05                       # recordings of the learning at most; a rate stops once its depth gains less than 5 %
 ERM_SCORE_MIN = 0.7              # an alignment of the phone's record under this correlation is not trusted for timing: the pad's own sensor's lateness is used
 
@@ -2282,8 +2282,8 @@ def _erm_sequence(rig, index, holds):
 def _erm_record(rig, play, out):
     """`play()` between the start and the end of a phone recording (after the phone reports samples, then ERM_LEAD_S of rest); returns the frames (t, envelope)
     of the Hilbert envelope of the band-passed record on the run's clock with the rest's noise taken off, or None (said): the phone's record is aligned to
-    the run's clock by the pad's sensor; a phone under seat_shaker_erm.PHONE_RATE_MIN refuses. Returns {'t', 'env' (the phone's), 'score' (the alignment's
-    correlation), 'imu': (t, env) of the pad's own sensor over the same stretch or None}."""
+    the run's clock by the pad's sensor; a phone under seat_shaker_erm.PHONE_RATE_MIN refuses. Returns {'t', 'env' (the phone's), 'noise' (its envelope at rest, the
+    fit's noise floor), 'score' (the alignment's correlation), 'imu': (t, env) of the pad's own sensor over the same stretch or None}."""
     phone = getattr(rig, 'phone', None)
     if phone is None or not phone.start():
         return None
@@ -2317,7 +2317,7 @@ def _erm_record(rig, play, out):
     floor = float(math.sqrt((rest ** 2).mean())) if len(rest) else 0.0
     imu = rig.stream('erm')
     own = erm.band_envelope(imu.t, imu.a, t0 - 0.2, t1 + 1.0) if imu is not None and len(imu) > 64 else (None, None)
-    return {'t': t, 'env': [math.sqrt(max(e * e - floor * floor, 0.0)) for e in env], 'score': (got.get('fit') or {}).get('score'),
+    return {'t': t, 'env': [math.sqrt(max(e * e - floor * floor, 0.0)) for e in env], 'score': (got.get('fit') or {}).get('score'), 'noise': floor,
             'imu': own if own[0] is not None else None}
 
 
@@ -2346,19 +2346,33 @@ def _erm_fit(rig, protos, out):
     for name, proto in protos.items():
         sequences = [{'holds': log, 'frames': _erm_frames(got, log[0][0] - 0.1, end)} for log, end in logs[name]]
         m = erm.fit_steps(sequences, proto)
-        why = erm.fit_problem(m)
+        why = erm.fit_problem(m, got.get('noise'))
         out("  {} model: {}".format(name, "not believed ({})".format(why) if why else
-                                    "rise {} s, fall {} s, delay {} s (nominal), vibration at the top {} mg (drive up to {:.2f}), error {:.1f} % of it".format(
+                                    "rise {} s, fall {} s, delay {} s (the pad's latency and this recording's alignment error), vibration at the top {} mg (drive up to {:.2f}), error {:.1f} % of it".format(
                                         _f(m.tau_up), _f(m.tau_down), _f(m.delay), _f(m.c / cal.G * 1000.0, 0), m.u_top, 100.0 * m.fit['rms'])))
         fitted[name] = None if why else m
     return fitted
 
 
-def _erm_learn(rig, models, out):
-    """The learning: per motor and rate the lead and gain of the inverse, up to ERM_ITERATIONS recordings of ERM_RHYTHM_S rhythms (each
-    followed by a rest as long as it ran). Returns {name: {rate: {'lead', 'gain', 'depth', 'err', 'iterations'}}}: the try of each rate
-    with the smallest error against the rhythm (empty where no recording came)."""
+def _erm_patterns(models, felts):
+    """{(name, rate): the kick pattern (seat_shaker_erm.best_pattern) where it makes a clearer beat than the inverse's, else None}: the motor coasts down slowly
+    (the pad cannot brake), so at the higher rates the drive is a full-power kick shorter than the beat with an early cut-off, and the learning only moves it in time."""
     from . import seat_shaker_erm as erm
+    patterns = {}
+    for name, model in models.items():
+        felt = (felts or {}).get(name)
+        for rate in ERM_RATES:
+            pattern = erm.best_pattern(model, rate, felt)
+            patterns[(name, rate)] = pattern if erm.prefer_pattern(model, rate, pattern, felt) else None
+    return patterns
+
+
+def _erm_learn(rig, models, out, felts=None):
+    """The learning: per motor and rate the lead and gain of the inverse (or the lead of the kick pattern where that makes the clearer beat: _erm_patterns), up to
+    ERM_ITERATIONS recordings of ERM_RHYTHM_S rhythms (each followed by a rest as long as it ran). Returns {name: {rate: {'lead', 'gain', 'depth', 'err',
+    'iterations', 'pattern' (the kick's 'on' s where one is played)}}}: the try of each rate with the smallest error against the rhythm (empty where no recording came)."""
+    from . import seat_shaker_erm as erm
+    patterns = _erm_patterns(models, felts)
     state = {(name, rate): {'lead': 0.0, 'gain': erm.GAIN_START, 'tries': [], 'done': False} for name in models for rate in ERM_RATES}
     for iteration in range(ERM_ITERATIONS):
         active = [k for k, s in state.items() if not s['done']]
@@ -2369,7 +2383,9 @@ def _erm_learn(rig, models, out):
         def play():
             for name, rate in active:
                 s = state[(name, rate)]
-                drive = erm.plan(models[name], erm.rhythm(rate), ERM_RHYTHM_S, lead=s['lead'], gain=s['gain'])
+                pattern = patterns[(name, rate)]
+                drive = (erm.pattern_drive(models[name], rate, pattern, ERM_RHYTHM_S, lead=s['lead']) if pattern else
+                         erm.plan(models[name], erm.rhythm(rate), ERM_RHYTHM_S, lead=s['lead'], gain=s['gain']))
                 try:
                     drives[(name, rate)] = drive
                     started[(name, rate)] = rig.play(cal.MOTORS.index(name), drive, erm.DT)
@@ -2417,28 +2433,45 @@ def _erm_learn(rig, models, out):
             lead, gain, trial = min(s['tries'], key=lambda x: x[2]['err'])
             found[name][rate] = {'lead': round(lead, 4), 'gain': round(gain, 3), 'depth': round(trial['depth'], 3),
                                  'err': round(trial['err'], 3), 'iterations': len(s['tries'])}
+            if patterns[(name, rate)]:
+                found[name][rate]['pattern'] = round(patterns[(name, rate)]['on'], 3)
     return found
 
 
-def erm_model_step(rig, motors, out=print, seated=None):
+def _felt_share(motor, u_top):
+    """The felt level as a share of the vibration at the motor's top drive `u_top` (cal.FEEL_UNIT over that step's 'seat' level, both in the shaker's units), or None where
+    that step has no seat level."""
+    peak = next((s.get('seat') for s in motor.get('steps') or () if abs(float(s.get('m', -1.0)) - u_top) < 1e-6), None)
+    return min(cal.FEEL_UNIT / peak, 1.0) if peak else None
+
+
+def erm_model_step(rig, motors, out=print, seated=None, own_seated=False):
     """The ERM motors' model and rhythm corrections ('erm_model' of the pad's entry) from the ladder's `motors` ({name: seat_shaker_cal.erm_motor}),
-    with the phone and the chair empty (`seated`: {name: a seated pass's steps}, whose seat response then is the map): {name: model dict (seat_shaker_erm.ErmModel.to_dict, the per-rate corrections in 'rates')} or None (said).
+    with the phone: {name: model dict (seat_shaker_erm.ErmModel.to_dict, the per-rate corrections in 'rates')} or None (said). The seat's response (the output map) is
+    the ladder's own where it was played seated (`own_seated`: the default calibration, whose ladder is the seated response, its levels in the shaker's units), else the
+    empty chair's (a seated top-up pass's steps, `seated`: {name: steps}, replace it). A motor too faint on the phone to read its dynamics is refused, said (no model).
+    Each motor's line says what the beat is at each rate: the model's plain on/off drive against the kick pattern, as depth and the share of the beat under the felt level.
     About 90 s; call it once the run's own phone record has been read (it starts the phone afresh). The motors are silent after it, whatever raises;
     an OSError (the controller re-enumerating) goes on to the caller's restart, anything else is said and nothing is stored."""
     from . import seat_shaker_erm as erm
     try:
-        protos = {}
+        protos, felts = {}, {}
         for name, motor in motors.items():
             index = cal.MOTORS.index(name)
             start = motor.get('start')
             floor = max(start, erm.WEAK_FLOOR) if (start is not None and index == 1) else start
-            mapped = erm.ladder_map(motor.get('steps') or (), floor, (seated or {}).get(name)) if floor else None
+            steps = motor.get('steps') or ()
+            mapped = erm.ladder_map(steps, floor, steps if own_seated else (seated or {}).get(name)) if floor else None
             if mapped is None:
                 out("  {}: the ladder has no speed table read on the phone that rises with the drive, or no rising part of the seat's response: no model".format(name))
                 continue
             try:
                 protos[name] = erm.ErmModel(0.1, 0.1, mapped['g'], floor, motor=name, s=mapped['s'], u_top=mapped['u_top'])
-                out("  {}: the seat's response is the {} chair's, rhythms up to drive {:.2f}".format(name, 'seated' if mapped['source'] == 'seated' else 'empty', mapped['u_top']))
+                if own_seated or mapped['source'] == 'empty':
+                    felts[name] = _felt_share(motor, mapped['u_top'])
+                out("  {}: the seat's response is the {} chair's, rhythms up to drive {:.2f}{}".format(
+                    name, 'seated' if own_seated or mapped['source'] == 'seated' else 'empty', mapped['u_top'],
+                    '' if not felts.get(name) else "; felt from {:.0f} % of the vibration there".format(100.0 * felts[name])))
             except ValueError as e:
                 out("  {}: the speed table is refused ({}): no model".format(name, e))
         if not protos:
@@ -2448,15 +2481,30 @@ def erm_model_step(rig, motors, out=print, seated=None):
         if not fitted:
             out("  no step fitted: no model")
             return None
-        found = _erm_learn(rig, fitted, out)
+        found = _erm_learn(rig, fitted, out, felts)
         result = {}
         for name, model in fitted.items():
+            felt = felts.get(name)
             for rate, row in found[name].items():
-                row['sim_depth'] = round(erm.achievable_depth(model, rate, erm.TARGET_LOW, erm.TARGET_HIGH, lead=row['lead'], gain=row['gain']), 3)
+                kick = erm.best_pattern(model, rate, felt)
+                if row.get('pattern') and kick:           # (the depth of what was played, read as the recording's is)
+                    row['sim_depth'] = round(erm.model_trial(model, erm.pattern_drive(model, rate, kick, ERM_RHYTHM_S, lead=row['lead']), 0.0, rate, ERM_RHYTHM_S)['depth'], 3)
+                else:
+                    row['sim_depth'] = round(erm.achievable_depth(model, rate, erm.TARGET_LOW, erm.TARGET_HIGH, lead=row['lead'], gain=row['gain']), 3)
                 row['sim_plain_depth'] = round(erm.achievable_depth(model, rate, erm.TARGET_LOW, erm.TARGET_HIGH, plain=True), 3)
-                out("  {} {:.0f} Hz: measured depth {:.2f}, simulated {:.2f} (plain drive {:.2f})".format(
-                    name, rate, row['depth'], row['sim_depth'], row['sim_plain_depth']))
+                onoff = erm.onoff_levels(model, rate)
+                row['sim_onoff'] = {'depth': round(erm.depth_of(onoff), 3), 'gap': None if not felt else round(erm.felt_gap(onoff, felt), 3)}
+                if kick:
+                    row['sim_kick'] = {k: round(v, 3) for k, v in kick.items()}
+                out("  {} {:.0f} Hz: measured depth {:.2f}, simulated {:.2f} (plain drive {:.2f}){}".format(
+                    name, rate, row['depth'], row['sim_depth'], row['sim_plain_depth'], "; the kick pattern is played" if row.get('pattern') else ""))
+                out("    on/off drive: depth {:.2f}, {} of the beat under the felt level; kick pattern: {}".format(
+                    row['sim_onoff']['depth'], '-' if felt is None else '{:.0f} %'.format(100.0 * row['sim_onoff']['gap']),
+                    "none reaches a peak of {:.0f} x the felt level".format(erm.FELT_PEAK) if not kick else
+                    "{:.0f} ms of drive at full, depth {:.2f}, {} of the beat under the felt level, peak {:.0f} % of the full vibration".format(
+                        1000.0 * kick['on'], kick['depth'], '-' if felt is None else '{:.0f} %'.format(100.0 * kick['gap']), 100.0 * kick['peak'])))
             model.rates = found[name]
+            model.fit = dict(model.fit, felt=None if felt is None else round(felt, 4))
             result[name] = model.to_dict()
         return result
     except OSError:
@@ -2466,6 +2514,16 @@ def erm_model_step(rig, motors, out=print, seated=None):
         return None
     finally:
         _silence(rig)
+
+
+def erm_model_stored(rig, item, out=print):
+    """The ERM model step alone, for the pad's stored calibration `item` (the ladder's motors as stored, its conditions say whether it was made seated): about 2 minutes with the
+    phone on the seat and the driver sitting still. {name: model dict} or None (said)."""
+    motors = {name: m for name, m in (item.get('motors') or {}).items() if name in cal.MOTORS and isinstance(m, dict) and m.get('steps')}
+    if not motors:
+        out("The stored calibration has no ladder of the pad's motors: nothing to model. Run the calibration first.")
+        return None
+    return erm_model_step(rig, motors, out, own_seated=bool((item.get('conditions') or {}).get('seated')))
 
 
 def shaker_settings(config_dir):
@@ -3304,6 +3362,8 @@ def main(argv=None, tools=None):
     parser.add_argument('--engine-check', action='store_true', help="the seated engine baseline (about 3 minutes, sit still, the phone under you, needs the Switch and a phone): the shaker's own engine synth at the app's settings "
                         "(rpm 900 to 8000 at full throttle, idle closed) played as the Switch both sides, right only, left only, the pad only and the pad with the Switch, read on the phone; nothing stored, "
                         "raw record in engine-check-<date>.npz (--reanalyse reads it again)")
+    parser.add_argument('--erm-model', action='store_true', help="the pad's motor model and rhythm learning only (about 2 minutes, sit still with the phone on the seat; needs the pad, the phone and a stored "
+                        "calibration of the pad): read from the stored ladder, the result stored into that calibration's 'erm_model' (the rest of it stays)")
     parser.add_argument('--store', action='store_true', help="with --reanalyse: store the recomputed readings (as the pass would have)")
     parser.add_argument('--seated', action='store_true', help="the SEATED pass, started only once you sit on the chair (needs the empty-chair calibration of these controllers, and the phone): "
                         "the Switch's per-side sweep (1/4 octave, 40-340 Hz, no top tones) and the pad's ladder at the levels a drive plays, about 2 minutes, sit still; stored beside the empty chair's "
@@ -3311,8 +3371,8 @@ def main(argv=None, tools=None):
     args = parser.parse_args(argv)
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     # (seated is the default: one calibration, the driver on the chair, still. --empty is the diagnostic; the pass-only flags and --replay keep to themselves)
-    default_run = not (args.check or args.check_first or args.interact or args.no_check or args.off_ab or args.seated or args.replay is not None or args.list or args.reanalyse or args.engine_check)
-    seated_run = not (args.empty or args.seated or args.off_ab or args.replay is not None or args.list or args.reanalyse or args.engine_check)
+    default_run = not (args.check or args.check_first or args.interact or args.no_check or args.off_ab or args.seated or args.replay is not None or args.list or args.reanalyse or args.engine_check or args.erm_model)
+    seated_run = not (args.empty or args.seated or args.off_ab or args.replay is not None or args.list or args.reanalyse or args.engine_check or args.erm_model)
     if default_run and not args.empty:
         args.check_first = True
     with open(LOG, 'w') as log:
@@ -3423,7 +3483,7 @@ def main(argv=None, tools=None):
                 out("Stopped: the seated pass needs the empty-chair calibration of these controllers first, and there is none for {}. Run the calibration with the chair empty "
                     "(scripts/seat-shaker-calibrate.py), then sit down and run --seated.".format(' or '.join(lacking) or "any of them"))
                 return 2
-        if not (args.check or args.check_first or args.no_check or args.off_ab or args.seated or stretch or check_passed()):
+        if not (args.check or args.check_first or args.no_check or args.off_ab or args.seated or args.erm_model or stretch or check_passed()):
             out("Stopped: no check passed in the last {:.0f} minutes. Run it first (--check, or --check-first to go on "
                 "by itself), or --no-check to calibrate anyway.".format(CHECK_VALID / 60.0))
             return 3
@@ -3468,6 +3528,25 @@ def main(argv=None, tools=None):
                     out("The pad's motors are switched off by: {}".format(args.off_method))
                 if args.off_ab:
                     off_ab(rig, out)
+                    return 0
+                if args.erm_model:
+                    if not found.get('erm') or getattr(rig, 'phone', None) is None:
+                        out("--erm-model needs the pad and the phone (--phone http://HOST:PORT or the app's setting).")
+                        return 2
+                    item = cal.load(fresh=True)['devices'].get(found['erm']['key'])
+                    if not isinstance(item, dict):
+                        out("There is no stored calibration of the pad: run the calibration first.")
+                        return 2
+                    out("Sit still on the chair, the phone on the seat; starting in {:.0f} s".format(SEATED_COUNTDOWN_S))
+                    time.sleep(SEATED_COUNTDOWN_S)
+                    model = erm_model_stored(rig, item, out)
+                    if not model:
+                        out("No model: nothing stored.")
+                        return 1
+                    if args.no_store:
+                        return 0
+                    cal.store_erm_model(found['erm']['key'], model)
+                    out("Stored in {} (the pad's 'erm_model'; the rest of the calibration is as it was)".format(cal.path()))
                     return 0
                 if stretch:
                     frames, marks, settings, info = stretch

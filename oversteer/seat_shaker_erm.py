@@ -17,7 +17,7 @@ ErmModel is that system, fit_steps() fits it to recorded steps, ErmInverse is th
 speed to a target envelope: more than the steady drive to rise faster, nothing to coast down faster; the extra bounded to
 OVERDRIVE_S per rise), plan() runs it over a known rhythm, achievable_depth() says what depth that reaches on a model, and
 measure_trial() / ilc_update() are the iterative learning from a recorded trial (per rhythm rate: the lead of the target in time and the
-gain of the inverse). Calibration: seat_shaker_calrun.erm_model_step; stored under 'erm_model' (seat_shaker_cal.erm_model reads it)."""
+gain of the inverse). best_pattern() / pattern_drive() are the drive where the motor's slow coast-down (the pad cannot brake) leaves the inverse no beat: a full-power pulse shorter than the beat and an early cut-off, judged by the share of the beat under the felt level. Calibration: seat_shaker_calrun.erm_model_step; stored under 'erm_model' (seat_shaker_cal.erm_model reads it)."""
 
 import math
 
@@ -35,6 +35,7 @@ LEAD_STEP = 0.05                 # s: the most one update moves the lead (a late
 GAIN_START = 2.0                 # the learning starts from this gain (the simulation's depth at 1 is well short of what 2 reaches)
 TAU_RANGE = (0.02, 1.0)          # s: what a fit may find
 DELAY_MAX = 0.15
+DELAY_MIN = -0.15                # s: a recording's alignment can be off by more than the pad's latency (35 ms): the fitted delay (latency + that error) goes under 0 then
 FIT_RMS_MAX = 0.1                # a fit over this error (share of the envelope at full vibration) is not believed
 FRAME_S = 0.02                   # s: an envelope frame (the Hilbert envelope averaged over it)
 SPIN_RANGE = (15.0, 120.0)       # Hz: where a motor's phone-read spin line is believed
@@ -43,6 +44,10 @@ PHONE_RATE_MIN = 150.0           # Hz: a phone recording under this cannot hold 
 BAND = (15.0, 100.0)             # Hz: the accelerometer is band-passed here around the motors' spin lines (27-56 Hz) and their harmonics
 LAG_BACK = 0.03                  # s: a lateness this early is still taken as early (the rest of a cycle's range is late)
 TARGET_LOW, TARGET_HIGH = 0.3, 1.0   # the rhythms' envelope between these shares of the full vibration
+SNR_MIN = 8.0                    # the vibration at the top of a motor's range over the recording's noise floor (both in the envelope): under it the dynamics are not fitted (a motor that barely clears the
+                                 # phone's noise gives a fit that runs to a bound: the seated weak motor's 6..10 mg over a 1.3..3 mg floor)
+FELT_PEAK = 2.0                  # a pattern's peak is at least this many times the felt level (a gap is no use beside a beat that is barely felt)
+PATTERN_PEAK_MIN = 0.5           # without a felt level: a pattern's peak is at least this share of the full vibration
 
 
 def _lerp(x, xs, ys):
@@ -170,7 +175,7 @@ class ErmModel:
                 return None
             if not (TAU_RANGE[0] <= tau_up <= TAU_RANGE[1] and TAU_RANGE[0] <= tau_down <= TAU_RANGE[1]):
                 return None
-            if not (0.0 <= delay <= DELAY_MAX and c > 0.0):
+            if not (DELAY_MIN <= delay <= DELAY_MAX and c > 0.0):
                 return None
             g = [(u, s) for u, s in d['g']]
             if not all(number(u) and number(s) for u, s in g):
@@ -347,7 +352,7 @@ def fit_steps(sequences, model):
             den += float((x * x).sum())
         k = num / den if den > 0.0 else 0.0
         return sum(float(((k * x - y) ** 2).sum()) for x, (_h, _t, y) in zip(shapes, data)), k
-    lo = [math.log(TAU_RANGE[0]), math.log(TAU_RANGE[0]), 0.0]
+    lo = [math.log(TAU_RANGE[0]), math.log(TAU_RANGE[0]), DELAY_MIN]
     hi = [math.log(TAU_RANGE[1]), math.log(TAU_RANGE[1]), DELAY_MAX]
     best = None
     for sizes in ((14, 14, 8), (7, 7, 5), (7, 7, 5)):
@@ -359,7 +364,7 @@ def fit_steps(sequences, model):
                     if best is None or c < best[0]:
                         best = (c, (x, y, z), k)
         steps = [(g[1] - g[0]) if len(g) > 1 else 0.0 for g in grids]
-        lo = [max(b - s, l0) for b, s, l0 in zip(best[1], steps, (math.log(TAU_RANGE[0]), math.log(TAU_RANGE[0]), 0.0))]
+        lo = [max(b - s, l0) for b, s, l0 in zip(best[1], steps, (math.log(TAU_RANGE[0]), math.log(TAU_RANGE[0]), DELAY_MIN))]
         hi = [min(b + s, h0) for b, s, h0 in zip(best[1], steps, (math.log(TAU_RANGE[1]), math.log(TAU_RANGE[1]), DELAY_MAX))]
     c, (lu, ld, d), k = best
     n = sum(len(t) for _h, t, _y in data)
@@ -369,10 +374,13 @@ def fit_steps(sequences, model):
     return ErmModel(math.exp(lu), math.exp(ld), model.g, model.floor, d, k, model.rates, {'rms': round(rms, 4), 'n': n}, model.motor, model.s, model.u_top)
 
 
-def fit_problem(model):
-    """Why a fit is not believed (a tau on a search bound, an error over FIT_RMS_MAX of the full speed), or None."""
+def fit_problem(model, noise=None):
+    """Why a fit is not believed (the vibration at the motor's top under SNR_MIN x the recording's noise floor `noise` (envelope units; None: not asked),
+    a tau on a search bound, an error over FIT_RMS_MAX of the full speed), or None."""
     if model is None:
         return "nothing to fit"
+    if noise and model.c < SNR_MIN * noise:
+        return "its vibration is only {:.1f} x the recording's noise (needs {:.0f}): too weak on the phone to read its dynamics".format(model.c / noise, SNR_MIN)
     for name in ('tau_up', 'tau_down'):
         v = getattr(model, name)
         if v <= TAU_RANGE[0] * 1.05 or v >= TAU_RANGE[1] / 1.05:
@@ -448,10 +456,10 @@ def rhythm(rate, low=TARGET_LOW, high=TARGET_HIGH, shape='sine'):
 
 
 def plan(model, target, seconds, dt=DT, lead=0.0, gain=GAIN_START):
-    """The drive requests of the inverse over `seconds` for `target(t)`: the target is read `model.delay + lead` s ahead (the command reaches
+    """The drive requests of the inverse over `seconds` for `target(t)`: the target is read `max(model.delay, 0) + lead` s ahead (the command reaches
     the motion that much later). A known rhythm only: the shaker has no preview."""
     inverse = ErmInverse(model, dt, gain)
-    shift = model.delay + lead
+    shift = max(model.delay, 0.0) + lead              # (a fitted delay under 0 is a recording's alignment error, not a command arriving early)
     return [inverse.step(target(k * dt + shift)) for k in range(int(round(seconds / dt)))]
 
 
@@ -472,7 +480,7 @@ def model_trial(model, drive, t0, rate, seconds, tail=0.5, dt=DT, frame=FRAME_S)
     frames = np.arange(t0 - 0.1, t0 + seconds + tail, frame)
     values = []
     for f in frames:                                     # (the mean over the frame, `delay` after the drive)
-        k0, k1 = int(round((f - t0 - model.delay) / dt)), int(round((f + frame - t0 - model.delay) / dt))
+        k0, k1 = int(round((f - t0 - max(model.delay, 0.0)) / dt)), int(round((f + frame - t0 - max(model.delay, 0.0)) / dt))
         values.append(0.0 if k1 <= 0 else float(env[max(k0, 0):max(k1, 1)].mean()) if k0 < len(env) else float(env[-1]))
     return measure_trial(frames + frame / 2.0, values, model.c, t0, rate, seconds, frame=frame)
 
@@ -497,13 +505,81 @@ def achievable_depth(model, rate_hz, low=0.0, high=1.0, shape='sine', plain=Fals
     return depth_of([e / model.c for e in tail])
 
 
+# -- rhythms the plain inverse cannot make: on/off patterns, and what is felt --
+
+def felt_gap(levels, felt):
+    """The share of `levels` (vibration shares of the peak's) under `felt` (the felt level as that share): the part of a beat that is a gap."""
+    return sum(1 for v in levels if v < felt) / len(levels) if len(levels) else 0.0
+
+
+def _cycle_levels(model, rate, on, dt, drive=None):
+    """The model's levels over the last cycle of a periodic kick (the top drive for `on` s from the start of each beat, nothing after) once it has settled."""
+    u = model.u_top if drive is None else drive
+    period = 1.0 / rate
+    n, per = int(round(max(4.0 * period, 5.0 * model.tau_down) / dt)), int(round(period / dt))   # (long enough for the slow coast to settle)
+    w, levels = 0.0, []
+    for k in range(n):
+        w = model.step(w, u if (k % per) * dt < on - 1e-9 else 0.0, dt)
+        levels.append(model.level(w))
+    return levels[-per:]
+
+
+def best_pattern(model, rate, felt=None, dt=DT):
+    """The kick that makes the clearest beat at `rate` Hz: the top drive for `on` s at the start of each beat and nothing for the rest of it (an early
+    cut-off and a full-power pulse shorter than the beat: the motor can only coast down, so the drive stops early and the beat is what is left of the
+    coast). With `felt` (the felt level as a share of the peak's vibration): the kick with the largest share of the beat under it whose peak is over FELT_PEAK x felt;
+    without it the deepest kick whose peak is over PATTERN_PEAK_MIN. {'on', 'depth', 'gap', 'peak', 'trough', 'peak_at' (s after the start of the kick)} or None
+    where no kick reaches that peak."""
+    period = 1.0 / rate
+    best = None
+    for k in range(1, int(round(period / dt))):
+        on = k * dt
+        levels = _cycle_levels(model, rate, on, dt)
+        peak, trough = max(levels), min(levels)
+        if peak <= 0.0 or peak < (FELT_PEAK * felt if felt else PATTERN_PEAK_MIN):
+            continue
+        gap = felt_gap(levels, felt) if felt else 0.0
+        depth = 1.0 - trough / peak
+        if best is None or (gap, depth) > (best['gap'], best['depth']):
+            best = {'on': on, 'depth': depth, 'gap': gap, 'peak': peak, 'trough': trough, 'peak_at': levels.index(peak) * dt}
+    return best
+
+
+def pattern_drive(model, rate, pattern, seconds, lead=0.0, dt=DT):
+    """The drive requests of the kick `pattern` (best_pattern's) over `seconds`: each kick starts so that the vibration's peak falls on the beat's (the target's
+    peak, half a beat in), `max(delay, 0) + lead` s ahead as plan reads its target."""
+    period = 1.0 / rate
+    start = (0.5 * period - pattern['peak_at'] - max(model.delay, 0.0) - lead) % period
+    return [model.u_top if ((k * dt - start) % period) < pattern['on'] - 1e-9 else 0.0 for k in range(int(round(seconds / dt)))]
+
+
+def onoff_levels(model, rate, dt=DT):
+    """The model's levels over the last cycle of the plain on/off drive: the top drive for half a beat, then nothing."""
+    return _cycle_levels(model, rate, 0.5 / rate, dt)
+
+
+def prefer_pattern(model, rate, pattern, felt=None, gain=GAIN_START, dt=DT):
+    """Whether the kick pattern makes a clearer beat than the inverse's first plan at `rate` (the felt gap where there is a felt level, over 5 points of the beat; else the depth,
+    over 2 points): what the learning then plays at that rate."""
+    if pattern is None:
+        return False
+    drive = plan(model, rhythm(rate), max(4.0 / rate, 5.0 * model.tau_down), dt, 0.0, gain)
+    env = play(model, drive, dt)
+    tail = env[len(env) - int(round(1.0 / rate / dt)):]
+    levels = [e / model.c for e in tail]
+    if felt:
+        gap = felt_gap(levels, felt)
+        return pattern['gap'] > gap + 0.05 or (abs(pattern['gap'] - gap) <= 0.05 and pattern['depth'] > depth_of(levels) + 0.02)
+    return pattern['depth'] > depth_of(levels) + 0.02
+
+
 # -- the iterative learning --
 
 def measure_trial(t, env, c, t0, rate, seconds, low=TARGET_LOW, high=TARGET_HIGH, frame=FRAME_S):
     """One recorded trial of the rhythm started at run time `t0` and played `seconds`: envelope frames (t, env) and c (the envelope at full
     vibration). Only the frames before t0 + seconds count (the coast-down after the drive is no part of the rhythm), over whole cycles
     that end there and start at least half a cycle in. The envelope as a share of full, a + p sin + q cos at the rhythm rate fitted by least
-    squares (a lock-in, the frame average's attenuation given back): 'depth' of the fitted fundamental (1 - min/max), 'lag' (s it is late against the target, within one cycle from LAG_BACK early: a motor is later than its model more often than earlier), 'err'
+    squares (a lock-in, the frame average's attenuation given back): 'depth' of the fitted fundamental (1 - min/max; a pulse train's fundamental can be over its mean: at most 1), 'lag' (s it is late against the target, within one cycle from LAG_BACK early: a motor is later than its model more often than earlier), 'err'
     (RMS of the envelope against the target as played, shares of full), 'n'; None where there are too few frames."""
     import numpy as np
     t, env = np.asarray(t, float), np.asarray(env, float)
@@ -522,7 +598,7 @@ def measure_trial(t, env, c, t0, rate, seconds, low=TARGET_LOW, high=TARGET_HIGH
     target = rhythm(rate, low, high)
     want = np.asarray([target(x - t0) for x in t])
     # the target's fundamental is -amp_t cos: a lateness s turns it by w s (p = -amp sin(w s), q = -amp cos(w s))
-    return {'depth': float(2.0 * amp / (mean + amp)) if mean + amp > 0.0 else 0.0, 'lag': float((math.atan2(-p, -q) / w + LAG_BACK) % (1.0 / rate) - LAG_BACK),
+    return {'depth': float(min(2.0 * amp / (mean + amp), 1.0)) if mean + amp > 0.0 else 0.0, 'lag': float((math.atan2(-p, -q) / w + LAG_BACK) % (1.0 / rate) - LAG_BACK),
             'err': float(np.sqrt(((a - want) ** 2).mean())), 'n': int(len(t)), 'mean': float(mean), 'amp': float(amp)}
 
 

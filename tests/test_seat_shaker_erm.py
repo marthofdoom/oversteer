@@ -173,7 +173,7 @@ def test_the_stored_model_is_read_back_whole_or_not_at_all():
     assert cal.erm_model(None, 'strong') is None
     assert cal.erm_model({'erm_model': {'weak': m.to_dict()}}, 'weak') is None                  # (a strong motor's entry under 'weak')
     good = m.to_dict()
-    for change in (dict(tau_up=-1.0), dict(tau_up=5.0), dict(delay=-0.1), dict(c=0.0), dict(g=[[0.5, 2.0], [1.0, 1.0]]), dict(g=[[0.4, 0.6], [0.9, 0.9]]),
+    for change in (dict(tau_up=-1.0), dict(tau_up=5.0), dict(delay=-0.5), dict(c=0.0), dict(g=[[0.5, 2.0], [1.0, 1.0]]), dict(g=[[0.4, 0.6], [0.9, 0.9]]),
                    dict(g=[[0.4, 0.9], [0.6, 0.5], [1.0, 1.0]]), dict(motor='other'),
                    dict(rates={'4.0': {'lead': 0.5, 'gain': 3.0}}), dict(rates={'4.0': {'lead': 0.0, 'gain': 50.0}}), dict(rates={'0': {'lead': 0.0, 'gain': 2.0}})):
         assert cal.erm_model({'erm_model': {'strong': dict(good, **change)}}, 'strong') is None, change
@@ -553,3 +553,133 @@ def test_the_reader_uses_the_seated_map_where_the_file_has_one_and_stays_toleran
     for broken in ('x', {'motors': 'x'}, {'motors': {'strong': {'steps': 'x'}}}, {'motors': {'strong': {'steps': [{'m': 1.0}]}}}, {'motors': {'strong': None}}):
         assert cal.erm_model(dict(item, seated=broken), 'strong').u_top == 0.6
     assert cal.erm_model(dict(seated, motors={}), 'strong').u_top == 0.6                 # (no empty step to scale by: the empty chair's model)
+
+
+# -- the default calibration is itself seated (conditions.seated): its ladder is the seat's response, its levels in the shaker's units (x10) --
+
+# the pad's seated ladder of 2026-12-09 (strong 0.4 .. 1.0: 10 mg to 51 mg at the body, spin 28 to 43 Hz; weak 0.75 .. 1.0: 6 to 10 mg, barely over the phone's noise)
+REAL_STRONG = [(0.3, 24.38, 65.9), (0.4, 27.91, 100.8), (0.5, 30.88, 153.2), (0.6, 33.75, 207.4), (0.7, 36.45, 279.8), (0.8, 38.8, 352.7), (0.9, 41.02, 431.2),
+               (0.925, 41.48, 444.8), (0.95, 42.01, 467.3), (0.975, 42.47, 493.3), (1.0, 42.83, 509.5)]
+REAL_WEAK = [(0.75, 45.6, 58.3), (0.8, 48.01, 69.9), (0.9, 53.1, 94.4), (1.0, 56.26, 105.0)]
+
+
+def _own_seated(rows):
+    """Steps as the seated run stores them: 'seat' in the shaker's units (the phone's mg x 10), the spin read on the phone ('hz_imu' present)."""
+    return [{'m': m, 'hz': hz, 'hz_imu': None, 'sure': True, 'seat': seat, 'phone_net': seat / 10.0} for m, hz, seat in rows]
+
+
+def _seated_motors():
+    return {'strong': {'start': 0.398, 'steps': _own_seated(REAL_STRONG)}, 'weak': {'start': 0.75, 'steps': _own_seated(REAL_WEAK)}}
+
+
+def _seated_plant(weak_c=0.004):
+    """The seated pad as the ladder and the steps give it: the speed table and the response from its own ladder, the dynamics measured on the ladder's 1 s steps."""
+    out = {}
+    for name, floor, c, tu, td in (('strong', 0.398, 0.5, 0.126, 0.405), ('weak', 0.75, weak_c, 0.09, 0.3)):
+        mapped = erm.ladder_map(_seated_motors()[name]['steps'], floor, _seated_motors()[name]['steps'])
+        out[name] = model(tau_up=tu, tau_down=td, g=mapped['g'], floor=floor, delay=0.035, c=c, s=mapped['s'], u_top=mapped['u_top'], motor=name)
+    return out
+
+
+def test_the_calibrations_own_seated_ladder_is_the_seat_response_and_the_felt_level_a_share_of_its_peak():
+    steps = _seated_motors()['strong']['steps']
+    mapped = erm.ladder_map(steps, 0.398, steps)
+    assert mapped['source'] == 'seated' and mapped['u_top'] == 1.0 and mapped['g'][-1] == (1.0, 1.0)
+    assert run._felt_share(_seated_motors()['strong'], 1.0) == pytest.approx(100.0 / 509.5)           # (10 mg of the 51 mg at full)
+    assert run._felt_share(_seated_motors()['strong'], 0.5) == pytest.approx(100.0 / 153.2) and run._felt_share({'steps': []}, 1.0) is None
+    # the share does not depend on the units: the empty chair's phone_net gives the same map as the seat column x10
+    assert [x for p in erm.ladder_map(steps, 0.398)['s'] for x in p] == pytest.approx([x for p in mapped['s'] for x in p])
+
+
+def test_the_fit_takes_a_recordings_alignment_error_as_a_delay_under_zero():
+    truth = model(**dict(STRONG, tau_up=0.13, tau_down=0.4, delay=0.035))
+    seqs, t0 = [], 5.0
+    for holds in ([(1.0, 1.0)], [(0.5, 0.6), (1.0, 0.8)]):
+        log, t = [], t0
+        for u, s in holds:
+            log.append((t, u))
+            t += s
+        log.append((t, 0.0))
+        frames = np.arange(t0 - 0.1, t + 1.2, erm.FRAME_S) + erm.FRAME_S / 2.0
+        w = erm._speeds(truth, log, frames, truth.tau_up, truth.tau_down, truth.delay)
+        seqs.append({'holds': log, 'frames': (frames - 0.09, truth.c * w * w)})                 # (the phone's clock 90 ms ahead of the run's)
+        t0 += 10.0
+    got = erm.fit_steps(seqs, model(tau_up=0.1, tau_down=0.1, g=G_STRONG, floor=0.4))
+    assert got.delay == pytest.approx(0.035 - 0.09, abs=0.02) and got.tau_down == pytest.approx(0.4, rel=0.15)
+    assert got.fit['rms'] < erm.FIT_RMS_MAX and erm.fit_problem(got) is None
+    # the stored model reads back, and the planner does not send a command early for it
+    assert cal.erm_model({'erm_model': {'strong': got.to_dict()}}, 'strong').delay == pytest.approx(got.delay)
+    assert erm.plan(got, erm.rhythm(4.0), 1.0) == erm.plan(model(**dict(STRONG, tau_up=got.tau_up, tau_down=got.tau_down, delay=0.0, c=got.c)), erm.rhythm(4.0), 1.0)
+
+
+def test_a_motor_that_barely_clears_the_noise_is_refused_not_fitted_to_a_bound():
+    m = model(**dict(WEAK, c=0.012), fit={'rms': 0.02})
+    assert 'too weak' in erm.fit_problem(m, noise=0.003) and erm.fit_problem(m, noise=0.001) is None and erm.fit_problem(m) is None
+
+
+def test_the_beat_at_each_rate_from_the_seated_motors_coast_down_on_off_against_a_kick():
+    strong = _seated_plant()['strong']
+    felt = 100.0 / 509.5
+    assert 10.0 in run.ERM_RATES
+    gaps = {}
+    for rate in run.ERM_RATES:
+        onoff = erm.onoff_levels(strong, rate)
+        kick = erm.best_pattern(strong, rate, felt)
+        assert kick is not None and kick['peak'] >= erm.FELT_PEAK * felt - 1e-9 and kick['on'] < 1.0 / rate
+        gaps[rate] = (erm.felt_gap(onoff, felt), kick['gap'])
+    # the slow coast-down (0.4 s): plain on/off leaves a gap under the felt level only at 2 Hz; a short kick with an early cut-off does at 2 to 6 Hz; at 8 and 10 Hz neither does
+    assert gaps[2.0][0] > 0.2 and gaps[4.0][0] < 0.1 and gaps[6.0][0] == 0.0 and gaps[10.0][0] == 0.0
+    assert gaps[2.0][1] > 0.6 and gaps[4.0][1] > gaps[4.0][0] + 0.3 and gaps[6.0][1] > 0.1 and gaps[10.0][1] == 0.0
+    assert erm.prefer_pattern(strong, 4.0, erm.best_pattern(strong, 4.0, felt), felt) and not erm.prefer_pattern(strong, 4.0, None, felt)
+
+
+def test_a_kick_pattern_is_full_power_pulses_shorter_than_the_beat_with_the_vibration_peak_on_the_targets():
+    strong = _seated_plant()['strong']
+    rate = 4.0
+    kick = erm.best_pattern(strong, rate, 100.0 / 509.5)
+    drive = erm.pattern_drive(strong, rate, kick, 3.0)
+    assert set(drive) == {0.0, strong.u_top}
+    runs = [len(list(g)) * erm.DT for v, g in itertools.groupby(drive) if v]
+    assert max(runs) <= kick['on'] + erm.DT and max(runs) < 1.0 / rate
+    # shifted by the lead: the same kicks, earlier
+    assert erm.pattern_drive(strong, rate, kick, 3.0, lead=0.05) != drive
+    # the vibration the model makes of it peaks within 30 ms of the beats' peaks (half a beat in)
+    env = np.asarray(erm.play(strong, drive))
+    peaks = [i * erm.DT + strong.delay for i in range(len(env))]
+    window = [(i, e) for i, e in enumerate(env) if 2.0 <= i * erm.DT < 2.0 + 1.0 / rate]
+    top = max(window, key=lambda x: x[1])[0] * erm.DT
+    assert abs(((top - strong.delay) % (1.0 / rate)) - 0.5 / rate) < 0.03 or abs(((top) % (1.0 / rate)) - 0.5 / rate) < 0.03
+
+
+def test_the_seated_step_models_the_strong_motor_and_refuses_the_weak_one_said_and_tells_the_beat():
+    plant = _seated_plant()
+    rig = _rig(plant)
+    lines = []
+    result = run.erm_model_step(rig, _seated_motors(), out=lines.append, own_seated=True)
+    text = '\n'.join(lines)
+    assert result is not None and set(result) == {'strong'}, text
+    assert "strong: the seat's response is the seated chair's, rhythms up to drive 1.00; felt from 20 % of the vibration there" in text
+    assert 'weak model: not believed (its vibration is only' in text and 'too weak' in text
+    got = cal.erm_model({'erm_model': result, 'conditions': {'seated': True}, 'seated': {'motors': {'strong': {'steps': _seated(SEATED_STRONG)}}}, 'motors': _seated_motors()}, 'strong')
+    assert got.u_top == 1.0 and got.fit['felt'] == pytest.approx(0.196, abs=0.001) and sorted(got.rates) == list(run.ERM_RATES)
+    assert got.tau_down == pytest.approx(0.405, rel=0.3) and got.tau_up == pytest.approx(0.126, rel=0.4)
+    assert any('on/off drive: depth' in l and 'kick pattern:' in l for l in lines)
+    for rate, row in got.rates.items():
+        assert 0.0 <= row['depth'] <= 1.0 and 'sim_onoff' in row and row['sim_onoff']['gap'] is not None
+    assert got.rates[4.0].get('pattern') and got.rates[4.0]['sim_kick']['gap'] > row['sim_onoff']['gap']
+
+
+def test_the_stored_model_step_reads_the_stored_ladder_and_stores_the_model_beside_the_rest(tmp_path, monkeypatch):
+    plant = _seated_plant()
+    rig = _rig(dict(plant, weak=model(**dict(WEAK, c=0.001))))
+    item = {'conditions': {'seated': True, 'gain': 10.0}, 'motors': {'strong': _seated_motors()['strong']}, 'knee': {'x': 1}}
+    assert run.erm_model_stored(rig, {'motors': {}}, out=lambda line: None) is None
+    result = run.erm_model_stored(rig, item, out=lambda line: None)
+    assert result and 'strong' in result
+    monkeypatch.setattr(cal, 'path', lambda: str(tmp_path / 'cal.json'))
+    cal.save({'version': cal.VERSION, 'devices': {'k': item}, 'pairs': {}})
+    cal.store_erm_model('k', result)
+    stored = cal.load(fresh=True)['devices']['k']
+    assert stored['knee'] == {'x': 1} and stored['erm_model']['strong']['floor'] == result['strong']['floor'] and cal.erm_model(stored, 'strong').u_top == 1.0
+    with pytest.raises(ValueError):
+        cal.store_erm_model('missing', result)
