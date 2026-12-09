@@ -82,7 +82,7 @@ class Chain:
         self.pad_scale, self.hd_scale = strengths.get(pad_id, 1.0), strengths.get('hd', 1.0)
         self.pad_route, self.hd_route = route_outputs(pad is not None, True)
         self.slope = rig_slope([pad]) if pad is not None else None
-        self.law = None if legacy or not hd_item else engine_law(hd_item, log=_QUIET)
+        self.law = None if legacy or not hd_item else engine_law(hd_item, log=_QUIET, split=self.split)
         self.mapper = self._mapper(hd_item)
         self.solo = self._mapper(hd_item)                 # the same, the engine on the right actuator alone (what an event that takes the left leaves)
         self.solo.fade.pinned = 0.0

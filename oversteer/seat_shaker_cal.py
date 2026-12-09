@@ -358,15 +358,37 @@ def hd_limits(item, side=None):
 
 
 HD_RESPONSE_SOURCES = ('acc',)   # the sweep's rows a response is read from: a tone the phone read at its true frequency (not 'acc_alias': over half its rate, 'unseen', ...)
+ALIAS_SLOPE_TOL = 1.5            # an 'acc_alias' row (a fit at the true frequency over the phone's Nyquist, repeatable to 0 to 3 % and continuous across it in the 2026-12 tests)
+                                 # joins a response while the log-log slope to the row before it is at most this times the steepest slope between true-frequency rows
+ALIAS_REACH = 1.5                # and no further over the last true-frequency row than this ratio (the engine's band needs a few tens of Hz over it, no more)
 
 
-def hd_responses(item, sources=HD_RESPONSE_SOURCES):
-    """The Switch's seated (else the empty chair's) response from its per-side sweep, for seat_shaker_engine.EngineLaw: {mode: ((Hz, mg at the body per
-    unit of amplitude), ...)} rising, modes 'both' (every actuator at that amplitude), 'right' and 'left'. Only rows the phone read at the tone's own
-    frequency count (HD_RESPONSE_SOURCES: over about 200 Hz the sweep's rows are aliased and the absolute mg uncertain). The response is linear in amplitude
-    up to the ceiling (the limits say where it stops being), so a row at the sweep's amplitude is divided by it. `sources`: with ('acc', 'acc_alias') the rows over
-    half the phone's rate too (an estimate of what was played there, never the law's). {} where there is no sweep."""
-    out = {}
+def _response_table(rows, amp, sources, alias_tol=None):
+    """([(Hz, gain)], [Hz of the alias rows kept]) from a sweep's `rows` ((Hz, mg, source)) at amplitude `amp`. `alias_tol`: with 'acc_alias' not in `sources`, the alias rows
+    that continue the true-frequency ones (log-log slope to the row before at most alias_tol x the steepest slope among the true rows, within ALIAS_REACH of the last true row), in rising order up to the first that does not."""
+    def clean(selected):
+        table = []
+        for hz, gain in sorted(selected):
+            if hz > 0.0 and gain > 0.0 and math.isfinite(gain) and (not table or hz > table[-1][0]):
+                table.append((hz, gain))
+        return table
+    table = clean((float(f), float(mg) / amp) for f, mg, source in rows if mg and source in sources)
+    kept = []
+    if alias_tol and 'acc_alias' not in sources and len(table) >= 2:
+        steepest = max(abs(math.log(b[1] / a[1]) / math.log(b[0] / a[0])) for a, b in zip(table, table[1:]))
+        reach = table[-1][0] * ALIAS_REACH
+        for hz, gain in clean((float(f), float(mg) / amp) for f, mg, source in rows if mg and source == 'acc_alias' and float(f) > table[-1][0]):
+            before = table[-1]
+            if hz > reach or abs(math.log(gain / before[1]) / math.log(hz / before[0])) > alias_tol * steepest:
+                break
+            table.append((hz, gain))
+            kept.append(hz)
+    return table, kept
+
+
+def hd_responses_flagged(item, sources=HD_RESPONSE_SOURCES, alias_tol=ALIAS_SLOPE_TOL):
+    """(hd_responses, {mode: [Hz of its alias rows kept]})."""
+    out, aliased = {}, {}
     for part in (_seated(item), item or {}):
         sides = part.get('sweep_sides') if isinstance(part, dict) else None
         if not isinstance(sides, dict) or not sides:
@@ -374,20 +396,26 @@ def hd_responses(item, sources=HD_RESPONSE_SOURCES):
         try:
             amp = float(part.get('sweep_amp') or part.get('sweep_response_amp') or 0.9)
             for mode in ('both', 'right', 'left'):
-                rows = sorted((float(f), float(mg) / amp) for f, mg, source in (sides.get(mode) or {}).get('response') or ()
-                              if mg and source in sources)
-                table = []
-                for hz, gain in rows:
-                    if hz > 0.0 and gain > 0.0 and math.isfinite(gain) and (not table or hz > table[-1][0]):
-                        table.append((hz, gain))
+                table, kept = _response_table((sides.get(mode) or {}).get('response') or (), amp, sources, alias_tol)
                 if len(table) >= 2:
                     out[mode] = tuple(table)
+                    aliased[mode] = kept
         except (TypeError, ValueError, AttributeError):
-            out = {}
+            out, aliased = {}, {}
             continue
         if 'both' in out:
             break
-    return out
+    return out, aliased
+
+
+def hd_responses(item, sources=HD_RESPONSE_SOURCES, alias_tol=ALIAS_SLOPE_TOL):
+    """The Switch's seated (else the empty chair's) response from its per-side sweep, for seat_shaker_engine.EngineLaw: {mode: ((Hz, mg at the body per
+    unit of amplitude), ...)} rising, modes 'both' (every actuator at that amplitude), 'right' and 'left'. The rows the phone read at the tone's own
+    frequency (`sources`, HD_RESPONSE_SOURCES) and, over about 200 Hz where the sweep's rows are fits at the true frequency over the phone's Nyquist, those that
+    continue them (ALIAS_SLOPE_TOL; `alias_tol` None: none; hd_responses_flagged says which). The response is linear in amplitude up to the ceiling (the limits say
+    where it stops being), so a row at the sweep's amplitude is divided by it. With 'acc_alias' in `sources` every such row counts (an estimate of what was played
+    there, for the check scripts). {} where there is no sweep."""
+    return hd_responses_flagged(item, sources, alias_tol)[0]
 
 
 def hd_feel_mg(item):

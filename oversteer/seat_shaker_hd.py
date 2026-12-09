@@ -5,7 +5,7 @@ its own amplitude. So the engine's firing frequency is played as a frequency, no
     Synth.parts --HdMapper.bands()--> ((low Hz, amp, high Hz, amp) left, (...) right) --packet()--> report 0x10
 
 With a calibrated engine law (HdMapper.law, seat_shaker_engine) the two sides differ: the engine is a tone of its own on the right actuator (the left too while no
-event needs it), events are on the left (bands_split); without one, the old mapping below, the same on both.
+event needs it), a strong event's low band is on the left (its high band on both; bands_split); without one, the old mapping below, the same on both.
 
 The device (kernel 7.0 drivers/hid/hid-nintendo.c, the driver that stays bound; nothing is unbound, no root):
 - The driver's own FF_RUMBLE plays fixed frequencies (JC_RUMBLE_DFLT_LOW_FREQ 160, _HIGH_FREQ 320) and one amplitude
@@ -87,8 +87,9 @@ ENGINE_BOOST = 0.0                           # 0..1: the engine also at the high
 #   amp_limit). The margin is a choice.
 # - while it plays, whether it delivers less for the same command than at the start of the session (SagWatch: a coil
 #   that heats); it is backed off while it does.
-# No duty or thermal figure exists, so there is no duty guard: DUTY_LIMIT None. A number there (a mean square of full
-# drive, as seat_shaker.DutyGuard.LIMIT) switches one on.
+# No duty or thermal figure exists, so there is no duty guard for the old chain: DUTY_LIMIT None. A number there (a mean square of full
+# drive, as seat_shaker.DutyGuard.LIMIT) switches one on. With the engine law (seat_shaker_engine) each actuator has a guard of its own at
+# seat_shaker_engine.HD_SIDE_DUTY (seat_shaker_process.hd_side_guards): the engine and the events no longer share one coil.
 AMP_CEILING = 1.0
 LIMIT_MARGIN = 0.7
 DUTY_LIMIT = None
@@ -680,10 +681,15 @@ class HdMapper:
         carrier): at the amplitude of both actuators playing where that gives more at the body (EngineLaw.mode_at). Then the engine is on the right alone, at the
         amplitude that makes up the loss (the right response, within its own limit), and the left plays the event: SideFade moves between the two in SIDE_FADE_S, as a
         dip through zero on the left (the engine down, the tone changed at zero, the event up), so nothing clicks. The events are bands()' own (their tones and levels
-        through this output's response, feel); a weak one (the high band only) leaves the engine on the left, which keeps its low band. `route` and `split` weigh each
+        through this output's response, feel), with their high band on BOTH actuators (the engine has none) and their low band on the left at the amplitude that gives
+        what both gave (the 'both' response over the 'left' one), within the left's limit; where the event cannot reach that there it takes both low bands and the engine is
+        muted, as before the law. A weak event (the high band only) leaves the engine on the left, which keeps its low band; so does one that is not the louder where a pad
+        has the low end (route 'high': as bands() lets the engine keep an output that carries almost none of the event). `route` and `split` weigh each
         engine component by its share as bands() does. The pitch law needs Synth.parts' 'hz_idle' and 'hz_top'; without them the engine keeps its own tone inside
         the band. The engine's high-band boost (ENGINE_BOOST) is not used here."""
         law = self.law
+        if route == 'high':
+            law.set_split(split)                                # (the band and the onset follow the crossover as it glides)
         terms, traction = self._terms(parts), self.traction(parts, now, route, split)
         engine = None                                           # (Hz played, the intended level in mg at the body at that frequency)
         if terms is not None and terms[2] + terms[3] + terms[4] > 0.0:
@@ -699,10 +705,11 @@ class HdMapper:
                 present = [f for level, f in levels if amp_step(level) > 0] or [max(levels, key=lambda lf: lf[0])[1]]
                 lo, hi = law.band
                 hz_idle, hz_top = parts.get('hz_idle') or 0.0, parts.get('hz_top') or 0.0
-                hz = law.played_hz(terms[1], hz_idle, hz_top) if hz_idle > 0.0 and hz_top > 0.0 else min(max(terms[0], lo), hi)
+                hz = law.played_hz(terms[1], hz_idle, hz_top, law.onset_hz() if route == 'high' else None) if hz_idle > 0.0 and hz_top > 0.0 else min(max(terms[0], lo), hi)
                 engine = (hz, law.wanted_mg(min(linear, self.cap), hz, max(present)))
         t_low = t_high = None
-        needs = False
+        needs = fallback = False
+        event_gain = 1.0
         if traction is not None:
             pulse, strength, carrier, tshare, peak = traction
             high_hz = RESONANCE[1]
@@ -719,10 +726,18 @@ class HdMapper:
                         low, high = (carrier, level * shares[0]), (2.0 * carrier, level * shares[1])
                 return low, high
             t_low, t_high = event(pulse)
-            needs = strength >= STRONG
+            if t_low is not None:
+                # beside a pad the event takes the low band only where, with its pulse on, it is the louder there (bands(): the engine keeps an output that carries almost none of it)
+                on_low = event(peak)[0]
+                engine_amp = law.amplitude('both', engine[0], engine[1])[0] if engine is not None else 0.0
+                needs = route != 'high' or on_low[1] >= engine_amp
+                # the left alone plays the event: the amplitude that gives what both did (the old chain), within the left's limit; where that cannot be reached the event
+                # takes both low bands and the engine is muted (as before the law)
+                event_gain = law.gain('both', on_low[0]) / law.gain('left', on_low[0])
+                fallback = needs and on_low[1] * event_gain > law.cap('left', on_low[0])
         share = self.fade.step(now, needs)
         ee, ev = self.fade.engine_envelope(share), self.fade.event_envelope(share)
-        left_low = right_low = left_high = None
+        left_low = right_low = None
         if engine is not None:
             hz, mg = engine
             mode = law.mode_at(hz)
@@ -731,15 +746,17 @@ class HdMapper:
             alone = mode == 'right' or share < 0.5
             left_amp, right_amp = (0.0, right) if mode == 'right' else (both * ee, both * share + right * (1.0 - share))
             right_amp = min(right_amp, law.cap('right', hz))
+            if fallback:
+                right_amp *= ee                                   # (the engine leaves the right with the left's dip: the event takes both low bands)
             law.passes += 1
             law.held += held_right if alone else held_both
-            right_low = (hz, right_amp)
+            right_low = (hz, right_amp) if right_amp > 0.0 or not fallback else None
             left_low = (hz, left_amp) if left_amp > 0.0 else None
-        if t_high is not None:
-            gain = ev if needs else 1.0
-            left_high = (t_high[0], t_high[1] * gain)
-            if needs and t_low is not None and left_low is None and ev > 0.0:
-                left_low = (t_low[0], t_low[1] * ev)         # (the engine's half of the fade is over: the left's low band is the event's)
+        if needs and t_low is not None and ev > 0.0:
+            if left_low is None:                              # (the engine's half of the fade is over: the left's low band is the event's)
+                left_low = (t_low[0], t_low[1] * ev if fallback else min(t_low[1] * event_gain, law.cap('left', t_low[0])) * ev)
+            if fallback and right_low is None:
+                right_low = (t_low[0], t_low[1] * ev)
         if self.limits:                                 # (protection: under where the response stopped being linear)
             def held(band):
                 if band is None:
@@ -748,14 +765,17 @@ class HdMapper:
                 limit = amp_limit(self.limits, band[0])
                 self.held += band[1] > limit
                 return (band[0], min(band[1], limit))
-            left_low, left_high, right_low = held(left_low), held(left_high), held(right_low)
+            left_low, left_high, right_low, right_high = held(left_low), held(t_high), held(right_low), held(t_high)
+        else:
+            left_high = right_high = t_high
 
         def side(low, high):
             if low is None and high is None:
                 return None
             low, high = low or (RESONANCE[0], 0.0), high or (RESONANCE[1], 0.0)
             return (low[0], low[1], high[0], high[1])
-        return side(left_low, left_high), side(right_low, None)
+        return side(left_low, left_high), side(right_low, right_high)
+
 
 
 

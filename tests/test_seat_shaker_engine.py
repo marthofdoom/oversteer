@@ -16,6 +16,10 @@ LEFT = ((63.0, 0.6), (80.0, 1.4), (99.0, 2.8), (113.0, 4.7), (126.0, 9.9), (144.
 RESPONSES = {'both': BOTH, 'right': RIGHT, 'left': LEFT}
 
 
+# a left actuator that is nearly as good as both (a compensated event on it stays under its limit)
+NEAR = {'both': BOTH, 'right': RIGHT, 'left': tuple((hz, g * 0.8) for hz, g in BOTH)}
+
+
 def law(**kw):
     return eng.EngineLaw(RESPONSES, {}, 10.0, **kw)
 
@@ -27,17 +31,25 @@ def parts(rpm, engine=0.3, idle=900.0, top=8500.0, cylinders=4, **more):
     return out
 
 
-def mapper(**kw):
+def mapper(responses=None, **kw):
     m = hd.HdMapper(compensate=True, **kw)
-    m.law = law(slope=4.6)
+    m.law = eng.EngineLaw(responses or RESPONSES, {}, 10.0, slope=4.6)
+    m._rand = lambda: 0.1                                                           # (the slide's pulses are on)
     return m
 
 
-def test_the_band_is_where_the_seated_response_clears_the_feel_level_at_the_ceiling():
+def test_the_band_is_the_target_cut_where_the_right_alone_stops_reaching_the_felt_level_times_the_switchs_share():
     lo, hi = law().band
-    assert 120.0 < lo < 135.0 and hi == pytest.approx(178.0)               # 2 thresholds of 10 mg at amplitude 1: about 127 Hz, up to the last frequency read at its own
-    assert eng.usable_band(BOTH, lambda hz: 0.01, 10.0) is None            # an actuator that cannot deliver the level anywhere has no band
-    assert eng.usable_band(None, lambda hz: 1.0, 10.0) is None
+    assert lo == pytest.approx(eng.TARGET_BAND[0]) and hi == pytest.approx(178.0)         # the target's low end; the high end is the last frequency the sweep read
+    cap = lambda hz: 1.0
+    strong = tuple((hz, g * 3.0) for hz, g in RIGHT) + ((195.0, 213.2 * 3.0),)
+    assert eng.reach_band(strong, cap, 137.0)[1] == pytest.approx(eng.TARGET_BAND[1], rel=0.01)          # a response that reaches: the whole target
+    falling = RIGHT + ((195.0, 60.0), (210.0, 30.0))
+    assert 178.0 < eng.reach_band(falling, cap, 137.0)[1] < 195.0                        # a response that falls over its peak: the band stops where it no longer reaches
+    assert eng.reach_band(RIGHT, lambda hz: 0.001, 137.0) is None                       # an actuator that cannot deliver the level anywhere has no band
+    assert eng.reach_band(None, cap, 137.0) is None
+    assert eng.onset_hz(137.0) == pytest.approx(137.0 * (1.0 / 9.0) ** 0.25)
+    assert ss.lr_weights(eng.onset_hz(137.0), 137.0)[1] == pytest.approx(eng.ONSET_SHARE)
 
 
 def test_the_pitch_rises_with_rpm_from_the_bands_low_end_at_idle_to_its_high_end_at_the_redline():
@@ -52,6 +64,19 @@ def test_the_pitch_rises_with_rpm_from_the_bands_low_end_at_idle_to_its_high_end
     ratio = law_.played_hz(120.0, idle, top) / law_.played_hz(60.0, idle, top)               # an octave of rpm is the same fraction of the band wherever it is
     assert ratio == pytest.approx(law_.played_hz(240.0, idle, top) / law_.played_hz(120.0, idle, top))
     assert law_.played_hz(100.0, 0.0, 0.0) == pytest.approx(lo)                               # (no range known: the low end)
+
+
+def test_beside_a_pad_the_pitch_starts_at_the_switchs_onset_not_at_the_idle():
+    law_ = law()
+    lo, hi = law_.band
+    idle, top, onset = 30.0, 283.0, 79.0
+    assert law_.played_hz(onset, idle, top, onset) == pytest.approx(lo) and law_.played_hz(top, idle, top, onset) == pytest.approx(hi)
+    assert law_.played_hz(idle, idle, top, onset) == pytest.approx(lo)                          # (under the onset the Switch carries nothing: held at the low end)
+    alone = law_.played_hz(120.0, idle, top)
+    assert law_.played_hz(120.0, idle, top, onset) < alone                                      # the band starts later, so at one firing frequency it is lower
+    assert law_.played_hz(150.0, idle, top, 20.0) == law_.played_hz(150.0, idle, top)           # (an onset under the idle is the idle)
+    seen = [law_.played_hz(f, idle, top, onset) for f in range(30, 284, 2)]
+    assert all(b >= a for a, b in zip(seen, seen[1:])) and max(abs(b - a) for a, b in zip(seen, seen[1:])) < 1.5
 
 
 def test_equal_intended_level_feels_the_same_at_every_pitch():
@@ -94,10 +119,13 @@ def test_the_engine_is_on_both_actuators_with_the_same_tone_while_no_event_takes
     assert left2[0] > left[0] and left2 == right2                                    # the pitch rose with the revs
 
 
-def test_a_strong_event_moves_the_engine_to_the_right_alone_at_a_higher_amplitude_over_the_fade_and_back_after_its_hold():
-    m = mapper()
+def test_a_strong_event_the_left_can_make_up_moves_the_engine_to_the_right_alone_and_plays_on_the_left_at_the_amplitude_both_gave():
+    m = mapper(NEAR)
     base = m.bands(parts(5000.0), 0.0, 'full')[1]
-    event = dict(parts(5000.0), spin=0.8, v_spinning=0.0)
+    old = hd.HdMapper(compensate=True)
+    old._rand = lambda: 0.1
+    event = dict(parts(5000.0), spin=0.3, v_spinning=0.0)
+    wanted = old.bands(event, 0.0, 'full')[0]                                          # what the old chain played on each actuator
     lows, rights, t = [], [], 0.0
     for _ in range(14):                                                               # 0.14 s at 10 ms: the fade takes 50 ms
         t += 0.01
@@ -108,7 +136,10 @@ def test_a_strong_event_moves_the_engine_to_the_right_alone_at_a_higher_amplitud
     assert all(a[1] <= b[1] + 1e-9 for a, b in zip(rights, rights[1:]))               # the right rises monotonically
     assert rights[-1][1] > base[1] and rights[-1][0] == base[0]                      # it makes up the loss, on the same tone
     assert rights[-1][1] <= m.law.cap('right', rights[-1][0]) + 1e-9
-    assert any(abs(x[0] - hd.RESONANCE[0]) < 1e-6 and x[1] > 0.0 for x in lows[-6:])       # the left plays the event (its pulses are random: some pass is on)
+    left = lows[-1]
+    assert left[0] == hd.RESONANCE[0] and left[1] == pytest.approx(wanted[1] * m.law.gain('both', 160.0) / m.law.gain('left', 160.0))       # the left alone gives what both did
+    assert left[1] * m.law.gain('left', 160.0) == pytest.approx(wanted[1] * m.law.gain('both', 160.0))
+    assert left[3] == pytest.approx(wanted[3]) and rights[-1][2:] == left[2:]       # the high band is on both actuators, at the old level
     # a dip through zero where the tone changes: no step between two non-zero amplitudes at different tones
     for a, b in zip(lows, lows[1:]):
         if abs(a[0] - b[0]) > 1e-6:
@@ -125,30 +156,75 @@ def test_a_strong_event_moves_the_engine_to_the_right_alone_at_a_higher_amplitud
     assert left == right == base
 
 
+def test_a_strong_event_the_left_cannot_make_up_takes_both_low_bands_and_mutes_the_engine_as_the_old_chain_did():
+    m = mapper()                                                                      # the left is about half of both: 2.3 x the event's amplitude is over its ceiling
+    old = hd.HdMapper(compensate=True)
+    old._rand = lambda: 0.1
+    event = dict(parts(5000.0), spin=0.8, v_spinning=0.0)
+    wanted = old.bands(event, 0.0, 'full')[0]
+    seen, t = [], 0.0
+    for _ in range(14):
+        t += 0.01
+        seen.append(m.bands(event, t, 'full'))
+    left, right = seen[-1]
+    assert left == pytest.approx(wanted) and right == pytest.approx(wanted)           # both low bands play the event, as before the law
+    for (l0, r0), (l1, r1) in zip(seen, seen[1:]):                                    # the engine leaves the right with the left's dip: one change of tone, through zero
+        for a, b in ((l0, l1), (r0, r1)):
+            if abs(a[0] - b[0]) > 1e-6:
+                assert min(a[1], b[1]) == 0.0
+    assert seen[0][1][0] != hd.RESONANCE[0] and left[0] == hd.RESONANCE[0]
+
+
+def test_an_event_that_is_not_louder_than_the_engine_where_a_pad_has_the_low_end_leaves_the_engine_where_it_is():
+    m = mapper()
+    loud = dict(parts(7000.0, engine=0.9), spin=0.31, v_spinning=0.0)
+    base = m.bands(loud, 0.0, 'high', 137.0)
+    for k in range(20):
+        left, right = m.bands(loud, 0.01 * (k + 1), 'high', 137.0)
+    assert m.fade.share == 1.0 and left[1] > 0.0 and right[1] > 0.0 and left[0] == right[0] != hd.RESONANCE[0]       # (a weak strong event: the engine stays on both)
+    full = mapper()
+    for k in range(20):
+        left, right = full.bands(loud, 0.01 * (k + 1), 'full', 137.0)
+    assert full.fade.share < 1.0                                                      # (on the full mix the event always takes the band)
+
+
+def test_the_events_high_band_follows_the_event_with_no_step_at_the_strong_crossing():
+    m = mapper()
+    seq = []
+    for k in range(40):
+        slide = 0.25 if k < 20 else 0.35
+        left, right = m.bands(dict(parts(5000.0), engine=0.05, slide=slide), 0.008 * k, 'full', 137.0)
+        seq.append((left, right))
+    assert all(l[2:] == r[2:] for l, r in seq)                                         # the same high band on both actuators
+    highs = [l[3] for l, _r in seq]
+    assert all(h > 0.0 for h in highs)                                                  # never silent (the engine's fade does not take it)
+    assert max(abs(b - a) for a, b in zip(highs, highs[1:])) < 0.4
+
+
 def test_a_weak_event_plays_on_the_lefts_high_band_and_leaves_the_engine_on_both():
     m = mapper()
     base = m.bands(parts(5000.0), 0.0, 'full')[1]
     weak = dict(parts(5000.0), road=0.1)
     for k in range(10):
         left, right = m.bands(weak, 0.01 * (k + 1), 'full')
-    assert left[0] == base[0] and left[1] == pytest.approx(base[1]) and right == (base[0], base[1], hd.RESONANCE[1], 0.0)
-    assert left[3] > 0.0 or True                                                       # (its pulse may be off in a pass)
+    assert left[0] == base[0] and left[1] == pytest.approx(base[1]) and right[:2] == (base[0], base[1])
+    assert left[2:] == right[2:]                                                       # (its high band on both actuators; its pulse may be off in a pass)
 
 
 def test_the_engine_on_the_right_alone_keeps_its_amplitude_under_the_rights_limit():
-    limits = {'both': ((100.0, 1.0), (200.0, 1.0)), 'right': ((100.0, 0.5), (200.0, 0.5)), 'left': ((100.0, 1.0), (200.0, 1.0))}
+    limits = {'both': ((100.0, 1.0), (200.0, 1.0)), 'right': ((100.0, 1.0), (200.0, 1.0)), 'left': ((100.0, 1.0), (200.0, 1.0))}
     m = hd.HdMapper(compensate=True)
-    m.law = eng.EngineLaw(RESPONSES, limits, 10.0, slope=4.6)
-    event = dict(parts(5000.0, engine=0.4), spin=0.8)
+    m.law = eng.EngineLaw(NEAR, limits, 10.0, slope=4.6)
+    event = dict(parts(5000.0, engine=0.9), spin=0.3)
     for k in range(20):
         left, right = m.bands(event, 0.01 * (k + 1), 'full')
-    assert right[1] <= 0.5 + 1e-9
+    assert m.law.usable and right[1] <= 1.0 + 1e-9 and right[0] != hd.RESONANCE[0]
 
 
 def test_without_a_usable_law_bands_are_the_old_ones():
     plain = hd.HdMapper(compensate=True)
     withlaw = hd.HdMapper(compensate=True)
-    withlaw.law = eng.EngineLaw({'both': BOTH}, {}, 10.0, clear=1e6)               # (no band)
+    withlaw.law = eng.EngineLaw({'both': ((50.0, 0.001), (178.0, 0.002))}, {}, 10.0)               # (a response that never reaches the level: no band)
     assert withlaw.law.band is None and withlaw.bands(parts(5000.0)) == plain.bands(parts(5000.0))
 
 
@@ -186,10 +262,34 @@ def test_the_calibration_gives_the_law_its_response_and_feel_level():
     item = {'conditions': {'feel_mg': 10.0}, 'sweep_response_amp': 0.9, 'sweep_sides': {
         'both': {'response': [[63.0, None, 'unseen'], [80.0, 2.3, 'acc'], [160.0, 120.0, 'acc'], [226.0, 41.7, 'acc_alias']]},
         'right': {'response': [[80.0, 1.0, 'acc'], [160.0, 111.0, 'acc']]}}}
-    responses = cal.hd_responses(item)
+    responses = cal.hd_responses(item, alias_tol=None)
     assert responses['both'] == ((80.0, pytest.approx(2.3 / 0.9)), (160.0, pytest.approx(120.0 / 0.9))) and set(responses) == {'both', 'right'}
     assert len(cal.hd_responses(item, ('acc', 'acc_alias'))['both']) == 3
     assert cal.hd_feel_mg(item) == 10.0 and cal.hd_feel_mg({}) == ss.FEEL_MG and cal.hd_responses({}) == {}
+
+
+def test_alias_rows_over_the_phones_nyquist_join_the_response_while_they_continue_the_true_ones_and_are_flagged():
+    rows = [[113.0, 7.3, 'acc'], [126.0, 16.5, 'acc'], [144.0, 61.4, 'acc'], [160.0, 119.6, 'acc'], [178.0, 248.5, 'acc'],
+            [226.0, 41.7, 'acc_alias'], [252.0, 24.2, 'acc_alias'], [287.0, 21.3, 'acc_alias'], [320.0, 13.7, 'acc_alias']]
+    item = {'sweep_response_amp': 0.9, 'sweep_sides': {'both': {'response': rows}}}
+    responses, aliased = cal.hd_responses_flagged(item)
+    assert aliased['both'] == [226.0, 252.0] and responses['both'][-1][0] == 252.0     # 287 is over ALIAS_REACH of 178: not taken
+    assert cal.hd_responses(item)['both'][-1][0] == 252.0
+    assert cal.hd_responses(item, alias_tol=None)['both'][-1][0] == 178.0               # (none where switched off)
+    jump = [r[:] for r in rows]
+    jump[5][1] = 50000.0                                                                # an alias row that does not continue the response (a jump up): not used
+    assert cal.hd_responses_flagged({'sweep_response_amp': 0.9, 'sweep_sides': {'both': {'response': jump}}})[1]['both'] == []
+    assert cal.hd_responses(item, ('acc', 'acc_alias'))['both'][-1][0] == 320.0         # (all of them for an estimate)
+
+
+def test_a_response_that_cannot_support_the_top_stops_at_the_last_supported_frequency_and_says_so(caplog):
+    import logging
+    from oversteer import seat_shaker_process as sp
+    rows = {mode: {'response': [[hz, g * 0.9, 'acc'] for hz, g in table] + [[195.0, 0.9 * 60.0, 'acc'], [210.0, 0.9 * 30.0, 'acc']]} for mode, table in RESPONSES.items()}
+    item = {'conditions': {'feel_mg': 10.0}, 'sweep_response_amp': 0.9, 'sweep_sides': rows}
+    with caplog.at_level(logging.INFO):
+        law_ = sp.engine_law(item, log=logging.getLogger('t'))
+    assert law_.band[1] < eng.TARGET_BAND[1] * 0.99 and any('band stops at' in r.message for r in caplog.records)
 
 
 # -- the torque curve --
@@ -232,7 +332,15 @@ def _drive(shape, curve, seconds=900.0, drag=2e-4, mass=1500.0, ratios=(14.0, 9.
     return shape
 
 
-def test_the_acceleration_learns_a_shape_the_drive_confirms_and_the_generic_one_stands_where_it_does_not():
+def test_the_acceleration_learner_ships_disabled(monkeypatch):
+    shape = eng.TorqueShape()
+    assert eng.ACCEL_LEARN is False
+    _drive(shape, lambda r: 200.0, seconds=200.0)
+    assert shape.source == 'generic' and shape.shape(3000.0, 900.0, 7000.0) == pytest.approx(eng.generic_shape(3000.0, 900.0, 7000.0))
+
+
+def test_the_acceleration_learns_a_shape_the_drive_confirms_and_the_generic_one_stands_where_it_does_not(monkeypatch):
+    monkeypatch.setattr(eng, 'ACCEL_LEARN', True)
     curve = lambda r: 200.0 * (0.5 + 0.5 * math.exp(-((r - 4500.0) / 1800.0) ** 2))
     shape = _drive(eng.TorqueShape(), curve)
     assert shape.source == 'accel' and shape.agreement is not None and shape.agreement < eng.ACCEL_AGREE
@@ -266,6 +374,15 @@ def test_the_synth_keys_the_curve_by_car_cylinders_and_rated_power_so_an_engine_
     for _ in range(5):
         synth.update(frame(400e3, torque_scale=2.5))                                      # a swap: its power is far over the curve's
     assert synth._shape is not first and synth._torque_max >= 700.0
+    weaker = ss.Synth()                                                                  # a swap to a weaker engine: a whole window of full throttle under the rating
+    weaker.idle_time = lambda: 0.0
+    for _ in range(ss.FULL_THROTTLE_N + 5):
+        weaker.update(frame(300e3, torque_scale=2.0))
+    strong, strong_key = weaker._shape, weaker._shape_key
+    for _ in range(int(2.2 * ss.POWER_WINDOW_S * ss.RATE)):
+        weaker._clock += 1.0 / ss.RATE
+        weaker.update(frame(100e3))
+    assert weaker._shape is not strong and weaker._shape_key[2] < strong_key[2]
     other = ss.Synth()
     f = frame(150e3, cylinders=6)
     other.update(f)
@@ -310,6 +427,18 @@ def test_the_process_merges_and_scales_sides_and_builds_the_law_from_a_calibrati
     assert sp.scale_side(right, 0.5) == (150.0, 0.3, 320.0, 0.0) and sp.scale_side(None, 0.5) is None
     guards = sp.hd_side_guards()
     assert len(guards) == 2 and guards[0] is not guards[1] and guards[0].limit == eng.HD_SIDE_DUTY
+    assert sp.hd_side_guards(False) is None                                            # (the old chain has no guard on the Switch, as before the law)
+    assert sp.side_level((150.0, 0.3, 320.0, 0.4)) == pytest.approx(0.5) and sp.side_level(None) == 0.0
+    hot = ss.DutyGuard(limit=0.1)
+    for _ in range(4000):
+        hot.account(1.0, 1.0, 0.05)
+    held = sp.clamp_side(hot, (150.0, 0.6, 320.0, 0.8))
+    assert sp.side_level(held) == pytest.approx(hot.ceiling()) and held[1] / held[3] == pytest.approx(0.75)         # both bands scaled alike, to the ceiling
+    assert sp.clamp_side(ss.DutyGuard(), (150.0, 0.6, 320.0, 0.0)) == (150.0, 0.6, 320.0, 0.0) and sp.clamp_side(hot, None) is None
+    heat = hot.heat
+    sp.clamp_side(hot, (150.0, 0.6, 320.0, 0.8))
+    assert hot.heat == heat                                                            # (clamping accounts nothing: what is sent is accounted)
+    assert ss.EVENT_ANCHOR_HZ is None                                                  # (the events' anchor is the engine's own playing frequency until a later change)
     item = {'conditions': {'feel_mg': 10.0}, 'sweep_response_amp': 0.9,
             'sweep_sides': {mode: {'response': [[hz, g * 0.9, 'acc'] for hz, g in table]} for mode, table in RESPONSES.items()}}
     law_ = sp.engine_law(item)

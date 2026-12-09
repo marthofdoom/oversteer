@@ -399,6 +399,7 @@ MU_PAST_PEAK = 0.79              # |F| / Fz of ACR's tyres past their peak (medi
 MASS_DEFAULT = 1400.0            # kg: a car with no table entry and no learnt mass
 POWER_DEFAULT = 150e3            # W: the rated power of a car with no table entry and no power channel
 POWER_FLOOR = 50e3               # W: the rated power is never under this
+POWER_WINDOW_S = 45.0           # s of full throttle over which a weaker engine than the rating is noticed (an engine swap down: POWER_STEP under it for the whole window)
 FULL_THROTTLE_N = 100            # updates over 0.9 throttle after which the highest power seen is taken as the rating
 ETA = 0.9                        # the driveline's share of the engine's power that reaches the wheels
 ENGINE_FULL = engine_part(0.0, 1.0, 1.0)     # the engine part at full load and rpm, no idle term (what _engine plays at rated power): 0.41, ENGINE_PEAK is 0.55
@@ -425,6 +426,8 @@ FELT_CORNER_HZ = 16.0            # Hz: under it the sensation follows accelerati
 PAD_EVENT_HZ = 33.0              # Hz: the pad's strong motor playing an event (the seated calibration's 24 Hz at 0.45 to 43 Hz at 1.0, geometric mean)
 SWITCH_EVENT_HZ = 160.0          # Hz: the Switch playing an event (the low resonance the events take, seat_shaker_hd.RESONANCE)
 ENGINE_PLAY_HZ = (41.0, 300.0)   # Hz: what an output plays of the engine's firing frequency (seat_shaker_hd.ENGINE_HZ): above, the half order
+EVENT_ANCHOR_HZ = None           # Hz: the playing frequency the events' level is anchored at (the engine's part of the power, felt there). None: the engine's own, engine_play_hz of
+                                 # its firing frequency (what the Switch's engine law does not play: it plays a tone of its own, seat_shaker_engine); a number: that fixed one (a later change)
 ENGINE_HZ_DEFAULT = 110.0        # Hz: the engine's playing frequency where no engine runs (the range's geometric mean)
 
 
@@ -1030,6 +1033,7 @@ class Synth:
         self._power_max = 0.0              # W: the highest engine power seen (FH6's `power`, else torque x rpm)
         self._entry, self._looked = None, False       # the car table's entry (looked up once per car, on every path)
         self._rated = 0.0                  # W: the car table's rated power (0: none)
+        self._power_window = None          # [start, highest power, updates] over the full-throttle updates of POWER_WINDOW_S (a weaker engine)
         self._full_n = 0                   # updates seen with the throttle over 0.9 (the rating is the highest power seen after FULL_THROTTLE_N)
         self._mass = None                  # ffb_forza.MassLearner (FH6: the mass from power, rpm and pos)
         self._rpm_max = 0.0
@@ -1217,6 +1221,14 @@ class Synth:
         if sent or torque is not None:
             self.power['engine'] = power if sent else max(torque, 0.0) * omega
             self._power_max = max(self._power_max, self.power['engine'])
+            if throttle > 0.9:                                  # (a weaker engine: a whole window at full throttle that never came within POWER_STEP of the rating)
+                from .seat_shaker_engine import POWER_STEP
+                w = self._power_window = self._power_window or [self._clock, 0.0, 0]
+                w[1], w[2] = max(w[1], self.power['engine']), w[2] + 1
+                if self._clock - w[0] >= POWER_WINDOW_S:
+                    if w[2] >= 4 * FULL_THROTTLE_N and w[1] * POWER_STEP < self._power_max:
+                        self._power_max = w[1]
+                    self._power_window = None
         elif self._rated > 0.0:
             from . import car_data
             self.power['engine'] = throttle * car_data.torque(entry, rpm) * omega
@@ -1300,7 +1312,7 @@ class Synth:
         rated = self.power['rated']
         if power is not None:        # strength from the power the slip dissipates (power_amplitude), each output levelled in felt units
             base = {k: power_amplitude(power[k], rated) for k in power}
-            f_engine = engine_play_hz(t['hz'])
+            f_engine = engine_play_hz(t['hz']) if EVENT_ANCHOR_HZ is None else EVENT_ANCHOR_HZ
             pad_gain, switch_gain = felt_ratio(f_engine, PAD_EVENT_HZ), felt_ratio(f_engine, SWITCH_EVENT_HZ)
             amps = {k: min(base[k] * pad_gain, 1.0) for k in base}          # the pad's strong motor (the events' own levels)
             plain = {k: min(base[k] * switch_gain, 1.0) for k in base}      # the plain parts (the Switch's, around its resonance)
