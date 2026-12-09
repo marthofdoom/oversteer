@@ -278,7 +278,7 @@ def report(plan, result, out=print):
             '{:.0f}{}'.format(row['rpm'], ' idle' if not row['throttle'] else ''), row['hz'], '-' if row['played'] is None else '{:.1f}'.format(row['played']),
             '-' if row['side'] is None else '{:.3f}'.format(row['side'][1]), ' '.join(_cell(result, (i, c)) for c in configs),
             ("  + over {:.0f} Hz: the phone's sensor filter makes the absolute mg uncertain (ratios within the row are fine)".format(FILTER_HZ) if high else '')
-            + "  * near the phone's Nyquist or its rate: the phone's reading of a tone there is unreliable" if near else ''))
+            + ("  * near the phone's Nyquist or its rate: the phone's reading of a tone there is unreliable" if near else '')))
     out("Summary (per actuator amplitude is the same in both, right and left; no compensation):")
     out("  {:>10} {:>11} {:>11}  {}".format('rpm', 'right/both', 'left/both', "right alone raised to its own stored limit (or AMP_CEILING): a conservative estimate, the line through zero"))
     short, made = [], []
