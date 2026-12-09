@@ -2,7 +2,7 @@
 """Which Sample fields each game really fills, from the whole of real captures (never from memory or the first seconds).
 Per game: every Sample field with the share of packets where it is not None, its shape (scalar or tuple length) and
 whether it ever varies. Then the fields no game fills and the cross-game matrix (field x game, filled %).
-Every STRIDE-th packet is read, spread over the full length of each capture. Newest --per-game captures per game
+Every packet of each capture is counted, over its full length. Newest --per-game captures per game
 (--all: every capture). Writes docs/telemetry-channels.md; log ~/.cache/telemetry-channels/latest.log. Read only.
 Regenerate when a decoder changes or a game is added.
 The "Derived channels" section of the doc is written by hand: it sits between the DERIVED markers and is kept as is."""
