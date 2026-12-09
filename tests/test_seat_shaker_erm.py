@@ -661,12 +661,13 @@ def test_the_seated_step_models_the_strong_motor_and_refuses_the_weak_one_said_a
     assert "strong: the seat's response is the seated chair's, rhythms up to drive 1.00; felt from 20 % of the vibration there" in text
     assert 'weak model: not believed (its vibration is only' in text and 'too weak' in text
     got = cal.erm_model({'erm_model': result, 'conditions': {'seated': True}, 'seated': {'motors': {'strong': {'steps': _seated(SEATED_STRONG)}}}, 'motors': _seated_motors()}, 'strong')
-    assert got.u_top == 1.0 and got.fit['felt'] == pytest.approx(0.196, abs=0.001) and sorted(got.rates) == list(run.ERM_RATES)
+    assert got.u_top == 1.0 and got.fit['felt'] == pytest.approx(0.196, abs=0.001) and set(got.rates) <= set(run.ERM_RATES) and 10.0 in got.rates
+    assert 'differ by' in text and 'not used for timing' in text       # (the phone's and the pad sensor's lateness of a pulse train disagree by more than 30 ms in this simulation at 2 to 8 Hz)
     assert got.tau_down == pytest.approx(0.405, rel=0.3) and got.tau_up == pytest.approx(0.126, rel=0.4)
     assert any('on/off drive: depth' in l and 'kick pattern:' in l for l in lines)
     for rate, row in got.rates.items():
         assert 0.0 <= row['depth'] <= 1.0 and 'sim_onoff' in row and row['sim_onoff']['gap'] is not None
-    assert got.rates[4.0].get('pattern') and got.rates[4.0]['sim_kick']['gap'] > row['sim_onoff']['gap']
+    assert got.rates[10.0].get('pattern') and got.rates[10.0]['sim_kick']['on'] <= 0.05 + 1e-9
 
 
 def test_the_stored_model_step_reads_the_stored_ladder_and_stores_the_model_beside_the_rest(tmp_path, monkeypatch):
@@ -683,3 +684,66 @@ def test_the_stored_model_step_reads_the_stored_ladder_and_stores_the_model_besi
     assert stored['knee'] == {'x': 1} and stored['erm_model']['strong']['floor'] == result['strong']['floor'] and cal.erm_model(stored, 'strong').u_top == 1.0
     with pytest.raises(ValueError):
         cal.store_erm_model('missing', result)
+
+
+# -- review fixes: --erm-model's rig and refusals, the kick's bound, the lead's source --
+
+def _erm_main(tmp_path, monkeypatch, item):
+    from tests.test_seat_shaker_cal import _ExitRig, _stored_phone
+    target = {'name': 'Pad', 'event': '/dev/input/event17', 'imu': '/dev/input/event24', 'ids': (0x054c, 0x05c4, 'aa'), 'key': 'k'}
+    monkeypatch.setattr(run, 'LOG', str(tmp_path / 'latest.log'))
+    monkeypatch.setattr(run, 'find', lambda *a: {'erm': target, 'hd': None})
+    monkeypatch.setattr(run, 'shaker_running', lambda: False)
+    monkeypatch.setattr(run, 'SEATED_COUNTDOWN_S', 0.0)
+    _stored_phone(monkeypatch)
+    cal.use(str(tmp_path / 'cal.json'))
+    rig = _ExitRig(lambda: None)
+    monkeypatch.setattr(run, 'open_rig', lambda *a, **k: rig)
+    monkeypatch.setattr(cal, 'load', lambda fresh=False: {'devices': {'k': item}})
+    calls = []
+    monkeypatch.setattr(run, 'erm_model_stored', lambda r, it, out=print: calls.append(r.weak_min) or None)
+    return rig, calls
+
+
+def test_main_erm_model_sets_the_weak_motors_floor_and_refuses_an_empty_chair_calibration(tmp_path, monkeypatch):
+    rig, calls = _erm_main(tmp_path, monkeypatch, {'conditions': {'seated': True}, 'motors': {}})
+    assert run.main(['--erm-model', '--no-store']) == 1
+    assert calls == [run.SEATED_WEAK_MIN]
+    rig, calls = _erm_main(tmp_path, monkeypatch, {'motors': {}})
+    assert run.main(['--erm-model', '--no-store']) == 2 and calls == []
+    assert 'empty-chair' in (tmp_path / 'latest.log').read_text()
+    cal.use(None)
+
+
+@pytest.mark.parametrize('tau_up,tau_down', [(erm.TAU_RANGE[0], erm.TAU_RANGE[0]), (0.13, 0.4), (0.5, 1.0), (erm.TAU_RANGE[1], erm.TAU_RANGE[1])])
+def test_a_kick_is_no_longer_than_the_overdrive_limit_or_the_rest_of_the_beat_over_the_whole_range_of_fits(tau_up, tau_down):
+    base = _seated_plant()['strong']
+    m = model(tau_up=tau_up, tau_down=tau_down, g=base.g, floor=base.floor, delay=0.0, c=base.c, s=base.s, u_top=1.0)
+    for rate in run.ERM_RATES:
+        kick = erm.best_pattern(m, rate, 0.2) or erm.best_pattern(m, rate)
+        if kick is None:
+            continue
+        assert erm.REARM_S - 1e-9 <= kick['on'] <= min(erm.OVERDRIVE_S, 0.5 / rate) + 1e-9
+        erm.pattern_drive(m, rate, kick, 1.0)
+    with pytest.raises(AssertionError):
+        erm.pattern_drive(m, 2.0, {'on': 0.4, 'peak_at': 0.1}, 1.0)
+    row = {'lead': 0.0, 'gain': 2.0, 'pattern': 0.4}
+    assert cal.erm_model({'erm_model': {'strong': dict(m.to_dict(), rates={'2.0': row})}}, 'strong') is None
+    assert cal.erm_model({'erm_model': {'strong': dict(m.to_dict(), rates={'2.0': dict(row, pattern=0.1)})}}, 'strong') is not None
+
+
+def test_an_empty_rest_window_refuses_the_fit_rather_than_skipping_the_noise_check():
+    m = model(**STRONG, fit={'rms': 0.02})
+    assert 'no noise floor' in erm.fit_problem(m, 0.0) and erm.fit_problem(m, None) is None
+
+
+def test_the_lead_follows_the_pad_sensor_and_a_trial_the_two_disagree_on_is_not_used(stepped):
+    rig, plant, result, lines = stepped
+    text = '\n'.join(lines)
+    assert 'phone' in text and 'pad sensor' in text
+    for l in lines:
+        if ' try ' in l and 'differ by' not in l and 'lag ' in l:
+            lag = float(l.split('lag ')[1].split(' ms')[0])
+            pad = l.split('pad sensor ')[1].split(' ms')[0]
+            if pad != '-':
+                assert lag == pytest.approx(float(pad), abs=1.0), l

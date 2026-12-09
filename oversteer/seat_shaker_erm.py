@@ -185,6 +185,8 @@ class ErmModel:
                 if not (isinstance(v, dict) and number(v.get('lead')) and number(v.get('gain')) and float(k) > 0.0
                         and LEAD_RANGE[0] <= v['lead'] <= LEAD_RANGE[1] and GAIN_RANGE[0] <= v['gain'] <= GAIN_RANGE[1]):
                     return None
+                if v.get('pattern') is not None and not (number(v['pattern']) and 0.0 < v['pattern'] <= OVERDRIVE_S + 1e-9):
+                    return None
                 rates[float(k)] = v
             s = d.get('s')
             if s is not None:
@@ -375,11 +377,13 @@ def fit_steps(sequences, model):
 
 
 def fit_problem(model, noise=None):
-    """Why a fit is not believed (the vibration at the motor's top under SNR_MIN x the recording's noise floor `noise` (envelope units; None: not asked),
+    """Why a fit is not believed (the vibration at the motor's top under SNR_MIN x the recording's noise floor `noise` (envelope units; None: not asked, 0: refused),
     a tau on a search bound, an error over FIT_RMS_MAX of the full speed), or None."""
     if model is None:
         return "nothing to fit"
-    if noise and model.c < SNR_MIN * noise:
+    if noise is not None and not noise > 0.0:
+        return "the recording's rest window gave no noise floor to judge the vibration against"
+    if noise is not None and model.c < SNR_MIN * noise:
         return "its vibration is only {:.1f} x the recording's noise (needs {:.0f}): too weak on the phone to read its dynamics".format(model.c / noise, SNR_MIN)
     for name in ('tau_up', 'tau_down'):
         v = getattr(model, name)
@@ -532,7 +536,8 @@ def best_pattern(model, rate, felt=None, dt=DT):
     where no kick reaches that peak."""
     period = 1.0 / rate
     best = None
-    for k in range(1, int(round(period / dt))):
+    longest = min(OVERDRIVE_S, 0.5 / rate)               # (a kick is a full-power overdrive: at most the kick's limit, and no longer than the rest of the beat, which is at least REARM_S)
+    for k in range(int(math.ceil(REARM_S / dt - 1e-9)), int(longest / dt + 1e-9) + 1):
         on = k * dt
         levels = _cycle_levels(model, rate, on, dt)
         peak, trough = max(levels), min(levels)
@@ -549,6 +554,7 @@ def pattern_drive(model, rate, pattern, seconds, lead=0.0, dt=DT):
     """The drive requests of the kick `pattern` (best_pattern's) over `seconds`: each kick starts so that the vibration's peak falls on the beat's (the target's
     peak, half a beat in), `max(delay, 0) + lead` s ahead as plan reads its target."""
     period = 1.0 / rate
+    assert REARM_S - 1e-9 <= pattern['on'] <= min(OVERDRIVE_S, 0.5 * period) + 1e-9, "a kick is a pulse of REARM_S to the overdrive limit, no longer than the rest of the beat"
     start = (0.5 * period - pattern['peak_at'] - max(model.delay, 0.0) - lead) % period
     return [model.u_top if ((k * dt - start) % period) < pattern['on'] - 1e-9 else 0.0 for k in range(int(round(seconds / dt)))]
 

@@ -2250,6 +2250,8 @@ def ladder(rig, out=print):
 ERM_LEAD_S, ERM_START_S = 0.5, 1.0   # s of rest before the first drive of a phone recording (the noise window); s at most waited for the phone to report samples
 ERM_RATES, ERM_RHYTHM_S = (2.0, 4.0, 6.0, 8.0, 10.0), 1.4         # Hz of the rhythms the learning tries; s of each (under MAX_ON; a rest as long follows)
 ERM_ITERATIONS, ERM_GAIN_MIN = 4, 1.05                       # recordings of the learning at most; a rate stops once its depth gains less than 5 %
+ERM_DELAY_WARN = -0.05           # s: a fitted delay under this is an alignment error worth saying
+ERM_LAG_DIFF = 0.03              # s: the phone's and the pad sensor's lateness of a trial differing by more than this (modulo a beat): the trial is not trusted for timing
 ERM_SCORE_MIN = 0.7              # an alignment of the phone's record under this correlation is not trusted for timing: the pad's own sensor's lateness is used
 
 
@@ -2346,7 +2348,10 @@ def _erm_fit(rig, protos, out):
     for name, proto in protos.items():
         sequences = [{'holds': log, 'frames': _erm_frames(got, log[0][0] - 0.1, end)} for log, end in logs[name]]
         m = erm.fit_steps(sequences, proto)
-        why = erm.fit_problem(m, got.get('noise'))
+        why = erm.fit_problem(m, got.get('noise') or 0.0)
+        if not why and m.delay < ERM_DELAY_WARN:
+            out("  {} model: ALIGNMENT WARNING: the fitted delay {:.0f} ms is under {:.0f} ms (the phone's clock in this record is that far ahead of the run's): the lead learning that follows relies on the pad's own sensor".format(
+                name, 1000.0 * m.delay, 1000.0 * ERM_DELAY_WARN))
         out("  {} model: {}".format(name, "not believed ({})".format(why) if why else
                                     "rise {} s, fall {} s, delay {} s (the pad's latency and this recording's alignment error), vibration at the top {} mg (drive up to {:.2f}), error {:.1f} % of it".format(
                                         _f(m.tau_up), _f(m.tau_down), _f(m.delay), _f(m.c / cal.G * 1000.0, 0), m.u_top, 100.0 * m.fit['rms'])))
@@ -2416,8 +2421,15 @@ def _erm_learn(rig, models, out, felts=None):
                 imu_lag = own['lag'] if own else None
             score = got.get('score')
             trial['phone_lag'] = trial['lag']
-            if imu_lag is not None and (score is None or score < ERM_SCORE_MIN):
-                trial['lag'] = imu_lag                   # (the phone's alignment is the doubtful part: the pad's sensor is on the run's clock)
+            if imu_lag is not None:
+                trial['lag'] = imu_lag                   # (the pad's sensor is on the run's clock: its lateness is the one used; the phone's reading is for the depth)
+                period = 1.0 / rate
+                apart = (trial['phone_lag'] - imu_lag + 0.5 * period) % period - 0.5 * period
+                if abs(apart) > ERM_LAG_DIFF:
+                    out("  {} {:.0f} Hz, try {}: the phone's lateness ({:.0f} ms) and the pad sensor's ({:.0f} ms) differ by {:.0f} ms (over {:.0f}): the trial is not used for timing".format(
+                        name, rate, iteration + 1, 1000.0 * trial['phone_lag'], 1000.0 * imu_lag, 1000.0 * abs(apart), 1000.0 * ERM_LAG_DIFF))
+                    s['done'] = True
+                    continue
             s['tries'].append((s['lead'], s['gain'], trial))
             out("  {} {:.0f} Hz, try {}: depth {:.2f} (model {}), lag {:.0f} ms (phone {:.0f}, pad sensor {}, model {}), alignment {}; lead {:+.0f} ms, gain {:.2f}, error {:.2f}".format(
                 name, rate, iteration + 1, trial['depth'], _f(model_says and model_says['depth'], 2), 1000.0 * trial['lag'], 1000.0 * trial['phone_lag'],
@@ -3513,7 +3525,7 @@ def main(argv=None, tools=None):
                     return 2
                 if phone_url:
                     rig.phone = phone_module.Phone(phone_url, out=out)
-                if seated_run or args.seated:
+                if seated_run or args.seated or args.erm_model:
                     rig.weak_min = SEATED_WEAK_MIN
                 if seated_run and found.get('erm'):
                     try:                                         # (the last seated calibration's start of the strong motor: where the fine steps bracket)
@@ -3536,6 +3548,9 @@ def main(argv=None, tools=None):
                     item = cal.load(fresh=True)['devices'].get(found['erm']['key'])
                     if not isinstance(item, dict):
                         out("There is no stored calibration of the pad: run the calibration first.")
+                        return 2
+                    if not (item.get('conditions') or {}).get('seated'):
+                        out("The stored calibration of the pad is an empty-chair one: --erm-model models the motors seated, from a seated ladder. Run the default calibration (seated) first.")
                         return 2
                     out("Sit still on the chair, the phone on the seat; starting in {:.0f} s".format(SEATED_COUNTDOWN_S))
                     time.sleep(SEATED_COUNTDOWN_S)
