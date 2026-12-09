@@ -1423,6 +1423,210 @@ def store(results, pair=None, now=None):
     return data
 
 
+# -- the phone's microphone (the phone's experiment data/phyphox/countersteer-seat-shaker.phyphox; docs/dev/sensor-phone.md) --
+
+NYQUIST_USE = 0.45               # x a sensor's sample rate: a reading of the phone's accelerometer from here up is refused ('nyquist')
+MIC_SETTLE_S = 0.3               # s a tone has sounded before a microphone snapshot may start inside it
+MIC_LAG_S = 0.1                  # s: the newest sample of a snapshot may be this much older than the host's time at the request's end
+MIC_SEARCH = 0.015               # the tone's frequency is looked for this far either side of the one played (the phone's clock)
+MIC_MIN = 3                      # snapshots a tone's level (or the baseline) is taken from, at least
+MIC_FLOOR = 1e-6                 # the least baseline (amplitude, full scale 1): a digital silence is no noise to divide by
+MIC_PITCH = (15.0, 120.0)        # Hz: where a motor's spin frequency is looked for
+MIC_PEAK = 0.2                   # a spin line is a candidate from this share of the strongest line, and its harmonics from MIC_HARMONIC of it
+MIC_HARMONIC = 0.1
+MIC_SPREAD_MAX = 0.3             # log10: the mic-to-mg ratios' spread over which the transfer is not trusted
+MIC_OVERLAP_MIN = 3              # frequencies both the accelerometer and the microphone see, at least, for the transfer
+PITCH_BAND = 0.1                 # the pitch has settled where it stays within this share of its final value
+PITCH_FRAME_S, PITCH_WINDOW_S = 0.05, 0.1
+
+
+def mic_start(snapshot):
+    """The host time of a snapshot's first sample: (time at the request's end, rate, samples)."""
+    t_end, rate, x = snapshot
+    return t_end - len(x) / rate
+
+
+def mic_inside(snapshots, t0, t1):
+    """The snapshots that lie wholly inside [t0, t1] (the first sample's time with MIC_LAG_S to spare: the buffer's newest
+    sample is older than the time the request ended at)."""
+    return [s for s in snapshots if s is not None and mic_start(s) >= t0 + MIC_LAG_S and s[0] <= t1]
+
+
+def mic_amplitude(x, rate, hz, search=MIC_SEARCH, tries=15):
+    """The amplitude (peak, full scale 1) of the sine of about `hz` in a window of samples: the largest of `tries` Hann-windowed
+    single-bin transforms within +/-`search` of `hz` (the phone's clock is not exact). None where the window is short."""
+    import numpy as np
+    if x is None or len(x) < 256 or not rate:
+        return None
+    x = np.asarray(x, float)
+    x = x - x.mean()
+    w = np.hanning(len(x))
+    t = np.arange(len(x)) / float(rate)
+    best = 0.0
+    for k in range(tries):
+        f = hz * (1.0 + search * (2.0 * k / (tries - 1) - 1.0))
+        best = max(best, abs(np.sum(x * w * np.exp(-2j * math.pi * f * t))))
+    return float(2.0 * best / w.sum())
+
+
+def mic_baseline(quiet, hz):
+    """The noise a tone's amplitude at `hz` must clear: the largest over the quiet snapshots (amplitudes), at least MIC_FLOOR;
+    None with fewer than MIC_MIN."""
+    values = [mic_amplitude(s[2], s[1], hz) for s in quiet or ()]
+    values = [v for v in values if v is not None]
+    return max(max(values), MIC_FLOOR) if len(values) >= MIC_MIN else None
+
+
+def mic_reading(snaps, quiet, hz):
+    """A tone's level on the microphone: {'level' (the median amplitude at `hz` over `snaps`, the baseline's power taken off; None
+    where it is not SNR_MIN x the baseline or there are fewer than MIC_MIN snaps), 'raw', 'baseline', 'snr', 'n'}."""
+    values = sorted(v for v in (mic_amplitude(s[2], s[1], hz) for s in snaps) if v is not None)
+    base = mic_baseline(quiet, hz)
+    raw = values[len(values) // 2] if values else None
+    ratio = snr(raw, base)
+    seen = len(values) >= MIC_MIN and ratio is not None and ratio >= SNR_MIN
+    return {'level': above(raw, base) if seen else None, 'raw': raw, 'baseline': base, 'snr': ratio, 'n': len(values)}
+
+
+def mic_transfer(pairs):
+    """The one constant that turns a microphone level into mg at the seat (the sound of a small vibrating radiator goes with
+    its acceleration): from `pairs` [(mg from the accelerometer, level on the microphone)] at the frequencies both saw. {'ratio'
+    (geometric mean of mg per level; None where it is not trusted), 'spread' (the log10 standard deviation of the ratios), 'n',
+    'ok' (at least MIC_OVERLAP_MIN pairs and a spread of at most MIC_SPREAD_MAX)}."""
+    logs = [math.log10(mg / level) for mg, level in pairs if mg and level and mg > 0.0 and level > 0.0]
+    n = len(logs)
+    if not n:
+        return {'ratio': None, 'spread': None, 'n': 0, 'ok': False}
+    mean = sum(logs) / n
+    spread = math.sqrt(sum((v - mean) ** 2 for v in logs) / n)
+    ok = n >= MIC_OVERLAP_MIN and spread <= MIC_SPREAD_MAX
+    return {'ratio': 10.0 ** mean if ok else None, 'spread': spread, 'n': n, 'ok': ok}
+
+
+def mic_table(points, transfer, amp_ref):
+    """The Switch's response table: [[Hz, mg at amplitude `amp_ref`, source]] rising. `points`: [{'hz', 'amp', 'acc' (mg from
+    the accelerometer or None), 'acc_why' ('nyquist' or 'noise' where it has none), 'mic' (the microphone's level or None)}]; the
+    response is taken as linear in amplitude (each is scaled from its own). Source 'acc' (the accelerometer: absolute),
+    'mic' (the level times the transfer's ratio), 'mic_relative' (seen, but no trusted transfer: mg is None), 'nyquist' (the
+    accelerometer refused it and nothing else saw it), 'unseen'."""
+    table = []
+    for p in sorted(points, key=lambda p: p['hz']):
+        scale = amp_ref / p['amp'] if p['amp'] else 0.0
+        if p.get('acc'):
+            table.append([p['hz'], p['acc'] * scale, 'acc'])
+        elif p.get('mic') and transfer.get('ratio'):
+            table.append([p['hz'], p['mic'] * transfer['ratio'] * scale, 'mic'])
+        elif p.get('mic'):
+            table.append([p['hz'], None, 'mic_relative'])
+        else:
+            table.append([p['hz'], None, 'nyquist' if p.get('acc_why') == 'nyquist' else 'unseen'])
+    return table
+
+
+def mic_floors(table, amp_ref, limit_hz):
+    """The floors over the accelerometer's range ([[Hz, floor, flags]]): from the rows of source 'mic' at `limit_hz` or over,
+    the amplitude that delivers FEEL_MG (a line through 0), at most FLOOR_MAX: where the table's top (`amp_ref`'s response) is
+    not enough the floor is FLOOR_MAX and the flags have 'unfeelable'."""
+    from .seat_shaker_hd import FLOOR_MAX
+    out = []
+    for hz, mg, source in table:
+        if source != 'mic' or hz < limit_hz or not mg:
+            continue
+        need = amp_ref * ss.FEEL_MG / mg
+        out.append([hz, round(min(need, FLOOR_MAX), 3), ['mic'] if need <= FLOOR_MAX else ['mic', 'unfeelable']])
+    return out
+
+
+def mic_pitch(x, rate, low=MIC_PITCH[0], high=MIC_PITCH[1]):
+    """(the spin frequency in Hz, the line's height over the spectrum's median) in a window of samples, or (None, None): the
+    lowest strong line of `low`..`high` with its 2x or 3x also there (a motor's sound is rich in harmonics, the radiator and
+    the phone's microphone favour the higher ones), else the strongest line; the line from a zero-padded spectrum, refined by a
+    parabola."""
+    import numpy as np
+    if x is None or len(x) < 64 or not rate:
+        return None, None
+    x = np.asarray(x, float)
+    x = x - x.mean()
+    w = np.hanning(len(x))
+    size = 1 << int(math.ceil(math.log2(len(x) * 8)))
+    amp = np.abs(np.fft.rfft(x * w, size)) * 2.0 / w.sum()
+    freqs = np.fft.rfftfreq(size, 1.0 / rate)
+    keep = (freqs >= low) & (freqs <= min(400.0, rate / 2.0))
+    if not keep.any():
+        return None, None
+    top, floor = float(amp[keep].max()), float(np.median(amp[keep]))
+    if top <= 0.0 or floor <= 0.0:
+        return None, None
+    peaks = [k for k in np.nonzero(keep)[0] if 0 < k < len(amp) - 1 and amp[k] >= amp[k - 1] and amp[k] > amp[k + 1]]
+
+    def near(g):
+        pick = (freqs >= 0.92 * g) & (freqs <= 1.08 * g) & (freqs <= rate / 2.0)
+        return float(amp[pick].max()) if pick.any() else 0.0
+    candidates = [k for k in peaks if low <= freqs[k] <= high and amp[k] >= MIC_PEAK * top]
+    pick = None
+    for k in candidates:
+        if max(near(2.0 * freqs[k]), near(3.0 * freqs[k])) >= MIC_HARMONIC * top:
+            pick = k
+            break
+    if pick is None and candidates:
+        pick = max(candidates, key=lambda k: amp[k])
+        if amp[pick] < 0.5 * top:
+            return None, None
+    if pick is None:
+        return None, None
+    def refined(k):
+        a, b, c = (math.log(max(float(amp[k + d]), 1e-30)) for d in (-1, 0, 1))
+        shift = 0.5 * (a - c) / (a - 2.0 * b + c) if a - 2.0 * b + c else 0.0
+        return float((k + max(-1.0, min(1.0, shift))) * rate / size)
+    base, height = refined(pick), float(amp[pick]) / floor
+    # (a short window leaves the line wide and pulls it towards its neighbours: each harmonic is a line too, 2x and 3x as sharp relatively)
+    parts = [(float(amp[pick]), base)]
+    for n in (2, 3):
+        around = np.nonzero((freqs >= 0.92 * n * base) & (freqs <= 1.08 * n * base) & (freqs <= rate / 2.0))[0]
+        inner = [k for k in around if 0 < k < len(amp) - 1 and amp[k] >= amp[k - 1] and amp[k] > amp[k + 1]]
+        if inner:
+            k = max(inner, key=lambda k: amp[k])
+            if amp[k] >= MIC_HARMONIC * top:
+                parts.append((float(amp[k]), refined(k) / n))
+    return sum(w * f for w, f in parts) / sum(w for w, _f in parts), height
+
+
+def mic_track(snapshots, frame=PITCH_FRAME_S, window=PITCH_WINDOW_S):
+    """[(host time, Hz)] rising: the spin frequency in frames of `window` s every `frame` s of each snapshot (frames where the
+    microphone sees a line of SNR_MIN x the spectrum's median or more)."""
+    out = []
+    for s in snapshots:
+        _t, rate, x = s
+        start, n = mic_start(s), int(window * rate)
+        k = 0
+        while (k * frame + window) * rate <= len(x) and n >= 64:
+            i = int(round(k * frame * rate))
+            hz, ratio = mic_pitch(x[i:i + n], rate)
+            if hz is not None and ratio >= SNR_MIN:
+                out.append((start + k * frame + window / 2.0, hz))
+            k += 1
+    return sorted(out)
+
+
+def pitch_settle(track, t_step, t_end=None):
+    """Seconds from `t_step` until the pitch of `track` ([(time, Hz)]) stays within PITCH_BAND of its final value (the median of
+    the last three frames before `t_end`, the next step): 0 where it moved by less than that; None with too few frames, or where it
+    had not settled by the end."""
+    after = [(t, h) for t, h in track if t >= t_step and (t_end is None or t < t_end)]
+    before = [h for t, h in track if t < t_step][-3:]
+    if len(after) < 4 or not before:
+        return None
+    final = sorted(h for _t, h in after[-3:])[1]
+    if abs(final - sorted(before)[len(before) // 2]) <= PITCH_BAND * final:
+        return 0.0
+    late = [i for i, (_t, h) in enumerate(after) if abs(h - final) > PITCH_BAND * final]
+    if not late:
+        return 0.0
+    if late[-1] >= len(after) - 3:
+        return None
+    return float(after[late[-1] + 1][0] - t_step)
+
+
 # -- a mouse as a vibration sensor (a developer's aid: scripts/dev-sensor-mouse.sh, docs/dev/sensor-mouse.md) --
 
 MOUSE_RATE = 1000.0              # Hz a full-speed USB mouse with a 1 ms interval reports at: nothing folds under 500 Hz

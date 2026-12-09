@@ -49,6 +49,15 @@ HD_AMPS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.98)       # rising gen
 HD_REPEATS, HD_REPEAT_AMP = 3, 0.2                # (before the sweep: an amplitude every ladder passes early)
 HD_LOW = (41.0, 50.0, 63.0, 80.0, 100.0, 126.0, 160.0, 200.0, 250.0, 320.0)
 HD_HIGH = (160.0, 320.0, 640.0)
+# the phone's microphone (where its experiment has one): the Switch's low band at a fixed amplitude over the whole playable range, a
+# motor's spin frequency at each ERM step, and the time a motor's pitch takes to settle after a step of its drive
+MIC_AMP = 0.9                                     # the sweep's amplitude: the ladder's in-game level (under a measured limit where there is one)
+MIC_GRID = tuple(40.0 * 2.0 ** (i / 6.0) for i in range(19))       # 40 .. 320 Hz in 1/6 octaves (the ladder's own frequencies are added)
+MIC_NEAR = 1.03                                   # two frequencies this close are one tone
+MIC_QUIET_S = 2.0                                 # s of silence the baseline is taken from
+ERM_SETTLE_S = 0.3                                # s a motor has turned before a snapshot of its spin may start
+PITCH_STEPS = ((0.4, 1.0), (0.7, 1.0))            # (low, high) drive of the strong and the weak motor for the pitch step
+PITCH_SEGMENTS = (0.8, 1.0, 1.0)                  # s low, high, low again (each under MAX_ON)
 
 # the check before a calibration (check): short and gentle
 CHECK_STAMP = os.path.expanduser('~/.cache/seat-shaker-calibrate/check-passed')
@@ -560,6 +569,35 @@ class Rig:
                 self.hd.set(side, side, now)
             time.sleep(min(0.004, end - now))
 
+    def hold_listening(self, plan, snapshot):
+        """hold() the segments of `plan` [(seconds, hold's keyword arguments)] one after another while a thread calls `snapshot()`
+        (the phone's microphone: a request takes longer than the outputs' refresh, so never in this loop) as often as it can.
+        Returns (when the first segment started, [when each did], [the snapshots that came]); the outputs are silenced before
+        the thread is waited for."""
+        taken, stop = [], threading.Event()
+
+        def poll():
+            while not stop.is_set():
+                try:
+                    got = snapshot()
+                except Exception:
+                    got = None
+                if got is not None:
+                    taken.append(got)
+                else:
+                    stop.wait(0.05)
+        thread = threading.Thread(target=poll, name='seat-shaker-mic', daemon=True)
+        thread.start()
+        starts = []
+        try:
+            for seconds, drive in plan:
+                starts.append(self.hold(seconds, **drive))
+        finally:
+            stop.set()
+            self.silence()
+            thread.join(10.0)
+        return starts[0], starts, list(taken)
+
     def silence(self):
         for stop in ((lambda: self.erm.set(0.0, 0.0, self.clock())) if self.erm is not None else None,
                      (lambda: self.hd.set(None, None, self.clock() + 1.0)) if self.hd is not None else None):
@@ -663,10 +701,16 @@ def _attenuation_table(curve, out):
     return table
 
 
-def _erm_step(rig, index, magnitude, noise, rates, out):
+def _erm_step(rig, index, magnitude, noise, rates, out, mic=None):
     levels = (magnitude, 0.0) if index == 0 else (0.0, magnitude)
-    t_on = rig.hold(ERM_ON, *levels)
-    t_off = rig.hold(ERM_OFF)
+    snaps = []
+    if mic is not None:
+        t_on, _starts, taken = rig.hold_listening([(ERM_ON, {'strong': levels[0], 'weak': levels[1]})], mic.mic_snapshot)
+        t_off = rig.hold(ERM_OFF)
+        snaps = cal.mic_inside(taken, t_on + ERM_SETTLE_S, t_off)
+    else:
+        t_on = rig.hold(ERM_ON, *levels)
+        t_off = rig.hold(ERM_OFF)
     window = (t_off - MEASURE_S, t_off)
     own, far = rig.stream('erm'), rig.stream('hd')
     step = {'m': magnitude, 'own': None, 'own_g': None, 'far': None, 'hz': None, 'sure': False, 'window': [round(w, 3) for w in window]}
@@ -688,22 +732,35 @@ def _erm_step(rig, index, magnitude, noise, rates, out):
         step['rise'] = {str(k): v for k, v in rise.items()}
         step['fall'] = fall
         step['clunk'] = cal.envelope_at(timed, t_on, cal.clunk_window()[0], net, floor['a'])
+    spin = _mic_spin(snaps)
+    if spin[0] is not None:                      # (the microphone hears the motor's spin where the sensors' rates only fold it)
+        step['hz_imu'], step['hz'], step['sure'], step['hz_source'] = step['hz'], spin[0], True, 'mic'
     out("  {} {:.3f}: own {}{} far {}{} m/s2, gyro {} deg/s, {} Hz{}, rise 63 % {} s, fall {} s".format(
         cal.MOTORS[index], magnitude, _f(step['own']), _snr(step['own'], (noise.get('erm') or {}).get('a')),
         _f(step['far']), _snr(step['far'], (noise.get('hd') or {}).get('a')), _f(step['own_g']), _f(step['hz'], 1),
         '' if step['sure'] or step['hz'] is None else ' (one sensor: may be folded)',
         _f((step.get('rise') or {}).get('0.63')), _f(step.get('fall'))))
+    if mic is not None:
+        out("    spin on the microphone: {} (SNR {}, {} snapshots; the sensors' {} Hz)".format(
+            '-' if spin[0] is None else '{:.1f} Hz'.format(spin[0]), _f(spin[1], 0), len(snaps), _f(step.get('hz_imu', step['hz']), 1)))
     return step
+
+
+def _mic_spin(snaps):
+    """(a motor's spin frequency, its SNR) on the microphone: the median over `snaps` of cal.mic_pitch; (None, None) where none sees it."""
+    found = sorted((hz, ratio) for hz, ratio in (cal.mic_pitch(s[2], s[1]) for s in snaps) if hz is not None and ratio >= cal.SNR_MIN)
+    return found[len(found) // 2] if found else (None, None)
 
 
 def _f(value, digits=3):
     return '-' if value is None else '{:.{}f}'.format(value, digits)
 
 
-def _erm_motor(rig, index, noise, rates, out):
-    """One motor's sweep; its entry (seat_shaker_cal.erm_motor) with 'clunk_share', 'rise_63' and 'fall_37' at its start."""
+def _erm_motor(rig, index, noise, rates, out, mic=None):
+    """One motor's sweep; its entry (seat_shaker_cal.erm_motor) with 'clunk_share', 'rise_63' and 'fall_37' at its start; with the
+    phone's microphone each step's spin frequency is its own, and 'pitch_settle_s' / 'pitch_settle' ({'up', 'down'}) come from a step test."""
     own_noise = {'own': noise.get('erm'), 'far': noise.get('hd')}
-    steps = [_erm_step(rig, index, m, noise, rates, out) for m in ERM_COARSE]
+    steps = [_erm_step(rig, index, m, noise, rates, out, mic) for m in ERM_COARSE]
     coarse = cal.erm_motor(steps, own_noise)
     # fine steps under the first step that is felt (FEEL_MG at the seat; the first that shows where none is): the
     # start lies between two of them
@@ -714,8 +771,8 @@ def _erm_motor(rig, index, noise, rates, out):
             if m > 0.0:
                 fine.append(m)
             m = round(m + ERM_FINE, 3)
-        steps += [_erm_step(rig, index, m, noise, rates, out) for m in fine]
-    again = _erm_step(rig, index, 1.0, noise, rates, out) if first is not None else None
+        steps += [_erm_step(rig, index, m, noise, rates, out, mic) for m in fine]
+    again = _erm_step(rig, index, 1.0, noise, rates, out, mic) if first is not None else None
     which = 'own' if own_noise['own'] else 'far'
     repeat = [s[which] for s in steps if s['m'] == 1.0] + ([again[which]] if again else [])
     motor = cal.erm_motor(steps, own_noise, repeat=[r for r in repeat if r])
@@ -725,7 +782,26 @@ def _erm_motor(rig, index, noise, rates, out):
     at_start = next((s for s in motor['steps'] if motor['start'] is not None and s['m'] >= motor['start'] - 1e-9), {})
     motor.update(clunk_share=at_start.get('clunk'), rise_63=(at_start.get('rise') or {}).get('0.63'),
                  fall_37=at_start.get('fall'))
+    if mic is not None:
+        motor.update(_pitch_step(rig, index, mic, out))
     return motor
+
+
+def _pitch_step(rig, index, mic, out):
+    """How long a motor's pitch takes to settle: PITCH_STEPS' low drive, then high, then low again (PITCH_SEGMENTS s each), the
+    spin frequency followed in frames of cal.PITCH_WINDOW_S on the microphone; {'pitch_settle': {'up', 'down'} (s to within cal.PITCH_BAND
+    of the final pitch, None where not seen), 'pitch_settle_s': the larger of the two or None}."""
+    low, high = PITCH_STEPS[index]
+    drive = lambda m: {'strong': m, 'weak': 0.0} if index == 0 else {'strong': 0.0, 'weak': m}
+    plan = [(seconds, drive(m)) for seconds, m in zip(PITCH_SEGMENTS, (low, high, low))]
+    t0, starts, taken = rig.hold_listening(plan, mic.mic_snapshot)
+    rig.hold(ERM_OFF)
+    track = cal.mic_track(cal.mic_inside(taken, t0, starts[-1] + PITCH_SEGMENTS[-1]))
+    settle = {'up': cal.pitch_settle(track, starts[1], starts[2]), 'down': cal.pitch_settle(track, starts[2])}
+    seen = [v for v in settle.values() if v is not None]
+    out("  {} pitch step {:.2f} -> {:.2f} -> {:.2f}: {} Hz at the start, settles in {} s going up, {} s coming down ({} frames)".format(
+        cal.MOTORS[index], low, high, low, _f(track[0][1] if track else None, 1), _f(settle['up'], 2), _f(settle['down'], 2), len(track)))
+    return {'pitch_settle': settle, 'pitch_settle_s': max(seen) if seen else None}
 
 
 def _hd_band(rig, band, frequencies, rest, noise, rates, spread, out):
@@ -818,6 +894,110 @@ def _hd_limits(bands):
     return [[hz, None if onset is None else round(LIMIT_MARGIN * onset, 3), onset] for hz, onset in sorted(table.items())]
 
 
+def _mic_phone(rig):
+    """The phone where its experiment records the microphone (seat_shaker_phone.Phone.has_mic), else None."""
+    phone = getattr(rig, 'phone', None)
+    try:
+        return phone if phone is not None and phone.has_mic() else None
+    except Exception:
+        return None
+
+
+def _mic_quiet(rig, mic, out):
+    """The microphone's baseline: snapshots taken over MIC_QUIET_S of silence; None (said) where fewer than cal.MIC_MIN came."""
+    t0, _starts, taken = rig.hold_listening([(MIC_QUIET_S, {})], mic.mic_snapshot)
+    quiet = cal.mic_inside(taken, t0, t0 + MIC_QUIET_S)
+    if len(quiet) < cal.MIC_MIN:
+        out("  phone microphone: {} snapshots in {:.0f} s of silence (at least {} needed): going on without it".format(len(quiet), MIC_QUIET_S, cal.MIC_MIN))
+        return None
+    out("  phone microphone: {} snapshots of {:.2f} s at {:.0f} Hz, noise {:.2e} (full scale 1) at 100 Hz".format(
+        len(quiet), len(quiet[0][2]) / quiet[0][1], quiet[0][1], cal.mic_baseline(quiet, 100.0) or 0.0))
+    return quiet
+
+
+def _mic_frequencies():
+    """The Switch's low band frequencies the sweep plays, played_hz, rising: MIC_GRID and HD_LOW, those within MIC_NEAR of the one before left out."""
+    out = []
+    for hz in sorted({played_hz(h, 'low') for h in MIC_GRID + HD_LOW}):
+        if not out or hz > out[-1] * MIC_NEAR:
+            out.append(hz)
+    return out
+
+
+def _mic_amp(limits, hz):
+    """MIC_AMP, or the limit of the nearest frequency of the ladder's `limits` ([[Hz, limit or None, onset]]) where that is lower."""
+    near = min(((abs(math.log(hz / f)), a) for f, a, _o in limits or ()), key=lambda row: row[0], default=None)
+    return MIC_AMP if near is None or near[1] is None else min(MIC_AMP, near[1])
+
+
+def _mic_sweep(rig, mic, quiet, limits, out):
+    """The Switch's low band at a fixed amplitude (MIC_AMP, under the ladder's limit near that frequency) at every _mic_frequencies(), one tone of
+    MAX_ON each with HD_OFF between: the microphone's level (cal.mic_reading, from the snapshots that began cal.MIC_SETTLE_S into the tone)
+    with its SNR. Returns [{'hz', 'amp', 'window' (the part of the tone read), 'mic': cal.mic_reading}]."""
+    from .seat_shaker_hd import RESONANCE
+    sweep = []
+    for hz in _mic_frequencies():
+        amp = round(_mic_amp(limits, hz), 3)
+        t_on, _starts, taken = rig.hold_listening([(MAX_ON, {'side': (hz, amp, RESONANCE[1], 0.0)})], mic.mic_snapshot)
+        rig.hold(HD_OFF)
+        window = (t_on + cal.MIC_SETTLE_S, t_on + MAX_ON)
+        reading = cal.mic_reading(cal.mic_inside(taken, *window), quiet, hz)
+        sweep.append({'hz': hz, 'amp': amp, 'window': window, 'mic': reading})
+        out("  sweep {:.0f} Hz at {:.2f}: microphone {} (SNR {}, {} snapshots)".format(
+            hz, amp, '-' if reading['level'] is None else '{:.3e}'.format(reading['level']), _f(reading['snr'], 1), reading['n']))
+    return sweep
+
+
+def _mic_results(sweep, phone, out):
+    """The sweep read on the phone's accelerometer too, and the table made: {'amp', 'table' [[Hz, mg at amp, source]], 'transfer', 'rows',
+    'floors' (cal.mic_floors), 'unfeelable' [Hz], 'limit_hz' (the accelerometer's range: cal.NYQUIST_USE x its rate)} or None.
+    The accelerometer's reading is refused from that rate up (nyquist) and under cal.SNR_MIN x its noise (noise); the microphone's mg are its level times
+    one ratio fitted where both read (cal.mic_transfer): over the accelerometer's range only, and only where the ratio is trusted."""
+    if not sweep or phone is None:
+        return None
+    rate, stream, rest = phone['rate'], phone['stream'], phone['rest']
+    points, rows = [], []
+    for item in sweep:
+        hz, window = item['hz'], item['window']
+        shown, refused = phone_module.tone_line(hz, rate)
+        acc, why, ratio = None, None, None
+        if refused:
+            why = 'nyquist'
+        else:
+            fitted = cal.tone(stream.cut(*window), shown, search=phone_module.TONE_SEARCH)
+            floor = cal.tone_noise(rest, shown, window[1] - window[0], search=phone_module.TONE_SEARCH)
+            ratio = cal.snr(fitted, floor)
+            if fitted is not None and cal.measurable(fitted, floor):
+                acc = fitted / cal.G * 1000.0
+            else:
+                why = 'noise'
+        points.append({'hz': hz, 'amp': item['amp'], 'acc': acc, 'acc_why': why, 'mic': item['mic']['level']})
+        rows.append([hz, item['amp'], item['mic']['level'], item['mic']['snr'], acc, ratio, why])
+    transfer = cal.mic_transfer([(p['acc'], p['mic']) for p in points if p['acc'] and p['mic']])
+    table = cal.mic_table(points, transfer, MIC_AMP)
+    limit = cal.NYQUIST_USE * (rate or 0.0)
+    floors = cal.mic_floors(table, MIC_AMP, limit)
+    for (hz, mg, source), row in zip(table, rows):
+        out("  response {:.0f} Hz at {:.2f}: {} mg [{}]; microphone {} SNR {}; accelerometer {} mg SNR {}{}".format(
+            hz, MIC_AMP, '-' if mg is None else '{:.0f}'.format(mg), source, '-' if row[2] is None else '{:.3e}'.format(row[2]), _f(row[3], 1),
+            _f(row[4], 1), _f(row[5], 1), '' if not row[6] else ' ({})'.format(row[6])))
+    out("Microphone to mg: {}".format(
+        "x{:.4g} mg per unit of level over {} frequencies, spread {:.2f} (log10)".format(transfer['ratio'], transfer['n'], transfer['spread']) if transfer['ok'] else
+        "not trusted ({} frequencies read by both, spread {}; need {} and under {}): the microphone's points stay relative".format(
+            transfer['n'], _f(transfer['spread'], 2), cal.MIC_OVERLAP_MIN, cal.MIC_SPREAD_MAX)))
+    unfeel = [hz for hz, _a, flags in floors if 'unfeelable' in flags]
+    if unfeel:
+        out("Not felt even at the floor limit (under {:.0f} mg at amplitude {}): {}".format(cal.ss.FEEL_MG, MIC_AMP, ', '.join('{:.0f} Hz'.format(h) for h in unfeel)))
+    return {'amp': MIC_AMP, 'table': table, 'transfer': transfer, 'rows': rows, 'floors': floors, 'unfeelable': unfeel, 'limit_hz': limit}
+
+
+def _merge_floors(table, mic_floors, limit):
+    """The low band's floors ([[Hz, floor, flags]]) with the microphone's (cal.mic_floors) over `limit`: the controller's own ones there go where a
+    microphone one is within MIC_NEAR of them."""
+    keep = [row for row in table if row[0] < limit or not any(max(row[0], m[0]) / min(row[0], m[0]) < MIC_NEAR for m in mic_floors)]
+    return sorted(keep + mic_floors, key=lambda row: row[0])
+
+
 TICK_HZ = (99.0, 160.0)                                  # Hz of the single pulses (the LRA's low band)
 TICK_FRAMES = (1, 2, 3)                                  # lengths in HD frames (the relay's PERIOD each: 20, 40, 60 ms)
 TICK_AMP = 0.9
@@ -884,7 +1064,10 @@ def _live_phone(rig, noise, models, out):
         fitted = cal.tone(cut, shown, search=phone_module.TONE_SEARCH)
         floor = cal.tone_noise(rest, shown, HD_MEASURE_S, search=phone_module.TONE_SEARCH)
         clear = fitted is not None and cal.measurable(fitted, floor)
-        text = ["phone {} mg SNR {}{}".format(_mg(fitted), _f(cal.snr(fitted, floor), 0), " or more (folded from {:.0f} Hz: a lower bound)".format(hz) if lower else '')]
+        if lower:                                        # (from cal.NYQUIST_USE x the rate up: refused, no factor, no level)
+            fitted, clear = None, False
+        text = ["phone {}".format("refused at {:.0f} Hz (nyquist: over {:.0f} Hz of its {:.0f} Hz)".format(hz, cal.NYQUIST_USE * rate, rate) if lower else
+                                  "{} mg SNR {}".format(_mg(fitted), _f(cal.snr(fitted, floor), 0)))]
         for which, value in sorted((step['views'] or {}).items()):
             text.append("{} {} mg".format(which, _mg(None if value is None else value * scales.get(which, 1.0))))
             if clear and not lower and value:
@@ -983,10 +1166,14 @@ def run(rig, out=print):
                                     sum(v * v for v in n.get('gravity') or (0.0,)) ** 0.5, cal.scale_of(n)))
     results, pair = {}, None
     models = getattr(rig, 'models', None) or {}
-    motors, bands, ticks = None, None, []
+    motors, bands, ticks, sweep, quiet = None, None, [], None, None
+    mic = _mic_phone(rig)
+    if mic is not None:
+        quiet = _mic_quiet(rig, mic, out)
+        mic = mic if quiet is not None else None
     if rig.has('erm'):
         out("ERM motors: each step {:.1f} s on, {:.1f} s off".format(ERM_ON, ERM_OFF))
-        motors = {cal.MOTORS[i]: _erm_motor(rig, i, noise, rates, out) for i in (0, 1)}
+        motors = {cal.MOTORS[i]: _erm_motor(rig, i, noise, rates, out, mic) for i in (0, 1)}
     if rig.has('hd'):
         out("Switch actuators: each step {:.2f} s on, {:.2f} s off".format(HD_ON, HD_OFF))
         repeat = _hd_repeat(rig, rates, out)
@@ -995,6 +1182,9 @@ def run(rig, out=print):
                  'high': _hd_band(rig, 'high', HD_HIGH, rest, noise, rates, spread, out)}
         if getattr(rig, 'phone', None) is not None:
             ticks = _ticks(rig, out)
+        if mic is not None:
+            out("Switch low band over the whole range, amplitude {:.2f} (under a limit), {:.1f} s a tone, on the phone's microphone".format(MIC_AMP, MAX_ON))
+            sweep = _mic_sweep(rig, mic, quiet, _hd_limits(bands), out)
     # the phone's reading of every step (the absolute reference: calibration needs it, run() is only called with one in the
     # tool; a rig without one, a test's, keeps to the controllers' sensors and the shipped table, said)
     phone = _live_phone(rig, noise, models, out) if getattr(rig, 'phone', None) is not None else None
@@ -1003,6 +1193,10 @@ def run(rig, out=print):
                            "aligned with the run: see the lines above): a calibration without the phone's levels would store "
                            "guesses, so nothing is stored. Check that phyphox is running with remote access on, the phone awake, "
                            "and strapped to the seat, then run again")
+    heard = _mic_results(sweep, phone, out)
+    if getattr(rig, 'phone', None) is not None and mic is None:
+        out("The phone's experiment has no microphone: load data/phyphox/countersteer-seat-shaker.phyphox; above ~{} Hz nothing is measured".format(
+            '-' if phone is None else '{:.0f}'.format(cal.NYQUIST_USE * (phone['rate'] or 0.0))))
     live = (phone or {}).get('live') or {}
     scales = {which: cal.scale_of(n) for which, n in noise.items()}
     if phone is None:
@@ -1024,8 +1218,9 @@ def run(rig, out=print):
                         _f(cal.snr(step['phone'], phone['noise']['a']), 0), _mg(step.get('own')), _mg(step.get('far'))))
                 old = motors[cal.MOTORS[index]]
                 new = cal.erm_motor(steps, dict(own_noise, phone=phone['noise']), repeat=repeat)
-                for key in ('clunk_share', 'rise_63', 'fall_37'):
-                    new[key] = old.get(key)
+                for key in ('clunk_share', 'rise_63', 'fall_37', 'pitch_settle', 'pitch_settle_s'):
+                    if key in old:
+                        new[key] = old.get(key)
                 motors[cal.MOTORS[index]] = new
         strong = motors['strong']
         slope = None
@@ -1045,6 +1240,8 @@ def run(rig, out=print):
         reference = cal.feel_reference(scales)
         points = {band: [(hz, point) for hz, point, _l, _o in rows] for band, rows in bands.items()}
         floors = cal.hd_floors_from(points, reference, rates)
+        if heard and heard['floors']:                  # (over the accelerometer's range: from the microphone's table)
+            floors['low'] = _merge_floors(floors.get('low') or [], heard['floors'], heard['limit_hz'])
         knees = _hd_knees(bands, (results.get('erm') or {}).get('knee'), strong, out)
         results['hd'] = {'kind': 'hd', 'imu': noise.get('hd'), 'knee': knees, 'ticks': ticks and _tick_results(phone, ticks, out),
                          'floors': {band: [[hz, a] for hz, a, _f in table] for band, table in floors.items()},
@@ -1055,6 +1252,10 @@ def run(rig, out=print):
                                         if point['gain'].get('hd')}.items()),
                          'response': [[hz, point['gain'].get('hd') or point['gain'].get('erm')] for hz, point in points['low']],
                          'coupling': [[hz, cal.coupling(point['gain'].get('hd'), point['gain'].get('erm'))] for hz, point in points['low']]}
+        if heard:                                      # (alongside the keys above, which stay as they were)
+            results['hd'].update(mic_response=[[hz, None if mg is None else round(mg, 1), source] for hz, mg, source in heard['table']],
+                                 mic_response_amp=heard['amp'], mic_transfer=heard['transfer'], mic_rows=heard['rows'],
+                                 mic_unfeelable=heard['unfeelable'], mic_limit_hz=heard['limit_hz'])
         if strong and strong['start'] is not None:
             full = strong['full']
             pad_true = full.get('phone') and full['phone'] * (phone and cal.scale_of(phone['noise']) or 1.0)

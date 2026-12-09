@@ -66,6 +66,10 @@ install_subdir('telemetry/cars',
 )
 # How each coaching aspect is derived and what each game gives: oversteer/coaching_matrix.py
 install_subdir('telemetry/coaching', install_dir: join_paths(get_option('datadir'), 'oversteer', 'telemetry'))
+# The phyphox experiment the seat-shaker calibration reads on the user's phone (acceleration and microphone): docs/seat-shaker.md
+install_data('phyphox/countersteer-seat-shaker.phyphox',
+  install_dir: join_paths(get_option('datadir'), 'oversteer', 'phyphox')
+)
 # The read-only telemetry web page (served by oversteer/telemetry_web.py
 # when the Telemetry tab turns it on)
 install_data('telemetry/web/index.html',
