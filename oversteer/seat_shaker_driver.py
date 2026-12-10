@@ -462,6 +462,13 @@ class Driver:
         brings the quietest content up to. The rig's usable range is from here to 1."""
         return min(felt(self.feel_mg, REF_HZ) / self.capacity, 0.5) if self.capacity > 0.0 else 0.0
 
+    def range(self, hz):
+        """(threshold, top): the rig's usable range for content at `hz`, as levels of the waveform. The threshold is the feel
+        threshold; the top is where the line of `volume` ends, times what the rig reaches at `hz`: all of it with a pad (the
+        pad plays the level of content at any frequency), the Switch's reach there without one (never under twice the threshold)."""
+        reach = 1.0 if self.pad is not None or self.switch is None or self.capacity <= 0.0 else min(self._reach(hz) / self.capacity, 1.0)
+        return self.threshold, max(SOFT_TOP * reach, min(2.0 * self.threshold, 1.0))
+
     def volume(self, level):
         """The felt level (mm/s) the rig is to deliver for a waveform of felt `level` (of full scale): the level times the rig's most,
         on a line up to SOFT_TOP, a tanh over it. This is only the SAFETY ceiling (a waveform over its scale is rounded, never

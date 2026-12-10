@@ -1084,13 +1084,18 @@ Sonic target is a chain of stages with a WAVEFORM between them, like an audio sy
   shaker's band is 20 to 200 Hz (second order at both ends); a part's level is what is IN the band, so as the firing order leaves
   the band its lower orders carry the level by the band's slope (no order is switched). Levels rise in 10 ms and fall in 40 ms.
   The module's text says per game which channel drives each part.
-- **The compressor** (`seat_shaker_sonic.Compressor`) knows neither. It fits the waveform's dynamic range into the rig's usable range
-  (the feel threshold up to the rig's most, both from the calibration) as a mastering compressor does: an RMS detector in felt
-  units, about 25 ms of attack (slower than an event's onset, so a jolt or a lock-up punches through before the gain comes down)
-  and 200 ms of release (so the engine does not pump); the quietest content, measured from the stream, arrives at the feel
-  threshold (the makeup gain) and full scale at the rig's most, so the ratio is the content's range over the rig's; a 6 dB soft
-  knee; under the quiet level the gain is constant, so a fade goes out to silence. `BANDS` 2 compresses below and above 100 Hz
-  apart.
+- **The compressor** (`seat_shaker_sonic.Compressor`) knows neither. It sits at the driver's input and fits the waveform's dynamic
+  range into the rig's usable range (the feel threshold up to the rig's most per frequency, `Driver.range`) band by band, as a
+  perceptual coder treats a signal in sub-bands: ten third-octave bands from 20 to 200 Hz and one for all above, each with its
+  own RMS detector in felt units, its own curve and gain, about 25 ms of attack (slower than an event's onset, so a jolt or a
+  lock-up punches through before the gain comes down) and 200 ms of release. The quietest content, measured from the stream,
+  arrives at the feel threshold (the makeup gain) and a band's full scale at its top, so the ratio is the content's range over
+  the rig's; a 6 dB soft knee; under the quiet level the gain is constant, so a fade goes out to silence. The waveform is not
+  split: it passes with the gain the bands have in common, and each band's difference from that is added through the band's
+  filter (a parallel equaliser, the neighbours' overlap solved for), so with the gains alike the output is the waveform
+  itself, flat and not a sample late. An event turns an engine order down only where the two are in one band; content spread
+  over many bands (noise, a jolt) is read low in each and comes out louder than one band would make it, up to the driver's
+  ceiling.
 - **The speaker driver** (`seat_shaker_driver.Driver`) knows no car. It takes any waveform (seat acceleration in units of full scale,
   equalised so equal levels feel equal at every frequency) and drives the emitters to reproduce it: it reads the waveform's felt
   level and follows its two strongest tones (a demodulator per tone, the frequency corrected by the demodulator's phase turning,
