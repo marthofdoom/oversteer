@@ -75,7 +75,7 @@ CHECK_HD_UP = ((160.0, 0.7), (160.0, 0.9), (60.0, 0.9), (250.0, 0.9))     # and 
 CHECK_ERM_SEATED = ((0, 0.30), (0, 0.45), (0, 0.60), (0, 0.80), (1, 0.80), (1, 1.0))   # the seated check: the weak motor only from 0.75
 LADDER_ERM = (0.45, 0.6, 0.8)                                        # --replay's ladder: each motor, as a drive plays it
 LADDER_HD, LADDER_HD_AMPS = (160.0, 60.0, 320.0), (0.4, 0.7, 0.9)    # the resonance, one low, one high
-REPLAY_S, REPLAY_LEAD = 45.0, 4.0  # s of a capture played back; s of standstill kept before the launch it starts at
+REPLAY_S, REPLAY_LEAD = 120.0, 4.0  # s of a capture played back; s of standstill kept before the launch it starts at
 REPLAY_OPEN = 8.0                 # s the shaker's process gets to open its outputs
 REPLAY_EVENTS = 14                # events listed one by one (all of them are counted)
 CHECK_GAP = 0.25                 # s without a sample from the LRA controller's sensor: its input reports stopped
@@ -1612,7 +1612,9 @@ def check(rig, out=print, state=None, seated=False):
             say("LRA input reports", max(gap, tail) < CHECK_GAP, "longest gap {:.0f} ms over {:.0f} s, the last sample {:.0f} ms before the end".format(
                 gap * 1000.0, float(t[-1] - t[0]) if len(t) else 0.0, tail * 1000.0))
     dropped = {which: reader.dropped for which, reader in (getattr(rig, 'imus', None) or {}).items() if reader is not None}
-    say("Sensor overruns", not any(dropped.values()), ', '.join('{} {}'.format(w, n) for w, n in sorted(dropped.items())) or "none read")
+    over = any(dropped.values())
+    warn = over and seated and getattr(rig, 'phone', None) is not None         # (seated, the phone is the reading sensor: a controller's overrun is a warning, an empty chair's a failure)
+    say("Sensor overruns", not over or warn, (', '.join('{} {}'.format(w, n) for w, n in sorted(dropped.items())) or "none read") + ("; a warning only: the phone is the reading sensor" if warn else ""))
     parts, ok = [], bool(lags)
     for which in sorted(lags):
         # the steps this sensor saw plainly (half its largest or more): a faint one's start and end are noise's, and
@@ -3414,7 +3416,7 @@ def main(argv=None, tools=None):
                         "measured by every sensor (chair empty; nothing stored; raw samples in replay-<date>.npz). CAPTURE: a capture's name or path (default: the newest)")
     parser.add_argument('--capture', dest='replay', metavar='PATH', help="the capture --replay plays from (the same as giving it to --replay)")
     parser.add_argument('--replay-from', '--start', dest='replay_from', type=float, metavar='S', help="where in the capture the stretch starts (default: 4 s before the first launch from a standstill)")
-    parser.add_argument('--replay-seconds', '--seconds', dest='replay_seconds', type=float, default=REPLAY_S, metavar='S', help="the stretch's length (default 45)")
+    parser.add_argument('--replay-seconds', '--seconds', dest='replay_seconds', type=float, default=REPLAY_S, metavar='S', help="the stretch's length (default 120)")
     parser.add_argument('--mouse', metavar='VID:PID', help="developer's aid: read this mouse along as a third vibration sensor (docs/dev/sensor-mouse.md; scripts/dev-sensor-mouse.sh gives the access)")
     parser.add_argument('--mouse-cpi', type=float, metavar='N', help="the mouse's counts per inch (default: asked of the mouse where it can be, else 800, assumed)")
     parser.add_argument('--phone', metavar='http://HOST:PORT', type=_phone_url, help="developer's aid: a phone running phyphox (remote access on) read along as one more, absolute vibration sensor in --check, --replay and --interact (docs/dev/sensor-phone.md)")

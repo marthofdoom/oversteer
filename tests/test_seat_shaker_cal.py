@@ -1654,6 +1654,12 @@ def test_the_check_fails_by_item():
     rig.imus = {'erm': SimpleNamespace(dropped=2), 'hd': SimpleNamespace(dropped=0)}
     assert failed(rig, lambda: ((False, "open to others: Pad"), (False, "lit: Pro player-1"))) == {
         "Sensor overruns", "Hidden from games", "Lights"}
+    seated = FakeRig()
+    seated.imus = {'erm': SimpleNamespace(dropped=2), 'hd': SimpleNamespace(dropped=0)}
+    seated.phone = SimpleNamespace(start=lambda: False)                # (the phone reads: a controller's overrun is a warning)
+    items = run.check(seated, lambda _line: None, lambda: ((True, "every node root-only"), (True, "all off")), seated=True)
+    assert [ok for name, ok, text in items if name == "Sensor overruns"] == [True] and "warning" in [t for n, _o, t in items if n == "Sensor overruns"][0]
+    assert "Sensor overruns" in failed(rig)                                                 # (an empty chair's stays a failure)
 
 
 def test_beat_and_the_summing_laws():

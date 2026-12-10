@@ -29,7 +29,7 @@ The three steps, all from the window's Calibrate button (`scripts/seat-shaker-ca
 | Step | Time | What it measures | Stored |
 | --- | --- | --- | --- |
 | Check (`--check`) | 35 s | Both sensors' rate, noise and gravity; each ERM motor and the LRA's tones in steps up to what a drive plays, each reading with its SNR: an actuator passes with one step at 10 x its sensor's noise or more; that the LRA controller keeps reporting, no sensor overruns, silence after every step; hiding and lights | nothing (a time stamp: a calibration needs a pass within ten minutes) |
-| Replay (`--replay`, the script only) | 80 s | A strength ladder up to what a drive plays, then 45 s of a recorded drive through the shaker's own process with the app's settings: per second what was commanded and what each sensor measured, and whether each gear change, lock, spin and slide shows at the seat | nothing (the raw samples and the commanded stream, npz) |
+| Replay (`--replay`, the script only) | 80 s | A strength ladder up to what a drive plays, then 120 s of a recorded drive through the shaker's own process with the app's settings: per second what was commanded and what each sensor measured, and whether each gear change, lock, spin and slide shows at the seat | nothing (the raw samples and the commanded stream, npz) |
 | Interaction (`--interact`) | about 3 min | How the rig's actuators add (amplitudes, powers, or cancel) and beat; each controller's delay from command to motion, from rest and with the motor already turning; whether the ERM's light motor fills in under an LRA tone; whether a kick-start helps each ERM motor. Every condition three times in a random order | the summing laws, the delay, the fill result, the kick per motor; the raw samples beside the log |
 | Calibration | minutes | Each ERM motor's first turn, 100 mg start and response curve, its speeds; the LRA's response per frequency and its linear limit; the transfer between the two; a crossover | all of it, per unit |
 
@@ -733,7 +733,7 @@ this controller's measured limit), through the path the shaker plays (the Switch
 its 20 ms pace, not FF_RUMBLE); 0.7 s each with a 1.3 s rest (a motor's spin-down and the seat's ringing take about 0.6 s on the hardware: 31 mg at 0.1-0.4 s after the off, 10 at 0.3-0.6, under 2 at 0.6-0.9, the same for every way of switching off; silence is read 0.9 to 1.2 s after the off). PASS or FAIL per item with the numbers, in the log:
 the sensors stream (100 Hz or more, gravity within 0.7 to 1.4 g); each motor and the LRA controller have at least
 one step that a sensor measures (SNR 10 or more; every step's SNR is in the line); the LRA controller's input reports kept coming (no gap of 0.25 s in its sensor's samples, which arrive in
-those reports, nor between the last sample and the end of the check, and its output did not fail); no sensor overruns (SYN_DROPPED); silence after every step, measured;
+those reports, nor between the last sample and the end of the check, and its output did not fail); no sensor overruns (SYN_DROPPED; seated with the phone running, one is a warning only: the phone is the reading sensor); silence after every step, measured;
 every node of the controllers root-only; every light off as the driver has it; and each sensor's timing against
 the commands ("Sensor timing": the median time from a command to 10 % of the motion it makes, at most 250 ms, the
 time until it is gone, and that the stretch before a command is still, over the steps the sensor saw plainly (half
@@ -751,7 +751,7 @@ of rest, the motors' mean magnitude under a tenth). Then the tool closes its out
 own process, the one the app starts (`seat_shaker_process.ShakerProcess`: nothing of it is written again), with the
 app's stored settings (outputs, strengths, crossover, levels; no sound output), which opens the controllers through
 the daemon and takes the installed calibration as in a game, and feeds it a stretch of a capture sample by sample
-at the capture's own times: by default 45 s from 4 s before the first launch from a standstill. The process writes
+at the capture's own times: by default 120 s from 4 s before the first launch from a standstill. The process writes
 what it commanded each pass to a trace (`Trace`: the synth's parts, each pad's magnitudes as written, the Switch's
 frequencies and amplitudes); both sensors record throughout. The log has, per second, the commanded means and
 peaks per output and the parts' levels beside the mg at each sensor with its SNR and the seat's level from the
