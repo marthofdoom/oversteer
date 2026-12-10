@@ -334,9 +334,9 @@ def test_the_summary_is_short_and_the_rows_go_to_the_log(whole):
 # ---- jug -> person ----
 
 def test_a_jug_reading_is_given_as_a_persons_per_actuator_and_band_and_a_seated_one_is_left_alone():
-    assert sp.norm_factor('pad_strong', 35.0) == (0.42, True) and sp.norm_factor('sw_left', 130.0) == (1.53, True) and sp.norm_factor('sw_right', 178.0) == (1.08, True)
-    assert sp.norm_factor('sw_left', 320.0) == (0.76, True)
-    assert sp.norm_factor('sw_left', 100.0) == (1.53, False) and sp.norm_factor('sw_left', 230.0) == (1.08, False)        # (outside: the nearest band's, said)
+    assert sp.norm_factor('pad_strong', 35.0) == (0.42, True) and sp.norm_factor('sw_left', 130.0) == (1.07, True) and sp.norm_factor('sw_right', 178.0) == (0.84, True)
+    assert sp.norm_factor('sw_left', 320.0) == (1.28, True)
+    assert sp.norm_factor('sw_left', 100.0) == (1.07, False) and sp.norm_factor('sw_left', 230.0) == (0.84, False)        # (outside: the nearest band's, said)
     assert sp.norm_factor('sw_left', 130.0, 'seated') == (1.0, True) and sp.norm_factor('pad_weak', 50.0, 'empty') == (1.0, True)
     assert sp.person_mg('pad_strong', 35.0, 50.0) == pytest.approx(21.0) and sp.person_mg('sw', 130.0, None) is None
     seated = played(sections=('erm',), repeats=1, load='seated')
@@ -370,7 +370,7 @@ def test_the_factors_are_fitted_from_a_pair_of_replays_of_the_same_stretch(tmp_p
 
 
 def test_the_shipped_factors_are_what_the_paired_replays_of_2026_12_09_give():
-    assert sp.JUG_TO_PERSON == {'pad': ((18.0, 70.0, 0.42),), 'sw': ((110.0, 150.0, 1.53), (150.0, 200.0, 1.08), (300.0, 340.0, 0.76))}
+    assert sp.JUG_TO_PERSON == {'pad': ((18.0, 70.0, 0.42),), 'sw': ((110.0, 150.0, 1.07), (150.0, 200.0, 0.84), (300.0, 340.0, 1.28))}
     assert set(sp.NORM_BANDS) == set(sp.JUG_TO_PERSON) and all(len(sp.JUG_SPREAD[k]) == len(v) for k, v in sp.JUG_TO_PERSON.items())
 
 

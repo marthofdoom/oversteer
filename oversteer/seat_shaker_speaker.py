@@ -97,12 +97,12 @@ EMITTERS = ('pad_strong', 'pad_weak', 'sw_left', 'sw_right')
 LOADS = ('jug', 'seated', 'empty')
 
 # Jug -> person per actuator and band, [(Hz from, Hz to, seated mg / jug mg)]: fit_norm over the paired 120 s ACR replays of 2026-12-09 (20261208-212822 from
-# 180 s; seated replay-20261209-181647.npz, jug replay-20261209-191914.npz), each second's band level over its noise, the two aligned by their envelopes,
-# a line through the origin; the interquartile range of the per-second ratios is in JUG_SPREAD. One pair of runs: the jug's own run-to-run spread (up to 2 x)
-# is in it. The Switch's high band (320 Hz) is read through its alias (about 94 Hz on a 414 Hz phone) and was weak in the replay (2 to 3 mg): the least certain.
+# 180 s; seated replay-20261209-181647.npz, jug replay-20261209-205316.npz, the rebuilt jug setup, played by the seated run's build), each second's band level over its noise, the two aligned by their envelopes,
+# a line through the origin; the interquartile range of the per-second ratios is in JUG_SPREAD. One pair of runs; two runs on this jug setup agree within a few % (the
+# earlier setup, with the phone moved, varied up to 2 x and is not used). The Switch's high band (320 Hz) is read through its alias (about 94 Hz on a 414 Hz phone) and was weak in the replay (2 mg, 9 s of it, envelopes' correlation 0.50): the least certain.
 JUG_TO_PERSON = {'pad': ((18.0, 70.0, 0.42),),
-                 'sw': ((110.0, 150.0, 1.53), (150.0, 200.0, 1.08), (300.0, 340.0, 0.76))}
-JUG_SPREAD = {'pad': ((0.40, 0.51),), 'sw': ((1.47, 1.73), (0.98, 1.31), (0.63, 0.90))}
+                 'sw': ((110.0, 150.0, 1.07), (150.0, 200.0, 0.84), (300.0, 340.0, 1.28))}
+JUG_SPREAD = {'pad': ((0.35, 0.48),), 'sw': ((0.90, 1.49), (0.77, 1.05), (1.09, 1.40))}
 NORM_BANDS = {'pad': ((18.0, 70.0),), 'sw': ((110.0, 150.0), (150.0, 200.0), (300.0, 340.0))}
 
 

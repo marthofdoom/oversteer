@@ -1097,11 +1097,11 @@ lag of its onsets is the alignment's error; the attack and release times are bou
 segments; each segment's line is then read at that scale with nothing assumed between segments (`fit_lines`). Phases inside one hold share one reference, which is what makes the left/right phase and the superposition
 readable without knowing a tone's absolute phase (its spread against the command is logged too: it says whether a tone's phase can be known from when it was started).
 
-**Jug to person.** A jug is not a body: under it the pad reads about twice as high and the Switch's 110 to 150 Hz a third lower. Every level is therefore also given as a person's, the reading times a factor per
-actuator and band (`JUG_TO_PERSON`: pad 18 to 70 Hz x0.42; Switch 110 to 150 Hz x1.53, 150 to 200 Hz x1.08, 300 to 340 Hz x0.76), fitted from the same 120 s ACR replay (20261208-212822 from 180 s) played
+**Jug to person.** A jug is not a body: under it the pad reads more than twice as high, the Switch about as a person does. Every level is therefore also given as a person's, the reading times a factor per
+actuator and band (`JUG_TO_PERSON`: pad 18 to 70 Hz x0.42; Switch 110 to 150 Hz x1.07, 150 to 200 Hz x0.84, 300 to 340 Hz x1.28), fitted from the same 120 s ACR replay (20261208-212822 from 180 s) played
 seated and on the jug on 2026-12-09 (`--speaker-fit-norm SEATED.npz JUG.npz` fits it again from two `--replay` records: per second and band the level over its noise, the two aligned by their envelopes, a line
-through the origin; quartiles of the per-second ratios 0.40 to 0.51, 1.47 to 1.73, 0.98 to 1.31, 0.63 to 0.90). It is ONE pair of runs, so the jug's own run-to-run spread is in it, and the 320 Hz band is the least
-certain (read through its alias, 2 to 3 mg in the replay). Outside the fitted bands the nearest band's factor is used and said. The drive is never lowered for a jug (that would change the motors' behaviour, the
+through the origin; quartiles of the per-second ratios 0.35 to 0.48, 0.90 to 1.49, 0.77 to 1.05, 1.09 to 1.40). The jug run is replay-20261209-205316 on the rebuilt jug setup (two runs on it agree within a few %;
+an earlier setup with the phone moved varied up to 2 x and is not used). It is ONE pair of runs, and the 320 Hz band is the least certain (read through its alias, 2 mg and 9 s of it in the replay). Outside the fitted bands the nearest band's factor is used and said. The drive is never lowered for a jug (that would change the motors' behaviour, the
 ERM's start for one). `--speaker-load seated` (or `empty`) gives the readings as read.
 
 **A/B (`--speaker-ab A B --capture PATH [--start S] [--seconds N] [--speaker-rounds N]`).** Two builds or settings compared on a stretch of a drive (default 30 s, 3 rounds), interleaved A, B, A, B, ..., each play
