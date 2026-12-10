@@ -653,7 +653,11 @@ class _Shifts:
     STEP_PRE = (0.28, 0.03)      # s before the change: the acceleration before it
     STEP_W = 0.30                # s from the gear change over which the game's real jolt (its peak step) is measured, to validate
     GROWTH = 0.02                # s after the gear change that the acceleration's step is read for an estimate sized from it
+    SHUNT_S = 0.06               # s after the gear change at which the clunk plays, sized from the driveline's shunt the telemetry shows by then (the longitudinal acceleration's step and jerk), where a_x is sent
+    JERK_W = 0.03                # s: the jerk (m/s3) counted as this much of acceleration (m/s2) in the shunt's size
+    SHUNT_REF = 4.0              # m/s2: a shunt of this size is a median clunk until the car's own median is known (SIZES_MIN shifts)
     CLUNK_MEDIAN, CLUNK_MAX = 0.6, 1.7      # the clunk of a median step of the car, and the most
+    CLUNK_MIN = 0.08             # a smooth shift with no shunt still clunks (the gear channel is delivered), this small
     CLUNK_FIXED = 0.3            # where no delivered estimate tracks the game's jolt: the gear change alone
     SIZES_MIN = 8                # of the car's own clunk sizes before their median is the scale
     NOISE_S = 0.5                # s: the band's noise memory
@@ -819,6 +823,7 @@ class _Shifts:
         a = self._a
         if a is None:
             return
+        prev = self._hist[-1] if self._hist else None
         self._hist.append((t, a))
         while self._hist and t - self._hist[0][0] > self.HIST_S:
             self._hist.popleft()
@@ -833,14 +838,21 @@ class _Shifts:
             w['step'], w['peak_t'] = d, t
         if w['fired'] and t > w['t_est']:                        # (the jolt after the estimate's own window)
             w['late'] = max(w['late'], d)
-        if not w['fired'] and t >= w['t0'] + self.GROWTH:
-            w['fired'], w['t_est'] = True, t
+        if prev is not None and 1e-3 < t - prev[0] < 0.1:
+            w['jerk'] = max(w.get('jerk', 0.0), abs(a - prev[1]) / (t - prev[0]))
+        if 'est' not in w and t >= w['t0'] + self.GROWTH:
+            w['est'] = True
             w['ev']['est']['accel'] = w['step']
-            if game_entry(self.game)['size'] == 'accel':
-                self._fire(w['ev'], w['step'], t - w['t0'])
+        if not w['fired'] and t >= w['t0'] + self.SHUNT_S:           # the clunk plays when the shunt shows (a_x sent), sized by it (delivered forces only); without a_x it played at the change, fixed
+            w['fired'], w['t_est'] = True, t
+            self._fire(w['ev'], self._shunt(w), t - w['t0'])
         if t - w['t0'] >= self.STEP_W:
             w['ev']['step'], w['ev']['peak_dt'], w['ev']['late'] = w['step'], w['peak_t'] - w['t0'], w['late']
             self._sw = None
+
+    def _shunt(self, w):
+        """The driveline's shunt across a gear change in m/s2: the longitudinal acceleration's step from before it, and its jerk over the window (JERK_W s of it)."""
+        return w['step'] + self.JERK_W * w.get('jerk', 0.0)
 
     def _fire(self, ev, size, delay):
         """The clunk of the gear change `ev`: from `size`, the game's chosen estimate, against this car's own median of it
@@ -848,8 +860,8 @@ class _Shifts:
         if size is None:
             clunk = self.CLUNK_FIXED
         else:
-            z = size / max(median(self._sizes), 1e-6) if len(self._sizes) >= self.SIZES_MIN else 1.0
-            clunk = min(self.CLUNK_MEDIAN * z ** 0.6, self.CLUNK_MAX)
+            z = size / max(median(self._sizes), 1e-6) if len(self._sizes) >= self.SIZES_MIN else size / self.SHUNT_REF
+            clunk = min(max(self.CLUNK_MEDIAN * z ** 0.6, self.CLUNK_MIN), self.CLUNK_MAX)
             self._sizes.append(size)
         ev.update(clunk=clunk, tau=0.11, delay=delay, size=size)
         self.fired = ev
@@ -910,7 +922,7 @@ class _Shifts:
         w, self._sw = self._sw, None
         if w is not None and not w['fired']:                    # a change before the last one was sized: its step so far
             w['fired'] = True
-            self._fire(w['ev'], w['step'] if game_entry(self.game)['size'] == 'accel' else None, t - w['t0'])
+            self._fire(w['ev'], self._shunt(w), t - w['t0'])
         if new == 0:
             if old >= 1:
                 self.neutral = (t, old, thr)
@@ -944,12 +956,7 @@ class _Shifts:
         before = self._before(t)
         if before is not None and self._a is not None:                         # the real jolt is measured wherever a_x is sent
             self._sw = {'t0': t, 'before': before, 'step': 0.0, 'peak_t': t, 'fired': False, 't_est': t, 'late': 0.0, 'ev': ev}
-        kind = game_entry(self.game)['size']
-        if kind == 'accel' and self._sw is not None:                           # sized GROWTH s on, from the step then
-            pass
-        elif kind in ('drive', 'mismatch') and kind in ev['est']:             # sized by what the change delivers: now
-            self._fire(ev, ev['est'][kind], 0.0)
-        else:                                                                   # nothing shown to track the jolt: fixed, now
+        if self._sw is None:                                                    # no a_x sent (or none before it): the fixed small clunk, at the change
             self._fire(ev, None, 0.0)
         return None
 

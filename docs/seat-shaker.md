@@ -236,6 +236,18 @@ watch's backing off and the onset hold). The Switch's watch reads the two sides 
 reference the engine law levels the Switch's engine in (`seat_shaker.EVENT_ANCHOR_HZ` = `PAD_EVENT_HZ`, felt units at 33 Hz at every rpm); anchored at the engine's own playing
 frequency (None) an event grew relatively weaker the higher the rpm, as the law plays the engine at one felt level at all of them.
 
+The Switch's engine is capped at `ENGINE_SHARE` (0.5) of what the Switch can deliver at its played pitch, in felt units, compressed
+smoothly from `ENGINE_KNEE` of that share (`EngineLaw.amplitude`, `soft_cap`: the rpm shape is kept, the top is pulled in, no flat
+clip), so an event always has room above the engine. This replaces ENGINE_BALANCE. The engine's felt level drops by about a third at
+the top of the rpm range (about 0.54 to 0.34 mm/s at 1000 rpm, 1.03 to 0.66 at 5000, 0.66 to 0.42 at 8000).
+
+A gear change's clunk is an event on the Switch (the high channel, at the event tone, both actuators), not a part of the engine's
+tone; on the pad it keeps its own kick. Its size is the driveline's shunt the telemetry shows `SHUNT_S` (0.06 s) after the change:
+the longitudinal acceleration's step from before the change plus `JERK_W` x its jerk, against the car's median (before it is known,
+`SHUNT_REF`); a smooth shift is small (`CLUNK_MIN`), a hard one big (`CLUNK_MAX`). Where a game sends no `accel` (WRC, DiRT in the
+captures), the fixed small clunk (`CLUNK_FIXED`) plays at the change. The event tone keeps `CARRIER_APART` (a quarter octave) from
+the engine's tone and glides there (`CARRIER_GLIDE`), so the two never beat.
+
 **Where it is checked.** `scripts/seat-shaker-check.py --engine-sweep` (a synthetic engine) and `--engine-bands CAPTURE` (the engine's mm/s at the body per rpm band
 of a drive, pad and Switch, before and after, at the calibrated crossover; the Switch by the seated sweep, not a phone reading), and `scripts/seat-shaker-calibrate.py
 --engine-check`, which plays the new chain as 'both' (and 'right', the engine as it is with an event on the left) so it can be read seated on the phone;

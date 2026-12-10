@@ -236,20 +236,22 @@ def test_equal_intended_level_feels_the_same_at_every_pitch():
     # the body's mg grows with the tone's frequency (felt_ratio): the velocity a / 2 pi f is the same
     felt = [ss.seat_felt(law_.wanted_mg(0.2, hz), hz) for hz in (130.0, 150.0, 178.0)]
     assert felt[0] == pytest.approx(felt[1]) == pytest.approx(felt[2])
-    # and it is the pad's: 1 + slope x thresholds at the pad's own frequency, ENGINE_BALANCE of it (the engine's strength against the events')
-    assert felt[0] == pytest.approx(eng.ENGINE_BALANCE * ss.seat_felt(10.0 * (1.0 + 4.6 * 0.2) * 1.0, ss.PAD_EVENT_HZ), rel=1e-6)
+    # and it is the pad's: 1 + slope x thresholds at the pad's own frequency
+    assert felt[0] == pytest.approx(ss.seat_felt(10.0 * (1.0 + 4.6 * 0.2) * 1.0, ss.PAD_EVENT_HZ), rel=1e-6)
     assert law_.wanted_mg(0.4, 160.0) > law_.wanted_mg(0.2, 160.0)                           # more load, more level
 
 
 def test_an_amplitude_that_the_band_can_reach_delivers_the_felt_target_and_one_it_cannot_is_capped_without_touching_the_rest():
     law_ = law(slope=4.6)
-    mg = law_.wanted_mg(0.2, 160.0)
+    mg = 0.1 * law_.gain("both", 160.0)                                                  # (an amplitude of 0.1: under the engine share's knee, played as asked)
     amp, held = law_.amplitude('both', 160.0, mg)
     assert not held and amp * law_.gain('both', 160.0) == pytest.approx(mg)
     low, held_low = law_.amplitude('both', 130.0, law_.wanted_mg(0.4, 130.0))          # a weak frequency asked for a lot
-    assert held_low and low <= 1.0
+    assert held_low and low <= eng.ENGINE_SHARE * law_.cap('both', 130.0) + 1e-9
     big = [law_.amplitude('both', 160.0, m * 40.0)[0] for m in (1.0, 2.0, 5.0)]
-    assert big[0] < big[1] < big[2] < law_.cap('both', 160.0)                           # (monotonic, never over the limit)
+    assert big[0] < big[1] < big[2] < eng.ENGINE_SHARE * law_.cap('both', 160.0)        # (monotonic, never over the share of the limit the engine keeps for the events)
+    lows = [law_.amplitude('both', 160.0, mg * k)[0] for k in (0.2, 0.4, 0.6, 0.8)]
+    assert all(b > a for a, b in zip(lows, lows[1:]))                                    # (the engine keeps its rpm shape: strictly rising toward the cap, no flat clip)
     assert eng.soft_cap(0.5, 1.0) == (0.5, False)                                      # under the knee: as asked
     a, b = eng.soft_cap(0.8, 1.0), eng.soft_cap(0.8001, 1.0)
     assert abs(a[0] - b[0]) < 2e-4 and a[0] == pytest.approx(0.8)                       # (continuous at the knee)
@@ -281,11 +283,12 @@ def test_the_engine_is_on_both_actuators_with_the_same_tone_while_no_event_plays
 
 def test_a_strong_event_the_left_can_make_up_plays_on_the_left_high_channel_at_the_amplitude_both_gave_and_the_engine_keeps_its_channel():
     m = mapper(NEAR)
-    ev = m._event_hz()                                                                 # (the tone an event plays: the strongest of the law's response)
     base = m.bands(parts(7000.0), 0.0, 'full')[1]
     event = dict(parts(7000.0), spin=0.5, v_spinning=0.0)
-    felt = m._felt(ev, 0.5) * m.law.gain('both', ev)                  # the event's mg at the body (both actuators at its amplitude)
     left, right = _steady(m, event)
+    ev = left[2]                                                                       # (the tone an event plays: the strongest of the law's response, a quarter octave off the engine's tone)
+    assert abs(math.log2(ev / base[0])) >= hd.CARRIER_APART - 0.03
+    felt = m._felt(ev, 0.5) * m.law.gain('both', ev)                  # the event's mg at the body (both actuators at its amplitude)
     assert left[2] == ev and right[3] == 0.0                              # on the left's high channel; the right adds nothing (the left reaches it)
     want = min(felt / m.law.gain('left', ev), m.law.cap('left', ev))
     assert left[3] == pytest.approx(min(want, hd.AMP_CEILING - left[1])) and left[3] >= 0.85 * want      # the event plays within the room the engine's felt floor leaves
@@ -295,11 +298,11 @@ def test_a_strong_event_the_left_can_make_up_plays_on_the_left_high_channel_at_t
 
 
 def test_a_strong_event_the_left_cannot_make_up_gets_the_rest_from_the_right_as_power_and_the_felt_level_is_kept():
-    m = mapper()
-    ev = m._event_hz()                                                                 # the left is about half of both: 2.3 x the event's amplitude is over its ceiling
+    m = mapper()                                                                      # the left is about half of both: 2.3 x the event's amplitude is over its ceiling
     event = dict(parts(7000.0), spin=0.8, v_spinning=0.0)
-    felt = m._felt(ev, 0.8) * m.law.gain('both', ev)
     left, right = _steady(m, event)
+    ev = left[2]
+    felt = m._felt(ev, 0.8) * m.law.gain('both', ev)
     gl, gr = m.law.gain('left', ev), m.law.gain('right', ev)
     assert left[3] == pytest.approx(min(hd.AMP_CEILING - left[1], m.law.cap('left', ev)))     # the left at its limit, or at the room the engine's felt floor leaves
     assert math.hypot(gl * left[3], gr * right[3]) >= 0.85 * felt                      # and the right the rest: the felt level is near the old chain's
@@ -803,7 +806,8 @@ def _packets(frames, onset=()):
     return out, steps
 
 
-def test_a_weak_event_under_a_capped_engine_starts_and_ends_without_a_step_over_a_packet_but_its_own_onset():
+def test_a_weak_event_under_a_capped_engine_starts_and_ends_without_a_step_over_a_packet_but_its_own_onset(monkeypatch):
+    monkeypatch.setattr(eng, 'ENGINE_SHARE', None)                                       # (an engine at the actuators' ceiling: the carrier's case)
     frames = [parts(7000.0, engine=1.0, slide=(0.2 if 5 <= k < 15 else 0.0)) for k in range(40)]
     out, steps = _packets(frames, onset={5})
     assert max(s for s, _k in steps) <= 0.05 + 1e-9, max(steps)
@@ -813,7 +817,8 @@ def test_a_weak_event_under_a_capped_engine_starts_and_ends_without_a_step_over_
     assert out[39][0][3] == 0.0 and out[39][0][1] == pytest.approx(out[0][0][1], rel=0.02)       # (and the tone is gone and the engine back after)
 
 
-def test_a_weak_event_over_a_slow_engine_sweep_hands_to_its_carrier_without_a_step_and_never_plays_the_320_under_its_floor():
+def test_a_weak_event_over_a_slow_engine_sweep_hands_to_its_carrier_without_a_step_and_never_plays_the_320_under_its_floor(monkeypatch):
+    monkeypatch.setattr(eng, 'ENGINE_SHARE', None)
     frames = [parts(7000.0, engine=0.2 + 0.004 * k, slide=0.12) for k in range(200)]
     out, steps = _packets(frames, onset={0})
     assert max(s for s, _k in steps) <= 0.05 + 0.004 + 1e-9, max(steps)                       # (a step of the yield and the engine's own 0.004 a packet)
@@ -912,3 +917,28 @@ def test_a_strong_event_plays_where_the_switch_delivers_the_most_not_on_a_fixed_
     m = mapper()
     assert m._event_hz() == pytest.approx(max((hz for hz, _g in BOTH), key=lambda hz: m.law.best_gain(hz)), rel=0.02)
     assert hd.HdMapper(compensate=True)._event_hz() == hd.RESONANCE[0]                  # (without the law: the fixed resonance)
+
+
+def test_a_gear_changes_clunk_is_a_pulse_at_the_event_tone_and_not_a_part_of_the_engines_tone():
+    m = mapper()
+    quiet = m.bands(parts(7000.0, engine=0.4), 0.0, 'full')
+    m2 = mapper()
+    left, right = m2.bands(parts(7000.0, engine=0.4, thump=0.3), 0.0, 'full')
+    assert left[3] > 0.0 and right[3] > 0.0 and left[2] != hd.RESONANCE[1]                  # a pulse on the high channel, at the strong tone
+    assert abs(math.log2(left[2] / left[0])) >= hd.CARRIER_APART - 0.03                     # a quarter octave off the engine's tone
+    assert left[0] == quiet[0][0] and left[1] <= quiet[0][1] + 1e-9                         # the engine keeps its tone and does not grow with the clunk (it only yields)
+    gone = m2.bands(parts(7000.0, engine=0.4), 0.02, 'full')[0]
+    assert gone[3] == 0.0                                                                    # (and when the clunk is over the pulse is)
+
+
+def test_the_event_tone_keeps_a_quarter_octave_from_the_engines_tone_and_glides_there():
+    m = mapper()
+    tones = []
+    for k in range(300):
+        left, _right = m.bands(dict(parts(3000.0 + 20.0 * k, engine=0.6), spin=0.9, v_spinning=0.0), 0.02 * (k + 1), 'full')
+        if left is not None and left[3] > 0.0 and left[2] != hd.RESONANCE[1]:
+            tones.append((left[0], left[2]))
+    assert tones
+    for (e0, t0), (e1, t1) in zip(tones, tones[1:]):
+        assert abs(math.log2(t1 / t0)) <= hd.CARRIER_GLIDE + 1e-6                          # at most 1/24 octave a packet
+    assert all(abs(math.log2(t / e)) >= hd.CARRIER_APART - 0.12 for e, t in tones[5:])     # (and never on the engine's tone: it follows within the glide's lag)

@@ -37,7 +37,9 @@ from . import seat_shaker as ss
 TARGET_BAND = (127.0, 230.0)     # Hz: the band the engine is played in where the actuators allow it (a choice: 1.5 x from low to high, over the 113 Hz where the seat starts to feel the tone)
 BAND_FELT = 1.1                  # mm/s: the engine's felt level at full load (docs/seat-shaker.md, the engine sweep) the right actuator alone must reach, times the Switch's share
 BAND_REACH = 0.9                 # the share of that it must reach for a frequency to be in the band
-ENGINE_BALANCE = 0.8             # the Switch's engine in felt units against what the events play (the user, 2026-12-09: a bit of the engine's strength for a better balance; the seated replay: the engine alone came through)
+ENGINE_SHARE = 0.5               # the most of the Switch's capacity at its played pitch the engine uses (the amplitude a side plays it at: the actuator's ceiling x this), so an event always has room above it (the seated replay,
+                                 # 2026-12-09: the engine alone came through; the user accepts a bit less engine for the balance); the top is compressed toward it from ENGINE_KNEE of it, smoothly, not clipped
+ENGINE_KNEE = 0.5                # the share of ENGINE_SHARE's amplitude up to which the engine is played as asked
 BOTH_BIAS = 1.1                  # a side alone is played over both only where it feels this much more (no flapping where the two are close)
 BAND_STEPS = 200                 # the frequencies checked along the band (log spaced)
 BAND_MIN_RATIO = 1.1             # a band narrower than this (hi / lo) is no band: the engine keeps its true pitch there
@@ -268,13 +270,15 @@ class EngineLaw:
     def wanted_mg(self, level, hz, floor=1.0):
         """mg at the body for the intended level `level` (the engine's units): (floor + slope x level) thresholds as the pad plays it at PAD_EVENT_HZ, in felt units
         at `hz` (felt_ratio). `floor`: the threshold's share (1, less where this output carries a minor share of the part)."""
-        return ENGINE_BALANCE * self.feel_mg * (floor + self.slope * level) * ss.felt_ratio(ss.PAD_EVENT_HZ, hz)
+        return self.feel_mg * (floor + self.slope * level) * ss.felt_ratio(ss.PAD_EVENT_HZ, hz)
 
     def amplitude(self, mode, hz, mg):
-        """(the per-actuator amplitude that delivers `mg` at the body at `hz` in `mode`, soft-capped at its limit; whether the cap held it)."""
+        """(the per-actuator amplitude that delivers `mg` at the body at `hz` in `mode`, compressed toward ENGINE_SHARE of its limit (soft_cap from ENGINE_KNEE of that: the engine keeps its rpm
+        shape and leaves the room above it to the events); whether the cap held it)."""
         if mg <= 0.0:
             return 0.0, False
-        return soft_cap(mg / self.gain(mode, hz), self.cap(mode, hz))
+        share = ENGINE_SHARE if ENGINE_SHARE else 1.0
+        return soft_cap(mg / self.gain(mode, hz), self.cap(mode, hz) * share, ENGINE_KNEE if ENGINE_SHARE else SOFT_KNEE)
 
 
 class PeakFollower:

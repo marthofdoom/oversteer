@@ -194,20 +194,19 @@ def test_the_clunk_is_the_games_own_jolt_against_the_cars_shifts():
     assert rough['class'] == 'rough' and flat['clunk'] == pytest.approx(rough['clunk'])        # a label only
 
 
-def test_a_game_with_no_estimate_that_tracks_its_jolt_gets_the_small_fixed_clunk_at_the_gear_change():
+def test_a_gear_change_without_the_longitudinal_acceleration_gets_the_small_fixed_clunk_at_the_change_and_with_it_one_sized_by_its_shunt():
     _game(None)
-    for ring in (0.0, None):
-        synth = _learnt()
-        ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, jolt=5.0 if ring is not None else 0.0, ring=ring)
-        assert ev['clunk'] == pytest.approx(ss._Shifts.CLUNK_FIXED) and ev['delay'] == 0.0
-    _game('accel')                                         # an accel estimate but a car with no accel channel at all
-    ev = _shift(_learnt(), 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, ring=None)
+    ev = _shift(_learnt(), 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, ring=None)           # no a_x sent: the fixed one, at the change
     assert ev['clunk'] == pytest.approx(ss._Shifts.CLUNK_FIXED) and ev['delay'] == 0.0
+    hard = _shift(_learnt(), 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, jolt=5.0, ring=0.0)     # a_x sent: the shunt sizes it, SHUNT_S on
+    smooth = _shift(_learnt(), 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, jolt=0.0, ring=0.0)
+    assert hard['clunk'] > smooth['clunk'] >= ss._Shifts.CLUNK_MIN and hard['delay'] >= ss._Shifts.SHUNT_S - 0.011
+    assert hard['clunk'] > ss._Shifts.CLUNK_FIXED > smooth['clunk']                          # (a hard clunk is big, a smooth shift small)
 
 
-def test_every_gear_change_clunks_at_the_change_sized_by_the_games_estimate():
-    # accel: the step GROWTH s after the change (a ramp 4 m/s2 per 10 ms: 8 m/s2 by then), fired then, not at the engagement
-    _game('accel')
+def test_every_gear_change_clunks_sized_by_the_shunt_the_telemetry_shows():
+    # the step and the jerk of the longitudinal acceleration SHUNT_S after the change (a ramp 4 m/s2 per 10 ms: 24 m/s2 and 400 m/s3 by then), fired then, not at the engagement
+    _game(None)
     synth = _learnt()
     synth.line._sizes.extend([6.0] * 10)
     base = dict(throttle=0.6, speed=14.0, max_rpm=8000.0, car='t/1')
@@ -223,18 +222,7 @@ def test_every_gear_change_clunks_at_the_change_sized_by_the_games_estimate():
         synth.render(10)
         if fired is None and synth.line.fired is not None:
             fired = (i * 0.01, synth.line.fired)
-    assert fired is not None and fired[0] <= 0.03 and fired[1]['size'] == pytest.approx(8.0, abs=4.1)
-    # drive / mismatch: known at the change itself, nothing waited for
-    for kind, hard, soft in (('drive', dict(throttle=1.0), dict(throttle=0.1)), ('mismatch', dict(), dict())):
-        _game(kind)
-        out = []
-        for gap, kw in ((1400.0, hard), (0.0, soft)):
-            synth = _learnt()
-            synth.line._sizes.extend([0.5] * 10)
-            ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + gap, **dict(dict(throttle=0.6), **kw))
-            assert ev['delay'] == 0.0 and ev['clunk'] is not None
-            out.append(ev['clunk'])
-        assert out[0] > out[1]
+    assert fired is not None and 0.05 <= fired[0] <= 0.09 and fired[1]['size'] > 20.0 and fired[1]['clunk'] == ss._Shifts.CLUNK_MAX
     # a second change before the first was sized (within GROWTH): the first still clunks, from its step so far
     _game('accel')
     synth = _learnt()
@@ -270,7 +258,7 @@ def test_the_surge_is_the_games_own_ringing_and_absent_where_the_data_shows_none
     assert ringing['surge'] > 0.1 and synth._surge > 0.01 and 2.0 < synth.line.surge_hz < 5.5     # (its measured frequency)
     synth = _learnt()
     quiet = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, ring=0.0)     # accel flat: nothing rang
-    assert quiet['surge'] == 0.0 and quiet['clunk'] == pytest.approx(ringing['clunk'])
+    assert quiet['surge'] == 0.0 and quiet['clunk'] < ringing['clunk']                       # (a ring is the driveline's shunt: it sizes the clunk too; a quiet shift's is small)
     synth = _learnt()
     none = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, ring=None)     # no accel channel
     assert none['surge'] == 0.0
