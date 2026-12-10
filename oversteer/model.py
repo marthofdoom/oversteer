@@ -120,6 +120,9 @@ class Model:
         'seat_shaker_crossover_user': None,
         'seat_shaker_strengths': None,
         'seat_shaker_phone': None,
+        'seat_shaker_system': None,
+        'seat_shaker_sonic_engine': None,
+        'seat_shaker_sonic_traction': None,
         'seat_shaker_right_zone': None,
         'seat_shaker_right_level': None,
         'countersteer_gear_guard': None,
@@ -210,6 +213,9 @@ class Model:
         'seat_shaker_crossover_user': 'integer',
         'seat_shaker_strengths': 'string',
         'seat_shaker_phone': 'string',
+        'seat_shaker_system': 'string',
+        'seat_shaker_sonic_engine': 'integer',
+        'seat_shaker_sonic_traction': 'integer',
         'seat_shaker_right_zone': 'string',
         'seat_shaker_right_level': 'integer',
         'countersteer_gear_guard': 'boolean',
@@ -1116,7 +1122,8 @@ class Model:
     SHAKER_KEYS = ('seat_shaker', 'seat_shaker_device', 'seat_shaker_engine', 'seat_shaker_traction', 'seat_shaker_output',
                    'seat_shaker_audio_device', 'seat_shaker_outputs', 'seat_shaker_left_zone', 'seat_shaker_left_level',
                    'seat_shaker_right_zone', 'seat_shaker_right_level', 'seat_shaker_crossover', 'seat_shaker_crossover_user',
-                   'seat_shaker_strengths', 'seat_shaker_phone')
+                   'seat_shaker_strengths', 'seat_shaker_phone', 'seat_shaker_system', 'seat_shaker_sonic_engine', 'seat_shaker_sonic_traction')
+    SHAKER_SYSTEMS = ('motor', 'sonic')   # the controller system (seat_shaker_sonic.SYSTEMS): "Motor driven" (the default, and what a profile or store without the key plays), "Sonic target"
     SHAKER_CROSSOVER = (80, 40, 200)      # Hz: default, lowest, highest (seat_shaker.SPLIT_HZ: the Linkwitz-Riley split between a pad and the Switch controller)
     SHAKER_ZONES = ('both', 'seat', 'pedals', 'off')      # what an audio channel plays (seat_shaker.ZONES, the mono mix, nothing)
     SHAKER_OUTPUTS = ('controller', 'audio', 'hd')
@@ -1137,13 +1144,14 @@ class Model:
                                  'seat_shaker_traction': int(section.get('seat_shaker_traction', cls.SHAKER_LEVEL)),
                                  'seat_shaker_output': section.get('seat_shaker_output', 'controller'),
                                  'seat_shaker_audio_device': section.get('seat_shaker_audio_device', '')}
-            for key in ('seat_shaker_outputs', 'seat_shaker_strengths', 'seat_shaker_phone'):
+            for key in ('seat_shaker_outputs', 'seat_shaker_strengths', 'seat_shaker_phone', 'seat_shaker_system'):
                 if key in section:
                     cls.shaker_global[key] = section[key]
             for key in ('seat_shaker_left_zone', 'seat_shaker_right_zone'):
                 if key in section:
                     cls.shaker_global[key] = section[key]
-            for key in ('seat_shaker_left_level', 'seat_shaker_right_level', 'seat_shaker_crossover', 'seat_shaker_crossover_user'):
+            for key in ('seat_shaker_left_level', 'seat_shaker_right_level', 'seat_shaker_crossover', 'seat_shaker_crossover_user', 'seat_shaker_sonic_engine',
+                        'seat_shaker_sonic_traction'):
                 if key in section:
                     cls.shaker_global[key] = int(section[key])
         except (OSError, ValueError, configparser.Error) as e:
@@ -1254,24 +1262,41 @@ class Model:
     def get_seat_shaker_audio_device(self):
         return str(self._shaker_value('seat_shaker_audio_device') or '').strip() or None
 
+    def set_seat_shaker_system(self, value):
+        """The controller system: 'motor' (Motor driven, the default) or 'sonic' (Sonic target, seat_shaker_sonic). Each keeps its own
+        engine and traction levels (_level_key), so the sliders are filled again with the chosen system's."""
+        value = value if value in self.SHAKER_SYSTEMS else self.SHAKER_SYSTEMS[0]
+        if self._set_shaker('seat_shaker_system', value) and self.ui is not None:
+            getattr(self.ui, 'set_seat_shaker_levels', lambda *a: None)(self.get_seat_shaker_engine(), self.get_seat_shaker_traction())
+            self.ui.controller.apply_seat_shaker()
+
+    def get_seat_shaker_system(self):
+        """'motor' or 'sonic'; a profile or store written before the choice existed has no key and plays Motor driven."""
+        value = self._shaker_value('seat_shaker_system')
+        return value if value in self.SHAKER_SYSTEMS else self.SHAKER_SYSTEMS[0]
+
+    def _level_key(self, part):
+        """The stored key of the chosen system's `part` ('engine', 'traction') level."""
+        return 'seat_shaker_{}{}'.format('sonic_' if self.get_seat_shaker_system() == 'sonic' else '', part)
+
     def set_seat_shaker_engine(self, value):
-        """The engine vibration's level, 0..100 %."""
+        """The engine vibration's level, 0..100 % (the chosen controller system's own)."""
         value = min(max(int(value), 0), 100)
-        if self._set_shaker('seat_shaker_engine', value) and self.ui is not None:
+        if self._set_shaker(self._level_key('engine'), value) and self.ui is not None:
             self.ui.controller.apply_seat_shaker()
 
     def get_seat_shaker_engine(self):
-        value = self._shaker_value('seat_shaker_engine')
+        value = self._shaker_value(self._level_key('engine'))
         return self.SHAKER_LEVEL if value is None else min(max(int(value), 0), 100)
 
     def set_seat_shaker_traction(self, value):
         """The traction vibration's level (wheelspin, lock-up, ABS, sliding), 0..100 %."""
         value = min(max(int(value), 0), 100)
-        if self._set_shaker('seat_shaker_traction', value) and self.ui is not None:
+        if self._set_shaker(self._level_key('traction'), value) and self.ui is not None:
             self.ui.controller.apply_seat_shaker()
 
     def get_seat_shaker_traction(self):
-        value = self._shaker_value('seat_shaker_traction')
+        value = self._shaker_value(self._level_key('traction'))
         return self.SHAKER_LEVEL if value is None else min(max(int(value), 0), 100)
 
     def set_seat_shaker_channel(self, side, zone=None, level=None):
@@ -1742,6 +1767,7 @@ class Model:
                                 self.get_seat_shaker_traction(), self.get_seat_shaker_output(),
                                 self.get_seat_shaker_audio_device(), self.get_seat_shaker_outputs(),
                                 self.get_seat_shaker_channels(), self.get_seat_shaker_crossover())
+        getattr(self.ui, 'set_seat_shaker_system', lambda *a: None)(self.get_seat_shaker_system())
         self.ui.set_countersteer_gear_guard(data['countersteer_gear_guard'], data['countersteer_gear_guard_level'])
         self.ui.set_countersteer_gear_flip(data['countersteer_gear_flip'])
         self.ui.set_countersteer_texture(data['countersteer_texture'],

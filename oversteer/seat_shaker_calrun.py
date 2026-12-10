@@ -2594,7 +2594,7 @@ def shaker_settings(config_dir):
     logging.info("seat shaker: crossover in effect %s Hz, from %s", crossover, source)
     return {'crossover_source': source, 'device': model.get_seat_shaker_device(), 'engine': model.get_seat_shaker_engine(), 'traction': model.get_seat_shaker_traction(),
             'output': model.get_seat_shaker_output(), 'outputs': outputs, 'crossover': model.get_seat_shaker_crossover(),
-            'strengths': model.get_seat_shaker_output_strengths(), 'phone': model.get_seat_shaker_phone()}
+            'strengths': model.get_seat_shaker_output_strengths(), 'phone': model.get_seat_shaker_phone(), 'system': model.get_seat_shaker_system()}
 
 
 def pick_stretch(samples, seconds=REPLAY_S, start=None):
@@ -2655,6 +2655,7 @@ def live_player(settings, log=None, out=print, clock=time.monotonic, sleep=time.
         trace = os.path.join(os.path.dirname(LOG), 'replay-trace-{}.jsonl'.format(os.getpid()))
         process = ShakerProcess(trace=trace, output=log)
         process.set_crossover(settings['crossover'])
+        process.set_system(settings.get('system') or 'motor')        # (the controller system: 'motor' or 'sonic')
         process.set_strengths(settings['strengths'])
         process.set_config(True, settings['device'], settings['engine'], settings['traction'], settings['output'], None, settings['outputs'])
         process.start()

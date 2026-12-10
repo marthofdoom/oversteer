@@ -1065,6 +1065,43 @@ so the strongest felt drive of the strong motor). What protects stays the empty 
 the lower of the two per frequency, and a motor never starts under the empty chair's start (its own turning threshold; a seated curve that begins
 lower is cut there). The Switch's two bands' linear shares keep the empty run's on purpose: a linear share needs the amplitude ladder up to its top (where the response stops being linear), and the seated pass plays one amplitude, which cannot show that.
 
+## Sonic target: the second controller system
+
+Shaker settings have a **Controller system** choice: **Motor driven** (everything above: each part mixed for each motor; the default,
+and what a profile or store written before the choice existed plays) and **Sonic target**. Changing it in a drive crossfades over
+0.4 s (the pads' magnitudes are mixed; the Switch's old tones fade out, then the new ones in, as two systems' tones are not the same
+frequencies). Each system keeps its own engine and traction levels (`seat_shaker_engine` / `seat_shaker_traction` and
+`seat_shaker_sonic_engine` / `seat_shaker_sonic_traction`); the system is `seat_shaker_system` (`motor`, `sonic`), in the profile and
+the app-wide store like the other shaker settings. Sonic target plays only where every open output has a model (a calibrated pad, a
+Switch with its seated sweep); elsewhere Motor driven plays and the log says why.
+
+Sonic target is two layers with a WAVEFORM between them, like an audio system:
+
+- **The sound source** (`seat_shaker_sonic.Source`) knows no controller. From the synth's parts (the telemetry's reading, shared with
+  Motor driven) it renders the waveform a bass shaker under the seat would play: the engine's firing order at the true firing
+  frequency with the orders an octave and more below it down to the half crank order, wheelspin, lock-up and ABS at the tread
+  frequency with sub-harmonics, the clunk and the surge at their own frequencies, slide and road as 30 to 130 Hz band noise. A
+  shaker's band is 20 to 200 Hz (second order at both ends); a part's level is what is IN the band, so as the firing order leaves
+  the band its lower orders carry the level by the band's slope (no order is switched). Levels rise in 10 ms and fall in 40 ms.
+  The module's text says per game which channel drives each part.
+- **The speaker driver** (`seat_shaker_driver.Driver`) knows no car. It takes any waveform (seat acceleration in units of full scale,
+  equalised so equal levels feel equal at every frequency) and drives the emitters to reproduce it: it reads the waveform's felt
+  level and its two strongest tones, applies ONE limiter to everything (the feel threshold to the rig's most on one line, a soft
+  top), plays the tones on the Switch at their own frequencies (1:1 in level where the actuator reaches it, else a share of its
+  range, both tones scaled alike; left and right are complex emitters, so where they cancel one plays alone, crossfaded) and gives
+  what is then missing of the felt power to the pad's motors, which have no pitch to choose. A real bass shaker would be another
+  backend of the same `feed(samples)` interface.
+
+Every hard rule (limits, duty guards, sag watch, start, kick, weak motor rule, load sharing, silence) is the output loop's and acts on
+the driver's answer exactly as on Motor driven's (`seat_shaker_process.SonicStage` only replaces what is ASKED of the outputs).
+
+`scripts/seat-shaker-driver-check.py [--rig both|switch|pad]` tests the driver alone, offline: synthetic waveforms through the driver
+and its own models of the emitters, the predicted seat against what the limiter asked, band by band. With the seated calibration of
+2026-12-09: the whole felt level is reproduced within 0.5 dB with a pad; the Switch reproduces a tone 1:1 from about 150 Hz to its
+resonance (-0.6 dB at 150 Hz, -0.2 dB at 180 Hz), -7 dB at 120 Hz, and hardly anything under 100 Hz or over 250 Hz, where the level
+is the pad's and lands at the motor's own 24 to 43 Hz. The models are the stored calibration's (levels; the left/right phase only as
+far as the 'both' sweep implies it) until a speaker suite record is fitted (`SwitchModel(fit=)`).
+
 ## The speaker characterization suite (`--speaker`, `--speaker-ab`)
 
 `scripts/seat-shaker-calibrate.py --speaker [--phone URL]` measures every actuator as an EMITTER of one speaker system (`oversteer/seat_shaker_speaker.py`): the phone on the seat

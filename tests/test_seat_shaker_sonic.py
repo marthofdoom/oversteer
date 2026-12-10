@@ -1,0 +1,325 @@
+"""Sonic target (the seat shaker's second controller system): the sound source alone against its parts, the speaker driver alone
+on synthetic waveforms against the models' own plant, the stage in the output loop, the setting."""
+import math
+import types
+
+import numpy as np
+import pytest
+
+from oversteer import seat_shaker as ss
+from oversteer import seat_shaker_driver as dr
+from oversteer import seat_shaker_sonic as so
+
+
+class Law:
+    """A Switch's law for the models: left and right alike with a resonance at 180 Hz, the two in phase but for 113 to 144 Hz, where
+    they cancel to a third of one alone (as the seated sweep measured)."""
+    feel_mg, own_slope = 100.0, 3.0
+
+    def gain(self, mode, hz):
+        one = 120.0 / (1.0 + ((hz - 180.0) / 45.0) ** 2) + 4.0
+        return one * ((1.0 / 3.0 if 113.0 <= hz <= 144.0 else 2.0) if mode == 'both' else 1.0)
+
+    def cap(self, mode, hz):
+        return 0.9
+
+
+CURVES = ([(0.4, 100.0), (0.6, 230.0), (0.8, 380.0), (1.0, 560.0)], [(0.75, 50.0), (1.0, 100.0)])
+SPEEDS = ((0.4, 24.0), (1.0, 43.0))
+
+
+def rig(switch=True, pad=True):
+    return (dr.SwitchModel(Law()) if switch else None), (dr.PadModel(CURVES, SPEEDS, 55.0) if pad else None)
+
+
+def tone(hz, level, seconds=2.0):
+    t = np.arange(int(seconds * dr.RATE)) / dr.RATE
+    return level * dr.unit_rms(hz) * math.sqrt(2.0) * np.sin(2.0 * np.pi * hz * t)
+
+
+def play(x, switch, pad, block=5):
+    """(the target in mg, the plant's answer, the driver's passes, the drives)."""
+    driver, on, drives, passes = dr.Driver(switch, pad), [False, False], [], []
+    target = np.zeros(len(x))
+    for i in range(0, len(x) - block + 1, block):
+        out = driver.feed(list(x[i:i + block]))
+        m = pad.drive(out['pad'], on) if pad is not None else (0.0, 0.0)
+        drives.append((out['left'], out['right'], m[0], m[1]))
+        target[i:i + block] = x[i:i + block] * out['unit']
+        passes.append(out)
+    return target, dr.plant(drives, block / dr.RATE, switch, pad), passes, drives
+
+
+def felt_level(x):
+    weigh, total = dr.Weighting().step, 0.0
+    for v in x:
+        total += (weigh(v) * dr.felt_weight(0.0)) ** 2
+    return math.sqrt(total / len(x))
+
+
+PARTS = {'hz_fire': 0.0, 'cylinders': 4, 'limit_gate': 1.0}
+
+
+# -- the source alone --
+
+@pytest.mark.parametrize('fire', [27.0, 60.0, 120.0, 200.0, 300.0, 450.0])
+def test_the_engine_is_as_strong_as_the_telemetry_says_at_every_rpm(fire):
+    source = so.Source()
+    source.update(dict(PARTS, engine=0.3, hz_fire=fire))
+    assert felt_level(source.render(2500)[800:]) == pytest.approx(0.3 / so.LEVEL_FULL, rel=0.04)
+
+
+def test_the_engine_plays_its_firing_order_at_the_true_frequency_and_lower_orders_carry_it_above_the_band():
+    def lines(fire):
+        source = so.Source()
+        source.update(dict(PARTS, engine=0.3, hz_fire=fire))
+        x = np.array(source.render(3000)[1000:])
+        spectrum, hz = np.abs(np.fft.rfft(x * np.hanning(len(x)))), np.fft.rfftfreq(len(x), 1.0 / dr.RATE)
+        felt = spectrum * np.array([dr.felt_weight(f) for f in hz])
+        return hz[np.argmax(felt)], {k: felt[np.argmin(np.abs(hz - fire * k))] for k in (0.25, 0.5, 1.0)}
+    assert lines(120.0)[0] == pytest.approx(120.0, abs=0.6)                    # 1:1 with the rpm
+    assert lines(450.0)[0] == pytest.approx(225.0, abs=0.6)                    # the firing order is over the band: the order under it leads
+    low, high = lines(190.0)[1], lines(260.0)[1]                               # and the handover is the band's slope, not a switch
+    assert low[1.0] > low[0.5] > 0.2 * low[1.0] and high[1.0] > 0.5 * high[0.5]
+    assert all(k * 60.0 * 2.0 ** octave >= so.Source()._least for octave, _w in so.partials(60.0, 14.0) for k in (1.0,))
+    assert [k for k, _w in so.partials(60.0, 0.99 * 60.0 / 4)] == [-2, -1, 0, 1]      # nothing under the half crank order of a four
+
+
+def test_events_keep_the_telemetrys_proportions_and_the_limiter_cuts_the_engine():
+    for part, extra in (('slide', {}), ('road', {}), ('spin', {'v_spinning': 4.0}), ('lock', {})):
+        source = so.Source()
+        source.update(dict(PARTS, **dict(extra, **{part: 0.4})))
+        assert felt_level(source.render(3000)[1000:]) == pytest.approx(0.4 / so.LEVEL_FULL, rel=0.08), part
+    assert so.levels(dict(PARTS, engine=0.3, hz_fire=100.0, limit_gate=0.25))['engine'][0] == pytest.approx(0.075 / so.LEVEL_FULL)
+    assert so.levels(dict(PARTS, spin=0.4, v_spinning=4.0))['spin'][1] == pytest.approx(4.0 / ss.TREAD)       # the tread frequency
+    assert so.Source().render(50) == [0.0] * 50                               # nothing asked, nothing played
+
+
+def test_a_level_rises_and_falls_as_a_shaker_does():
+    source = so.Source()
+    source.update(dict(PARTS, engine=0.3, hz_fire=100.0))
+    source.render(int(so.ATTACK_S * dr.RATE))
+    assert source._now['engine'] == pytest.approx(0.3 / so.LEVEL_FULL * (1.0 - math.exp(-1.0)), rel=0.02)
+    source.render(500)
+    source.update(dict(PARTS, engine=0.0, hz_fire=100.0))
+    x = source.render(int(so.RELEASE_S * dr.RATE))
+    assert source._now['engine'] == pytest.approx(0.3 / so.LEVEL_FULL * math.exp(-1.0), rel=0.02) and max(abs(v) for v in x) > 0.0
+
+
+# -- the driver alone --
+
+def test_the_drivers_weighting_is_the_filter_it_reads_with():
+    assert dr.felt_weight(dr.REF_HZ) == pytest.approx(1.0) and dr.felt(100.0, dr.REF_HZ) == pytest.approx(ss.seat_felt(100.0, dr.REF_HZ))
+    assert all(dr.felt(1.0, hz) == pytest.approx(ss.seat_felt(1.0, hz), rel=0.14 if hz < 40.0 else 0.09) for hz in (20.0, 40.0, 80.0, 200.0, 300.0, 450.0))
+    assert dr.felt_mg(dr.felt(37.0, 120.0), 120.0) == pytest.approx(37.0)
+    analyser = dr.Analyser()
+    for hz in (25.0, 60.0, 180.0):
+        analyser.feed(list(tone(hz, 0.4)))
+        assert analyser.level == pytest.approx(0.4, rel=0.06)                  # the same level read at every frequency
+
+
+@pytest.mark.parametrize('hz', [150.0, 180.0, 200.0])
+def test_the_switch_alone_reproduces_a_tone_it_reaches(hz):
+    switch, _pad = rig(pad=False)
+    target, played, passes, drives = play(tone(hz, 0.4), switch, None)
+    row = [r for r in dr.reproduction(target[500:], played[500:]) if r[0] == 'all'][0]
+    assert max(passes[-1]['tones'], key=lambda tone: tone[1])[0] == pytest.approx(hz, abs=1.0)      # the tone at its own frequency
+    assert min(tone[1] for tone in passes[-1]['tones']) < 0.05 * max(tone[1] for tone in passes[-1]['tones'])   # and no second one made up
+    assert abs(row[3]) < (1.0 if hz == 180.0 else 6.0)                         # 1:1 at its best, to scale off it
+    assert max(max(side[1], side[3]) for d in drives for side in d[:2]) <= 0.9 + 1e-9
+
+
+def test_with_a_pad_the_whole_level_is_reproduced_and_the_switch_keeps_the_pitch():
+    switch, pad = rig()
+    for hz, level in ((33.0, 0.3), (120.0, 0.5), (180.0, 0.5)):
+        target, played, passes, _drives = play(tone(hz, level), switch, pad)
+        rows = dr.reproduction(target[500:], played[500:])
+        assert abs(rows[-1][3]) < 0.5, hz                                       # the felt power, within half a dB
+        assert passes[-1]['target'] == pytest.approx(dr.Driver(switch, pad).volume(level), rel=0.05)
+    assert passes[-1]['tones'][1][0] == pytest.approx(180.0, abs=1.0) or passes[-1]['tones'][0][0] == pytest.approx(180.0, abs=1.0)
+    assert max(passes[-1]['switch']) > 0.0 and passes[-1]['pad'] > 0.0
+
+
+def test_two_tones_are_found_and_keep_their_proportion():
+    switch, _pad = rig(pad=False)
+    _t, _p, passes, _d = play(tone(100.0, 0.2) + tone(180.0, 0.4), switch, None)
+    tones = sorted(passes[-1]['tones'])
+    assert [hz for hz, _a in tones] == pytest.approx([100.0, 180.0], abs=1.5)
+    assert tones[1][1] / tones[0][1] == pytest.approx(2.0, rel=0.2)            # asked in the waveform's own proportion (the weaker tone reads a little of the stronger)
+    last = passes[-1]
+    played = {180 if abs(hz - 180.0) < 3.0 else 100: (asked, got) for (hz, asked), got in zip(last['tones'], last['switch'])}
+    assert played[180][1] == pytest.approx(played[180][0], rel=0.02)           # the tone the Switch reaches is played 1:1
+    assert 0.0 < played[100][1] < played[100][0]                               # the one it does not reach as far as its share of the range goes
+    assert last['left'][1] + last['left'][3] <= 0.9 + 1e-9                     # together inside the actuator's range
+    _t, _p, loud, _d = play(tone(95.0, 0.5) + tone(135.0, 0.5), switch, None)
+    left = loud[-1]['left']
+    assert left[1] + left[3] == pytest.approx(0.9, rel=0.02) and left[1] == pytest.approx(left[3], rel=0.25)       # over the range: both scaled alike (the left alone plays 135 Hz, where the two cancel, so its amplitudes are compared)
+
+
+def test_where_the_sides_cancel_one_plays_alone_and_the_handover_is_a_crossfade():
+    switch, _pad = rig(pad=False)
+    assert switch.best(180.0) == 'both' and switch.best(127.0) in ('left', 'right')
+    assert switch.gains(127.0)[2] < -0.9 and switch.gains(180.0)[2] == pytest.approx(1.0)
+    _t, _p, passes, _d = play(np.concatenate([tone(180.0, 0.4, 1.0), tone(127.0, 0.4, 1.0)]), switch, None)
+    def amps(p):
+        band = 1 if p['left'][1] + p['right'][1] >= p['left'][3] + p['right'][3] else 3
+        return p['left'][band], p['right'][band]
+    assert min(amps(passes[-1])) == 0.0 and max(amps(passes[-1])) > 0.0
+    weights = [min(amps(p)) / max(max(amps(p)), 1e-9) for p in passes[200:240]]
+    assert any(0.05 < w < 0.95 for w in weights)                                # a fade, not a step
+
+
+def test_silence_in_is_silence_out_and_an_onset_is_followed_quickly():
+    switch, pad = rig()
+    x = np.concatenate([np.zeros(500), tone(170.0, 0.5, 0.5), np.zeros(500)])
+    _t, _p, passes, drives = play(x, switch, pad)
+    assert all(d[2] == 0.0 and d[3] == 0.0 and max(d[0][1], d[0][3], d[1][1], d[1][3]) == 0.0 for d in drives[:100])
+    top = max(max(p['switch']) for p in passes[100:200])
+    rise = next(i for i, p in enumerate(passes[100:200]) if max(p['switch']) >= 0.5 * top)
+    assert rise * 5 <= 50                                                       # ms to half of the Switch's level
+    assert passes[-1]['target'] < 0.02 * max(p['target'] for p in passes) and drives[-1][2] == 0.0
+
+
+def test_one_limiter_for_everything():
+    driver = dr.Driver(*rig())
+    floor = dr.felt(100.0, dr.REF_HZ)
+    assert driver.volume(0.0) == 0.0 and driver.volume(dr.ONSET) == pytest.approx(floor + (driver.capacity - floor) * dr.ONSET)
+    assert driver.volume(0.5) == pytest.approx(floor + (driver.capacity - floor) * 0.5)
+    assert driver.volume(1.0) < driver.capacity and driver.volume(5.0) == pytest.approx(driver.capacity, rel=1e-3)   # a source over its scale is rounded, never clipped
+    assert all(driver.volume(a) < driver.volume(b) for a, b in zip((0.01, 0.2, 0.8, 1.0), (0.2, 0.8, 1.0, 2.0)))
+    assert dr.Driver(rig(pad=False)[0], None).volume(0.5) == pytest.approx(0.5 * dr.Driver(rig(pad=False)[0], None).capacity)
+
+
+def test_the_pads_motors_from_the_felt_level():
+    pad, on = dr.PadModel(CURVES, SPEEDS, 55.0), [False, False]
+    floor, weak = pad.strong[0][1], pad.weak
+    assert pad.drive(0.2 * weak[0][1], on) == (0.0, 0.0)
+    strong, low = pad.drive(weak[0][1] * 1.1, on)
+    assert strong == 0.0 and ss.WEAK_MIN <= low <= 1.0                          # under the strong motor's floor the weak motor, in its top quarter
+    strong, low = pad.drive(floor * 1.5, on)
+    assert low == 0.0 and pad.felt(strong) == pytest.approx(floor * 1.5, rel=0.02)
+    start = math.sqrt(weak[-1][1] * floor)
+    assert pad.drive(start * 0.9, on)[0] == pytest.approx(CURVES[0][0][0]) and pad.drive(start * 0.8, on)[0] == 0.0     # it keeps playing a little under where it starts
+    assert pad.drive(1e9, on)[0] == 1.0
+
+
+def test_the_change_of_system_is_a_crossfade():
+    old, new = (160.0, 0.4, 320.0, 0.2), (100.0, 0.6, 180.0, 0.3)
+    assert dr.blend_sides(old, new, 0.0) == old and dr.blend_sides(old, new, 1.0) == new
+    assert dr.blend_sides(old, new, 0.25) == (160.0, 0.2, 320.0, 0.1) and dr.blend_sides(old, new, 0.75) == (100.0, 0.3, 180.0, 0.15)
+    assert dr.blend_sides(old, new, 0.5)[1] == 0.0                              # two systems' tones never play in one tone together
+    assert dr.blend_magnitudes((0.8, 0.0), (0.4, 0.8), 0.5, (0.38, 0.75)) == pytest.approx([0.6, 0.75])   # (a motor on its way in plays at its start from half of it)
+    assert dr.blend_magnitudes((0.0, 0.0), (0.5, 0.0), 0.5, (0.38, 0.75))[0] == pytest.approx(0.38)      # a motor cannot turn under its start
+
+
+# -- the stage in the loop --
+
+def _pad(curves=CURVES, speeds=SPEEDS):
+    return types.SimpleNamespace(curves=curves, speeds=speeds, weak_hz=55.0, starts=(0.4, 0.75))
+
+
+def test_the_stage_fades_in_and_out_and_stays_motor_driven_without_a_calibration():
+    from oversteer.seat_shaker_process import SonicStage
+    stage, law, pads = SonicStage(), Law(), {'pad:': _pad()}
+    parts = dict(PARTS, engine=0.3, hz_fire=150.0, hz=150.0)
+    assert stage.step('motor', parts, 5, 80.0, law, True, pads, {}) == 0.0 and stage.out is None
+    xs = [stage.step('sonic', parts, 5, 80.0, law, True, pads, {}) for _ in range(100)]
+    assert xs[0] == pytest.approx(0.005 / so.SYSTEM_FADE_S) and xs[-1] == 1.0 and all(b >= a for a, b in zip(xs, xs[1:]))
+    motor = ((160.0, 0.5, 320.0, 0.0),) * 2
+    left, right = stage.sides(*motor)
+    assert left != motor[0] and min(abs(left[0] - 150.0), abs(left[2] - 150.0)) < 2.0 and 0.0 < left[1] + left[3] <= 0.9
+    m = stage.magnitudes('pad:', pads['pad:'], [0.9, 0.9], 1.0)
+    assert m[0] >= 0.4 and m[1] in (0.0,) or m[1] >= ss.WEAK_MIN
+    assert stage.magnitudes('hd', pads['pad:'], [0.3, 0.2], 1.0) == [0.3, 0.2]            # an output it does not model is left alone
+    back = [stage.step('motor', parts, 5, 80.0, law, True, pads, {}) for _ in range(100)]
+    assert back[0] < 1.0 and back[-1] == 0.0 and stage.sides(*motor) == motor
+    bare = SonicStage()
+    assert [bare.step('sonic', parts, 5, 80.0, law, True, {'pad:': _pad(curves=(None, None))}, {}) for _ in range(3)] == [0.0] * 3 and bare.why
+    assert SonicStage().step('sonic', parts, 5, 80.0, None, True, {}, {}) == 0.0                        # a Switch without its law
+    assert bare.sides(*motor) == motor and bare.magnitudes('pad:', _pad(), [0.5, 0.0], 1.0) == [0.5, 0.0]
+
+
+def test_the_process_is_told_the_system_once():
+    from oversteer.seat_shaker_process import ShakerProcess
+    process, sent = ShakerProcess(), []
+    process._send = sent.append
+    process.set_system('sonic')
+    process.set_system('sonic')
+    process.set_system('nonsense')
+    assert sent == [('sys', 'sonic'), ('sys', 'motor')]
+
+
+# -- the setting --
+
+def test_old_profiles_play_motor_driven_and_each_system_keeps_its_levels(tmp_path):
+    from oversteer.model import Model
+    store = str(tmp_path / 'seat_shaker.ini')
+    old = Model.shaker_store, Model.shaker_global
+    try:
+        with open(store, 'w') as f:                                             # a store written before the choice existed
+            f.write("[DEFAULT]\nseat_shaker = 1\nseat_shaker_engine = 70\nseat_shaker_traction = 60\n")
+        Model.load_shaker_store(store)
+        model = Model.__new__(Model)
+        model.data, model.ui = {'seat_shaker': None}, None                      # and a profile without the keys
+        assert model.get_seat_shaker_system() == 'motor' and model.get_seat_shaker_engine() == 70
+        assert {'seat_shaker_system', 'seat_shaker_sonic_engine', 'seat_shaker_sonic_traction'} <= set(Model.SHAKER_KEYS)
+        model.set_seat_shaker_system('sonic')
+        assert (model.get_seat_shaker_engine(), model.get_seat_shaker_traction()) == (100, 100)      # its own, at the default
+        model.set_seat_shaker_engine(85)
+        model.set_seat_shaker_traction(40)
+        model.set_seat_shaker_system('motor')
+        assert (model.get_seat_shaker_engine(), model.get_seat_shaker_traction()) == (70, 60)
+        model.set_seat_shaker_system('other')
+        assert model.get_seat_shaker_system() == 'motor'
+        model.set_seat_shaker_system('sonic')
+        Model.load_shaker_store(store)                                          # it was saved
+        fresh = Model.__new__(Model)
+        fresh.data, fresh.ui = {'seat_shaker': None}, None
+        assert fresh.get_seat_shaker_system() == 'sonic' and (fresh.get_seat_shaker_engine(), fresh.get_seat_shaker_traction()) == (85, 40)
+        fresh.data['seat_shaker_system'] = 'motor'                              # a profile's own choice wins over the app-wide one
+        assert fresh.get_seat_shaker_engine() == 70
+    finally:
+        Model.shaker_store, Model.shaker_global = old
+
+
+# -- the output loop itself --
+
+def _loop(monkeypatch, system, law):
+    """The process's loop with a Switch (a fake output), 6000 rpm at full throttle, the system asked for after 0.3 s: its sets and the trace."""
+    from oversteer import seat_shaker_process as sp
+    from tests import test_seat_shaker_hd as th
+    opened, rows = [], []
+
+    def hd_opener(candidate, opener):
+        opened.append(th.FakeHd(candidate))
+        return opened[-1]
+    monkeypatch.setattr(sp, 'node_ids', lambda path: ('057e', '2009', 'unit'))
+    monkeypatch.setattr(sp, '_calibration', lambda ids, uniq: {'kind': 'hd'} if law is not None else None)
+    monkeypatch.setattr(sp, 'engine_law', lambda item, log=None, split=None: law)
+    trace = types.SimpleNamespace(row=lambda now, parts, split, pads, side, scale: rows.append((parts.get('sonic'), side)), close=lambda: None)
+    th._run_child(monkeypatch, [(0.3, th.HD_ON, th.S), (1.0, ('sys', system), th.S)], opener=lambda path: None, hd_opener=hd_opener,
+                  hd_finder=lambda device: th.RAW, trace=trace)
+    return opened[0], rows
+
+
+def _law():
+    from oversteer import seat_shaker_engine as eng
+    rows = tuple((hz, 120.0 / (1.0 + ((hz - 180.0) / 45.0) ** 2) + 4.0) for hz in (41.0, 60.0, 90.0, 120.0, 150.0, 180.0, 220.0, 300.0))
+    return eng.EngineLaw({'both': tuple((hz, 2.0 * g) for hz, g in rows), 'left': rows, 'right': rows}, feel_mg=10.0)
+
+
+def test_the_loop_crossfades_to_sonic_target_and_every_set_stays_in_range(monkeypatch):
+    out, rows = _loop(monkeypatch, 'sonic', _law())
+    xs = [x for x, _side in rows]
+    assert xs[0] == 0.0 and xs[-1] == 1.0 and all(b >= a for a, b in zip(xs, xs[1:]))        # Motor driven, the fade, Sonic target
+    assert 0.25 < sum(0.0 < x < 1.0 for x in xs) * 0.005 < 0.6                                # about SYSTEM_FADE_S of passes
+    sides = [s for left, right, _now in out.sets for s in (left, right) if s is not None]
+    assert sides and all(0.0 <= s[1] <= 1.0 and 0.0 <= s[3] <= 1.0 and s[1] + s[3] <= 1.0 + 1e-6 for s in sides)
+    last = out.sets[-1][0]
+    assert min(abs(last[0] - 200.0), abs(last[2] - 200.0), abs(last[0] - 100.0), abs(last[2] - 100.0)) < 3.0 and last[1] + last[3] > 0.0    # the firing order or the one under it
+    assert out.closed
+
+
+def test_the_loop_stays_motor_driven_where_the_switch_has_no_calibration(monkeypatch):
+    out, rows = _loop(monkeypatch, 'sonic', None)
+    assert all(x == 0.0 for x, _side in rows) and out.sets and any(left is not None and left[1] > 0.0 for left, _right, _now in out.sets)

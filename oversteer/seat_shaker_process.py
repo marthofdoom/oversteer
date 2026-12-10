@@ -276,6 +276,74 @@ def _fill(m, pad, share):
 PRESERVED = 0.03                # a delivered vibration within this share of the one asked for counts as made up in full
 
 
+def _cal_gain(item):
+    """What a calibration's curves are times the seat's mg (its conditions' gain; 1 where none)."""
+    try:
+        return float(((item or {}).get('conditions') or {}).get('gain') or 1.0)
+    except (TypeError, ValueError, AttributeError):
+        return 1.0
+
+
+def _weak_hz(item):
+    """A calibrated pad's weak motor's speed at full (Hz), None where not measured."""
+    try:
+        return float(_cal._motor(item, 1)['full']['hz']) or None
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return None
+
+
+class SonicStage:
+    """The Sonic target system inside the output loop (seat_shaker_sonic.System): built for the outputs that are open, and built again
+    when they change. It plays only where EVERY open output has a model (a calibrated pad, a Switch with its engine law): otherwise
+    the loop stays Motor driven and `why` says so. `x` is the crossfade, 0 (Motor driven) to 1 (Sonic target)."""
+
+    def __init__(self):
+        self.x, self.key, self.system, self.models, self.why, self.out = 0.0, None, None, {}, None, None
+
+    def step(self, wanted, parts, n, split, law, hd_open, pads, strengths):
+        """One pass: the crossfade moved toward `wanted` ('sonic' or 'motor'), the system stepped while any of it plays. Returns x."""
+        from . import seat_shaker_sonic as sonic
+        key = (id(law) if hd_open else None, tuple(sorted((pid, id(pad)) for pid, pad in pads.items())))
+        if wanted == 'sonic' and key != self.key:
+            self.key, self.system, self.why = key, None, None
+            self.models = {pid: sonic.driver.pad_model(pad) for pid, pad in pads.items() if pid != 'hd'}
+            if 'hd' in pads or (hd_open and law is None) or any(m is None for m in self.models.values()) or not (hd_open or pads):
+                self.why = "an output that plays has no calibration to model it by"
+            else:
+                first = next(iter(self.models.values()), None)
+                gain = next((getattr(pad, 'gain', None) or 1.0 for pid, pad in pads.items() if pid != 'hd'), 1.0)
+                self.system = sonic.System(law if hd_open else None, first, law.feel_mg if hd_open else ss.FEEL_MG / gain)
+                self.why = None if self.system.usable else "the calibration gives the outputs no range"
+            if self.why:
+                self.system = None
+                logging.info("Seat shaker: Sonic target cannot play here (%s): Motor driven plays", self.why)
+            else:
+                logging.info("Seat shaker: Sonic target plays (the rig's most %.1f mm/s felt)", self.system.driver.capacity)
+        goal = 1.0 if wanted == 'sonic' and self.system is not None and key == self.key else 0.0
+        step = n / ss.RATE / sonic.SYSTEM_FADE_S
+        self.x += min(max(goal - self.x, -step), step)
+        self.out = self.system.step(parts, n, split, (1.0, strengths.get('hd', 1.0))) if self.system is not None and (self.x > 0.0 or goal > 0.0) else None
+        if self.out is None:
+            self.x = 0.0
+        return self.x
+
+    def sides(self, left, right):
+        """The Switch's sides through the crossfade."""
+        from .seat_shaker_driver import blend_sides
+        if self.out is None or self.x <= 0.0:
+            return left, right
+        return blend_sides(left, self.out['left'], self.x), blend_sides(right, self.out['right'], self.x)
+
+    def magnitudes(self, pid, pad, m, scale):
+        """A pad's (strong, weak) through the crossfade (`scale`: this output's strength); the weak motor's rule kept (0 or WEAK_MIN up)."""
+        from .seat_shaker_driver import blend_magnitudes
+        if self.out is None or self.x <= 0.0 or pid not in self.models:
+            return m
+        own = self.system.magnitudes(pid, self.models[pid], scale)
+        out = blend_magnitudes(m, own, self.x, (pad.starts[0], ss.WEAK_MIN))
+        return [out[0], out[1] if out[1] >= ss.WEAK_MIN else 0.0]
+
+
 def rig_slope(pads):
     """The slope of the response curve's line for every actuator playing (ss.feel_slope): the strongest calibrated
     motor's among all the pads open. None with none (the Switch alone plays its own line per frequency: its range is
@@ -646,6 +714,8 @@ class PadOutput:
         # (a voice coil played through FF_RUMBLE has no speed that goes with its magnitude: hand_back)
         self.kind = _cal.device_info(self.ids[0], self.ids[1])['kind'] if self.ids else 'erm'
         self.speeds = _cal.erm_speeds(item)                  # the strong motor's speed per magnitude (hand_back)
+        self.weak_hz = _weak_hz(item)                        # the weak motor's speed at full (Sonic target's model of it)
+        self.gain = _cal_gain(item)                          # what its curves are times the seat's mg (a seated calibration's are 10 x: its feel level is 10 mg)
         self.far = _cal.erm_far(item)                        # what the Switch's sensor sees of each motor (HdWatch)
         self.shared = [0, 0, 0.0]                            # passes a guard held a motor, those made up in full, the shortfalls' sum
         self.curves = _cal.erm_curves(item)
@@ -780,6 +850,7 @@ class ShakerProcess:
         self._cfg = (False, None, 100, 100, 'controller', None, ('pad:',))
         self._channels = clean_channels()
         self._crossover = ss.SPLIT_HZ
+        self._system = 'motor'
         self._strengths = {}
         self._sock = None
         self._proc = None
@@ -827,6 +898,15 @@ class ShakerProcess:
                 return                                  # (apply_seat_shaker runs for every setting: send only a change)
             self._crossover = hz
             self._send(('xo', hz))
+
+    def set_system(self, system):
+        """The controller system, 'motor' (Motor driven) or 'sonic' (Sonic target, seat_shaker_sonic): live, a crossfade from one to the other."""
+        system = system if system in ('motor', 'sonic') else 'motor'
+        with self._lock:
+            if system == self._system:
+                return
+            self._system = system
+            self._send(('sys', system))
 
     def set_strengths(self, strengths):
         """Each pad and Switch output's strength ({output id: 0..1 or 0..100 %}): live, no restart."""
@@ -974,6 +1054,7 @@ class ShakerProcess:
             self._send(('cfg',) + self._cfg)
             self._send(('chan', self._channels))
             self._send(('xo', self._crossover))
+            self._send(('sys', self._system))
             self._send(('str', self._strengths))
         self.status = 'on'
         logging.info("Seat shaker: process %d started", proc.pid)
@@ -1216,6 +1297,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     channels = clean_channels()                       # the audio output's left and right (zone, strength)
     weak_drive = {}                                   # each pad's weak motor's drive state (WeakDrive)
     strengths, pad_on = {}, {}                        # each output's strength 0..1 (id -> share), the pads' motors' hysteresis
+    system, sonic_stage = 'motor', SonicStage()        # the controller system asked for ('motor', 'sonic'); Sonic target's stage and its crossfade
     crossover, split_now, xo_mapper = ss.SPLIT_HZ, ss.SPLIT_HZ, None          # the pad/Switch crossover (Hz) and the pad mapper split there
     enabled, device, output, audio_device, outputs = False, None, 'controller', None, ('pad:',)
     engine = traction = 100
@@ -1266,6 +1348,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     running = getattr(frame, 'running', None) is not False
                 elif message[0] == 'str':
                     strengths = {k: min(max(float(v), 0.0), 1.0) for k, v in dict(message[1]).items()}     # (shares)
+                elif message[0] == 'sys':
+                    system = message[1] if message[1] in ('motor', 'sonic') else 'motor'      # (the loop crossfades to it)
                 elif message[0] == 'xo':
                     crossover = clean_crossover(message[1])      # (the split glides to it, the filters' state kept: no dropout)
                 elif message[0] == 'chan':
@@ -1487,6 +1571,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             if xo_mapper is not None:
                 xo_mapper.cap = cap
             slope = rig_slope(pads.values())                 # one line for every actuator: the same amplitude, the same vibration
+            sonic_x = sonic_stage.step(system, synth.parts, n, split_now, hd_mapper.law if hd is not None and hd_mapper is not None else None, hd is not None, pads, strengths)
             left = right = side = None                       # the Switch's two sides (left, right: bands: (low Hz, amplitude, high Hz, amplitude) or None); the one the watch and the log read
             asked = (0.0, 0.0)                               # the levels the mapper asked of each side (for the guards)
             back, far = 0.0, 0.0                             # what its watch took off (share of a pad's strong motor); the pads' part at its sensor
@@ -1495,6 +1580,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 if hd_mapper.law is not None:
                     hd_mapper.law.slope = slope or hd_mapper.law.own_slope
                 left, right = hd_mapper.bands(synth.parts, now, hd_route, split_now, strengths.get('hd', 1.0))
+                left, right = sonic_stage.sides(left, right)             # (Sonic target's, through the crossfade; every guard below acts on it alike)
                 asked = (side_level(left), side_level(right))
                 if hd_guards is not None:                    # (held under each guard's ceiling here; what is really sent is accounted below)
                     left, right = (clamp_side(g, x) for g, x in zip(hd_guards, (left, right)))
@@ -1528,10 +1614,11 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                             hd_mapper.pad_ratio = ss.delivered_amplitude(m[0], pad.starts[0], pad.curves[0], slope, pad.feel, pad.knee, pad.xmax) / (a[0] * scale)
                         elif hd_mapper is not None:
                             hd_mapper.pad_ratio = 0.0
+                    m = sonic_stage.magnitudes(pid, pad, m, scale)          # (Sonic target's, through the crossfade; the kick, the guards and the sharing below act on it alike)
                     m = [k.step(v, now) if k else v for k, v in zip(getattr(pad, 'kicks', None) or (None, None), m)]
                     on[:] = [v > 0.0 for v in m]
                     if pid != 'hd':                      # the limiter's cut gates the pad's ENGINE share of the magnitude sent; its events (spin, slides) play through it
-                        m[0] *= 1.0 - (1.0 - synth.parts.get('limit_gate', 1.0)) * synth.pad_engine_share
+                        m[0] *= 1.0 - (1.0 - synth.parts.get('limit_gate', 1.0)) * synth.pad_engine_share * (1.0 - sonic_x)      # (Sonic target's source cuts its own engine)
                     if back > 0.0 and pad.transfer and pad.curves[0]:
                         m, back = hand_back(m, pad, back, side[0]), 0.0
                     # protection: what a motor's guard holds back goes to the other motor (share_load)
@@ -1590,7 +1677,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     hd, failed['hd'], synth.order_hook = None, now, None
                     reasons['hd'] = "Lost: {}.".format(e.strerror or e)
             if trace is not None:
-                trace.row(now, dict(synth.parts), split_now, sent, side if hd is not None else None, hd_scale)
+                trace.row(now, dict(synth.parts, sonic=sonic_x), split_now, sent, side if hd is not None else None, hd_scale)
     except (SystemExit, KeyboardInterrupt):
         pass
     finally:

@@ -3126,6 +3126,20 @@ function buildCs() {
     const out = state && state.settings && state.settings.seat_shaker_outputs;
     advice.hidden = !out || out.value.includes("audio") || !out.value.length;
   }}));
+  // the controller system: Motor driven (the mixer per motor) or Sonic target (a sound source into a speaker driver); each keeps its own levels
+  const sys = {key: "seat_shaker_system", root: el("div", null, "row")};
+  {
+    const select = document.createElement("select");
+    for (const [id, name] of [["motor", "Motor driven"], ["sonic", "Sonic target"]]) {
+      const option = document.createElement("option");
+      option.value = id; option.textContent = name; select.appendChild(option);
+    }
+    sys.root.title = "How the controllers are driven. Motor driven: each part of the vibration is mixed for each motor (the default). Sonic target: a sound source makes the waveform a bass shaker under the seat would play and a speaker driver has all the motors reproduce it together as one speaker. Changing it in a drive crossfades; each keeps its own engine and traction levels. Sonic target needs the outputs calibrated, and Motor driven plays where they are not.";
+    select.onchange = () => change("seat_shaker_system", select.value);
+    sys.root.appendChild(el("div", "Controller system", "row-h")); sys.root.appendChild(select);
+    sys.update = (spec) => { if (spec) { select.value = spec.value; select.disabled = spec.enabled === false; } };
+  }
+  shk.appendChild(reg(sys));
   shk.appendChild(reg(S("Engine level", percent, "The engine's vibration, 0 to 100 %.", "seat_shaker_engine")));
   shk.appendChild(reg(S("Traction level", percent, "The traction vibration, 0 to 100 %.", "seat_shaker_traction")));
   // the crossover between a rumble pad (below it) and the Switch controller (above it): only where both are ticked
