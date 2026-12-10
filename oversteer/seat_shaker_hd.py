@@ -890,10 +890,16 @@ class HdMapper:
             mode = law.mode_at(hz)
             both, held_both = law.amplitude('both', hz, mg)
             right, held_right = law.amplitude('right', hz, mg)
-            want_left = 0.0 if mode == 'right' else both * (1.0 if self.left_pin is None else self.left_pin)
-            left_want = min(want_left, law.cap('both', hz), AMP_CEILING)
-            lshare = left_want / both if both > 0.0 else 0.0                  # (the left's share of the engine: the right makes up what it does not play)
-            right_want = min(both * lshare + right * (1.0 - lshare), law.cap('right', hz), AMP_CEILING)
+            left, held_left = law.amplitude('left', hz, mg)
+            if mode == 'left' and self.left_pin is not None:                     # (a pinned left, the engine check's diagnostic, keeps the two ways it had)
+                mode = 'right'
+            if mode == 'left':                                                   # the left alone is the stronger where the two actuators partly cancel
+                left_want, right_want = min(left, law.cap('left', hz), AMP_CEILING), 0.0
+            else:
+                want_left = 0.0 if mode == 'right' else both * (1.0 if self.left_pin is None else self.left_pin)
+                left_want = min(want_left, law.cap('both', hz), AMP_CEILING)
+                lshare = left_want / both if both > 0.0 else 0.0                  # (the left's share of the engine: the right makes up what it does not play)
+                right_want = min(both * lshare + right * (1.0 - lshare), law.cap('right', hz), AMP_CEILING)
             wants = (left_want, right_want)
         # the events: per channel, (Hz, amplitude) for the left and the right; and the same at the pulse's peak (the room they take from the engine)
         high_left = high_right = None
@@ -963,7 +969,7 @@ class HdMapper:
             hz, mg = engine
             left_amp, right_amp = (max(w - y, 0.0) for w, y in zip(wants, yields))
             law.passes += 1
-            law.held += (held_right if wants[0] <= 0.5 * both else held_both)
+            law.held += (held_left if mode == 'left' else held_right if wants[0] <= 0.5 * both else held_both)
             gate = parts.get('limit_gate') or 1.0                             # (the limiter's cut gates what is SENT, after the felt mapping and the soft cap)
             right_low = (hz, right_amp * gate)
             left_low = (hz, left_amp * gate) if left_amp > 0.0 else None

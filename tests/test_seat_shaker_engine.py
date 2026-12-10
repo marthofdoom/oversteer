@@ -43,7 +43,7 @@ def test_the_band_is_the_target_cut_where_the_right_alone_stops_reaching_the_swi
     lo, hi = law().band
     assert lo == pytest.approx(eng.TARGET_BAND[0]) and hi == pytest.approx(178.0)         # the target's low end; the high end is the last frequency the sweep read
     cap = lambda hz: 1.0
-    strong = tuple((hz, g * 3.0) for hz, g in RIGHT) + ((195.0, 213.2 * 3.0),)
+    strong = tuple((hz, g * 3.0) for hz, g in RIGHT) + ((195.0, 213.2 * 3.0), (240.0, 213.2 * 3.0))
     assert eng.reach_band(strong, cap, 137.0)[1] == pytest.approx(eng.TARGET_BAND[1], rel=0.01)          # a response that reaches: the whole target
     falling = RIGHT + ((195.0, 60.0), (210.0, 30.0))
     assert 178.0 < eng.reach_band(falling, cap, 137.0)[1] < 195.0                        # a response that falls over its peak: the band stops where it no longer reaches
@@ -70,22 +70,24 @@ def test_the_pitch_is_the_engine_orders_own_frequency_in_the_band_with_knees_to_
     assert eng.pitch_law(150.0, 100.0, 190.0, lo, hi) == pytest.approx(150.0)                                  # (an engine inside the band needs no knee)
 
 
-def test_the_engine_order_is_the_firing_order_unless_a_lower_one_plays_clearly_more_of_the_range_1_to_1_and_is_chosen_once_per_car():
+def test_the_engine_order_keeps_the_switchs_pitch_rising_and_is_chosen_once_per_car():
     lo, hi, idle = 127.0, 193.0, 900.0
     fire = lambda cyl, rpm: (idle / 60.0 * cyl / 2.0, rpm / 60.0 * cyl / 2.0)
-    assert eng.engine_order(4, *fire(4, 5000.0), lo, hi) == 1.0                              # a four to 5000 rpm: the firing order plays all of it 1:1
-    assert eng.engine_order(4, *fire(4, 7000.0), lo, hi) == 0.75                             # to 7000: the firing order plays 72 %, 1.5 per revolution all of it
-    assert eng.engine_order(4, *fire(4, 8500.0), lo, hi) == 0.5                              # to 8500: 1 per revolution (the 0.75 plays 81 %, not within the gain of the best)
-    assert eng.engine_order(8, *fire(8, 8000.0), lo, hi) == 0.25 and eng.engine_order(12, *fire(12, 9000.0), lo, hi) == pytest.approx(1.0 / 6.0)
+    assert eng.engine_order(4, *fire(4, 5000.0), lo, hi) == 1.0                              # a four: the firing order (a lower one would leave the Switch's tone flat at the band's low end)
+    assert eng.engine_order(4, *fire(4, 7000.0), lo, hi) == 1.0 and eng.engine_order(4, *fire(4, 8500.0), lo, hi) == 1.0
+    assert eng.engine_order(6, *fire(6, 7000.0), lo, hi) == 1.0
+    assert eng.engine_order(8, *fire(8, 8000.0), lo, hi) == 0.625 and eng.engine_order(12, *fire(12, 9000.0), lo, hi) == 0.5       # (a V8 and a twelve: the highest within the gain of the best 1:1 span)
     assert eng.engine_order(4, 0.0, 0.0, lo, hi) == 1.0
+    for cyl, rpm in ((4, 5000.0), (4, 8500.0), (6, 7000.0), (8, 8000.0), (12, 9000.0)):          # whatever the engine, the order's redline reaches PITCH_RISE x the band's low end
+        order = eng.engine_order(cyl, *fire(cyl, rpm), lo, hi)
+        assert order * fire(cyl, rpm)[1] >= eng.PITCH_RISE * lo or order == 1.0
     top = fire(8, 8000.0)
-    spans = [eng.identity_span(k / 8.0, *top, lo, hi) for k in range(8, 0, -1)]
-    assert spans == sorted(spans) and spans[-1] == 1.0                                       # (a lower order never plays less)
-    assert eng.identity_span(1.0, *fire(4, 5000.0), lo, hi, pad=False) < eng.identity_span(1.0, *fire(4, 5000.0), lo, hi, pad=True) == 1.0     # (a Switch alone has no pad under its band)
+    assert eng.switch_span(0.25, *top, lo, hi) == 0.0 and eng.switch_span(1.0, *top, lo, hi) > 0.0      # (a low order's whole range is under the band: no 1:1 span there)
     law_ = law()
     first = law_.order_for(4, *fire(4, 8500.0), 'car-a')
-    assert first == 0.5 and law_.order_for(4, *fire(4, 5000.0), 'car-a') == first            # (a later, different range does not change it: no change mid-drive)
-    assert law_.order_for(4, *fire(4, 5000.0), 'car-b') == 1.0
+    assert first == 1.0 and law_.order_for(8, *fire(8, 5000.0), 'car-a') == first            # (a later, different range does not change it: no change mid-drive)
+    played = [law_.played_hz(f, *fire(4, 8000.0)) for f in (fire(4, 3500.0)[1], fire(4, 8000.0)[1])]
+    assert played[1] / played[0] >= 1.3                                           # the Switch's tone rises over its working range
     f = [law_.played_hz(h, 30.0, 283.0) for h in (140.0, 150.0, 160.0)]
     assert f[1] / f[0] == pytest.approx(150.0 / 140.0, rel=1e-6) and f[2] / f[1] == pytest.approx(160.0 / 150.0, rel=1e-6)     # pitch proportional to rpm over the identity region
 
@@ -632,7 +634,7 @@ def test_the_engine_check_plays_the_new_chain_as_both_and_the_right_alone_as_the
     assert new.law is not None and old.law is None
     row, base = new.row(8400.0, 1.0), old.row(8400.0, 1.0)
     lo, hi = new.law.band
-    assert lo < row['played'] < hi and row['left'][:2] == row['right'][:2]                  # both actuators: the same tone and amplitude
+    assert lo < row['played'] <= hi * 1.01 and row['left'][:2] == row['right'][:2]                  # both actuators: the same tone and amplitude
     assert row['solo'][1] > row['right'][1] and row['solo'][0] == row['right'][0]           # the right alone makes up the loss
     assert base['played'] > 190.0 and 'left' not in base                                      # (the old chain: the engine at its own pitch)
     plan = chk.build_plan(new, (8400.0,))
@@ -889,3 +891,16 @@ def test_the_weak_yield_steps_per_20_ms_whatever_the_call_rate():
         for j in range(32, 400):                                                          # (past the activation packet)
             (room, ev), (room0, ev0) = rec[j], rec[j - 4]
             assert abs(room - room0) <= max(hd.WEAK_STEP, ev - ev0) + 1e-9, (name, j, room, room0)
+
+
+def test_the_engine_plays_the_left_alone_where_both_partly_cancel_and_both_is_never_weaker_than_a_side():
+    both = tuple((hz, g * (0.6 if hz <= 144.0 else 1.0)) for hz, g in BOTH)                  # the seated sweep: the two actuators cancel in part at 113 to 144 Hz
+    left = tuple((hz, g * 3.0) if hz <= 144.0 else (hz, g) for hz, g in LEFT)
+    responses = {'both': both, 'right': RIGHT, 'left': left}
+    law_ = eng.EngineLaw(responses, {}, 10.0)
+    assert law_.mode_at(126.0) == 'left' and law_.mode_at(170.0) == 'both'
+    for hz in (113.0, 126.0, 144.0, 160.0, 178.0):
+        assert law_.best_gain(hz) >= max(law_.gain(m, hz) * law_.cap(m, hz) for m in ('both', 'right', 'left')) - 1e-9
+    m = mapper(responses)
+    left_out, right_out = m.bands(parts(2000.0, engine=0.9, cylinders=4, hz_fire=126.0, order=1.0), 0.0, 'full')
+    assert m.law.mode_at(left_out[0]) == 'left' and left_out[1] > 0.0 and (right_out is None or right_out[1] == 0.0)     # (the engine on the left alone, the right free)

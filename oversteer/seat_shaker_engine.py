@@ -34,12 +34,14 @@ import math
 
 from . import seat_shaker as ss
 
-TARGET_BAND = (127.0, 195.0)     # Hz: the band the engine is played in where the actuators allow it (a choice: 1.5 x from low to high, over the 113 Hz where the seat starts to feel the tone)
+TARGET_BAND = (127.0, 230.0)     # Hz: the band the engine is played in where the actuators allow it (a choice: 1.5 x from low to high, over the 113 Hz where the seat starts to feel the tone)
 BAND_FELT = 1.1                  # mm/s: the engine's felt level at full load (docs/seat-shaker.md, the engine sweep) the right actuator alone must reach, times the Switch's share
 BAND_REACH = 0.9                 # the share of that it must reach for a frequency to be in the band
+BOTH_BIAS = 1.1                  # a side alone is played over both only where it feels this much more (no flapping where the two are close)
 BAND_STEPS = 200                 # the frequencies checked along the band (log spaced)
 BAND_MIN_RATIO = 1.1             # a band narrower than this (hi / lo) is no band: the engine keeps its true pitch there
 KNEE = 1.1                       # the identity region is [lo x KNEE, hi / KNEE]; the knees' compression is spent in the KNEE beyond each end
+PITCH_RISE = 1.4                 # the Switch's played pitch must rise at least this over its working range (the redline of the chosen order reaches this x the band's low end)
 ORDER_GAIN = 0.10                # a lower engine order is taken only when it plays this much more of the rpm range 1:1 than the firing order (the highest within it of the best)
 EVENT_ATTACK_S = 0.015          # s over which the engine gives way to an event's strength (the event itself plays at once)
 EVENT_RELEASE_S = 0.05           # s over which the engine takes back the room an event leaves (the yield's release; its attack is EVENT_ATTACK_S)
@@ -116,16 +118,29 @@ def identity_span(order, hz_idle, hz_top, lo, hi, pad=True, knee=KNEE):
     return max(f1 - f0, 0.0) / (hz_top - hz_idle)
 
 
-def engine_order(cylinders, hz_idle, hz_top, lo, hi, pad=True, gain=ORDER_GAIN):
-    """The multiplier on the firing frequency of the engine order played by BOTH actuators (chosen once per car): the true firing order (1) unless a lower real order (k / 2 per
-    revolution, k = cylinders - 1 down to 1, so k / cylinders) plays at least `gain` more of the rpm range 1:1 (identity_span); then the highest order within `gain` of the
-    best span. 1 where no range is known."""
+def switch_span(order, hz_idle, hz_top, lo, hi, knee=KNEE):
+    """The share of the rpm range (uniform in rpm) over which the Switch plays the engine order `order` 1:1: the order's own frequency inside the identity region [lo x knee, hi / knee]
+    (the pad plays what is under it, true; where the Switch's tone is clamped at `lo` its pitch does not read, so that is not counted)."""
+    if not (hz_top > hz_idle > 0.0 and order > 0.0):
+        return 0.0
+    f0 = max(hz_idle, lo * knee / order)
+    f1 = min(hz_top, hi / knee / order)
+    return max(f1 - f0, 0.0) / (hz_top - hz_idle)
+
+
+def engine_order(cylinders, hz_idle, hz_top, lo, hi, pad=True, gain=ORDER_GAIN, rise=PITCH_RISE):
+    """The multiplier on the firing frequency of the engine order played by BOTH actuators (chosen once per car): among the real orders (k / 2 per revolution, k = cylinders down to 1, so
+    k / cylinders) the ones whose redline reaches `rise` x the band's low end (the Switch's tone then rises that much over its working range: a lower order puts the whole range under the band,
+    where the tone sits flat at `lo` and the revs do not read), the highest whose 1:1 span in the band (switch_span) is within `gain` of the best. 1 where no range is known or none reaches."""
     if not (hz_top > hz_idle > 0.0 and cylinders >= 1):
         return 1.0
     orders = [k / cylinders for k in range(int(cylinders), 0, -1)]
-    spans = [identity_span(o, hz_idle, hz_top, lo, hi, pad) for o in orders]
-    best = max(spans)
-    return next(o for o, sp in zip(orders, spans) if sp >= best - gain)
+    reaching = [o for o in orders if o * hz_top >= rise * lo and min(hi, o * hz_top) >= rise * lo]
+    if not reaching:
+        return 1.0
+    spans = {o: switch_span(o, hz_idle, hz_top, lo, hi) for o in reaching}
+    best = max(spans.values())
+    return next(o for o in reaching if spans[o] >= best - gain)
 
 
 def _knee_scale(span, drop):
@@ -181,9 +196,14 @@ class EngineLaw:
         self.held = self.passes = 0                          # engine passes and those where the band could not reach the level asked (soft-capped)
         self.limit_hz = self.responses['both'][-1][0] if 'both' in self.responses else None
 
+    def _best_table(self):
+        """The strongest way of playing's response ((Hz, mg at the body at the cap), rising) over every frequency any mode was measured at (mode_at at each)."""
+        hzs = sorted({hz for rows in self.responses.values() for hz, _g in rows})
+        return tuple((hz, self.best_gain(hz)) for hz in hzs) if 'both' in self.responses else ()
+
     def _band(self):
-        mode = 'right' if 'right' in self.responses else 'both'
-        return reach_band(self.responses.get(mode), lambda hz: self.cap(mode, hz), self.split) if mode in self.responses else None
+        table = self._best_table()
+        return reach_band(table, lambda hz: 1.0, self.split) if len(table) >= 2 else None
 
     def set_split(self, split):
         """Follow the pad/Switch crossover (it glides): the band and the onset are laid out again once it has moved by 2 %."""
@@ -192,10 +212,9 @@ class EngineLaw:
             self.band = self._band() or self.band
 
     def reach(self, hz):
-        """How far the right actuator alone, at its ceiling, reaches the engine's felt level at the tone `hz`, 0..1 (reach_ratio): the Switch's share of the engine cannot be
+        """How far the strongest way of playing (mode_at), at its ceiling, reaches the engine's felt level at the tone `hz`, 0..1 (reach_ratio): the Switch's share of the engine cannot be
         more than this where a pad can carry the rest."""
-        mode = 'right' if 'right' in self.responses else 'both'
-        return reach_ratio(self.responses[mode], lambda f: self.cap(mode, f), hz)
+        return min(ss.seat_felt(self.best_gain(hz), hz) / (BAND_REACH * BAND_FELT), 1.0)
 
     @property
     def usable(self):
@@ -227,16 +246,23 @@ class EngineLaw:
                 self._order.pop(next(iter(self._order)))
             if log is not None:
                 log.info("Seat shaker: engine order %.3g x the firing order (%.3g per revolution) for this car (%d cylinders, %.0f to %.0f Hz firing), %.0f %% of its rpm range played "
-                         "1:1 across the pad and the Switch (the firing order alone: %.0f %%)", order, order * cylinders / 2.0, cylinders, hz_idle, hz_top,
-                         100.0 * identity_span(order, hz_idle, hz_top, lo, hi, pad), 100.0 * identity_span(1.0, hz_idle, hz_top, lo, hi, pad))
+                         "1:1 by the Switch (the firing order alone: %.0f %%), its tone rising %.2g x over the working range", order, order * cylinders / 2.0, cylinders, hz_idle, hz_top,
+                         100.0 * switch_span(order, hz_idle, hz_top, lo, hi), 100.0 * switch_span(1.0, hz_idle, hz_top, lo, hi),
+                         pitch_law(order * hz_top, order * hz_idle, order * hz_top, lo, hi) / pitch_law(max(order * hz_idle, lo), order * hz_idle, order * hz_top, lo, hi))
         return self._order[key]
 
     def mode_at(self, hz):
-        """Which way of playing gives more felt level at `hz` for the same per-actuator amplitude: 'both' (on both actuators) or 'right'. (The sweep's
-        'both' reading is each actuator at that amplitude together: where it is under the right alone, the two partly cancel.)"""
-        if 'right' in self.responses and self.gain('right', hz) * self.cap('right', hz) > self.gain('both', hz) * self.cap('both', hz):
-            return 'right'
-        return 'both'
+        """Which way of playing gives the most felt level at `hz` for the same per-actuator amplitude: 'both' (on both actuators), 'right' or 'left' alone. (The sweep's 'both' reading is each
+        actuator at that amplitude together: where it is under either one alone, the two partly cancel, as the seated sweep measured at 113 to 144 Hz, left 53 mg, both 36 at 126 Hz.) 'both' keeps
+        a tie, and a side alone must beat it by BOTH_BIAS."""
+        both = self.gain('both', hz) * self.cap('both', hz)
+        sides = {name: self.gain(name, hz) * self.cap(name, hz) for name in ('left', 'right') if name in self.responses}
+        side = max(sides, key=sides.get, default=None)
+        return side if side is not None and sides[side] > both * BOTH_BIAS else 'both'
+
+    def best_gain(self, hz):
+        """mg per unit of amplitude (at the cap) of the strongest way of playing at `hz` (mode_at)."""
+        return max(self.gain(m, hz) * self.cap(m, hz) for m in ('both', 'right', 'left') if m in self.responses)
 
     def wanted_mg(self, level, hz, floor=1.0):
         """mg at the body for the intended level `level` (the engine's units): (floor + slope x level) thresholds as the pad plays it at PAD_EVENT_HZ, in felt units
