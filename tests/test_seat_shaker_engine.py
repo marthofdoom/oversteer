@@ -766,23 +766,71 @@ def test_the_pad_reports_the_engines_share_of_its_drive_for_the_limiters_gate_an
     assert synth.pad_engine_share < 0.99                                                   # a wheelspin in the drive: the cut takes only the engine's share of it
 
 
-def test_a_weak_event_under_a_capped_engine_moves_to_a_carrier_in_the_well_felt_band_away_from_the_engine_tone():
+_MEASURED = {'low': ((40.0, 0.5), (100.0, 0.5), (137.0, 0.23), (160.0, 0.085), (200.0, 0.2), (320.0, 0.5)), 'high': ((320.0, 0.5), (400.0, 0.5))}      # (a measured band: best felt near 160 Hz)
+
+
+def _packets(frames, onset=()):
+    """Run `frames` (parts per 20 ms packet) through a mapper with the measured floors: [(left, right)] and the largest per-packet step of every sent amplitude (the low and the
+    high channel of each side), apart from the packets in `onset` (an event's own onsets)."""
     m = mapper()
     m._rand = lambda: 0.1
-    capped = parts(7000.0, engine=1.0)
-    plain = parts(2000.0, engine=0.0)
-    for engine_parts, expect_carrier in ((capped, True), (plain, False)):
-        mm = mapper()
-        mm._rand = lambda: 0.1
-        mm.floors = {'low': ((40.0, 0.5), (100.0, 0.5), (137.0, 0.23), (160.0, 0.085), (200.0, 0.2), (320.0, 0.5)), 'high': ((320.0, 0.5), (400.0, 0.5))}      # (a measured band: best felt near 160 Hz)
-        left, right = _steady(mm, dict(engine_parts, slide=0.2), passes=40)
-        hz_left = left[2] if left else None
-        if expect_carrier:
-            floor_320 = hd.feel_floor(hd.RESONANCE[1], mm.floors.get('high'), 'high')
-            assert hz_left != hd.RESONANCE[1] and left[3] > 0.0 and right[3] > 0.0           # (the 320 Hz would be clipped under its floor: the carrier plays on both)
-            assert abs(hz_left - left[0]) >= hd.CARRIER_APART - 1e-6                         # at least 20 Hz from the engine's tone
-            assert left[1] + left[3] <= hd.AMP_CEILING + 1e-9 and left[3] >= hd.feel_floor(hz_left, mm.floors.get('low'), 'low') - 1e-9      # felt: over the carrier's floor
-            assert left[1] >= (1.0 - hd.WEAK_YIELD) * mm.bands(engine_parts, 0.0, 'full')[0][1] - 1e-6   # the engine keeps 85 % or more
-        else:
-            assert hz_left == hd.RESONANCE[1]
-    assert m._carrier_mix(0.0, 0.6) == 0.0 and m._carrier_mix(1.0, 0.6) == 1.0 and 0.0 < m._carrier_mix(0.5, 0.6) < 1.0      # the blend is continuous in the room
+    m.floors = _MEASURED
+    out, steps, prev = [], [], None
+    for k, p in enumerate(frames):
+        left, right = m.bands(p, 0.02 * (k + 1), 'full')
+        amps = [(x[1] if x else 0.0, x[3] if x else 0.0, x[2] if x else 0.0) for x in (left, right)]
+        if prev is not None and k not in onset:
+            worst = 0.0
+            for (lo, hi, hz), (plo, phi, phz) in zip(amps, prev):
+                worst = max(worst, abs(lo - plo))
+                if phz != hz and phi > 0.0:                                 # (the handover of one tone to the other: equal in felt units, not in amplitude)
+                    continue
+                if phi == 0.0:                                              # (a silent channel starting a tone, the carrier where the 320 Hz was cut under its floor, is an onset)
+                    pass
+                elif phz == hd.RESONANCE[1] and hi < phi:                    # (the 320 Hz dying away to the carrier takes at least 3 packets, 60 ms: a drop of up to 0.2 a packet; clipped under its floor it is cut)
+                    worst = max(worst, 0.0 if hi == 0.0 else max(phi - hi - 0.2, 0.0))
+                else:
+                    worst = max(worst, abs(hi - phi))
+            steps.append((worst, k))
+        prev = amps
+        out.append((left, right))
+    return out, steps
+
+
+def test_a_weak_event_under_a_capped_engine_starts_and_ends_without_a_step_over_a_packet_but_its_own_onset():
+    frames = [parts(7000.0, engine=1.0, slide=(0.2 if 5 <= k < 15 else 0.0)) for k in range(40)]
+    out, steps = _packets(frames, onset={5, 6, 7, 8})
+    assert max(s for s, _k in steps) <= 0.05 + 1e-9, max(steps)
+    left = out[10][0]
+    assert left[3] > 0.0 and left[2] != hd.RESONANCE[1]                                   # (it plays a carrier, not the 320 Hz clipped under its floor)
+    assert left[1] >= (1.0 - hd.WEAK_YIELD) * out[0][0][1] - 1e-6                         # the engine keeps 85 % or more
+    assert out[39][0][3] == 0.0 and out[39][0][1] == pytest.approx(out[0][0][1], rel=0.02)       # (and the tone is gone and the engine back after)
+
+
+def test_a_weak_event_over_a_slow_engine_sweep_hands_to_its_carrier_without_a_step_and_never_plays_the_320_under_its_floor():
+    frames = [parts(7000.0, engine=0.2 + 0.004 * k, slide=0.12) for k in range(200)]
+    out, steps = _packets(frames, onset={0, 1, 2})
+    assert max(s for s, _k in steps) <= 0.05 + 1e-9, max(steps)
+    floor = hd.feel_floor(hd.RESONANCE[1], _MEASURED['high'], 'high')
+    for i in (0, 1):
+        high = [(o[i][3] if o[i] and o[i][2] == hd.RESONANCE[1] else 0.0) for o in out]
+        under = [(a, b) for a, b in zip(high, high[1:]) if 0.0 < b < floor - 1e-9]
+        assert all(b <= a + 1e-9 for a, b in under)                                           # (the 320 Hz under its floor is only ever dying away to the carrier, never rising or starting)
+    assert any(l[2] != hd.RESONANCE[1] and l[3] > 0.0 for l, _r in out)                  # (it did hand over)
+
+
+def test_the_carrier_is_held_for_the_event_and_glides_only_when_the_engine_comes_within_a_quarter_octave():
+    frames = [parts(3000.0 + 15.0 * k, engine=1.0, slide=0.2) for k in range(400)]
+    out, steps = _packets(frames, onset={0, 1, 2, 3})
+    assert max(s for s, _k in steps) <= 0.05 + 1e-9, max(steps)
+    hz = [(l[2], l[0]) for l, _r in out if l and l[3] > 0.0]
+    assert hz
+    for (c0, e0), (c1, e1) in zip(hz, hz[1:]):
+        assert abs(math.log2(c1 / c0)) <= hd.CARRIER_GLIDE + 1e-6                           # at most 1/24 octave per packet
+        if abs(math.log2(c0 / e1)) >= hd.CARRIER_APART:
+            assert c1 == pytest.approx(c0)                                                    # held while the engine is not near
+    assert all(abs(math.log2(c / e)) >= hd.CARRIER_APART - 0.03 for c, e in hz)             # and it is never on the engine's tone
+    m = mapper()
+    m.floors = _MEASURED
+    ties = [m._carrier_best(None)]
+    assert ties[0] == pytest.approx(hd.RESONANCE[0])                                          # a tie goes to the low resonance, not the scan's edge
