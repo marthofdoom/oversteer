@@ -1443,8 +1443,16 @@ class GtkUi:
             lambda state: self.controller.model.set_countersteer_match('wheel' if state else 'hands'))
         self._dependent_rows.append(row)
         steering.add(row)
-        limit = Gtk.SpinButton.new_with_range(0, 92, 1)
-        limit.connect('value-changed', lambda w: self.controller.model.set_countersteer_limit(w.get_value_as_int()))
+        from .model import LIMIT_MAX
+        limit = Gtk.SpinButton.new_with_range(0, LIMIT_MAX, 1)                  # (0: automatic; the model's clamp is LIMIT_MIN..LIMIT_MAX)
+
+        def limit_changed(w):
+            model = self.controller.model
+            model.set_countersteer_limit(w.get_value_as_int())
+            shown = model.get_countersteer_limit()
+            if shown != w.get_value_as_int():
+                w.set_value(shown)                                              # what the model kept (a 1..69 became 70): the box says so
+        limit.connect('value-changed', limit_changed)
         self.countersteer_limit = limit
         self._dependent_rows.append(self._setting_row(
             _("Usable limit override (%)"), None, _(self.COUNTERSTEER_LIMIT_TOOLTIP), (limit,)))
