@@ -170,6 +170,10 @@ class FakeController:
     countersteer_details = Gui.countersteer_details
     countersteer_delay = Gui.countersteer_delay
     countersteer_hand_force = Gui.countersteer_hand_force
+    auto_gear_flip = Gui.auto_gear_flip
+    auto_damping_pct = Gui.auto_damping_pct
+    countersteer_one_to_one = Gui.countersteer_one_to_one
+    range_match_text = Gui.range_match_text
     sensitivity_warning = Gui.sensitivity_warning
     _countersteer_wanted = Gui._countersteer_wanted
 

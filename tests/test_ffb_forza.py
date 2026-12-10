@@ -1222,9 +1222,9 @@ def test_standing_hands_the_force_back_and_a_stall_releases(tmp_path):
     assert levels()[-1] == 100
 
 
-def test_the_car_wheel_default_is_375_until_the_user_sets_one(tmp_path):
+def test_the_car_wheel_is_by_class_in_auto_until_the_user_sets_one(tmp_path):
     engine, _ = engine_on(tmp_path)
-    engine.set_car_wheel_mm(350.0)                                       # the profile's default
+    engine.set_car_wheel_mm(None)                                        # Auto: the profile's default
     engine.step(0.0)
     assert engine.forza_rack.car_wheel_mm == 375.0 and engine.rbr_rack.car_wheel_mm == 350.0
     engine.set_car_wheel_mm(330.0)

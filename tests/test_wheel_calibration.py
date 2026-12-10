@@ -71,7 +71,7 @@ def g29_like():
 def g29_driven():
     """A G29 as the saved field runs show it: strong (17000 deg/s^2), a 12 ms latency and the driver's slew, no
     damping when coasting but a speed term under drive (about 14 per second at 20 % of the motor command; more and the sim could not reach the run-up speed)."""
-    sim = SimWheel(inertia=1 / 17000.0, damping=0.0, drive_damping=0.004, latency=0.012, slew_s=0.012)
+    sim = SimWheel(inertia=1 / 17000.0, damping=0.0, drive_damping=0.004, latency=0.012, slew_s=0.012, lash_s=0.008)
     cal = Calibration(sim)
     result = cal.run()
     return sim, cal, result
@@ -154,7 +154,7 @@ def test_the_correction_linearises_a_simulated_wheel(g29_like):
     # strong at the bottom: the LUT is flat there, the 8-bit steps get coarse and dither is recommended
     assert result['dither'] is True
     assert result['range'] == 900
-    assert 90 < result['duration_s'] < 180
+    assert 90 < result['duration_s'] < 205                       # (the backlash sweep adds about 20 s)
 
 
 def test_the_run_stays_within_its_limits_and_puts_everything_back(g29_like):
@@ -483,7 +483,7 @@ def test_a_pulse_that_cannot_be_started_is_dropped_not_waited_for(monkeypatch):
     cal = Calibration(sim)
     result = cal.run()
     assert cal.move_skips == 1 and any(e.startswith('shot skipped') for _t, e in cal.log)
-    assert result['duration_s'] < 180
+    assert result['duration_s'] < 200                            # (the backlash sweep adds about 20 s)
     assert_safe_run(sim, cal)
     assert_put_back(sim)
 
@@ -496,8 +496,8 @@ def test_a_g29_like_wheel_behind_a_proxy_finishes_well_inside_the_limit(delay, b
     cal = Calibration(sim)
     result = cal.run()
     assert cal.move_timeouts == 0 and cal.move_skips == 0
-    assert sim.t - 100.0 < 215                 # (190 before the two pulse levels around the torque step)
-    assert result['duration_s'] < 215
+    assert sim.t - 100.0 < 240                 # (190 before the two pulse levels around the torque step)
+    assert result['duration_s'] < 240
     assert_safe_run(sim, cal)
     assert_put_back(sim)
 
@@ -665,7 +665,7 @@ def test_store_round_trip(tmp_path, g29_like):
     path = str(tmp_path / wcal.STORE_NAME)
     assert wcal.load_store(path) == {}
     entry = wcal.new_entry(json.loads(json.dumps(result)))
-    assert entry['use'] is True and entry['dither'] is True and entry['soft_clip'] == 0
+    assert entry['use'] is True and entry['dither'] is True and entry['soft_clip'] is None and entry['friction_comp'] is None
     wcal.save_store(path, {'046d:c24f': entry})
     back = wcal.load_store(path)
     assert back == {'046d:c24f': json.loads(json.dumps(entry))}
@@ -684,9 +684,9 @@ def test_correction_values_and_applying_them(g29_like):
     _sim, _cal, result = g29_like
     entry = wcal.new_entry(result)
     values = wcal.correction_values(entry)
-    assert values['ffb_lut'] == ' '.join(map(str, result['lut']))
+    assert values['ffb_lut'] == ' '.join(map(str, wcal.compensated_lut(result, wcal.AUTO_FRICTION_PERCENT)))     # (friction Auto lifts)
     assert values['ffb_deadband'] == str(result['deadband'])
-    assert values['ffb_dither'] == '1' and values['ffb_soft_clip'] == '0'
+    assert values['ffb_dither'] == '1' and values['ffb_soft_clip'] == str(wcal.wheel_torque.soft_clip_from_result(result))     # (Auto)
     off = wcal.correction_values(dict(entry, use=False))
     assert off['ffb_lut'] == 'identity' and off['ffb_deadband'] == '0' and off['ffb_dither'] == '1'
     broken = wcal.correction_values(dict(entry, result=dict(result, lut=[5, 3])))
@@ -801,7 +801,7 @@ def test_a_finished_calibration_is_stored_and_applied(tmp_path, g29_like):
     assert gui.calibration is None
     store = wcal.load_store(str(tmp_path / wcal.STORE_NAME))
     assert store['046d:c24f']['use'] is True
-    assert wheel.attrs['ffb_lut'] == ' '.join(map(str, result['lut']))
+    assert wheel.attrs['ffb_lut'] == ' '.join(map(str, wcal.compensated_lut(result, wcal.AUTO_FRICTION_PERCENT)))
     assert wheel.attrs['ffb_deadband'] == str(result['deadband']) and wheel.attrs['ffb_dither'] == '1'
     names = [c[0] for c in gui.ui.calls]
     assert 'close_calibration_dialog' in names and 'info_dialog' in names
@@ -821,7 +821,7 @@ def test_a_finished_calibration_is_stored_and_applied(tmp_path, g29_like):
     assert wheel.attrs['ffb_lut'] != 'identity'
     wheel.attrs = {}
     gui.apply_wheel_correction()
-    assert wheel.attrs['ffb_lut'] == ' '.join(map(str, result['lut'])) and wheel.attrs['ffb_soft_clip'] == '80'
+    assert wheel.attrs['ffb_lut'] == ' '.join(map(str, wcal.compensated_lut(result, wcal.AUTO_FRICTION_PERCENT))) and wheel.attrs['ffb_soft_clip'] == '80'
 
 
 def test_a_failed_or_cancelled_calibration_changes_nothing(tmp_path):
@@ -1036,7 +1036,7 @@ def test_a_damaged_entry_writes_identity(g29_like, damage):
 def test_friction_compensation_is_folded_into_the_lut_in_torque_terms(g29_like):
     result = g29_like[2]
     entry = _entry(result)
-    plain = wcal.correction_values(entry)
+    plain = wcal.correction_values(dict(entry, friction_comp=0, auto_schema=wcal.AUTO_SCHEMA))        # a hand-set 0: no lift
     assert plain['ffb_lut'] == ' '.join(str(v) for v in result['lut'])
     half_values = wcal.correction_values(dict(entry, friction_comp=50))
     full_values = wcal.correction_values(dict(entry, friction_comp=100))
@@ -1511,7 +1511,7 @@ def test_a_wheel_that_crept_and_stopped_short_now_reaches_every_position(kw):
     result = cal.run()
     assert cal.move_timeouts == 0 and cal.move_skips == 0
     assert result['lut'] and not result.get('partial')
-    assert result['duration_s'] < 230
+    assert result['duration_s'] < 255
     assert result['fit_uncertainty'] < wc.MAX_UNCERTAINTY
     assert_safe_run(sim, cal)
     assert_put_back(sim)
@@ -1761,10 +1761,10 @@ def test_a_hand_stopping_the_rim_in_the_run_up_stops_the_run(monkeypatch):
     real = Calibration._kick
     calls = []
 
-    def kick(self, d):
-        accel = real(self, d)
+    def kick(self, d, *args):
+        accel = real(self, d, *args)
         calls.append(sim.t)
-        if len(calls) == 12:                                     # a pulse's push, well into the force response
+        if len(calls) == 12 + 2 * Calibration.LASH_PAIRS:                                     # a pulse's push, well into the force response
             _stop_dead(sim)
         return accel
 
@@ -1773,7 +1773,7 @@ def test_a_hand_stopping_the_rim_in_the_run_up_stops_the_run(monkeypatch):
     with pytest.raises(Aborted) as e:
         cal.run()
     assert e.value.reason == 'grabbed'
-    assert sim.t - calls[11] < 1.0                               # (it used to hold the push until TOTAL_S)
+    assert sim.t - calls[-1] < 1.0                               # (it used to hold the push until TOTAL_S)
     assert_safe_run(sim, cal)
     assert_put_back(sim)
 

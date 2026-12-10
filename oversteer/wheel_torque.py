@@ -91,6 +91,7 @@ RIM_MM = {
 }
 DEFAULT_RIM_MM = 279.0                   # an unknown wheel is taken to have a G29's rim
 CAR_WHEEL_MM = 350.0                     # a rally car's steering wheel (profile key countersteer_car_wheel_mm)
+ROAD_WHEEL_MM = 370.0                    # a road car's steering wheel (the street and unassisted classes)
 CAR_WHEEL_RANGE = (280, 420)
 PEAK_RANGE = (1.0, 30.0)                 # Nm: the peak torque setting (the range covers direct-drive wheels)
 RIM_RANGE = (200, 400)                   # mm: the rim diameter setting
@@ -98,6 +99,12 @@ RIM_RANGE = (200, 400)                   # mm: the rim diameter setting
 # Direct drives by name, for later: their USB ids are not in wheel_ids and are NOT FOUND in the repo (not guessed)
 DIRECT_DRIVE_NM = {'moza r5': 5.5, 'moza r9': 9.0, 'moza r12': 12.0, 'moza r16': 16.0, 'moza r21': 21.0,
                    'fanatec csl dd 8': 8.0, 'simucube 2 sport': 17.0}
+
+
+def car_wheel_for_class(power_class):
+    """The car's steering wheel diameter (mm) for a power steering class (ffb_carprops.POWER_CLASSES): a rally car's CAR_WHEEL_MM, a road
+    car's ROAD_WHEEL_MM."""
+    return CAR_WHEEL_MM if power_class == 'rally' else ROAD_WHEEL_MM
 
 
 def peak_nm(usb_id):
@@ -225,12 +232,10 @@ def real_share_slope(torque_nm, peak_nm=None, strength=1.0, limit=None):
 SLOPE_FALL = 0.70                        # the usable limit is where the torque curve's local slope falls under this share of its mid-range median
 
 
-def limit_from_result(result, linearised=None):
-    """The wheel's usable limit (share of its peak) from a stored calibration result's torque curve (`knots`: the command, `curve`: the
-    relative torque, 1 at full command): where the local slope, read at the midpoints of the knot segments, falls under SLOPE_FALL of its
-    median over the 0.3..0.8 command range (linear between midpoints), then as the relative torque the curve has there (the share the engine's
-    force must reach once the wheel's correction LUT has linearised command to torque: x = torque / full-scale torque), clamped by usable_limit.
-    None without a usable curve."""
+def _saturation(result):
+    """(knots, curve, at) of a stored result's torque curve: `at` the command where the local slope, read at the midpoints of the knot
+    segments, falls under SLOPE_FALL of its median over the 0.3..0.8 command range (linear between midpoints), None when it never does
+    (the curve does not saturate). None without a usable curve."""
     try:
         knots = [float(k) for k in result['knots']]
         curve = [float(v) for v in result['curve']]
@@ -251,15 +256,44 @@ def limit_from_result(result, linearised=None):
     for i in range(len(mids)):
         if mids[i] > 0.8 and slopes[i] < limit:
             if i == 0 or slopes[i - 1] <= slopes[i]:
-                at = mids[i]
-            else:
-                frac = (slopes[i - 1] - limit) / (slopes[i - 1] - slopes[i])
-                at = mids[i - 1] + frac * (mids[i] - mids[i - 1])
-            full = curve[-1]
-            if linearised is None:
-                linearised = result.get('correction', True) if isinstance(result, dict) else True      # (the GUI says when the LUT is off)
-            return usable_limit(_interp(at, knots, curve) / full if linearised and full > 0.0 else at)
-    return TOP
+                return knots, curve, mids[i]
+            frac = (slopes[i - 1] - limit) / (slopes[i - 1] - slopes[i])
+            return knots, curve, mids[i - 1] + frac * (mids[i] - mids[i - 1])
+    return knots, curve, None
+
+
+def limit_from_result(result, linearised=None):
+    """The wheel's usable limit (share of its peak) from a stored calibration result's torque curve (`knots`: the command, `curve`: the
+    relative torque, 1 at full command): where the local slope falls under SLOPE_FALL of its median (_saturation), then as the relative
+    torque the curve has there (the share the engine's force must reach once the wheel's correction LUT has linearised command to torque:
+    x = torque / full-scale torque), clamped by usable_limit. None without a usable curve."""
+    found = _saturation(result)
+    if found is None:
+        return None
+    knots, curve, at = found
+    if at is None:
+        return TOP
+    full = curve[-1]
+    if linearised is None:
+        linearised = result.get('correction', True) if isinstance(result, dict) else True      # (the GUI says when the LUT is off)
+    return usable_limit(_interp(at, knots, curve) / full if linearised and full > 0.0 else at)
+
+
+SOFT_CLIP_RANGE = (50, 100)              # the auto soft clip's clamp, % of full scale
+
+
+def soft_clip_from_result(result, linearised=True):
+    """The driver's soft clip knee (% of full scale) from a stored result's torque curve. The driver runs soft clip, then the derate, then the
+    correction LUT (hid-lg4ff.c lg4ff_shape_force), so the soft clip acts on the linearised request: with the correction on (`linearised`) the
+    knee is the relative torque the curve has where it saturates (the slope falls under SLOPE_FALL of its mid-range median), interp(at) / curve[-1],
+    as limit_from_result reads it; with the correction off the command itself, `at`. 0 (off): the curve does not saturate or is unusable."""
+    found = _saturation(result)
+    if found is None or found[2] is None:
+        return 0
+    knots, curve, at = found
+    full = curve[-1]
+    share = _interp(at, knots, curve) / full if linearised and full > 0.0 else at
+    return int(min(max(round(share * 100.0), SOFT_CLIP_RANGE[0]), SOFT_CLIP_RANGE[1]))
 
 
 def _interp(x, xs, ys):

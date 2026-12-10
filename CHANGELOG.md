@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Countersteer FFB (Auto from the calibration)
+- Settings a calibration can determine are Auto by default, shown with their chosen value and an "Auto" box to override (saved profiles move once, `countersteer_schema = 3`: a value still at its old default becomes Auto, a value you set stays).
+- Soft clip: Auto is the knee of the stored torque curve (where its slope falls under 0.7 of the mid-range median, about 90 % on a G29), the point the usable limit is read at. Friction compensation: Auto is half the live friction (the driver's re-identification, else the stored one), never more than 0.8 of the lowest directional breakaway torque. Column damping: Auto adds what the wheel's measured own damping leaves of a real column's 0.17 Nm s/rad at the hands (none on a G29).
+- The wheel calibration has a backlash sweep (about 20 s, hands off, the same forces as its other steps): pushes after a same-side and after a reversed hold, the extra onset time of the reversal is the backlash. It sets the result's `pathway` ('gear' where a reversal is late by 2 ms and twice the scatter, else 'belt') and, for a gear drive, the gear guard's flip and band (Auto flip). The guard is on only for 'gear'.
+- "Match the car's rotation" switches: RBR (exact, twice the car's steering wheel lock) and ACR/Forza Horizon (estimated: the learnt road-wheel lock times an assumed ratio, labelled so); the estimated range is written once per car, only while stopped with the wheel near the centre (each range write resets the driver's dynamics for 100 ms); switching it off puts the profile's range back.
+- Friction compensation Auto applies (half the live friction, the stored one until then) and its cap is now 0.8 of the torque at the lowest directional breakaway (it was the median of all).
+- The car's steering wheel diameter is Auto by class (rally 350 mm, road 370 mm; Forza keeps 375).
+- The "1:1 up to" row shows the computed point in the real mapping ("Auto: 75 % (2.32 Nm), from the wheel calibration"); the knee slider only in the knee and classic mappings.
+
 ### Countersteer FFB (force latency and 1:1)
 - Saved profiles move once (marker `countersteer_schema = 2`): a steering mapping still at the old default `knee` becomes `real`, a gear flip still at the old default 15 becomes 10; a value you set yourself stays.
 - 1:1 mode is the default steering mapping: the torque at your hands is played exactly 1:1 up to a knee at 82 % of the wheel's usable limit (read off the stored wheel calibration's torque curve, 92 % of the peak on a G29, or the "Usable limit override" you set) and eased into the limit above it (a tanh that approaches the limit and never reaches it), the same for every car; no per-car compression and no hard clip at a car's p99. "Match torque at the wheel" plays the car's torque instead of the force at the hands. The FFB tab shows the limit, its source and the share of your last drive played exactly 1:1. The older mapping stays as `countersteer_mapping = knee`.

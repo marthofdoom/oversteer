@@ -382,7 +382,7 @@ def test_an_old_profile_with_the_old_defaults_moves_to_the_new_ones_once(tmp_pat
     old.write_text('[DEFAULT]\ncountersteer_ffb = 1\ncountersteer_mapping = knee\ncountersteer_gear_flip = 15\n')
     model = _migrated(old)
     assert model.get_countersteer_mapping() == 'real' and model.get_countersteer_gear_flip() == 10
-    assert model.data['countersteer_schema'] == 2
+    assert model.data['countersteer_schema'] == 3
     saved = tmp_path / 'saved.ini'
     model.save(str(saved))
     model.data['countersteer_mapping'] = 'knee'                         # the user picks the old one on purpose after the migration

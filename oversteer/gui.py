@@ -22,7 +22,7 @@ import gi
 gi.require_version('Gtk', '3.0')
 from gi.repository import GLib
 from .gtk_ui import GtkUi
-from . import beamng_mod, diagnostics, hotkeys, rbr_fingerprint
+from . import beamng_mod, diagnostics, hotkeys, range_match, rbr_fingerprint
 from . import wheel_calibration as wcal
 from . import wheel_torque
 from .model import Model, pick_plug_profile, read_apply_on_plug
@@ -150,6 +150,8 @@ class Gui:
         self.launch_inputs = {'clutch': None, 'throttle': None, 'handbrake': None, 'shift_press': None}
         self.shift_buttons = {}           # evdev key code -> 'gear', 'sequential' or 'paddle'
         self.telemetry_status = lambda: None
+        self._range_est = None                  # the estimated range last written (update_range_match), None: none
+        self._range_car = None                  # ...for this car
         self._rbr_range = None                  # the range the RBR car last set (apply_rbr_auto_range)
         self._rbr_key = self._rbr_name = None   # ... and that car: a profile load writes the profile's range back over it
         from .shift_learner import ShiftLearner
@@ -956,7 +958,7 @@ class Gui:
 
     def apply_countersteer_column_added(self):
         """The column damping share (FFB tab, under the Countersteer switch) to the engine."""
-        self.ffb_engine.set_column_damping(self.model.get_countersteer_column_added())
+        self.ffb_engine.set_column_damping(None if self.model.get_countersteer_column_auto() else self.model.get_countersteer_column_added())
 
     def apply_countersteer_rim_mm(self):
         """The wheel's rim diameter (FFB tab; 0: the table's) to the engine."""
@@ -992,7 +994,7 @@ class Gui:
 
     def apply_countersteer_car_wheel_mm(self):
         """The car's steering wheel diameter (FFB tab) to the engine."""
-        self.ffb_engine.set_car_wheel_mm(self.model.get_countersteer_car_wheel_mm())
+        self.ffb_engine.set_car_wheel_mm(None if self.model.get_countersteer_car_wheel_auto() else self.model.get_countersteer_car_wheel_mm())
 
     def apply_countersteer_drive_pull(self):
         """Drive pull's switch and level (FFB tab, under the Countersteer switch) to the engine."""
@@ -1162,7 +1164,8 @@ class Gui:
     def apply_countersteer_gear_guard(self):
         """Gear guard's switch, level and flip point (FFB tab, under the Countersteer switch) and the wheel's drive type to the engine."""
         self.ffb_engine.set_gear_guard(self.model.get_countersteer_gear_guard(), self.model.get_countersteer_gear_guard_level(),
-                                       self.model.get_countersteer_wheel_drive(), self.model.get_countersteer_gear_flip())
+                                       self.model.get_countersteer_wheel_drive(),
+                                       None if self.model.get_countersteer_gear_flip_auto() else self.model.get_countersteer_gear_flip())
 
     def countersteer_delay(self):
         """The estimated delay (ffb_delay) next to the sliders that move it: {'gear': {ms, over, mark}, 'rbr_cut': {ms, over}}.
@@ -1178,7 +1181,7 @@ class Gui:
         result = (stored or {}).get('result') or {}
         wheel = {'drive': model.get_countersteer_wheel_drive(), 'fit_latency_ms': result.get('fit_latency_ms')}
         settings = {'gear_guard': model.get_countersteer_gear_guard(), 'gear_level': model.get_countersteer_gear_guard_level(),
-                    'gear_flip': model.get_countersteer_gear_flip(),
+                    'gear_flip': self.auto_gear_flip() if model.get_countersteer_gear_flip_auto() else model.get_countersteer_gear_flip(),
                     'friction_removal': bool(model.data.get('countersteer_friction_removal')),
                     'rbr_cut_hz': model.get_countersteer_rbr_cut(), 'fh_rate': getattr(status, 'rate', None) or None}
         gear = ffb_delay.estimated_total_ms(game, settings, wheel)
@@ -1288,6 +1291,42 @@ class Gui:
         return {'calibration': self.wheel_calibration_text(), 'car': car, 'wheel': wheel,
                 'sensitivity': self.sensitivity_warning()}
 
+    def countersteer_one_to_one(self):
+        """(mapping, text) for the FFB tab's "1:1 up to" row. In the 'real' mapping the text is the computed 1:1 point: REAL_KNEE of the
+        usable limit, the user's override (usable limit setting) or else the one read off the stored calibration's torque curve, as a share
+        of the wheel's peak and in Nm; worked out here from the same inputs the engine has, so it needs no drive."""
+        mapping = self.model.get_countersteer_mapping()
+        if mapping != 'real':
+            return mapping, ''
+        usb_id = getattr(self.device, 'usb_id', None)
+        peak = wcal.stored_peak(self._wheel_peak_path(), usb_id) or wheel_torque.peak_nm(usb_id) or wheel_torque.DEFAULT_PEAK_NM
+        override = self.model.get_countersteer_limit()
+        entry = self._wheel_entry() if self.device is not None else None
+        result = entry.get('result') if isinstance(entry, dict) else None
+        if override:
+            limit, src = wheel_torque.usable_limit(override / 100.0), _("from your usable limit override")
+        else:
+            auto = wheel_torque.limit_from_result(dict(result, correction=bool(entry.get('use')))) if isinstance(result, dict) else None
+            limit, src = (auto, _("from the wheel calibration")) if auto is not None else (None, _("default: not calibrated"))
+        limit = wheel_torque.usable_limit(limit)
+        share = wheel_torque.REAL_KNEE * limit
+        text = _("{auto}{share:.0f} % ({nm:.2f} Nm), {src}").format(
+            auto='' if override else _("Auto: "), share=100.0 * share, nm=share * peak, src=src)
+        return mapping, text
+
+    def auto_gear_flip(self):
+        """The Auto gear flip point, % (the stored calibration's measured backlash, else the default)."""
+        from . import ffb_gear
+        result = (self._wheel_entry() or {}).get('result') if self.device is not None else None
+        value = result.get('gear_flip') if isinstance(result, dict) else None
+        lo, hi = ffb_gear.GEAR_FLIP_RANGE
+        return min(max(value, lo), hi) if isinstance(value, (int, float)) and not isinstance(value, bool) else ffb_gear.OVERALL_GEAR_FLIP
+
+    def auto_damping_pct(self):
+        """The Auto column damping the engine plays, % (None until it reports or when it is not Auto)."""
+        values = getattr(self.ffb_engine, 'hand_force', lambda: None)()
+        return values.get('damping_pct') if values and values.get('damping_auto') else None
+
     def countersteer_hand_force(self):
         """The FFB tab's hand-force line: the rim and car wheel the mapping uses now, each with its source, and the
         scale between them ('' before the engine reports). The game doesn't send the car's wheel size: never "detected"."""
@@ -1297,6 +1336,8 @@ class Gui:
         rim_src = {'profile': _("profile"), 'table': _("wheel table")}.get(values['rim_src'], _("default"))
         if values['car_src'] == 'profile':
             car_src = _("profile")
+        elif values['car_src'] == 'class':
+            car_src = _("Forza road car") if values.get('game') == 'forza-fh' else _("car class")
         else:
             car_src = _("Forza default") if values.get('game') == 'forza-fh' else _("default")
         text = _("Hand force: rim {rim:.0f} mm ({rim_src}), car wheel {car:.0f} mm ({car_src}), x {rho:.2f}").format(
@@ -1327,7 +1368,7 @@ class Gui:
         if applied is not None and abs(share - applied) <= self.LIVE_FRICTION_STEP * applied:
             return
         entry = self._wheel_entry()
-        if entry is not None and entry.get('friction_comp') and self._wheel_held() is None and self.calibration is None:
+        if entry is not None and wcal.effective_friction_percent(entry)[0] and self._wheel_held() is None and self.calibration is None:
             self.apply_wheel_correction()
 
     def wheel_calibration_text(self):
@@ -2378,6 +2419,7 @@ class Gui:
     def refresh_telemetry_view(self):
         """Once a second: the live line, and the shown car's learning."""
         from .telemetry_view import live_status, ports_text
+        self.update_range_match()
         telemetry = self.telemetry
         sample = telemetry.live if telemetry is not None else None
         shown_port = None
@@ -3165,6 +3207,54 @@ class Gui:
         self._rbr_range = wrange
         return self.device.set_range(wrange)
 
+    def range_match_text(self):
+        """The FFB tab's line for the range options: what the car's rotation is taken to be and how sure ('' when nothing applies)."""
+        values = getattr(self.ffb_engine, 'hand_force', lambda: None)() or {}
+        key = self._rbr_key
+        if key is not None and values.get('game') in (None, '', 'rbr'):
+            wrange, _agree = rbr_fingerprint.steering_range(key)
+            if wrange is not None:
+                return _("{car}: {deg} degrees lock to lock (exact, from the car's table)").format(car=self._rbr_name or key, deg=wrange)
+        deg = values.get('rotation_deg')
+        if deg:
+            return _("about {deg:.0f} degrees lock to lock (estimated: learnt road-wheel lock x an assumed steering ratio)").format(deg=deg)
+        return ''
+
+    def update_range_match(self):
+        """Once a second (and when the switch moves): "Match the car's rotation" for ACR or Forza Horizon writes the estimated range (range_match.
+        estimate_deg) once per car, only while the car is stationary and the wheel within 10 degrees of the centre (a write resets the driver's
+        dynamics for 100 ms: never while driving; until then it waits). Switched off, the profile's range comes back."""
+        if self.device is None:
+            return
+        if not self.model.get_range_match_estimated():
+            if self._range_est is not None:
+                logging.info("Match the car: off, the profile's range is back")
+                self._range_est = self._range_car = None
+                if self.model.get_range():
+                    try:
+                        self.device.set_range(self.model.get_range())
+                    except OSError as e:
+                        logging.warning("Match the car: the profile's range could not be written back: %s", e)
+            return
+        values = getattr(self.ffb_engine, 'hand_force', lambda: None)()
+        if not values or values.get('game') not in ('forza-fh', 'acr', 'acc', 'ac'):
+            return
+        deg = values.get('rotation_deg')
+        car = values.get('car')
+        if not deg or car is None or car == self._range_car:
+            return
+        live = self.telemetry.live if self.telemetry is not None else None
+        if not range_match.may_apply(getattr(live, 'speed', None), getattr(self, 'last_wheel_axis_value', None), self.device.get_range()):
+            return
+        target = range_match.clamp(deg, self.device.get_max_range())
+        self._range_car, self._range_est = car, target
+        if self.device.get_range() != target:
+            logging.info("Match the car: wheel range %s -> %d degrees (estimated)", self.device.get_range(), target)
+            try:
+                self.device.set_range(target)
+            except OSError as e:                        # (an error here would end the 1 s timer that calls this)
+                logging.warning("Match the car: the range could not be written: %s", e)
+
     def add_range(self, delta):
         max_range = self.device.get_max_range()
         wrange = self.model.get_range()
@@ -3424,7 +3514,10 @@ class Gui:
         entry = store.get(key)
         if entry is None or all(entry.get(k) == v for k, v in changes.items()):
             return
-        entry.update(changes)
+        for name, high in (('soft_clip', 100), ('friction_comp', wcal.FRICTION_COMP_MAX_PERCENT)):
+            if name not in changes and wcal.manual_setting(entry, name, high) is None:
+                entry[name] = None                # (a legacy 0 read as Auto stays Auto: the stamp below would make it a hand-set 0)
+        entry.update(changes, auto_schema=wcal.AUTO_SCHEMA)       # (a 0 set from now on is the user's, not the old default read as Auto)
         store[key] = entry
         try:
             wcal.save_store(path, store)
@@ -3440,10 +3533,12 @@ class Gui:
         self._change_wheel_entry(dither=bool(state), dither_chosen=True)
 
     def set_wheel_soft_clip(self, value):
-        self._change_wheel_entry(soft_clip=max(0, min(100, int(value))))
+        """The soft clip knee in %; None: Auto, from the stored torque curve."""
+        self._change_wheel_entry(soft_clip=None if value is None else max(0, min(100, int(value))))
 
     def set_wheel_friction_comp(self, value):
-        self._change_wheel_entry(friction_comp=max(0, min(wcal.FRICTION_COMP_MAX_PERCENT, int(value))))
+        """The friction compensation in %; None: Auto (half the live friction, bounded)."""
+        self._change_wheel_entry(friction_comp=None if value is None else max(0, min(wcal.FRICTION_COMP_MAX_PERCENT, int(value))))
 
     def start_calibration(self):
         if self.calibration is not None or not self._wheel_supported():
@@ -3469,7 +3564,7 @@ class Gui:
             self.ui.safe_call(self.ui.set_calibration_progress, fraction, text)
 
         cal = wcal.Calibration(wcal.DeviceIO(device), progress, pending_path=self._wheel_pending(),
-                               pending_key=wcal.instance_key(device),
+                               pending_key=wcal.instance_key(device), usb_id=getattr(device, 'usb_id', None),
                                record_dir=os.path.join(self.config_path, 'calibration-runs'))
         cal.store_key = wcal.wheel_key(device)          # the active device when it started: where it is kept
         self.calibration = cal

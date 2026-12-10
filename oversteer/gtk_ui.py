@@ -1086,25 +1086,36 @@ class GtkUi:
         rows.append(row)
         self.wheel_soft_clip = Gtk.SpinButton.new_with_range(0, 100, 5)
         self.wheel_soft_clip.set_value(0)
+        self.wheel_soft_clip_auto = Gtk.CheckButton(label=_("Auto"))
         self.wheel_soft_clip.connect('value-changed', lambda w: None if self.updating_calibration else
                                      self.controller.set_wheel_soft_clip(w.get_value_as_int()))
+        self.wheel_soft_clip_auto.connect('toggled', lambda w: None if self.updating_calibration else
+                                          self.controller.set_wheel_soft_clip(
+                                              None if w.get_active() else self.wheel_soft_clip.get_value_as_int()))
         rows.append(self._setting_row(
             _("Soft clip from (%)"), tooltip=_("Forces past this share of full scale are rounded off towards the "
                                                "maximum instead of being cut flat, so a request past 100 % is "
-                                               "still felt as stronger. 0: off (hard limit)."),
-            controls=(self.wheel_soft_clip,)))
+                                               "still felt as stronger. Auto: where the calibration's torque curve "
+                                               "saturates (the same point the usable limit is read at). "
+                                               "0: off (hard limit)."),
+            controls=(self.wheel_soft_clip, self.wheel_soft_clip_auto)))
         self.wheel_friction_comp = Gtk.SpinButton.new_with_range(0, 50, 10)
         self.wheel_friction_comp.set_value(0)
+        self.wheel_friction_comp_auto = Gtk.CheckButton(label=_("Auto"))
         self.wheel_friction_comp.connect('value-changed', lambda w: None if self.updating_calibration else
                                          self.controller.set_wheel_friction_comp(w.get_value_as_int()))
+        self.wheel_friction_comp_auto.connect('toggled', lambda w: None if self.updating_calibration else
+                                              self.controller.set_wheel_friction_comp(
+                                                  None if w.get_active() else self.wheel_friction_comp.get_value_as_int()))
         rows.append(self._setting_row(
             _("Friction compensation (%)"),
             tooltip=_("Lifts the smallest forces by this share of the wheel's measured friction, so light "
                       "effects get through the gears and belt instead of being eaten by them. At most 50 % (a warm "
                       "wheel has less friction than measured) and never more than 80 % of the force that starts "
-                      "the wheel moving. High values make the centre feel notchy (the force jumps as it changes "
-                      "side). 0: off."),
-            controls=(self.wheel_friction_comp,)))
+                      "the wheel moving (the lower of the two directions). High values make the centre feel notchy "
+                      "(the force jumps as it changes side). Auto: half the friction the driver sees live "
+                      "(the calibration's until it has), within those bounds. 0: off."),
+            controls=(self.wheel_friction_comp, self.wheel_friction_comp_auto)))
         for row in rows:
             listbox.add(row)
         self.calibration_dialog = None
@@ -1113,7 +1124,7 @@ class GtkUi:
     def set_wheel_calibration(self, supported, entry, running):
         if not hasattr(self, 'calibrate_button'):
             return
-        from .wheel_calibration import summary, _clamped_int
+        from .wheel_calibration import summary, effective_soft_clip, effective_friction_percent, auto_friction_amount
         self.updating_calibration = True
         try:
             self.calibrate_button.set_sensitive(bool(supported) and not running)
@@ -1129,13 +1140,24 @@ class GtkUi:
             else:
                 self.calibration_status.set_text(_("Not calibrated"))
             have = bool(supported and result)
-            for widget in (self.wheel_correction_switch, self.wheel_dither_switch, self.wheel_soft_clip,
-                           self.wheel_friction_comp):
+            for widget in (self.wheel_correction_switch, self.wheel_dither_switch, self.wheel_soft_clip_auto,
+                           self.wheel_friction_comp_auto):
                 widget.set_sensitive(have and not running)
             self.wheel_correction_switch.set_active(bool(have and entry.get('use')))
             self.wheel_dither_switch.set_active(bool(have and entry.get('dither')))
-            self.wheel_soft_clip.set_value(_clamped_int(entry.get('soft_clip'), 0, 100) if have else 0)
-            self.wheel_friction_comp.set_value(_clamped_int(entry.get('friction_comp'), 0, 50) if have else 0)
+            # the chosen value is shown either way; the spin can be moved only when it is not Auto
+            soft, soft_auto = effective_soft_clip(entry) if have else (0, True)
+            friction, friction_auto = effective_friction_percent(entry) if have else (0, True)
+            self.wheel_soft_clip.set_value(soft)
+            self.wheel_friction_comp.set_value(friction)
+            self.wheel_soft_clip_auto.set_active(soft_auto)
+            self.wheel_friction_comp_auto.set_active(friction_auto)
+            amount = auto_friction_amount(entry, getattr(self.controller, 'live_friction', None)) if have else None
+            self.wheel_friction_comp_auto.set_tooltip_text(
+                _("Auto: {:.1f} % of full scale is cancelled (half the friction, within 80 % of the lowest breakaway).").format(100.0 * amount)
+                if amount is not None else _("Auto: half the friction, within 80 % of the lowest breakaway."))
+            self.wheel_soft_clip.set_sensitive(have and not running and not soft_auto)
+            self.wheel_friction_comp.set_sensitive(have and not running and not friction_auto)
         finally:
             self.updating_calibration = False
 
@@ -1388,8 +1410,11 @@ class GtkUi:
         knee.set_size_request(160, -1)
         knee.connect('value-changed', lambda w: self.controller.model.set_countersteer_knee(int(w.get_value())))
         self.countersteer_knee = knee
+        # 'knee' and 'classic' mappings: the slider; 'real' (the default): the computed 1:1 point as a line (_show_one_to_one)
+        self.countersteer_one_to_one = self._status_label()
+        self._knee_box = self._response_row(knee)
         self._dependent_rows.append(self._setting_row(
-            _("1:1 up to"), None, _(self.COUNTERSTEER_KNEE_TOOLTIP), (self._response_row(knee),)))
+            _("1:1 up to"), None, _(self.COUNTERSTEER_KNEE_TOOLTIP), (self._knee_box,), self.countersteer_one_to_one))
         steering.add(self._dependent_rows[-1])
         cut = self._response_scale(15, 120, 5)
         cut.set_size_request(160, -1)
@@ -1435,9 +1460,29 @@ class GtkUi:
         car.set_value(wheel_torque.CAR_WHEEL_MM)
         car.connect('value-changed', lambda w: self.controller.model.set_countersteer_car_wheel_mm(w.get_value_as_int()))
         self.countersteer_car_wheel_mm = car
+        car_auto = Gtk.CheckButton(label=_("Auto"))
+        car_auto.connect('toggled', lambda w: (self.countersteer_car_wheel_mm.set_sensitive(not w.get_active()),
+                                               self.controller.model.set_countersteer_car_wheel_auto(w.get_active())))
+        self.countersteer_car_wheel_auto = car_auto
         self._dependent_rows.append(self._setting_row(
-            _("Car's steering wheel diameter (mm)"), None, _(self.COUNTERSTEER_RIM_TOOLTIP), (car,)))
+            _("Car's steering wheel diameter (mm)"), None,
+            _(self.COUNTERSTEER_RIM_TOOLTIP) + " " + _("Auto: by the car's class, 350 mm for a rally car, 370 mm for a road car."), (car, car_auto)))
         steering.add(self._dependent_rows[-1])
+        row, self.range_match_rbr = self._switch_row(
+            _("Match the car's rotation (RBR, exact)"),
+            _("The wheel's range is set to the car's full lock, twice its steering wheel lock from the car table, so a turn of the wheel is a "
+              "turn of the car's. Between stages; the range comes back with the profile."),
+            lambda state: self.controller.model.set_rbr_auto_range(state))
+        self._dependent_rows.append(row)
+        steering.add(row)
+        self.range_match_text = self._status_label()
+        row, self.range_match_estimated = self._switch_row(
+            _("Match the car's rotation (ACR, Forza: estimated)"),
+            _("The wheel's range follows an estimate of the car's lock to lock: the road-wheel lock learnt from the drive times an assumed "
+              "steering ratio. Best effort, not the car's own figure. Applied once per car, while you are stopped with the wheel near the centre."),
+            lambda state: self.controller.model.set_range_match_estimated(state), status=self.range_match_text)
+        self._dependent_rows.append(row)
+        steering.add(row)
         row, self.countersteer_match = self._switch_row(
             _("Match torque at the wheel"), _(self.COUNTERSTEER_MATCH_TOOLTIP),
             lambda state: self.controller.model.set_countersteer_match('wheel' if state else 'hands'))
@@ -1481,10 +1526,17 @@ class GtkUi:
         steering.add(self._dependent_rows[-1])
         damping = self._response_scale(0, 100, 5)
         damping.set_size_request(160, -1)
-        damping.connect('value-changed', lambda w: self.controller.model.set_countersteer_column_added(int(w.get_value())))
+        self._damping_shown = False         # the slider is being set to the Auto value (not the user's)
+        damping.connect('value-changed', lambda w: None if self._damping_shown else
+                        self.controller.model.set_countersteer_column_added(int(w.get_value())))
         self.countersteer_column_added = damping
+        auto = Gtk.CheckButton(label=_("Auto"))
+        auto.connect('toggled', lambda w: self._on_damping_auto(w.get_active()))
+        self.countersteer_column_auto = auto
         self._dependent_rows.append(self._setting_row(
-            _("Column damping"), None, _(self.COUNTERSTEER_DAMPING_TOOLTIP), (self._response_row(damping),)))
+            _("Column damping"), None, _(self.COUNTERSTEER_DAMPING_TOOLTIP + " Auto: what the wheel's own damping (measured by the "
+                                        "calibration) leaves to add to a real column's, none on a wheel that already has it."),
+            (self._response_row(damping), auto)))
         steering.add(self._dependent_rows[-1])
         row, self.countersteer_drive_pull = self._switch_row(
             _("Drive pull"), _(self.COUNTERSTEER_PULL_TOOLTIP), lambda state: self.controller.model.set_countersteer_drive_pull(state))
@@ -1525,13 +1577,19 @@ class GtkUi:
         steering.add(self._dependent_rows[-1])
         flip = self._response_scale(3, 30, 1)
         flip.set_size_request(160, -1)
-        flip.connect('value-changed', lambda w: self.controller.model.set_countersteer_gear_flip(int(w.get_value())))
+        self._flip_shown = False            # the slider is being set to the Auto value (not the user's)
+        flip.connect('value-changed', lambda w: None if self._flip_shown else
+                     self.controller.model.set_countersteer_gear_flip(int(w.get_value())))
         self.countersteer_gear_flip = flip
+        flip_auto = Gtk.CheckButton(label=_("Auto"))
+        flip_auto.connect('toggled', lambda w: (self.countersteer_gear_flip.set_sensitive(not w.get_active()),
+                                                self.controller.model.set_countersteer_gear_flip_auto(w.get_active())))
+        self.countersteer_gear_flip_auto = flip_auto
         flip.connect('value-changed', lambda w: self._show_countersteer_delay())
         self.countersteer_flip_delay = self._delay_label()
         self._dependent_rows.append(self._setting_row(
             _("Gear flip point"), None, _(self.COUNTERSTEER_GEAR_FLIP_TOOLTIP),
-            (self._response_row(flip), self.countersteer_flip_delay)))
+            (self._response_row(flip), flip_auto, self.countersteer_flip_delay)))
         steering.add(self._dependent_rows[-1])
         self.countersteer_toggles = {}
         for key, title, tooltip in (
@@ -1662,6 +1720,18 @@ class GtkUi:
         if int(self.countersteer_strength.get_value()) != int(value):
             self.countersteer_strength.set_value(int(value))
 
+    def _show_one_to_one(self):
+        """The "1:1 up to" row: in the 'real' mapping the computed point (Auto: N % (N.NN Nm), from the wheel calibration or the usable limit
+        override), the knee slider only in 'knee' and 'classic'. Called from the poll, so a calibration or an override shows at once."""
+        if not hasattr(self, 'countersteer_one_to_one'):
+            return
+        mapping, text = self.controller.countersteer_one_to_one()
+        real = mapping == 'real'
+        self._knee_box.set_visible(not real)
+        self.countersteer_one_to_one.set_visible(real)
+        if real and self.countersteer_one_to_one.get_text() != text:
+            self.countersteer_one_to_one.set_text(text)
+
     def set_countersteer_knee(self, value):
         """The "1:1 up to" share, 30..60 (None where the driver has no replace mode)."""
         if not hasattr(self, 'countersteer_knee') or value is None:
@@ -1753,12 +1823,52 @@ class GtkUi:
             finally:
                 self.updating_wheel_peak = False
 
+    def set_range_match(self, rbr, estimated):
+        """Profile loaded: the two "Match the car's rotation" switches."""
+        for switch, value in ((getattr(self, 'range_match_rbr', None), rbr), (getattr(self, 'range_match_estimated', None), estimated)):
+            if switch is not None and value is not None and switch.get_active() != bool(value):
+                switch.set_active(bool(value))
+
+    def set_countersteer_car_wheel_auto(self, value):
+        """Profile loaded: the Auto box of the car's wheel diameter (None where the driver has no replace mode)."""
+        if not hasattr(self, 'countersteer_car_wheel_auto') or value is None:
+            return
+        if self.countersteer_car_wheel_auto.get_active() != bool(value):
+            self.countersteer_car_wheel_auto.set_active(bool(value))
+        self.countersteer_car_wheel_mm.set_sensitive(not value)
+
     def set_countersteer_car_wheel_mm(self, value):
         """The car's steering wheel diameter, mm (None where the driver has no replace mode)."""
         if not hasattr(self, 'countersteer_car_wheel_mm') or value is None:
             return
         if int(self.countersteer_car_wheel_mm.get_value()) != int(value):
             self.countersteer_car_wheel_mm.set_value(int(value))
+
+    def _on_damping_auto(self, auto):
+        """The Auto box: Auto on, the engine works the value out and the slider shows it; off, the slider's own value is played."""
+        self.countersteer_column_added.set_sensitive(not auto)
+        if not auto:
+            self._damping_shown = False
+        self.controller.model.set_countersteer_column_auto(auto)
+
+    def set_countersteer_column_auto(self, value):
+        """Profile loaded: the Auto box (None where the driver has no replace mode)."""
+        if not hasattr(self, 'countersteer_column_auto') or value is None:
+            return
+        if self.countersteer_column_auto.get_active() != bool(value):
+            self.countersteer_column_auto.set_active(bool(value))
+        self.countersteer_column_added.set_sensitive(not value)
+
+    def show_auto_damping(self, pct):
+        """The chosen column damping, in % (from the engine), on the slider while Auto is on."""
+        if not hasattr(self, 'countersteer_column_auto') or pct is None or not self.countersteer_column_auto.get_active():
+            return
+        self._damping_shown = True
+        try:
+            if int(self.countersteer_column_added.get_value()) != int(round(pct)):
+                self.countersteer_column_added.set_value(int(round(pct)))
+        finally:
+            self._damping_shown = False
 
     def set_countersteer_column_added(self, value):
         """The column damping share, 0..100 (None where the driver has no replace mode)."""
@@ -2087,6 +2197,25 @@ class GtkUi:
         if level is not None and int(self.countersteer_gear_guard_level.get_value()) != int(level):
             self.countersteer_gear_guard_level.set_value(int(level))
 
+    def set_countersteer_gear_flip_auto(self, value):
+        """Profile loaded: the Auto box of the flip point (None where the driver has no replace mode)."""
+        if not hasattr(self, 'countersteer_gear_flip_auto') or value is None:
+            return
+        if self.countersteer_gear_flip_auto.get_active() != bool(value):
+            self.countersteer_gear_flip_auto.set_active(bool(value))
+        self.countersteer_gear_flip.set_sensitive(not value)
+
+    def show_auto_gear_flip(self, pct):
+        """The chosen flip point on the slider while Auto is on."""
+        if not hasattr(self, 'countersteer_gear_flip_auto') or pct is None or not self.countersteer_gear_flip_auto.get_active():
+            return
+        self._flip_shown = True
+        try:
+            if int(self.countersteer_gear_flip.get_value()) != int(round(pct)):
+                self.countersteer_gear_flip.set_value(int(round(pct)))
+        finally:
+            self._flip_shown = False
+
     def set_countersteer_gear_flip(self, value):
         """The gear flip point, % of full scale (None where the driver has no replace mode)."""
         if not hasattr(self, 'countersteer_gear_flip') or value is None:
@@ -2171,6 +2300,12 @@ class GtkUi:
             if self.countersteer_hand_force.get_text() != text:
                 self.countersteer_hand_force.set_text(text)
         self._show_countersteer_delay()
+        self._show_one_to_one()
+        text = self.controller.range_match_text()
+        if self.range_match_text.get_text() != text:
+            self.range_match_text.set_text(text)
+        self.show_auto_damping(self.controller.auto_damping_pct())
+        self.show_auto_gear_flip(self.controller.auto_gear_flip())
         warning = self.controller.sensitivity_warning()
         if self.sensitivity_note.get_text() != warning:
             self.sensitivity_note.set_text(warning)

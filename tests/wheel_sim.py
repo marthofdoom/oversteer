@@ -22,7 +22,10 @@ class SimWheel:
                  dead_zone=0.06, curve=3.0, latency=0.012, encoder_deg=360 / 4096, ext_sign=-1,
                  max_range=900, range=540, gain=110, autocenter=30, start_deg=0.0, game_spring=0.002,
                  stop_deg=450.0, dt=0.0005, tick=0.002, report=0.001, read_delay=0.0, read_batch=0.0,
-                 rim_zone=None, slew_s=0.0, drive_damping=0.0):
+                 rim_zone=None, slew_s=0.0, drive_damping=0.0, lash_s=0.0):
+        self.lash_s = lash_s                # a gear drive's backlash as time: after the motor's torque changes sign it reaches the wheel this much later
+        self._side = 0                      # the side the gears are loaded on (sign of the last motor torque)
+        self._lash_left = 0.0
         self.slew_s = slew_s                # the driver's slew on ext_force: seconds for a full-scale change (0: none)
         self._ext_now = 0.0
         self.J = inertia                    # full scale per deg/s^2
@@ -162,6 +165,16 @@ class SimWheel:
             self._high_start = None
         self.max_motor = max(self.max_motor, abs(self.motor))
         tau = self.ext_sign * self.torque_of(self.motor)
+        if self.lash_s > 0.0 and tau:
+            side = 1 if tau > 0 else -1
+            if side != self._side:
+                self._lash_left += dt
+                if self._lash_left < self.lash_s:
+                    tau = 0.0                   # the rotor crosses the gap: nothing reaches the wheel yet
+                else:
+                    self._side, self._lash_left = side, 0.0
+            else:
+                self._lash_left = 0.0
         tau -= 0.004 * self.theta * self.autocenter / 100.0
         J = self.J
         b = self.b
