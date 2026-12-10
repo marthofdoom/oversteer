@@ -943,7 +943,7 @@ def test_after_a_soft_hand_back_the_same_car_resumes_within_a_fraction_of_a_seco
     engine, path, t = active(tmp_path)
     t = run(engine, t, 5.0, hz=100.0)                    # a rate dip that lasted: handed back softly
     assert levels() == [0, 100] and engine.last_stop == 'state' and engine._rearm == fe.SOFT_REARM
-    assert engine._soft_car == engine.model.car
+    assert engine._soft_car == (engine._mode, engine.model.car)
     clean = None
     while t < 30.0 and levels().count(0) < 2:            # the stream is clean again (the classifier needs its window of good packets)
         t = run(engine, t, 0.05)
@@ -954,6 +954,25 @@ def test_after_a_soft_hand_back_the_same_car_resumes_within_a_fraction_of_a_seco
     assert engine._glide_s == fe.GLIDE_IN_SOFT and engine._soft_car is None
     run(engine, t, fe.GLIDE_IN_SOFT + 0.5)
     assert engine._w == 1.0
+
+
+def test_a_car_or_game_change_after_a_soft_hand_back_is_not_a_resume(tmp_path):
+    engine, path, t = active(tmp_path)
+    t = run(engine, t, 5.0, hz=100.0)
+    assert engine._rearm == fe.SOFT_REARM and engine._soft_car is not None
+    assert engine._rearm_now() == fe.SOFT_REARM
+    engine.model.car = 'acr/another car'                  # (the next car: the short rearm is not for it)
+    assert engine._rearm_now() == fe.REARM
+    engine.model.car = engine._soft_car[1]
+    engine._mode = 'rbr'                                  # (nor is another game's, whatever car name it has)
+    assert engine._rearm_now() == fe.REARM and engine._soft_key() != engine._soft_car
+
+
+def test_a_reset_forgets_the_last_force_it_would_hold():
+    rack = fe.RackForce()
+    rack._good = (1.0, 5.0)
+    rack.reset('acr/x')
+    assert rack._good is None
 
 
 def test_a_real_stall_or_a_hard_fault_keeps_the_long_rearm_and_the_long_glide(tmp_path):

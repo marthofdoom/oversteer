@@ -694,6 +694,7 @@ class RackForce:
         if self.learner is not None and self.car is not None:
             ffb_carprops.STORE.put(self.car, self.learner.trail, self.learner.scrub, force=True, p99=self.p99)
         self.car = car
+        self._good = None                # (no last force to hold for another car)
         self._grip = ffb_forza.GripScale()
         self._limit_grip = ffb_forza.LimitGrip()
         self._relax = ffb_forza.LoadRelax()
@@ -3355,6 +3356,7 @@ class FfbEngine:
         self._fast_spin_relief = False   # "Fast-spin relief" (the profile's): on a gear-driven wheel the column's damping is the total
         self._dyn_req = (True, True, False)     # column feel, local aligning spring, friction removal (the profile's)
         self._wheel_req = None           # the stored wheel calibration result, for ffb_dyn_wheel and the wheel's own figures
+        self._limit_cache = None         # (that result, its usable limit)
         self._pos_req = None             # () -> (ABS_X 0..65535, ...) of the physical wheel, or None (ffb_dynamics.FrameCheck)
         self._pos_src = None
         self._frame = ffb_dynamics.FrameCheck()
@@ -3415,7 +3417,7 @@ class FfbEngine:
         self._owned = False              # holds the wheel with wheel_owner
         self._released_at = None
         self._rearm = REARM              # the wait after the last release: SOFT_REARM after a soft one, else REARM
-        self._soft_car = None            # the car of the last soft release (a take-over for it soon after is a resume), None: no such release
+        self._soft_car = None            # (game mode, car) of the last soft release (a take-over for it soon after is a resume), None: no such release
         self._glide_s = GLIDE_IN
         self._raw_count = None
         self._raw_at = None              # when game_ffb_raw's count last moved
@@ -3587,7 +3589,10 @@ class FfbEngine:
         'default'). The calibration's is read off its torque curve (wheel_torque.limit_from_result), the default is TOP."""
         if self._limit_req is not None:
             return self._limit_req, 'override'
-        auto = wheel_torque.limit_from_result(self._wheel_req) if self._wheel_req else None
+        req = self._wheel_req
+        if self._limit_cache is None or self._limit_cache[0] is not req:
+            self._limit_cache = (req, wheel_torque.limit_from_result(req) if req else None)       # (read off the curve once per stored result)
+        auto = self._limit_cache[1]
         return (auto, 'calibration') if auto is not None else (None, 'default')
 
     def set_forza_model(self, on):
@@ -4364,7 +4369,7 @@ class FfbEngine:
             else:
                 self._fade_out(t, 'off' if not self._enabled else 'state',
                                self._why(verdict) if self._enabled else None)
-        elif self._phase == 'idle' and want and (self._released_at is None or t - self._released_at >= self._rearm) \
+        elif self._phase == 'idle' and want and (self._released_at is None or t - self._released_at >= self._rearm_now()) \
                 and (self._backoff_until is None or t >= self._backoff_until):
             self._activate(t)
         if self._phase in ('in', 'on') and self.model.ready:
@@ -4875,11 +4880,21 @@ class FfbEngine:
         self._csb.clear()
         self._csb_sample = None
 
+    def _soft_key(self):
+        """What a soft release was for: the game's mode AND the car (a car or a game after it is not a resume)."""
+        return (self._mode, self.model.car)
+
+    def _rearm_now(self):
+        """The wait before taking over again: the short one only for the same game and car as the soft release, REARM for a change."""
+        if self._rearm != REARM and self._soft_car is not None and self._soft_car != self._soft_key():
+            return REARM
+        return self._rearm
+
     def _decide(self, now, playing, want, reason):
         if playing and not want:
             self._fade_out(now, 'off' if not self._enabled else reason)
         elif self._phase == 'idle' and want:
-            rearm = FH_REARM if self._mode == 'forza' else self._rearm
+            rearm = FH_REARM if self._mode == 'forza' else self._rearm_now()
             if self._released_at is None or now - self._released_at >= rearm:
                 self._activate(now)
 
@@ -5243,7 +5258,7 @@ class FfbEngine:
         self._phase, self._fade_at = 'in', t
         self._played_mode = self._mode
         self._w, self._glide_at, self._handback, self._soft_since = 0.0, None, False, None
-        resume = self._soft_car is not None and self._soft_car == self.model.car and self._released_at is not None and t - self._released_at <= SOFT_RESUME
+        resume = self._soft_car is not None and self._soft_car == self._soft_key() and self._released_at is not None and t - self._released_at <= SOFT_RESUME
         self._glide_s = GLIDE_IN_SOFT if resume else GLIDE_IN
         self._soft_car = None
         self._hold_f, self._hold_at, self._taken_skipped = 1.0, None, self.skipped
@@ -5327,7 +5342,7 @@ class FfbEngine:
             self._muted = False
         self._released_at = t
         self._rearm = SOFT_REARM if soft else REARM
-        self._soft_car = self.model.car if soft else None
+        self._soft_car = self._soft_key() if soft else None
         self.last_stop = reason
         if detail is None:
             logging.info("Countersteer FFB: handing the force back (%s)%s", reason, self._hand_report())
