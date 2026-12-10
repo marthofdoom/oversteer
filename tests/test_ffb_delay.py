@@ -24,7 +24,7 @@ def test_the_new_defaults_stay_far_under_the_soft_limit_even_at_the_strongest_le
     for game in fd.SOURCE_MS:
         assert fd.estimated_total_ms(game, dict(DEFAULT, gear_level=100), GEAR) < fd.DELAY_SOFT_MS
         assert fd.soft_level(game, DEFAULT, GEAR) is None
-    assert fd.gear_ms(DEFAULT, GEAR) < 3.0
+    assert fd.gear_ms(DEFAULT, GEAR) == pytest.approx(2.25, abs=0.01)
 
 
 @pytest.mark.parametrize('game,expect', [('rbr', 2.0 + 5.0), ('acr', 3.0 + 5.0), ('beamng', 3.0 + 5.0),

@@ -242,3 +242,12 @@ def test_the_usable_limit_is_the_torque_share_the_linearised_wheel_reaches_there
         assert len(calls) == 1
     finally:
         wt.limit_from_result = real
+
+
+def test_with_the_correction_off_the_limit_is_read_in_the_command_domain():
+    knots = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+    result = {'knots': knots, 'curve': [0.0, 0.1, 0.25, 0.4, 0.5, 0.52]}
+    result['curve'] = [v / 0.52 for v in result['curve']]
+    on = wt.limit_from_result(dict(result, correction=True))
+    off = wt.limit_from_result(dict(result, correction=False))
+    assert off != on and off == wt.limit_from_result(result, linearised=False)

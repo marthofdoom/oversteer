@@ -4,7 +4,6 @@ import logging
 import math
 import os
 import random
-import shutil
 import types
 
 import pytest
@@ -371,9 +370,6 @@ def _sub(tmp_path, name):
     return path
 
 
-PROFILES = os.path.expanduser('~/.var/app/io.github.berarma.Oversteer/config/oversteer/profiles')
-
-
 def _migrated(path):
     from tests.fake_wheel import FakeDevice
     model = Model(FakeDevice(ext_force_support=True))
@@ -403,18 +399,14 @@ def test_values_the_user_changed_by_hand_stay_through_the_migration(tmp_path):
     assert model.get_countersteer_mapping() == 'classic' and model.get_countersteer_gear_flip() == 12
 
 
+OLD_PROFILE = ('[DEFAULT]\nrange = 900\ncountersteer_ffb = 1\ncountersteer_strength = 100\ncountersteer_mapping = knee\n'
+               'countersteer_gear_guard = 1\ncountersteer_gear_guard_level = 61\ncountersteer_gear_flip = 15\n')
+
+
 @pytest.mark.parametrize('name', ['AC Rally.ini', 'RBR.ini', 'Forza.ini'])
-def test_copies_of_the_real_profiles_migrate(tmp_path, name):
-    src = os.path.join(PROFILES, name)
-    if not os.path.exists(src):
-        pytest.skip('no such profile on this machine')
-    copy = tmp_path / name                                               # (a copy: the live file is never edited)
-    shutil.copy(src, copy)
-    text = copy.read_text()
-    model = _migrated(copy)
-    if 'countersteer_schema' in text:
-        return                                                           # already migrated by a later save of the app
-    if 'countersteer_mapping = knee' in text:
-        assert model.get_countersteer_mapping() == 'real'
-    if 'countersteer_gear_flip = 15' in text:
-        assert model.get_countersteer_gear_flip() == 10
+def test_profiles_shaped_like_the_saved_ones_migrate(tmp_path, name):
+    profile = tmp_path / name                                            # (an inline fixture shaped like what the app saved: no real file is read)
+    profile.write_text(OLD_PROFILE)
+    model = _migrated(profile)
+    assert model.get_countersteer_mapping() == 'real' and model.get_countersteer_gear_flip() == 10
+    assert model.data['countersteer_gear_guard_level'] == 61 and model.data['countersteer_strength'] == 100

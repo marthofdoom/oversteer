@@ -968,6 +968,17 @@ def test_a_car_or_game_change_after_a_soft_hand_back_is_not_a_resume(tmp_path):
     assert engine._rearm_now() == fe.REARM and engine._soft_key() != engine._soft_car
 
 
+def test_an_rbr_or_forza_car_change_after_a_soft_release_gets_the_full_rearm(tmp_path):
+    engine, path, t = active(tmp_path)
+    for mode, rack in (('rbr', engine.rbr_rack), ('forza', engine.forza_rack)):
+        engine._mode, engine._rearm = mode, fe.SOFT_REARM
+        rack.car = 'one'
+        engine._soft_car = engine._soft_key()
+        assert engine._soft_car == (mode, 'one') and engine._rearm_now() == fe.SOFT_REARM
+        rack.car = 'two'                                  # (the mode's own rack changed car; the ACR model's did not)
+        assert engine._rearm_now() == fe.REARM
+
+
 def test_a_reset_forgets_the_last_force_it_would_hold():
     rack = fe.RackForce()
     rack._good = (1.0, 5.0)

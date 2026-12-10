@@ -4882,7 +4882,8 @@ class FfbEngine:
 
     def _soft_key(self):
         """What a soft release was for: the game's mode AND the car (a car or a game after it is not a resume)."""
-        return (self._mode, self.model.car)
+        rack = self.forza_rack if self._mode == 'forza' else self.rbr_rack if self._mode == 'rbr' else self.model
+        return (self._mode, rack.car)
 
     def _rearm_now(self):
         """The wait before taking over again: the short one only for the same game and car as the soft release, REARM for a change."""

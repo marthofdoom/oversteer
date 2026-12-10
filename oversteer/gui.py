@@ -3388,7 +3388,10 @@ class Gui:
         """Write the selected wheel's stored correction (on device change and at start); nothing if it was never
         calibrated, the driver lacks the attributes or a calibration is running."""
         stored = self._wheel_entry() if self.device is not None else None
-        self.ffb_engine.set_wheel_result(stored.get('result') if stored else None)   # its ffb_dyn_wheel at the next start
+        result = stored.get('result') if stored else None
+        if isinstance(result, dict):
+            result = dict(result, correction=bool(stored.get('use')))             # (the usable limit is read in the linearised domain only with it on)
+        self.ffb_engine.set_wheel_result(result)   # its ffb_dyn_wheel at the next start
         if self.calibration is not None or not self._wheel_supported():
             return
         self.correction_key = wcal.wheel_key(self.device)

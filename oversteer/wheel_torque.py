@@ -225,7 +225,7 @@ def real_share_slope(torque_nm, peak_nm=None, strength=1.0, limit=None):
 SLOPE_FALL = 0.70                        # the usable limit is where the torque curve's local slope falls under this share of its mid-range median
 
 
-def limit_from_result(result):
+def limit_from_result(result, linearised=None):
     """The wheel's usable limit (share of its peak) from a stored calibration result's torque curve (`knots`: the command, `curve`: the
     relative torque, 1 at full command): where the local slope, read at the midpoints of the knot segments, falls under SLOPE_FALL of its
     median over the 0.3..0.8 command range (linear between midpoints), then as the relative torque the curve has there (the share the engine's
@@ -256,7 +256,9 @@ def limit_from_result(result):
                 frac = (slopes[i - 1] - limit) / (slopes[i - 1] - slopes[i])
                 at = mids[i - 1] + frac * (mids[i] - mids[i - 1])
             full = curve[-1]
-            return usable_limit(_interp(at, knots, curve) / full if full > 0.0 else at)
+            if linearised is None:
+                linearised = result.get('correction', True) if isinstance(result, dict) else True      # (the GUI says when the LUT is off)
+            return usable_limit(_interp(at, knots, curve) / full if linearised and full > 0.0 else at)
     return TOP
 
 
