@@ -195,6 +195,13 @@ CYLINDERS_DEFAULT = 4
 
 ENGINE_PEAK = 0.55               # waveform amplitude (1 = the full range of a motor) of full load
 TRACTION_PEAK = 0.8
+
+
+def engine_part(idleness, frac, load):
+    """The engine part's amplitude (the engine's units) from the idle share, the rpm share and the load share, all 0..1."""
+    return (0.06 + 0.14 * idleness + 0.08 * frac + 0.40 * load) / 0.72 * ENGINE_PEAK
+
+
 # Where a real car puts each part: (seat, pedals) weights. The mono mix (pads, HD, an audio channel on 'both') is every
 # part at 1, as before zones; docs/seat-shaker-physics.md gives the reasons.
 ZONES = ('seat', 'pedals')
@@ -218,7 +225,8 @@ SURGE_TAU = 0.45                 # s: 2 to 3 visible cycles
 FIELDS = ('rpm', 'max_rpm', 'idle_rpm', 'throttle', 'brake', 'gear', 'speed', 'drivetrain', 'cylinders', 'torque',
           'running', 'handbrake', 'wheel_rot', 'wheels_speed', 'slip_ratio', 'slip_kind', 'slip_angle',
           'tyre_slip_angle', 'tyre_slip_ratio', 'combined_slip', 'surface_rumble', 'abs_active', 'car', 'yaw_rate', 'steer',
-          'clutch', 'accel', 'game', 'vel', 'tyre_contact', 'steps', 'susp', 'susp_norm', 'tyre_load', 'susp_vel')
+          'clutch', 'accel', 'game', 'vel', 'tyre_contact', 'steps', 'susp', 'susp_norm', 'tyre_load', 'susp_vel',
+          'tyre_fx', 'tyre_fy', 'power', 'pos', 'game_time', 'firing')
 
 
 _LOCKS = {}
@@ -233,6 +241,24 @@ def _road_lock(car):
         ratio = ffb_carprops.table_ratio(entry)
         _LOCKS[car] = math.radians(entry['steering_wheel_lock_deg']) / ratio if ratio else ffb_engine.RbrRack.ALIGN_LOCK
     return _LOCKS[car]
+
+
+def pad_pitch(fire, order, top=None, knee=None, goal=None, switch=False):
+    """The frequency the pad's engine wave plays for the true firing frequency `fire` with the engine order `order` and the redline's firing frequency `top`: the true one up to `knee`
+    (the pad's level and ripple are as before any order there, the whole range of an engine that stays under it), over it knee x (fire / knee) ** p, p the order (<= 1) and no more
+    than puts the redline at PAD_PITCH_TOP: continuous, rising, always inside the pad's low path (under the crossover), so the pad can carry what the Switch cannot reach.
+    While the order moves to its goal (`goal`, the order chosen: default the order itself) p follows the move's progress, (1 - order) / (1 - goal), from 1 to that p: the pad glides
+    with the Switch, it does not step. Order 1 (no Switch): the true frequency. `switch`: a Switch beside it (the engine law is on): even order 1 (the firing order itself)
+    is compressed over `knee` into the pad's low path, or the pad would play nothing where the Switch's tone is over its crossover and the pad is what carries what the Switch's share leaves."""
+    knee = PAD_PITCH_KNEE if knee is None else knee
+    goal = order if goal is None else goal
+    if fire <= knee or (not switch and (order >= 1.0 or goal >= 1.0)):
+        return fire
+    p = min(goal, 1.0)
+    if top and top > knee * 1.01:
+        p = min(p, math.log(PAD_PITCH_TOP / knee) / math.log(top / knee))
+    progress = 1.0 if goal >= 1.0 else min(max((1.0 - order) / (1.0 - goal), 0.0), 1.0)
+    return knee * (fire / knee) ** (1.0 - progress * (1.0 - p))
 
 
 class _Segments:
@@ -252,6 +278,8 @@ class _Segments:
     GAP = 12                           # steps lost between packets beyond which the count starts again
     KEEP = 48                          # changes remembered per wheel
     SIGN = (1, -1, 1, -1)              # FL, FR, RL, RR: forward is up on the left, down on the right
+    FAST_CONFIRM = 1.15                # each of the newest two intervals must be this much quicker than the window's rate for them to lead it
+    FAST_CAP = 1.5                     # and they lead it by no more than this: the window's rate bounds the level (the tread is not turned evenly)
 
     def __init__(self):
         self.last = None
@@ -303,8 +331,15 @@ class _Segments:
                 hold = 2.0 * math.pi / 8.0 / ((span + idle) * self.STEP_S)   # and it is known to a segment only
             else:
                 rate = net / span
+            sigma_span = span                                  # (the length the rate's timing error is relative to)
+            if rate > 0.0 and not hold and len(h) >= 3:        # (a wheel that is speeding up: the newest two intervals lead the window, which lags an onset by up to MAX_S)
+                d1, d2 = h[-1][1] - h[-2][1], h[-2][1] - h[-3][1]
+                i1, i2 = h[-1][0] - h[-2][0], h[-2][0] - h[-3][0]
+                if d1 == d2 == (1 if up else -1) and i1 > 0 and i2 > 0 and min(1.0 / i1, 1.0 / i2) > self.FAST_CONFIRM * rate:
+                    rate = min(2.0 / (i1 + i2), self.FAST_CAP * rate)       # (confirmed by both intervals; the window still bounds the level)
+                    sigma_span = i1 + i2                                  # (and it is only as good as two intervals: the error widens, so a coasting wheel's false spin is not read from it)
             out.append(math.copysign(rate / self.STEP_S, 1.0 if up else -1.0) * (2.0 * math.pi / 8.0))
-            errors.append(TIMING_SIGMA / span)
+            errors.append(TIMING_SIGMA / sigma_span)
             slack.append(hold)
         self.error, self.slack = errors, slack
         return out
@@ -362,7 +397,134 @@ SLIP_MAX = 100.0
 # glimpses of grip included), the sliding axle's load hop (slide).
 PAD_TAU = 0.25
 PAD_TOP = {'spin': 84.0, 'lock': 6.75, 'slide': 10.3}     # units of the peak: p99.95 of each kind's slip over 24 ACR and RBR captures (>1 unit)
+ATTACK_S = 0.004                             # s: the amplitude smoothing's attack (the release is 20 ms): an onset reaches 63 % of its level within 4 ms
 PAD_MARGIN = 1.02                            # the strong wave's over-run, so the smoothed level reaches the response curve's top exactly
+# The traction events' strength from power. A slide, a lock-up or a wheelspin is friction dragging a tyre over the road: it dissipates
+# the sum over the wheels of friction force x slip speed (W); the engine delivers torque x angular speed (W). One law gives the
+# vibration amplitude of a power (its power follows the source's: the amplitude goes with the square root), and one physical anchor
+# sets the level against the engine: slip power equal to the car's rated engine power plays as the engine at full load does
+# (ENGINE_FULL, 0.41: what _engine plays at rated power, not ENGINE_PEAK), in FELT units at the seat. An output is levelled in felt
+# units, not in acceleration: a pad's strong motor (about 33 Hz) feels the stronger for the same mg than the Switch (around 160 Hz),
+# the sensation following velocity a / 2 pi f above 16 Hz (felt_weight, felt_ratio). So each output plays an event at the amplitude
+# that feels as much as the engine's part of that power does at the engine's current playing frequency (engine_play_hz): the pad
+# at PAD_EVENT_HZ, the Switch's plain parts at SWITCH_EVENT_HZ. The anchor is the engine at its rated power, not its power now: the
+# engine part's own load shape (an idle floor, an rpm share) is not a square root of the power.
+# Channels per game (docs/telemetry-channels.md), the friction force: ACR sends `tyre_fx` and `tyre_fy` per wheel: used as sent
+# (past the peak |F| / Fz has a median of 0.79: no constant mu is assumed). RBR and FH6 send none: Newton's total, mass x |accel|
+# (accel[0] longitudinal for spin and lock, accel[1] lateral for a slide), shared over the wheels past their peak by their load.
+# Load: ACR and RBR `tyre_load`; FH6 none: the car's weight over four. Mass: the car table's `mass_kg` where it has the car (ACR,
+# RBR), FH6 the mass ffb_forza.MassLearner derives from `power`, `rpm` and `pos`, else MASS_DEFAULT. Slip speed: spin and lock,
+# the slip ratio in units x PEAK_RATIO x the ground speed (ACR `tyre_slip_ratio`, FH6 `slip_ratio`, RBR's wheel turning); slide, the
+# slip angle in units x PEAK_ANGLE as an angle, v sin: ACR `tyre_slip_angle` and FH6 `slip_angle` per wheel, RBR derives the worse
+# axle's only (all four wheels count at it, AXLE_SHARE). A frame with neither force nor acceleration: MU_PAST_PEAK x the load. FH6 sends both normalised (1 = the tyre's peak): the units
+# are read as they are and converted with ACR's PEAK_RATIO and PEAK_ANGLE, an assumption that the same raw peaks hold there (FH6's
+# own slip speeds are not sent). Rated power: FH6 sends `power`: the highest seen, no less than POWER_DEFAULT until full throttle has
+# been held (a drive's first seconds); ACR and RBR the car table's torque curve (max torque x angular speed), else POWER_DEFAULT.
+# Spin never dissipates more than the engine can deliver at the wheel (ETA x its power now). Where there is no ground speed the old
+# logarithm of the slip plays (pad_level, slip_target).
+GRAVITY = 9.81
+MU_PAST_PEAK = 0.79              # |F| / Fz of ACR's tyres past their peak (median over its captures): the fallback where a frame has no force and no acceleration
+MASS_DEFAULT = 1400.0            # kg: a car with no table entry and no learnt mass
+POWER_DEFAULT = 150e3            # W: the rated power of a car with no table entry and no power channel
+POWER_FLOOR = 50e3               # W: the rated power is never under this
+ORDER_FADE_S = 0.3               # s: time constant of the pitch's move to the engine order once it is chosen (about 1 s to settle); the first update of a car snaps
+PAD_PITCH_KNEE = 90.0            # Hz: the pad's wave plays the engine at its true firing frequency up to here (its level and ripple as before any order); over it the order lowers the pitch
+PAD_PITCH_TOP = 100.0            # Hz: where the redline lands on the pad's wave (under the crossover: the pad's low path passes it)
+LIMIT_GATE = 0.15                # the limiter's cut: the sent amplitude is this fraction of itself in the cut part of each cycle (LIMIT_HZ)
+LIMIT_PIN = 0.005                # rpm within this share of the highest seen, with the throttle over LIMIT_THROTTLE for LIMIT_PIN_S, is the limiter (where a game's limit is not known)
+LIMIT_THROTTLE = 0.9
+LIMIT_PIN_S = 0.15
+ABS_BRAKE = 0.5                  # brake over which ABS is looked for where a game sends no abs_active (FH6)
+ABS_SPEED = 3.0                  # m/s
+ABS_WINDOW_S = 0.5               # s over which the braked wheels' slip reversals are counted
+ABS_REVERSALS = 4                # reversals of its direction within the window that say the slip oscillates around the peak (the packet rate folds a 15 to 25 Hz cycle, so sign and size flip packet to packet)
+ABS_STEP = 0.2                   # a change of the braked slip (units of the peak) under this share of its level is not a reversal
+ABS_CEIL = 2.5                   # units of the peak: a braked wheel slipping over this in the window is locked past the peak, not held around it by ABS
+ABS_HOLD_S = 0.15                # s ABS stays on after its last evidence (a fold leaves gaps)
+POWER_WINDOW_RANGE = 0.8         # the share of the redline's firing frequency the window's rpm must have reached for a weaker engine to be taken as one
+POWER_WINDOW_S = 45.0           # s of full throttle over which a weaker engine than the rating is noticed (an engine swap down: POWER_STEP under it for the whole window)
+FULL_THROTTLE_N = 100            # updates over 0.9 throttle after which the highest power seen is taken as the rating
+ETA = 0.9                        # the driveline's share of the engine's power that reaches the wheels
+ENGINE_FULL = engine_part(0.0, 1.0, 1.0)     # the engine part at full load and rpm, no idle term (what _engine plays at rated power): 0.41, ENGINE_PEAK is 0.55
+AXLE_SHARE = 1.0                 # RBR sends the worse axle's slip only: the lateral force at its slip speed is an upper bound (the other axle slips less), half a lower one; a rally slide has both axles over the peak
+SLIDE_ANGLE_MAX = 1.2            # rad: the slip angle's bound (tan), far over anything real
+
+
+def power_amplitude(power, rated):
+    """The amplitude (the engine's units) of a source of `power` W for an output that plays it like the engine: ENGINE_FULL at the
+    car's `rated` engine power, the square root of the power's ratio elsewhere (the one physical anchor: slip power equal to the
+    engine's power plays as the engine does, in felt units)."""
+    if power <= 0.0 or rated <= 0.0:
+        return 0.0
+    return ENGINE_FULL * math.sqrt(power / rated)
+
+
+# Felt units. A seated body feels a vibration of equal acceleration the less the higher its frequency: above about 16 Hz the sensation
+# follows velocity, a / (2 pi f) (ISO 2631-1's Wk weighting falls about 1/f there; Morioka and Griffin 2006). A pad's strong motor
+# (24 to 43 Hz) and the Switch controller (the engine at 41 to 300 Hz, events around 160 Hz) are therefore only comparable in felt
+# units, mm/s at the seat, never in acceleration. The calibration's mg per unit at the output's playing frequency gives the
+# acceleration; felt_weight and seat_felt turn it into felt units; felt_ratio is what an output plays of a part at one frequency
+# to feel as much as the engine does at another.
+FELT_CORNER_HZ = 16.0            # Hz: under it the sensation follows acceleration, over it velocity (the weighting's corner)
+PAD_ENGINE_KEEP = 0.35           # the share of its level the pad's engine keeps under the strongest traction event (the Switch's ENGINE_KEEP: an event displaces the engine by its strength, never to a cutout)
+PAD_DISPLACE_REF = 0.3           # a traction event of this amplitude (0..1) pushes the engine back all the way to PAD_ENGINE_KEEP
+PAD_DISPLACE_S = 0.06            # s: the displacement follows an event's strength with this time constant
+PAD_EVENT_HZ = 33.0              # Hz: the pad's strong motor playing an event (the seated calibration's 24 Hz at 0.45 to 43 Hz at 1.0, geometric mean)
+SWITCH_EVENT_HZ = 160.0          # Hz: the Switch playing an event (the low resonance the events take, seat_shaker_hd.RESONANCE)
+ENGINE_PLAY_HZ = (41.0, 300.0)   # Hz: what an output plays of the engine's firing frequency (seat_shaker_hd.ENGINE_HZ): above, the half order
+EVENT_ANCHOR_HZ = PAD_EVENT_HZ   # Hz: the playing frequency the events' level is anchored at (the engine's part of the power, felt there): the constant reference the engine law levels the Switch's engine in
+                                 # (EngineLaw.wanted_mg: felt units at PAD_EVENT_HZ at every rpm), so an event keeps its proportion to the engine at every rpm. None: the engine's own, engine_play_hz of its firing
+                                 # frequency (it made an event relatively weaker the higher the rpm, as the law plays the engine at the same felt level at all of them)
+ENGINE_HZ_DEFAULT = 110.0        # Hz: the engine's playing frequency where no engine runs (the range's geometric mean)
+
+
+def felt_weight(hz):
+    """The sensation of a vibration of 1 unit of acceleration at `hz` against one at the corner: 1 up to FELT_CORNER_HZ, then
+    FELT_CORNER_HZ / hz (a / (2 pi f) is the velocity)."""
+    return 1.0 if hz <= FELT_CORNER_HZ else FELT_CORNER_HZ / hz
+
+
+def seat_felt(mg, hz):
+    """Felt level (mm/s of equal sensation) of `mg` at the seat at `hz`: the velocity a / (2 pi f), f held at least at the corner
+    (under it the sensation follows acceleration: the level stays that of the corner)."""
+    return mg * 9.80665e-3 / (2.0 * math.pi * max(hz, FELT_CORNER_HZ)) * 1000.0
+
+
+def felt_ratio(reference_hz, hz):
+    """How many times the acceleration (and, with a linear output, the amplitude) a part at `hz` needs to feel as much as the
+    same part at `reference_hz`: f / f_ref above the corner."""
+    return felt_weight(reference_hz) / felt_weight(hz)
+
+
+def engine_play_hz(hz):
+    """The frequency an output plays the engine at: its firing frequency, the half order above ENGINE_PLAY_HZ[1], at least its bottom."""
+    if not hz > 0.0:
+        return ENGINE_HZ_DEFAULT
+    while hz > ENGINE_PLAY_HZ[1]:
+        hz *= 0.5
+    return max(hz, ENGINE_PLAY_HZ[0])
+
+
+def clean_firing(value, cylinders):
+    """The engine's firing intervals over its cycle (two revolutions), as fractions that add up to 1, one per cylinder, in firing order: `value` (Sample.firing, a
+    list of the crank angles between successive firings, any unit) where it has `cylinders` positive numbers, else even firing (1 / cylinders each). The hook for
+    uneven engines (V twins, flat-plane V8s, 5 cylinders): the synth keeps it as Synth.firing; today's waveform is the even one at the mean firing
+    frequency."""
+    try:
+        values = [float(v) for v in value]
+        if len(values) == cylinders and all(math.isfinite(v) and v > 0.0 for v in values):
+            total = sum(values)
+            return tuple(v / total for v in values)
+    except (TypeError, ValueError):
+        pass
+    return (1.0 / cylinders,) * int(cylinders)
+
+
+def onset(x):
+    """A traction event's onset from its slip in units of the peak: 0 at the peak, 0.86 at 1.5, 0.98 at 2 (PAD_TAU)."""
+    return 0.0 if x <= 1.0 else 1.0 - math.exp(-(x - 1.0) / PAD_TAU)
+
+
 WEAK_MIN, WEAK_ON, WEAK_OFF = 0.75, 0.35, 0.25   # the weak motor is used in its top quarter only: 0 or 0.75..1.0, a spin from level WEAK_ON (1.1 units) to WEAK_OFF
 HOP_BAND = (0.5, 3.0)                        # Hz: the slide's load/travel fluctuation the strong motor can render
 HOP_DEPTH = 0.6                              # the deepest dip of a slide's level with the axle unloaded
@@ -495,7 +657,11 @@ class _Shifts:
     STEP_PRE = (0.28, 0.03)      # s before the change: the acceleration before it
     STEP_W = 0.30                # s from the gear change over which the game's real jolt (its peak step) is measured, to validate
     GROWTH = 0.02                # s after the gear change that the acceleration's step is read for an estimate sized from it
+    SHUNT_S = 0.06               # s after the gear change at which the clunk plays, sized from the driveline's shunt the telemetry shows by then (the longitudinal acceleration's step and jerk), where a_x is sent
+    JERK_W = 0.03                # s: the jerk (m/s3) counted as this much of acceleration (m/s2) in the shunt's size
+    SHUNT_REF = 4.0              # m/s2: a shunt of this size is a median clunk until the car's own median is known (SIZES_MIN shifts)
     CLUNK_MEDIAN, CLUNK_MAX = 0.6, 1.7      # the clunk of a median step of the car, and the most
+    CLUNK_MIN = 0.08             # a smooth shift with no shunt still clunks (the gear channel is delivered), this small
     CLUNK_FIXED = 0.3            # where no delivered estimate tracks the game's jolt: the gear change alone
     SIZES_MIN = 8                # of the car's own clunk sizes before their median is the scale
     NOISE_S = 0.5                # s: the band's noise memory
@@ -661,6 +827,7 @@ class _Shifts:
         a = self._a
         if a is None:
             return
+        prev = self._hist[-1] if self._hist else None
         self._hist.append((t, a))
         while self._hist and t - self._hist[0][0] > self.HIST_S:
             self._hist.popleft()
@@ -675,14 +842,21 @@ class _Shifts:
             w['step'], w['peak_t'] = d, t
         if w['fired'] and t > w['t_est']:                        # (the jolt after the estimate's own window)
             w['late'] = max(w['late'], d)
-        if not w['fired'] and t >= w['t0'] + self.GROWTH:
-            w['fired'], w['t_est'] = True, t
+        if prev is not None and 1e-3 < t - prev[0] < 0.1:
+            w['jerk'] = max(w.get('jerk', 0.0), abs(a - prev[1]) / (t - prev[0]))
+        if 'est' not in w and t >= w['t0'] + self.GROWTH:
+            w['est'] = True
             w['ev']['est']['accel'] = w['step']
-            if game_entry(self.game)['size'] == 'accel':
-                self._fire(w['ev'], w['step'], t - w['t0'])
+        if not w['fired'] and t >= w['t0'] + self.SHUNT_S:           # the clunk plays when the shunt shows (a_x sent), sized by it (delivered forces only); without a_x it played at the change, fixed
+            w['fired'], w['t_est'] = True, t
+            self._fire(w['ev'], self._shunt(w), t - w['t0'])
         if t - w['t0'] >= self.STEP_W:
             w['ev']['step'], w['ev']['peak_dt'], w['ev']['late'] = w['step'], w['peak_t'] - w['t0'], w['late']
             self._sw = None
+
+    def _shunt(self, w):
+        """The driveline's shunt across a gear change in m/s2: the longitudinal acceleration's step from before it, and its jerk over the window (JERK_W s of it)."""
+        return w['step'] + self.JERK_W * w.get('jerk', 0.0)
 
     def _fire(self, ev, size, delay):
         """The clunk of the gear change `ev`: from `size`, the game's chosen estimate, against this car's own median of it
@@ -690,8 +864,8 @@ class _Shifts:
         if size is None:
             clunk = self.CLUNK_FIXED
         else:
-            z = size / max(median(self._sizes), 1e-6) if len(self._sizes) >= self.SIZES_MIN else 1.0
-            clunk = min(self.CLUNK_MEDIAN * z ** 0.6, self.CLUNK_MAX)
+            z = size / max(median(self._sizes), 1e-6) if len(self._sizes) >= self.SIZES_MIN else size / self.SHUNT_REF
+            clunk = min(max(self.CLUNK_MEDIAN * z ** 0.6, self.CLUNK_MIN), self.CLUNK_MAX)
             self._sizes.append(size)
         ev.update(clunk=clunk, tau=0.11, delay=delay, size=size)
         self.fired = ev
@@ -752,7 +926,7 @@ class _Shifts:
         w, self._sw = self._sw, None
         if w is not None and not w['fired']:                    # a change before the last one was sized: its step so far
             w['fired'] = True
-            self._fire(w['ev'], w['step'] if game_entry(self.game)['size'] == 'accel' else None, t - w['t0'])
+            self._fire(w['ev'], self._shunt(w), t - w['t0'])
         if new == 0:
             if old >= 1:
                 self.neutral = (t, old, thr)
@@ -786,12 +960,7 @@ class _Shifts:
         before = self._before(t)
         if before is not None and self._a is not None:                         # the real jolt is measured wherever a_x is sent
             self._sw = {'t0': t, 'before': before, 'step': 0.0, 'peak_t': t, 'fired': False, 't_est': t, 'late': 0.0, 'ev': ev}
-        kind = game_entry(self.game)['size']
-        if kind == 'accel' and self._sw is not None:                           # sized GROWTH s on, from the step then
-            pass
-        elif kind in ('drive', 'mismatch') and kind in ev['est']:             # sized by what the change delivers: now
-            self._fire(ev, ev['est'][kind], 0.0)
-        else:                                                                   # nothing shown to track the jolt: fixed, now
+        if self._sw is None:                                                    # no a_x sent (or none before it): the fixed small clunk, at the change
             self._fire(ev, None, 0.0)
         return None
 
@@ -865,6 +1034,13 @@ class Synth:
         self._segments = _Segments()
         self._tyre_radius = None
         self._car = None
+        self._shapes = {}                  # (car, cylinders, rated power bin) -> its seat_shaker_engine.TorqueShape (kept across cars: a car met again keeps its curve)
+        self.firing = None                 # the engine's firing intervals over its cycle (clean_firing); even where the game sends none
+        self.cylinders, self.car_serial = CYLINDERS_DEFAULT, 0     # the engine's cylinders, and a count that rises with each car (the Switch's engine order is chosen once per car)
+        self.order, self.order_hook = 1.0, None       # the engine order played now (a multiplier on the firing frequency) and the hook that chooses it once per car: order_hook(cylinders, idle Hz, redline Hz, car_serial), asked once the car's range is KNOWN (sent or learnt), never from a partial one
+        self.pad_engine_share = 1.0                 # the engine's share (of power) in the pad's strong motor drive of the last pad_feed
+        self._order_to, self._order_at, self._order_fresh, self._pad_goal = 1.0, 0.0, True, None
+        self.hz_range = (0.0, 0.0)         # the true firing frequency at the idle and at the redline now (Hz): what the Switch's pitch law maps between
         self._reset_car()
         self.line = _Shifts()
         self._gear = None
@@ -879,19 +1055,23 @@ class Synth:
         self._limit_now = None
         # targets (set by update), the smoothed values (moved by render)
         self.engine_hz = 0.0               # Hz: the firing frequency now
-        self.target = {'hz': 0.0, 'engine': 0.0, 'spin': 0.0, 'lock': 0.0, 'abs': 0.0, 'slide': 0.0, 'road': 0.0}
-        self.target.update({'pad_spin': 0.0, 'pad_lock': 0.0, 'pad_slide': 0.0})
+        self.target = {'hz': 0.0, 'fire': 0.0, 'engine': 0.0, 'spin': 0.0, 'lock': 0.0, 'abs': 0.0, 'slide': 0.0, 'road': 0.0}
+        self.target.update({'pad_spin': 0.0, 'pad_lock': 0.0, 'pad_slide': 0.0, 'cue_spin': 0.0, 'pad_on': 0.0})
         self._now = dict(self.target)
         self._lead = None                  # which event the pad plays now (spin, lock, slide): the strongest, with hysteresis
         self.rhythm = {'slide': 1.0}       # the pad's slide rhythm factor now (diagnostics)
         self.pad = {'spin': 0.0, 'lock': 0.0, 'slide': 0.0}         # the pad's events' levels now (0 with the traction level)
+        self.cue = {'spin': 0.0}           # the weak motor's cue: the spin's onset alone (WeakDrive), not its power-scaled strength
         self._hop = {'last': 0.0, 'lo': [0.0] * 4, 'mid': [0.0] * 4, 'mean': [None] * 4, 'rms': 0.0, 'z': 0.0, 'have': False}
         self.idleness = 0.0
         self.limiter = False
+        self._pinned_at = None             # since when the rpm has been pinned at its highest with the throttle open (the limiter where no limit is known)
+        self._abs_hist, self._abs_peak, self._abs_dir, self._abs_last, self._abs_until = [], [], [0] * 4, [None] * 4, -1e9      # the derived ABS (_abs_derived)
         self._phase = {'engine': 0.0, 'spin': 0.0, 'lock': 0.0, 'abs': 0.0, 'lope': 0.0, 'limit': 0.0}
         self._noise = 0x2545F491
         self._lp = 0.0
         self.traction = {'spin': 0.0, 'lock': 0.0, 'slide': 0.0}      # the last update's units of peak (diagnostics)
+        self.power = {'engine': 0.0, 'rated': POWER_DEFAULT, 'spin': 0.0, 'lock': 0.0, 'slide': 0.0}   # W, the last update's (diagnostics)
         # What the last render() block was made of, for an output that plays frequencies itself (seat_shaker_hd): the
         # firing frequency (Hz), the block's mean engine amplitude (lope and limiter cut included), the gear thump's
         # and each traction part's amplitude, all with their levels applied
@@ -905,10 +1085,21 @@ class Synth:
 
     def _reset_car(self):
         """What was learnt about the last car (its radius, torque, rpm range, limiter) does not carry to another."""
+        self.car_serial = vars(self).get('car_serial', 0) + 1
+        self._order_to, self._order_fresh, self._pad_goal = 1.0, True, None      # (the next car's order is chosen once its range is known; its first update snaps to it)
+        self._max_sent = None              # the highest max_rpm the game sent (ACR sends it in about half its packets: latched)
+        self._pinned_at, self._pin_ref = None, 0.0
         self._radius = [None] * 4
         self._segments = _Segments()
         self._tyre_radius = None
         self._torque_max = 0.0
+        self._shape, self._shape_key = None, None      # the engine's torque curve (seat_shaker_engine.TorqueShape) and its key
+        self._power_max = 0.0              # W: the highest engine power seen (FH6's `power`, else torque x rpm)
+        self._entry, self._looked = None, False       # the car table's entry (looked up once per car, on every path)
+        self._rated = 0.0                  # W: the car table's rated power (0: none)
+        self._power_window = None          # [start, highest power, updates, highest firing Hz] over the full-throttle updates of POWER_WINDOW_S (a weaker engine)
+        self._full_n = 0                   # updates seen with the throttle over 0.9 (the rating is the highest power seen after FULL_THROTTLE_N)
+        self._mass = None                  # ffb_forza.MassLearner (FH6: the mass from power, rpm and pos)
         self._rpm_max = 0.0
         self._idle_seen = deque(maxlen=IDLE_KEEP)   # rpm of the recent settled idling samples (the idle the game does not send)
         self._rpm_recent = deque(maxlen=2048)       # (time, rpm) of the last IDLE_STEADY_S (pruned by time; the bound is a safety)
@@ -937,6 +1128,7 @@ class Synth:
                 t[k] = 0.0
             self.engine_hz = 0.0
             self.traction = dict.fromkeys(self.traction, 0.0)
+            self.power.update(engine=0.0, spin=0.0, lock=0.0, slide=0.0)
             self.motion = {'ground': 0.0, 'spinning': 0.0, 'braked': 0.0, 'lock_rate': None}
             self.limiter = False
             self._gear = None
@@ -987,7 +1179,8 @@ class Synth:
         t = self.target
         rpm = _num(getattr(s, 'rpm', None))
         if rpm is None or rpm < RPM_ALIVE:
-            t['hz'] = t['engine'] = 0.0
+            t['hz'] = t['fire'] = t['engine'] = 0.0
+            self.power['engine'] = 0.0
             self.engine_hz = 0.0
             self.limiter = False
             self._gear = getattr(s, 'gear', None)
@@ -996,9 +1189,11 @@ class Synth:
         self._learn_idle(s, rpm)
         max_rpm = _num(getattr(s, 'max_rpm', None))
         throttle0 = _num(getattr(s, 'throttle', None)) or 0.0
-        if not (max_rpm and max_rpm > 1000.0):
+        if max_rpm and max_rpm > 1000.0:
+            self._max_sent = max_rpm                    # (ACR sends it in about half its packets: the last one stands)
+        if not self._max_sent:
             self._learn_limit(rpm, throttle0, getattr(s, 'gear', None))
-        limit = max_rpm if max_rpm and max_rpm > 1000.0 else self._limit
+        limit = self._max_sent or self._limit
         top = limit or (self._rpm_max if self._rpm_max > 3000.0 else None)
         idle = _num(getattr(s, 'idle_rpm', None)) or (median(self._idle_seen) if self._idle_seen else IDLE_DEFAULT)
         cylinders = _num(getattr(s, 'cylinders', None))
@@ -1006,31 +1201,169 @@ class Synth:
         throttle = _num(getattr(s, 'throttle', None)) or 0.0
         frac = min(rpm / top, 1.0) if top else min(rpm / 8000.0, 1.0)
         torque = _num(getattr(s, 'torque', None))
+        shape = self._torque_shape(s, cylinders)
+        if torque is not None:
+            shape.add_torque(rpm, torque, throttle)
+        else:
+            accel = getattr(s, 'accel', None)
+            shape.add_accel(self.idle_time(), rpm, _num(getattr(s, 'speed', None)), _num(accel[0]) if isinstance(accel, (tuple, list)) and accel else None,
+                            throttle, _num(getattr(s, 'brake', None)), _num(getattr(s, 'clutch', None)), getattr(s, 'gear', None), self.traction['spin'],
+                            idle, top)
         if torque is not None and torque > 0.0:
             self._torque_max = max(self._torque_max, torque, 50.0)
             load = min(torque / self._torque_max, 1.0)
         elif torque is not None:
             load = 0.0
         else:
-            curve = 0.55 + 0.45 * math.sin(math.pi * min(max((rpm - idle) / max(top - idle, 1.0), 0.0), 1.0)) if top else 0.8
-            load = throttle * curve
+            load = throttle * shape.shape(rpm, idle, top)
+        self.firing = clean_firing(getattr(s, 'firing', None), cylinders)
+        self.cylinders = cylinders
+        self.hz_range = (idle / 60.0 * cylinders / 2.0, (top or 8000.0) / 60.0 * cylinders / 2.0)
+        self._move_order(cylinders, limit)
         self.idleness = _sat(1.0 - (rpm - idle) / (0.35 * idle)) if rpm < 1.35 * idle else 0.0
-        t['hz'] = rpm / 60.0 * cylinders / 2.0
-        t['engine'] = (0.06 + 0.14 * self.idleness + 0.08 * frac + 0.40 * load) / 0.72 * ENGINE_PEAK
-        self.limiter = bool(limit and rpm >= 0.985 * limit and throttle > 0.8)
+        t['fire'] = rpm / 60.0 * cylinders / 2.0
+        t['hz'] = pad_pitch(t['fire'], self.order, self.hz_range[1], goal=self._pad_goal, switch=self.order_hook is not None)
+        t['engine'] = engine_part(self.idleness, frac, load)
+        self.limiter = bool(limit and rpm >= 0.985 * limit and throttle > 0.8) or (limit is None and self._pinned(rpm, throttle))
         gear = getattr(s, 'gear', None)
         if self._gear is not None and gear is not None and gear != self._gear:
             self._gear_at = self._clock
         self._gear = gear
         if gear == 0:                                           # no drive torque through the box: the engine unloaded
-            t['engine'] = (0.06 + 0.14 * self.idleness + 0.08 * frac) / 0.72 * ENGINE_PEAK
+            t['engine'] = engine_part(self.idleness, frac, 0.0)
         self._load = load
+        self._learn_power(s, rpm, torque, throttle)
         if torque is not None and self._torque_max > 0.0:
             self._drive = max(-1.0, min(torque / self._torque_max, 1.0))
         else:
             self._drive = load if throttle > 0.05 else -0.1             # off the throttle the engine brakes the car
         self._limit_now = limit
         self.engine_hz = t['hz']
+
+    def _move_order(self, cylinders, limit):
+        """The engine order played: 1 until the car's range is KNOWN (`limit`: the game's max_rpm, latched, or the learnt limiter; never the highest rpm seen so far, which
+        is a partial range), then the order `order_hook` chooses (once per car: its own cache), reached by a move of about ORDER_FADE_S (the car's first update
+        snaps); back to 1 where there is no hook (the Switch closed)."""
+        want = 1.0
+        if self.order_hook is not None and limit:
+            want = self.order_hook(cylinders, self.hz_range[0], self.hz_range[1], self.car_serial) or 1.0
+        dt = min(max(self._clock - self._order_at, 0.0), 0.025)     # (a gap in the updates, the engine not running, is not time the pitch moved)
+        self._order_at = self._clock
+        if self._order_fresh and want != 1.0:
+            self.order, self._order_fresh = want, False
+        elif want == 1.0 and self.order == 1.0:
+            pass
+        else:
+            self.order += (want - self.order) * (1.0 - math.exp(-dt / ORDER_FADE_S))
+            if abs(want - self.order) < 0.002:
+                self.order = want
+        if want != 1.0:
+            self._pad_goal = want                    # (the order the pad's pitch glides to, and from when the Switch closes)
+        self._order_fresh = False             # (only a car's very first update snaps: a range that becomes known later is reached by the move)
+        self._order_to = want
+
+    def _pinned(self, rpm, throttle):
+        """The limiter where the game's limit is not known (RBR learns it from three cuts): the rpm pinned within LIMIT_PIN of the highest seen, the throttle open, for LIMIT_PIN_S."""
+        now = self.idle_time()
+        if throttle > LIMIT_THROTTLE and self._rpm_max > 3000.0 and rpm >= (1.0 - LIMIT_PIN) * self._rpm_max:
+            if self._pinned_at is None or abs(rpm - self._pin_ref) > LIMIT_PIN * self._pin_ref:      # (still rising: not pinned yet)
+                self._pinned_at, self._pin_ref = now, rpm
+            return now - self._pinned_at >= LIMIT_PIN_S
+        self._pinned_at = None
+        return False
+
+    def _torque_shape(self, s, cylinders):
+        """The engine's torque curve (seat_shaker_engine.TorqueShape), one per engine: the car, its cylinders and its rated power in POWER_STEP bins (an engine swap
+        is another curve; the rating is known after FULL_THROTTLE_N full-throttle updates, until then the engine is the car's and its cylinders'). Where a game sends
+        the torque (FH6) the curve is learnt from it; ACR and RBR take the car table's, else learn it from the acceleration (the generic shape till the drive
+        confirms it); the generic shape is the fallback of all.
+        Per game (docs/telemetry-channels.md): forza-fh sends `torque` (and `power`, `cylinders`, `max_rpm`, `idle_rpm`): the curve is learnt from the torque and the
+        load is the torque over the highest seen; acr sends `max_rpm`, no torque, power or idle: the car table's curve, else the acceleration (`accel`, `speed`, `gear`,
+        `clutch`), else generic; rbr sends none of them (no `max_rpm` either: the limiter and idle are learnt, see _learn_limit and _learn_idle): the same."""
+        from .seat_shaker_engine import TorqueShape, power_key
+        bin_ = power_key(self._power_max) if self._full_n >= FULL_THROTTLE_N else None
+        key = (self._car, cylinders, bin_)
+        if key != self._shape_key:
+            before = self._shape_key
+            if before is not None and before[:2] == key[:2] and before[2] is None and key not in self._shapes and self._shape is not None:
+                self._shapes[key] = self._shape                 # (the rating arrived: the same engine, its curve is kept)
+            elif key not in self._shapes:
+                if len(self._shapes) >= 32:
+                    self._shapes.pop(next(iter(self._shapes)))
+                entry = self._car_entry(s)
+                self._shapes[key] = TorqueShape((entry or {}).get('torque_curve'))
+                self._torque_max = 0.0
+            else:
+                self._torque_max = 0.0
+            self._shape, self._shape_key = self._shapes[key], key
+            if self._shape.source == 'torque':
+                self._torque_max = self._shape.peak
+        return self._shape
+
+    def _car_entry(self, s):
+        """The car table's entry and its rated power (max torque x angular speed), looked up once per car whatever the game sends."""
+        if not self._looked:
+            self._looked = True
+            from . import car_data
+            self._entry = car_data.entry(getattr(s, 'car', None))
+            curve = (self._entry or {}).get('torque_curve')
+            self._rated = max(t * r * math.pi / 30.0 for r, t in curve) if curve else 0.0
+        return self._entry
+
+    def _learn_power(self, s, rpm, torque, throttle):
+        """The engine's power now (W) and the car's rated power. FH6: its `power` channel, else `torque` x rpm; the rating is the
+        highest seen, no less than POWER_DEFAULT until the throttle has been held over 0.9 for FULL_THROTTLE_N updates. ACR, RBR: the
+        car table's torque curve (throttle x full-load torque x rpm; rated: its highest torque x angular speed), none: the generic
+        POWER_DEFAULT with the engine part's rpm share."""
+        omega = rpm * math.pi / 30.0
+        entry = self._car_entry(s)
+        power = _num(getattr(s, 'power', None))
+        sent = power is not None and power > 0.0
+        if sent or torque is not None:
+            self.power['engine'] = power if sent else max(torque, 0.0) * omega
+            self._power_max = max(self._power_max, self.power['engine'])
+            if throttle > 0.9:                                  # (a weaker engine: a whole window at full throttle that never came within POWER_STEP of the rating)
+                from .seat_shaker_engine import POWER_STEP
+                w = self._power_window = self._power_window or [self._clock, 0.0, 0, 0.0]
+                hz = rpm / 60.0 * self.cylinders / 2.0
+                w[1], w[2], w[3] = max(w[1], self.power['engine']), w[2] + 1, max(w[3], hz)
+                if self._clock - w[0] >= POWER_WINDOW_S:
+                    # (only a window that reached up the rev range says anything: under it the power peak may simply not have been visited)
+                    if w[2] >= 4 * FULL_THROTTLE_N and w[3] >= POWER_WINDOW_RANGE * self.hz_range[1] and w[1] * POWER_STEP < self._power_max:
+                        self._power_max = w[1]
+                    self._power_window = None
+        elif self._rated > 0.0:
+            from . import car_data
+            self.power['engine'] = throttle * car_data.torque(entry, rpm) * omega
+        else:
+            self.power['engine'] = throttle * POWER_DEFAULT * min(rpm / max(self._rpm_max, 3000.0), 1.0)
+        if throttle > 0.9:
+            self._full_n += 1
+        if self._power_max > 0.0:
+            floor = POWER_FLOOR if self._full_n >= FULL_THROTTLE_N else POWER_DEFAULT
+            self.power['rated'] = max(self._power_max, floor)
+        else:
+            self.power['rated'] = max(self._rated or POWER_DEFAULT, POWER_FLOOR)
+
+    def _mass_kg(self, s):
+        """The car's mass: the car table's, FH6 the MassLearner's (fed here), else MASS_DEFAULT."""
+        entry = self._car_entry(s)
+        if (entry or {}).get('mass_kg'):
+            return float(entry['mass_kg'])
+        if str(getattr(s, 'game', None)).startswith('forza'):
+            if self._mass is None:
+                from . import ffb_carprops, ffb_forza
+                try:
+                    stored = ffb_carprops.STORE.get_mass(getattr(s, 'car', None))
+                except Exception:                               # (an unreadable store: the generic prior)
+                    stored = None
+                self._mass = ffb_forza.MassLearner(stored) if stored else ffb_forza.MassLearner()
+            try:
+                self._mass.add(self.idle_time(), s)
+            except (TypeError, ValueError, IndexError):
+                pass                                            # (a frame the learner cannot read: the prior stays)
+            return self._mass.mass
+        return MASS_DEFAULT
 
     def _driveline(self, s):
         """A gear change or throttle reversal's clunk (and surge) from _Shifts."""
@@ -1060,8 +1393,8 @@ class Synth:
         brake = max(_num(getattr(s, 'brake', None)) or 0.0, _num(getattr(s, 'handbrake', None)) or 0.0)   # (a handbrake locks too)
         spin = lock = slide = 0.0
         units = self._slip_units(s, v, throttle, brake)         # per wheel, signed (+ spin, - lock), units of peak
+        drive = getattr(s, 'drivetrain', None)
         if units:
-            drive = getattr(s, 'drivetrain', None)
             driven = (0, 1) if drive == 'fwd' else (2, 3) if drive == 'rwd' else (0, 1, 2, 3)
             for i in driven:
                 if i < len(units) and units[i] is not None:
@@ -1077,23 +1410,116 @@ class Synth:
                        'spinning': ground + spin * PEAK_RATIO * max(ground, V_FLOOR) if spin > 0.0 else 0.0,
                        'braked': ground * (1.0 - min(lock * PEAK_RATIO, 1.0)) if lock > 0.0 else 0.0,
                        'lock_rate': self._lock_cycle(lock)}
-        t['spin'] = slip_target(spin) * TRACTION_PEAK
-        t['lock'] = slip_target(lock) * TRACTION_PEAK * 0.8
-        t['slide'] = slip_target(slide) * TRACTION_PEAK * 0.7
+        power = self._slip_power(s, v, units, drive, self._mass_kg(s))
+        self.power.update(power or dict.fromkeys(('spin', 'lock', 'slide'), 0.0))
+        rated = self.power['rated']
+        if power is not None:        # strength from the power the slip dissipates (power_amplitude), each output levelled in felt units
+            base = {k: power_amplitude(power[k], rated) for k in power}
+            f_engine = engine_play_hz(t['hz']) if EVENT_ANCHOR_HZ is None else EVENT_ANCHOR_HZ
+            pad_gain, switch_gain = felt_ratio(f_engine, PAD_EVENT_HZ), felt_ratio(f_engine, SWITCH_EVENT_HZ)
+            amps = {k: min(base[k] * pad_gain, 1.0) for k in base}          # the pad's strong motor (the events' own levels)
+            plain = {k: min(base[k] * switch_gain, 1.0) for k in base}      # the plain parts (the Switch's, around its resonance)
+            ramp = {k: _sat((x - 1.0) / (SLIP_BEND - 1.0)) for k, x in (('spin', spin), ('lock', lock), ('slide', slide))}
+            t['spin'] = plain['spin'] * ramp['spin']
+            t['lock'] = plain['lock'] * ramp['lock'] * 0.8
+            t['slide'] = plain['slide'] * ramp['slide'] * 0.7
+        else:
+            amps = None
+            t['spin'] = slip_target(spin) * TRACTION_PEAK
+            t['lock'] = slip_target(lock) * TRACTION_PEAK * 0.8
+            t['slide'] = slip_target(slide) * TRACTION_PEAK * 0.7
         hop = self._hop_rhythm(s)
         self.rhythm['slide'] = 1.0 - HOP_DEPTH * _sat(-hop / 3.0) if hop is not None else 1.0
         # The pad plays the strongest of the three, each by its own slip (a mix of them would be mush); the lead changes
         # only where another is 1.2 x its level
-        levels = {'spin': pad_level(spin, 'spin'), 'lock': pad_level(lock, 'lock'), 'slide': pad_level(slide, 'slide')}
+        if amps is not None:
+            levels = {k: onset(x) * amps[k] for k, x in (('spin', spin), ('lock', lock), ('slide', slide))}
+        else:
+            levels = {'spin': pad_level(spin, 'spin'), 'lock': pad_level(lock, 'lock'), 'slide': pad_level(slide, 'slide')}
         lead = max(levels, key=levels.get)
         if self._lead is None or levels[self._lead] <= 0.0 or levels[lead] > 1.2 * levels[self._lead]:
             self._lead = lead if levels[lead] > 0.0 else None
         for kind in levels:
             t['pad_' + kind] = levels[kind] if self._lead == kind else 0.0
-        t['abs'] = 0.5 if getattr(s, 'abs_active', None) is True else 0.0
+        t['cue_spin'] = (onset(spin) if amps is not None else levels['spin']) if self._lead == 'spin' else 0.0
+        x = {'spin': spin, 'lock': lock, 'slide': slide}.get(self._lead)         # the pad plays an event: the plain parts leave it (by the onset, not the power-scaled level)
+        t['pad_on'] = 0.0 if x is None else onset(x) if amps is not None else levels[self._lead]
+        # ABS, per game (docs/telemetry-channels.md): ACR sends abs_active (used as sent); FH6 sends none: derived from the foot brake and each braked wheel's slip oscillating around
+        # the peak (_abs_derived); RBR's rally cars have no ABS (none, no fallback)
+        sent = getattr(s, 'abs_active', None)
+        foot = _num(getattr(s, 'brake', None)) or 0.0
+        derive = sent is None and str(getattr(s, 'game', None)).startswith('forza')
+        t['abs'] = 0.5 if sent is True or (derive and self._abs_derived(foot, v, units or [])) else 0.0
         rumble = _worst(getattr(s, 'surface_rumble', None)) if isinstance(getattr(s, 'surface_rumble', None), (tuple, list)) \
             else _num(getattr(s, 'surface_rumble', None))
         t['road'] = _sat(abs(rumble or 0.0)) * 0.35 * _sat(((v or 0.0) - 1.0) / 5.0)
+
+    def _slip_power(self, s, v, units, drive, mass):
+        """{spin, lock, slide: W} the tyres dissipate: the sum over the wheels past their peak of friction force x slip speed;
+        None without a ground speed. Spin: the driven wheels, lock: the braked ones (slip ratio units x PEAK_RATIO x the ground
+        speed), slide: v sin of the slip angle (units x PEAK_ANGLE). The force: the game's own per-wheel `tyre_fx`, `tyre_fy` (ACR),
+        else Newton's total, mass x |accel|, shared by load over the wheels that carry that force (all four for a lateral force and a
+        foot brake, the rears for a handbrake alone, the driven for a drive force), then summed over those past their peak (see the
+        constants' comment)."""
+        if v is None:
+            return None
+        v = max(v, 0.0)
+        load = getattr(s, 'tyre_load', None)
+        if isinstance(load, (tuple, list)) and len(load) == 4 and all(_num(x) is not None for x in load):
+            loads = [max(float(x), 0.0) for x in load]
+        else:
+            loads = [mass * GRAVITY / 4.0] * 4
+        fx, fy = (getattr(s, k, None) for k in ('tyre_fx', 'tyre_fy'))
+        sent = all(isinstance(f, (tuple, list)) and len(f) == 4 and all(_num(x) is not None for x in f) for f in (fx, fy))
+        accel = getattr(s, 'accel', None)
+        newton = [None, None]                                   # the car's total longitudinal and lateral force, m |a|
+        if not sent and isinstance(accel, (tuple, list)) and len(accel) > 1 and _num(accel[0]) is not None and _num(accel[1]) is not None:
+            newton = [mass * abs(accel[0]), mass * abs(accel[1])]
+
+        def force(i, axis, carriers):
+            """Wheel i's friction force on an axis (0 longitudinal, 1 lateral): the game's, else its load's share of Newton's total
+            over the `carriers` of that force."""
+            if sent:
+                return abs((fx, fy)[axis][i])
+            if newton[axis] is None:
+                return MU_PAST_PEAK * loads[i]                   # (no force and no acceleration sent)
+            total = sum(loads[j] for j in carriers)
+            return newton[axis] * (loads[i] / total if total > 0.0 else 1.0 / len(carriers))
+
+        out = {'spin': 0.0, 'lock': 0.0, 'slide': 0.0}
+        every = (0, 1, 2, 3)
+        if units:
+            driven = (0, 1) if drive == 'fwd' else (2, 3) if drive == 'rwd' else every
+            pedal, hand = _num(getattr(s, 'brake', None)) or 0.0, _num(getattr(s, 'handbrake', None)) or 0.0
+            braking = (2, 3) if hand > 0.05 and pedal <= 0.05 else every      # (a handbrake alone brakes the rears)
+            for i in driven:
+                if i < len(units) and units[i] is not None and units[i] > 1.0:
+                    out['spin'] += force(i, 0, driven) * units[i] * PEAK_RATIO * max(v, V_FLOOR)
+            if max(pedal, hand) > 0.05 and v > V_FLOOR:
+                for i in braking:
+                    if i < len(units) and units[i] is not None and units[i] < -1.0:
+                        out['lock'] += force(i, 0, braking) * -units[i] * PEAK_RATIO * v
+            engine, rated = self.power['engine'], self.power['rated']
+            out['spin'] = min(out['spin'], ETA * max(engine, 0.1 * rated))      # (never more than the wheels are given)
+        angles, share = self._wheel_angles(s)
+        gate = _sat((v - 2.0) / 6.0)                            # (no scrub standing still: the same fade as the slide's units, once)
+        for i, a in enumerate(angles):
+            if a is not None and a * gate > 1.0:
+                out['slide'] += share * force(i, 1, every) * math.sin(min(a * PEAK_ANGLE, SLIDE_ANGLE_MAX)) * v
+        return out
+
+    @staticmethod
+    def _wheel_angles(s):
+        """([FL, FR, RL, RR] slip angle in units of the peak, the share of the weight each carries): per wheel where the game
+        sends them (ACR `tyre_slip_angle`, FH6 `slip_angle`), else the worse axle's alone (RBR's derived angle) on all four
+        with AXLE_SHARE."""
+        normalised = getattr(s, 'slip_kind', None) == 'normalised'
+        for name, scale in (('slip_angle', 1.0 if normalised else 1.0 / PEAK_ANGLE), ('tyre_slip_angle', 1.0 / PEAK_ANGLE)):
+            raw = getattr(s, name, None)
+            if isinstance(raw, (tuple, list)) and len(raw) == 4:
+                return [None if _num(a) is None else abs(a) * scale for a in raw], 1.0
+        one = Synth._angle_units(s)
+        return ([one] * 4, AXLE_SHARE) if one is not None else ([None] * 4, 1.0)
 
     def _hop_rhythm(self, s):
         """The sliding axle's vertical rhythm (the stick-slip and hop under a slide), as a signed z (-3..3; 0 at the band's
@@ -1140,6 +1566,42 @@ class Synth:
         h['rms'] += (mix * mix - h['rms']) * (1.0 - math.exp(-dt / 3.0))
         h['z'] = max(-3.0, min(3.0, mix / math.sqrt(h['rms'] + HOP_FLOOR[name] ** 2)))
         return h['z']
+
+    def _abs_derived(self, brake, v, units):
+        """Whether ABS works, for a game that sends no abs_active (FH6 only: ACR sends the flag, RBR's rally cars have no ABS): the FOOT brake pressed (ABS_BRAKE, the handbrake
+        is not ABS), the car moving (ABS_SPEED) and ONE braked wheel's slip (`units`, + spin, - lock, units of the peak) reversing its direction ABS_REVERSALS times within
+        ABS_WINDOW_S while it stays around the peak (never over ABS_CEIL units in the window: a wheel locked deep is the driver's lock, not ABS releasing it). Each wheel is counted
+        on its own: a mean over the wheels hides the cycle. A cycle of 15 to 25 Hz is folded by a packet rate of 60: the slip's size and sign flip from packet to packet, which is a
+        reversal each. Held ABS_HOLD_S past the last evidence. The part then plays at the lock cycle's rate where one is measured, else its own."""
+        now = self.idle_time()
+        if not self._abs_hist:
+            self._abs_hist = [deque() for _ in range(4)]
+            self._abs_peak = [deque() for _ in range(4)]
+            self._abs_last, self._abs_dir = [None] * 4, [0] * 4
+        evidence = False
+        for i in range(4):
+            u = units[i] if i < len(units) else None
+            lock = max(-u, 0.0) if u is not None else 0.0
+            hist, peak = self._abs_hist[i], self._abs_peak[i]
+            last = self._abs_last[i]
+            if last is not None:
+                d = lock - last
+                if abs(d) > ABS_STEP * max(lock, last, 1.0):
+                    way = 1 if d > 0.0 else -1
+                    if self._abs_dir[i] and way != self._abs_dir[i]:
+                        hist.append(now)
+                    self._abs_dir[i] = way
+            self._abs_last[i] = lock
+            peak.append((now, lock))
+            while hist and now - hist[0] > ABS_WINDOW_S:
+                hist.popleft()
+            while peak and now - peak[0][0] > ABS_WINDOW_S:
+                peak.popleft()
+            if len(hist) >= ABS_REVERSALS and lock > 0.5 and max(x for _t, x in peak) <= ABS_CEIL:
+                evidence = True
+        if evidence and brake > ABS_BRAKE and v is not None and v > ABS_SPEED:
+            self._abs_until = now + ABS_HOLD_S
+        return now < self._abs_until
 
     def _lock_cycle(self, lock):
         """The rate (Hz) at which a braked wheel locks and is released again (ABS, or the driver's own pumping), from
@@ -1302,7 +1764,8 @@ class Synth:
 
     def _render(self, n, zones, split=None):
         dt = 1.0 / self.rate
-        k = 1.0 - math.exp(-dt / 0.02)                            # amplitudes' smoothing, 20 ms
+        k = 1.0 - math.exp(-dt / 0.02)                            # amplitudes' release smoothing, 20 ms
+        ka = 1.0 - math.exp(-dt / ATTACK_S)                       # their attack: fast, an onset must not wait for the smoothing
         kf = 1.0 - math.exp(-dt / 0.03)                           # the firing frequency's, 30 ms
         kn = 1.0 - math.exp(-dt / 0.0012)                         # the scrub noise's low-pass (~130 Hz)
         now, tgt, ph = self._now, self.target, self._phase
@@ -1313,22 +1776,23 @@ class Synth:
         w = ZONE_WEIGHTS
         el, tl = self.engine_level, self.traction_level
         for _ in range(n):
-            for key in ('engine', 'spin', 'lock', 'abs', 'slide', 'road', 'pad_spin', 'pad_lock', 'pad_slide'):
-                now[key] += (tgt[key] - now[key]) * k
+            for key in ('engine', 'spin', 'lock', 'abs', 'slide', 'road', 'pad_spin', 'pad_lock', 'pad_slide', 'cue_spin', 'pad_on'):
+                now[key] += (tgt[key] - now[key]) * (ka if tgt[key] > now[key] else k)
             now['hz'] += (tgt['hz'] - now['hz']) * kf
+            now['fire'] += (tgt['fire'] - now['fire']) * kf
             hz = min(now['hz'], 0.45 * self.rate)
             for key, f in (('engine', hz), ('spin', 38.0), ('lock', 17.0), ('abs', 14.0), ('lope', 2.7), ('limit', 11.0)):
                 ph[key] = (ph[key] + tau * f * dt) % tau
             amp = now['engine']
             if self.idleness > 0.0:
                 amp *= 1.0 - 0.28 * self.idleness * (0.5 + 0.5 * math.sin(ph['lope']))
-            if self.limiter:
-                amp *= 1.0 if ph['limit'] < 0.55 * tau else 0.15
+            gate = (1.0 if ph['limit'] < 0.55 * tau else LIMIT_GATE) if self.limiter else 1.0       # (the limiter's cut: for the audio and the seat zones here; the pad and the Switch gate what they SEND)
             amp_sum += amp
             wave = math.sin(ph['engine'])
             if 2.0 * hz < 0.45 * self.rate:
                 wave = (wave + 0.4 * math.sin(2.0 * ph['engine'] + 0.6)) / 1.2
-            base = engine = amp * wave
+            raw = amp * wave
+            base = engine = raw * gate
             clunk = surge = 0.0
             if self._thump > 0.01:
                 self._thump_t += dt
@@ -1350,9 +1814,9 @@ class Synth:
             traction = spin + lock + absw + slide + road
             out.append(engine * el + traction * tl)
             if split is not None:
-                for key, value in (('engine', base * el), ('clunk', clunk * el), ('surge', surge * el), ('spin', spin), ('lock', lock), ('abs', absw), ('slide', slide), ('road', road)):
+                for key, value in (('engine', raw * el), ('clunk', clunk * el), ('surge', surge * el), ('spin', spin), ('lock', lock), ('abs', absw), ('slide', slide), ('road', road)):
                     split[key].append(value if key in ENGINE_PARTS else value * tl)
-                events = now['pad_spin'] + now['pad_lock'] + now['pad_slide']
+                events = now['pad_on']
                 # (power only: a constant wave of c has the amplitude c x sqrt 2 in the pad's mapping, so the level is exact)
                 split['pad_strong'].append((now['pad_spin'] + now['pad_lock'] + now['pad_slide'] * self.rhythm['slide']) * PAD_MARGIN * math.sqrt(0.5) * tl)
                 split['pad_gate'].append(1.0 - _sat(4.0 * events))
@@ -1363,7 +1827,9 @@ class Synth:
                                         + w['slide'][i] * slide + w['road'][i] * road))
         if n > 0:
             self.pad = {k: now['pad_' + k] * (1.0 if tl > 0.0 else 0.0) for k in ('spin', 'lock', 'slide')}
-            self.parts = {'hz': now['hz'], 'engine': amp_sum / n * el,
+            self.cue = {'spin': now['cue_spin'] * (1.0 if tl > 0.0 else 0.0)}
+            self.parts = {'hz': now['hz'], 'hz_fire': now['fire'], 'order': self.order, 'limit_gate': gate, 'hz_idle': self.hz_range[0], 'hz_top': self.hz_range[1], 'cylinders': self.cylinders, 'car_serial': self.car_serial,
+                          'engine': amp_sum / n * el,
                           'thump': (self._thump + self._surge) * ENGINE_PEAK * el if self._thump + self._surge > 0.01 else 0.0,
                           'surge': self._surge * ENGINE_PEAK * el if self._surge > 0.01 else 0.0, 'surge_hz': self._surge_hz,
                           'spin': now['spin'] * tl, 'lock': now['lock'] * tl, 'abs': now['abs'] * tl,
@@ -1468,16 +1934,26 @@ def full_gains(split=SPLIT_HZ):
     return out
 
 
-def pad_feed(synth, xo, n, split, route='low', clunk_high=False):
+def pad_feed(synth, xo, n, split, route='low', clunk_high=False, engine_gain=None):
     """(strong, weak) amplitudes of a pad after `n` points of `synth`: the engine and traction parts by their shares at
     the crossover (route 'low', beside the Switch controller: part_gains) or whole (route 'full', alone: full_gains),
-    through `xo` (an ErmMapper)."""
+    through `xo` (an ErmMapper). `engine_gain`: the engine's gain into the low path (the felt law's level, independent of
+    the engine order, with what the Switch cannot reach of its share: seat_shaker_hd.HdMapper.pad_engine_gain); None: the part gains' own."""
     waves = synth.render_parts(n)
     gains = part_gains(synth.parts, split, clunk_high) if route == 'low' else full_gains(split)
+    if engine_gain is not None and 'engine' in gains:
+        gains = dict(gains, engine=(engine_gain, gains['engine'][1]))
     rows = range(n)
     low = [sum(gains[p][0] * waves[p][i] for p in ENGINE_PARTS) for i in rows]
     high = [sum(gains[p][1] * waves[p][i] for p in ENGINE_PARTS) for i in rows]
     traction_low, traction_high = pad_traction(gains, waves, n)
+    event = min(math.sqrt(2.0 * sum(x * x for x in traction_low) / n) / PAD_DISPLACE_REF, 1.0)             # (the strong motor's traction event, as an amplitude 0..1: what pushes the engine back)
+    xo.displace += (event * event * (3.0 - 2.0 * event) - xo.displace) * (1.0 - math.exp(-n / RATE / PAD_DISPLACE_S))
+    keep = 1.0 - (1.0 - PAD_ENGINE_KEEP) * xo.displace                                  # (the engine is a background while an event plays; idle to high is untouched when none does)
+    if keep < 1.0:
+        low = [x * keep for x in low]
+    engine_power, traction_power = sum(x * x for x in low) / n, sum(x * x for x in traction_low) / n
+    synth.pad_engine_share = engine_power / (engine_power + traction_power) if engine_power + traction_power > 0.0 else 1.0     # (what the limiter's cut gates on the pad: its engine, not its events)
     return xo.feed_split(low, high, traction_low, traction_high)
 
 
@@ -1523,6 +1999,7 @@ class ErmMapper:
         self.high = (_Biquad(split, rate, True), _Biquad(split, rate, True))
         self.p = [0.0, 0.0]
         self._on = [False, False]
+        self.displace = 0.0             # how far a traction event has pushed the engine back in the strong motor's drive (0..1, smoothed: pad_feed)
         self.cap = 1.0                  # the most an amplitude may reach (above 1: the demand's top, for an output whose curve takes it)
 
     GLIDE_OCTAVES_PER_S = 2.0           # the crossover moves at most this fast (glide_split)
@@ -1582,6 +2059,21 @@ class ErmMapper:
         out = [self.magnitude(a, self._on[i], start=starts[i]) for i, a in enumerate((strong, weak))]
         self._on = [m > 0.0 for m in out]
         return out[0], out[1]
+
+
+def delivered_amplitude(magnitude, start=ERM_START, curve=None, slope=None, feel=None, share=None, xmax=None):
+    """The amplitude that ErmMapper.magnitude maps to `magnitude` (its inverse): what a pad's motor DELIVERS of the level asked, as an amplitude. 0 where the motor is off; over the
+    amplitude asked where its start lifts a small one."""
+    if not magnitude > 0.0:
+        return 0.0
+    lo, hi = 0.0, 4.0
+    for _ in range(24):
+        mid = 0.5 * (lo + hi)
+        if ErmMapper.magnitude(mid, True, start, curve, slope, feel, share, xmax) < magnitude:
+            lo = mid
+        else:
+            hi = mid
+    return hi
 
 
 def curve_response(curve, magnitude):

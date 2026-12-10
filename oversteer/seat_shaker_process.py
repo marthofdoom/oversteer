@@ -96,29 +96,6 @@ def _interaction(ids, uniq):
         return _cal.interaction_use(None)
 
 
-class OnsetHold:
-    """The faster controller's start held back when the slower one starts from off, so that an event played on both
-    is one event (the interaction pass measured how far apart they start: seat_shaker_cal.interaction_use). Only
-    that: step(value, now, cold) passes every command through as it comes, and for `seconds` after a pass where the
-    slower actuator went from off to on (`cold`) it repeats the command it gave last. A motor that already turns
-    answers at once, and nothing is held then; the stream is never delayed as a whole."""
-
-    def __init__(self, seconds):
-        self.seconds, self.last, self.until = max(float(seconds), 0.0), None, None
-
-    def step(self, value, now, cold=False):
-        if self.seconds <= 0.0:
-            return value
-        if cold and self.until is None:
-            self.until = now + self.seconds
-        if self.until is not None:
-            if now < self.until - 1e-9:
-                return self.last
-            self.until = None
-        self.last = value
-        return value
-
-
 class Kick:
     """Full magnitude for a time at a motor's start from rest, the time by the magnitude commanded (the interaction
     pass measured, per target magnitude, the time the full drive takes to bring the motor to that target's level
@@ -167,12 +144,6 @@ class Kick:
             self.began = self.until = None
             self.kicked = False
         return magnitude
-
-
-def onset_hold(pads):
-    """s the other controller's start is held back when a pad starts from off: from the first pad whose interaction
-    pass found it worth it, else 0."""
-    return next((p.rig['delay'] for p in pads if (getattr(p, 'rig', None) or {}).get('delay', 0.0) > 0.0), 0.0)
 
 
 def _transfer(ids, uniq):
@@ -323,6 +294,73 @@ def guard_side(guard, side, dt):
     if out >= level or level <= 0.0:
         return side
     return side[0], side[1] * out / level, side[2], side[3] * out / level
+
+def side_level(side):
+    """The level of a Switch side ((low Hz, amplitude, high Hz, amplitude) or None) the guard counts: the two bands together (the root of their squares' sum)."""
+    return 0.0 if side is None else min((side[1] * side[1] + side[3] * side[3]) ** 0.5, 1.0)
+
+
+def clamp_side(guard, side):
+    """A Switch side held under its guard's ceiling, both bands scaled alike (nothing is accounted: hd_account does, with what was really sent)."""
+    level, ceiling = side_level(side), guard.ceiling()
+    if level <= ceiling or level <= 0.0:
+        return side
+    return side[0], side[1] * ceiling / level, side[2], side[3] * ceiling / level
+
+
+def hd_side_guards(law=True):
+    """One DutyGuard per Switch actuator (left, right): the engine on one and the events on the other do not heat the same coil. The limit is
+    seat_shaker_engine.HD_SIDE_DUTY (seat_shaker_hd.DUTY_LIMIT where one is set): no thermal figure is published for these actuators. None without an engine law and
+    without a DUTY_LIMIT: the old chain has no guard on the Switch, as before."""
+    from .seat_shaker_engine import HD_SIDE_DUTY
+    if not law and _hd_duty_limit() is None:
+        return None
+    guards = [ss.DutyGuard(), ss.DutyGuard()]
+    for g in guards:
+        g.limit = HD_SIDE_DUTY if _hd_duty_limit() is None else _hd_duty_limit()
+    return guards
+
+
+def merge_sides(left, right):
+    """One command for what the Switch's motion sensor and its watch read: they see the controller as a whole. Where the two sides play the same tone in a band
+    (the engine on both) the mean of their amplitudes; where they differ the right's, which carries the engine."""
+    if left is None or right is None:
+        return right if left is None else left
+    out = list(right)
+    for i in (0, 2):
+        if abs(left[i] - right[i]) < 1e-6:
+            out[i + 1] = 0.5 * (left[i + 1] + right[i + 1])
+    return tuple(out)
+
+
+def scale_side(side, scale):
+    """A side ((low Hz, amplitude, high Hz, amplitude) or None) with both amplitudes times `scale`."""
+    return None if side is None else (side[0], side[1] * scale, side[2], side[3] * scale)
+
+
+def engine_law(item, log=logging, split=None):
+    """The Switch's engine law (seat_shaker_engine.EngineLaw) from its stored calibration: the seated (else the empty chair's) per-side sweep response, the amplitude
+    limits of each way of playing, the feel level. None where the calibration has no sweep or its band is too narrow to play in (the engine then plays at its own
+    pitch on both actuators, as before): said once. `split`: the pad/Switch crossover now (Hz; the default's where none)."""
+    from .seat_shaker_engine import EngineLaw, TARGET_BAND
+    responses, aliased = _cal.hd_responses_flagged(item)
+    if 'both' not in responses:
+        log.info("Seat shaker: the Switch's calibration has no per-side sweep: its engine plays at its own pitch on both actuators")
+        return None
+    law = EngineLaw(responses, {'both': _cal.hd_limits(item), 'right': _cal.hd_limits(item, side='right'), 'left': _cal.hd_limits(item, side='left')},
+                    _cal.hd_feel_mg(item), split=split or ss.SPLIT_HZ)
+    if not law.usable:
+        log.info("Seat shaker: the Switch's seated response has no band that reaches the engine's felt level: its engine plays at its own pitch on both actuators")
+        return None
+    log.info("Seat shaker: the Switch plays the engine as a tone of its own in %.0f to %.0f Hz (onset to redline), at the level it feels on the pad, on the right "
+             "actuator (the left too while no event takes it)", *law.band)
+    if aliased.get('right') or aliased.get('both'):
+        log.info("Seat shaker: the response over the phone's Nyquist is read from the sweep's rows fitted at the true frequency (%s Hz, 'right' else 'both'): less certain in level",
+                 ', '.join('%.0f' % hz for hz in aliased.get('right') or aliased.get('both')))
+    if law.band[1] < TARGET_BAND[1] * 0.99:
+        log.info("Seat shaker: the band stops at %.0f Hz, the last frequency the right actuator alone supports at the engine's level (the target is %.0f)", law.band[1], TARGET_BAND[1])
+    return law
+
 
 SYSFS_INPUT = '/sys/class/input'
 
@@ -1171,6 +1209,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     renderer = None                                   # the audio output's synth (48 kHz), made when audio is first used
     pads, failed = {}, {}                              # output id -> PadOutput ('hd': its fallback); -> when it failed
     hd, hd_mapper, hd_event, hd_logged = None, None, None, ('', 0.0)     # the Switch Pro Controller's raw output
+    order_cache = {}                                                       # car -> its engine order, kept across the Switch's closes and reopens (one order per car)
     hd_refused, hd_checked = {}, 0.0                   # raw node -> when its open failed; the fallback's last recheck
     audio, audio_for, audio_failed_at, audio_opened_at = None, None, 0.0, 0.0
     audio_delay, audio_unavailable, audio_logged = AUDIO_RETRY[0], False, ('', 0.0)
@@ -1190,9 +1229,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
     last_frame, running = -1e9, True                # when the newest real sample came, and whether its game is running
     gate_logged, note_logged = False, {}
     reporter = OutputReporter()
-    hd_guard = ss.DutyGuard(limit=_hd_duty_limit()) if _hd_duty_limit() is not None else None      # (none by default: seat_shaker_hd.DUTY_LIMIT)
+    hd_guards = hd_side_guards(False)                 # each actuator's own protection: left, right (None without an engine law: the old chain has none)
     guard_logged = {}                                 # output -> what was last said of its protection
-    hd_hold = OnsetHold(0.0)                          # the Switch's start held back with a pad's from off (onset_hold)
     hd_watch, hd_scale = None, 1.0                    # the Switch's watch on its own response, and what it scales the amplitudes by
     pending, report_retry_at = None, 0.0               # the latest report not sent yet (only the newest is kept)
     last_sample = 0.0
@@ -1345,7 +1383,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 clunk_high = not all(p.clunk for i, p in pads.items() if i != 'hd')     # (measured: too short for that pad's motor)
                 if hd_mapper is not None:
                     hd_mapper.clunk_high = clunk_high
-                amplitudes = ss.pad_feed(synth, xo_mapper, n, split_now, erm_route, clunk_high)    # (each part at its own frequency's share and fade)
+                gain = hd_mapper.pad_engine_gain(synth.parts, hd_route, split_now) if hd is not None and hd_mapper is not None else None   # (the engine's level into the pad is the felt law's, and what the Switch cannot reach of it stays with the pad)
+                amplitudes = ss.pad_feed(synth, xo_mapper, n, split_now, erm_route, clunk_high, gain)    # (each part at its own frequency's share and fade)
             else:
                 amplitudes = mapper.feed(synth.render(n))
             if use_hd and hd is None and now - (hd_checked if 'hd' in pads else failed.get('hd', -1e9)) > 2.0:
@@ -1373,6 +1412,12 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         hd_mapper = HdMapper(compensate=True, floors=_cal.hd_floors(item), limits=_cal.hd_limits(item))
                         hd_mapper.shares = _cal.hd_knees(item)
                         hd_mapper.cap = _cal.demand_cap('hd', item) if item else 1.0
+                        hd_mapper.law = engine_law(item, split=split_now) if item else None
+                        hd_guards = hd_side_guards(hd_mapper.law is not None)
+                        law = hd_mapper.law
+                        if law is not None:
+                            law._order = order_cache
+                        synth.order_hook = (lambda cyl, idle, top, car: law.order_for(cyl, idle, top, car, pad=bool(pads), log=logging)) if law is not None else None    # (one order per car for both outputs)
                         if hd_watch is not None:
                             hd_watch.close()
                         fd = motion_opener(candidate['event']) if motion_opener else getattr(hd, 'motion_fd', lambda: None)()
@@ -1413,7 +1458,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     hd_watch.close()
                     hd_watch = None
                 hd.close()
-                hd = None
+                hd, synth.order_hook = None, None           # (the pad's pitch goes back to the true one, by a move, not a step)
             for pid in pad_ids:
                 if pid in pads or now - failed.get(pid, -1e9) <= 2.0:
                     continue
@@ -1442,24 +1487,34 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
             if xo_mapper is not None:
                 xo_mapper.cap = cap
             slope = rig_slope(pads.values())                 # one line for every actuator: the same amplitude, the same vibration
-            hd_wait, cold = onset_hold(pads.values()) if hd is not None else 0.0, False
-            side, back, far = None, 0.0, 0.0                 # the Switch's bands; what its watch took off (share of a pad's strong motor); the pads' part at its sensor
+            left = right = side = None                       # the Switch's two sides (left, right: bands: (low Hz, amplitude, high Hz, amplitude) or None); the one the watch and the log read
+            asked = (0.0, 0.0)                               # the levels the mapper asked of each side (for the guards)
+            back, far = 0.0, 0.0                             # what its watch took off (share of a pad's strong motor); the pads' part at its sensor
             if hd is not None:
                 hd_mapper.slope = slope                      # (the rig's line)
-                side = hd_mapper.bands(synth.parts, now, hd_route, split_now, strengths.get('hd', 1.0))[0]
-                if hd_guard is not None:
-                    side = guard_side(hd_guard, side, n / ss.RATE)
+                if hd_mapper.law is not None:
+                    hd_mapper.law.slope = slope or hd_mapper.law.own_slope
+                left, right = hd_mapper.bands(synth.parts, now, hd_route, split_now, strengths.get('hd', 1.0))
+                asked = (side_level(left), side_level(right))
+                if hd_guards is not None:                    # (held under each guard's ceiling here; what is really sent is accounted below)
+                    left, right = (clamp_side(g, x) for g, x in zip(hd_guards, (left, right)))
+                side = merge_sides(left, right)
                 if hd_mapper.held and not guard_logged.get('hd-limit'):
                     logging.info("Seat shaker: the Switch's amplitude is held at its measured limit where the mix asks for more "
                                  "(said once; the limits are in the calibration's log)")
                     guard_logged['hd-limit'] = 'held'
+                if hd_mapper.law is not None and hd_mapper.law.held and not guard_logged.get('hd-band'):
+                    logging.info("Seat shaker: the Switch's engine is capped where its band cannot reach the level the engine asks for (said once; "
+                                 "the rest of the range plays as asked)")
+                    guard_logged['hd-band'] = 'held'
                 if hd_scale < 1.0 and side is not None:      # (its response sagged: backed off, the low band's loss to a pad)
                     for pad in pads.values():
                         if pad.transfer and pad.curves[0]:
                             from .seat_shaker_hd import transfer
                             back = side[1] * math.sqrt(1.0 - hd_scale * hd_scale) * transfer(pad.transfer, side[0])
                             break
-                    side = (side[0], side[1] * hd_scale, side[2], side[3] * hd_scale)
+                    left, right = scale_side(left, hd_scale), scale_side(right, hd_scale)
+                    side = merge_sides(left, right)
             shares, sent = {}, {}                            # pad -> what its guards did this pass; -> what was written to it
             for pid, pad in list(pads.items()):
                 try:
@@ -1467,10 +1522,16 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     scale, on = strengths.get(pid, 1.0), pad_on.setdefault(pid, [False, False])    # (this output's strength, its motors' hysteresis)
                     m = [ss.ErmMapper.magnitude(a[i] * scale, on[i], pad.starts[i], pad.curves[i], slope, pad.feel, pad.knee, pad.xmax) for i in (0, 1)]
                     if pid != 'hd':                      # the weak motor: 0 or 0.75..1.0 (its top quarter); a spin's own drive by its level, whatever the strength but 0
-                        m[1] = ss.weak_motor(m[1], weak_drive.setdefault(pid, ss.WeakDrive()).step(synth.pad['spin'], scale))
+                        m[1] = ss.weak_motor(m[1], weak_drive.setdefault(pid, ss.WeakDrive()).step(synth.cue['spin'], scale))
+                    if pid != 'hd':                      # what the pad delivers of the engine it was asked for, for the Switch's share (HdMapper.pad_ratio): from the mapped magnitude, before the kick's overdrive
+                        if hd_mapper is not None and a[0] * scale > 0.0:
+                            hd_mapper.pad_ratio = ss.delivered_amplitude(m[0], pad.starts[0], pad.curves[0], slope, pad.feel, pad.knee, pad.xmax) / (a[0] * scale)
+                        elif hd_mapper is not None:
+                            hd_mapper.pad_ratio = 0.0
                     m = [k.step(v, now) if k else v for k, v in zip(getattr(pad, 'kicks', None) or (None, None), m)]
-                    cold = cold or (pid != 'hd' and m[0] > 0.0 and not on[0])      # (its strong motor starts from off)
                     on[:] = [v > 0.0 for v in m]
+                    if pid != 'hd':                      # the limiter's cut gates the pad's ENGINE share of the magnitude sent; its events (spin, slides) play through it
+                        m[0] *= 1.0 - (1.0 - synth.parts.get('limit_gate', 1.0)) * synth.pad_engine_share
                     if back > 0.0 and pad.transfer and pad.curves[0]:
                         m, back = hand_back(m, pad, back, side[0]), 0.0
                     # protection: what a motor's guard holds back goes to the other motor (share_load)
@@ -1492,21 +1553,33 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                 if missing > 0.0 and hd is not None and pad.transfer and pid != 'hd' and hd_scale >= 1.0:
                     from .seat_shaker_hd import take_load
                     # (at the frequency of what the pad plays, never merged into another tone)
-                    side, missing = take_load(side, missing, pad.transfer, ss.content_hz(synth.parts, split_now), hd_mapper.limits)
+                    before, held_before = right, missing
+                    right, missing = take_load(right, missing, pad.transfer, ss.content_hz(synth.parts, split_now), hd_mapper.limits)
+                    if hd_mapper.law is None:                # (the old chain plays the same on both)
+                        left = right
+                    if hd_guards is not None:                # (under the guards' ceilings again: what the clamp took off was not delivered, so it is still missing)
+                        taken = side_level(right) - side_level(before)
+                        left, right = (clamp_side(g, x) for g, x in zip(hd_guards, (left, right)))
+                        if taken > 1e-9 and held_before > missing:
+                            kept = min(max((side_level(right) - side_level(before)) / taken, 0.0), 1.0)
+                            missing = held_before - (held_before - missing) * kept
+                    side = merge_sides(left, right)
                 short = _shortfall(pad, info, missing)
                 pad.shared[0] += 1
                 pad.shared[1] += short <= PRESERVED
                 pad.shared[2] += short
                 guard_logged = _share_log(guard_logged, pid, short)
-            for pid in [i for i in guard_logged if i not in shares and guard_logged[i] and i != 'hd-limit']:
+            for pid in [i for i in guard_logged if i not in shares and guard_logged[i] and i not in ('hd-limit', 'hd-band')]:
                 if all(g.ceiling() >= 1.0 for g in pads[pid].guards) if pid in pads else True:
                     guard_logged = _share_log(guard_logged, pid, None)
             if hd is not None:
                 try:
-                    if hd_wait != hd_hold.seconds:
-                        hd_hold = OnsetHold(hd_wait)
-                    side = hd_hold.step(side, now, cold)     # (its start waits for a pad's motor starting from off)
-                    hd.set(side, side, now)
+                    # (the Switch is never held back to match a pad's slower start: an onset leads on the fast actuator and the pad adds body as it spins up)
+                    side = merge_sides(left, right)
+                    if hd_guards is not None:                # (the guards count what is really sent: after the backing off, the hold and what a pad's load added)
+                        for g, was, x in zip(hd_guards, asked, (left, right)):
+                            g.account(max(was, side_level(x)), side_level(x), n / ss.RATE)
+                    hd.set(left, right, now)
                     hd_scale = hd_watch.feed(side, n / ss.RATE, far) if hd_watch is not None else 1.0
                 except OSError as e:                  # unplugged: the other outputs play on
                     logging.warning("Seat shaker: the Switch Pro Controller is lost: %s", e)
@@ -1514,7 +1587,7 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                         hd_watch.close()
                         hd_watch = None
                     hd.close()
-                    hd, failed['hd'] = None, now
+                    hd, failed['hd'], synth.order_hook = None, now, None
                     reasons['hd'] = "Lost: {}.".format(e.strerror or e)
             if trace is not None:
                 trace.row(now, dict(synth.parts), split_now, sent, side if hd is not None else None, hd_scale)

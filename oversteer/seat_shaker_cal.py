@@ -369,6 +369,78 @@ def hd_limits(item, side=None):
             return ()
 
 
+HD_RESPONSE_SOURCES = ('acc',)   # the sweep's rows a response is read from: a tone the phone read at its true frequency (not 'acc_alias': over half its rate, 'unseen', ...)
+ALIAS_SLOPE_TOL = 1.5            # an 'acc_alias' row (a fit at the true frequency over the phone's Nyquist, repeatable to 0 to 3 % and continuous across it in the 2026-12 tests)
+                                 # joins a response while its signed log-log slope to the row before it is no steeper a FALL than this times the steepest rise between true-frequency rows (and rises by ALIAS_RISE_MAX at most)
+ALIAS_RISE_MAX = 1.0             # the most an alias row may rise over the row before it, as a log-log slope (past the response's peak it falls)
+ALIAS_REACH = 1.5                # and no further over the last true-frequency row than this ratio (the engine's band needs a few tens of Hz over it, no more)
+
+
+def _response_table(rows, amp, sources, alias_tol=None):
+    """([(Hz, gain)], [Hz of the alias rows kept]) from a sweep's `rows` ((Hz, mg, source)) at amplitude `amp`. `alias_tol`: with 'acc_alias' not in `sources`, the alias rows
+    that continue the true-frequency ones (signed log-log slope to the row before: a fall of at most alias_tol x the steepest rise among the true rows, a rise of at most ALIAS_RISE_MAX; within ALIAS_REACH of the last true row), in rising order up to the first that does not."""
+    def clean(selected):
+        table = []
+        for hz, gain in sorted(selected):
+            if hz > 0.0 and gain > 0.0 and math.isfinite(gain) and (not table or hz > table[-1][0]):
+                table.append((hz, gain))
+        return table
+    table = clean((float(f), float(mg) / amp) for f, mg, source in rows if mg and source in sources)
+    kept = []
+    if alias_tol and 'acc_alias' not in sources and len(table) >= 2:
+        steepest = max((math.log(b[1] / a[1]) / math.log(b[0] / a[0]) for a, b in zip(table, table[1:])), default=0.0)         # (the steepest RISE among the true rows)
+        reach = table[-1][0] * ALIAS_REACH
+        for hz, gain in clean((float(f), float(mg) / amp) for f, mg, source in rows if mg and source == 'acc_alias' and float(f) > table[-1][0]):
+            before = table[-1]
+            slope = math.log(gain / before[1]) / math.log(hz / before[0])        # (signed: past the response's peak it falls; a rise there is no continuation)
+            if hz > reach or slope > ALIAS_RISE_MAX or slope < -alias_tol * max(steepest, 1.0):
+                break
+            table.append((hz, gain))
+            kept.append(hz)
+    return table, kept
+
+
+def hd_responses_flagged(item, sources=HD_RESPONSE_SOURCES, alias_tol=ALIAS_SLOPE_TOL):
+    """(hd_responses, {mode: [Hz of its alias rows kept]})."""
+    out, aliased = {}, {}
+    for part in (_seated(item), item or {}):
+        sides = part.get('sweep_sides') if isinstance(part, dict) else None
+        if not isinstance(sides, dict) or not sides:
+            continue
+        try:
+            amp = float(part.get('sweep_amp') or part.get('sweep_response_amp') or 0.9)
+            for mode in ('both', 'right', 'left'):
+                table, kept = _response_table((sides.get(mode) or {}).get('response') or (), amp, sources, alias_tol)
+                if len(table) >= 2:
+                    out[mode] = tuple(table)
+                    aliased[mode] = kept
+        except (TypeError, ValueError, AttributeError):
+            out, aliased = {}, {}
+            continue
+        if 'both' in out:
+            break
+    return out, aliased
+
+
+def hd_responses(item, sources=HD_RESPONSE_SOURCES, alias_tol=ALIAS_SLOPE_TOL):
+    """The Switch's seated (else the empty chair's) response from its per-side sweep, for seat_shaker_engine.EngineLaw: {mode: ((Hz, mg at the body per
+    unit of amplitude), ...)} rising, modes 'both' (every actuator at that amplitude), 'right' and 'left'. The rows the phone read at the tone's own
+    frequency (`sources`, HD_RESPONSE_SOURCES) and, over about 200 Hz where the sweep's rows are fits at the true frequency over the phone's Nyquist, those that
+    continue them (ALIAS_SLOPE_TOL; `alias_tol` None: none; hd_responses_flagged says which). The response is linear in amplitude up to the ceiling (the limits say
+    where it stops being), so a row at the sweep's amplitude is divided by it. With 'acc_alias' in `sources` every such row counts (an estimate of what was played
+    there, for the check scripts). {} where there is no sweep."""
+    return hd_responses_flagged(item, sources, alias_tol)[0]
+
+
+def hd_feel_mg(item):
+    """The seat's mg at the feel threshold of this controller's calibration (a seated one: SEATED_FEEL_MG, as stored in its conditions), else the shipped FEEL_MG."""
+    try:
+        value = float(((item or {}).get('conditions') or {}).get('feel_mg'))
+        return value if value > 0.0 else ss.FEEL_MG
+    except (TypeError, ValueError, AttributeError):
+        return ss.FEEL_MG
+
+
 def hd_own(item):
     """What a Switch controller's own sensor saw per unit of amplitude: ((Hz, m/s2), ...) rising, both bands, for the
     live watch on its response (seat_shaker_hd.SagWatch); None where it was not measured. 'spread': hd_spread."""
@@ -717,7 +789,7 @@ def interaction_use(entry):
     """What the synth takes from a stored interaction pass (seat_shaker_calrun.interact; None: nothing measured):
     {'motors': the exponent the pad's two motors add by (2: powers, 1: amplitudes), 'pair': the same between the
     pad and the other controller, 'delay': s the other controller's start is held back when the pad's motor starts
-    from off (seat_shaker_process.OnsetHold): the measured gap from rest, at most DELAY_MAX; 0 where that is under
+    from off (measured only; the process no longer holds the Switch back): the measured gap from rest, at most DELAY_MAX; 0 where that is under
     DELAY_MIN, where the pad is not the slower one, or where a motor that already turns answers within DELAY_MIN
     ('running': then the two are together most of the time and a hold would part them more often than join), 'fill': whether the pad's weak motor adds under the
     other controller's tone without taking it over, 'kick': per motor ((target magnitude, s of full magnitude) ... ascending: seat_shaker_process.Kick) at a start from off,

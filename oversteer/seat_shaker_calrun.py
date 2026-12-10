@@ -39,6 +39,7 @@ import threading
 import time
 
 from . import seat_shaker_cal as cal
+from . import seat_shaker_engine
 from . import seat_shaker_phone as phone_module
 
 LOG = os.path.expanduser('~/.cache/seat-shaker-calibrate/latest.log')
@@ -75,7 +76,7 @@ CHECK_HD_UP = ((160.0, 0.7), (160.0, 0.9), (60.0, 0.9), (250.0, 0.9))     # and 
 CHECK_ERM_SEATED = ((0, 0.30), (0, 0.45), (0, 0.60), (0, 0.80), (1, 0.80), (1, 1.0))   # the seated check: the weak motor only from 0.75
 LADDER_ERM = (0.45, 0.6, 0.8)                                        # --replay's ladder: each motor, as a drive plays it
 LADDER_HD, LADDER_HD_AMPS = (160.0, 60.0, 320.0), (0.4, 0.7, 0.9)    # the resonance, one low, one high
-REPLAY_S, REPLAY_LEAD = 45.0, 4.0  # s of a capture played back; s of standstill kept before the launch it starts at
+REPLAY_S, REPLAY_LEAD = 120.0, 4.0  # s of a capture played back; s of standstill kept before the launch it starts at
 REPLAY_OPEN = 8.0                 # s the shaker's process gets to open its outputs
 REPLAY_EVENTS = 14                # events listed one by one (all of them are counted)
 CHECK_GAP = 0.25                 # s without a sample from the LRA controller's sensor: its input reports stopped
@@ -1612,7 +1613,9 @@ def check(rig, out=print, state=None, seated=False):
             say("LRA input reports", max(gap, tail) < CHECK_GAP, "longest gap {:.0f} ms over {:.0f} s, the last sample {:.0f} ms before the end".format(
                 gap * 1000.0, float(t[-1] - t[0]) if len(t) else 0.0, tail * 1000.0))
     dropped = {which: reader.dropped for which, reader in (getattr(rig, 'imus', None) or {}).items() if reader is not None}
-    say("Sensor overruns", not any(dropped.values()), ', '.join('{} {}'.format(w, n) for w, n in sorted(dropped.items())) or "none read")
+    over = any(dropped.values())
+    warn = over and seated and getattr(rig, 'phone', None) is not None         # (seated, the phone is the reading sensor: a controller's overrun is a warning, an empty chair's a failure)
+    say("Sensor overruns", not over or warn, (', '.join('{} {}'.format(w, n) for w, n in sorted(dropped.items())) or "none read") + ("; a warning only: the phone is the reading sensor" if warn else ""))
     parts, ok = [], bool(lags)
     for which in sorted(lags):
         # the steps this sensor saw plainly (half its largest or more): a faint one's start and end are noise's, and
@@ -2863,7 +2866,7 @@ def check_passed(now=None):
 
 # -- the seated pass (--seated): the empty chair's readings again with a driver on the seat, stored beside them (cal.store_seated) --
 
-SEATED_GRID = tuple(40.0 * 2.0 ** (i / 4.0) for i in range(13)) + (340.0,)      # 40 .. 340 Hz in 1/4 octaves (the empty run's 1/6 octave and its ladder's own frequencies are not added)
+SEATED_GRID = tuple(40.0 * 2.0 ** (i / 4.0) for i in range(13)) + (340.0,)      # 40 .. 340 Hz in 1/4 octaves (the empty run's 1/6 octave and its ladder's own frequencies are not added); the engine's top band reads over the phone's Nyquist: two rows placed from the phone's measured rate (_nyquist_rows)
 SEATED_WEAK_MIN = 0.75               # the weak motor is played only at 0 or from here to 1.0 (never between)
 SEATED_WEAK = (0.75, 0.8, 0.9, 1.0)  # its steps where the empty chair's run stored none in that range (and the seated run's ladder)
 SEATED_FINE_AT = 0.5                 # the strong motor's fine steps run under this where nothing else says where it starts (the seated run: the controllers' own sensors are damped; rig.seated_start, the last seated calibration's start, comes first)
@@ -2874,11 +2877,27 @@ SEATED_REST_TONE = (0.6, 0.75)       # s after the tone that its rest's noise is
 SEATED_MARGIN = 0.3                  # s either side of a window that the high-pass reads (the ends of a short piece ring)
 
 
+NYQUIST_ROWS_DEFAULT = (200.0, 213.0)             # the rows over the engine's top where the phone's rate is not known (a 412 Hz phone would refuse both)
+
+
+def _nyquist_rows(rate=None):
+    """The two extra rows of the seated sweep that read the Switch's response around the phone's Nyquist (the engine's top band is there): the played (quantized) frequencies nearest under
+    rate / 2 - NYQUIST_BAND and over rate / 2 + NYQUIST_BAND, the nearest the phone's reading is not refused (phone_module.tone_line); NYQUIST_ROWS_DEFAULT with no rate. They are picked
+    from the codes the Switch can play, so no row is quantized into the refused band."""
+    if not rate:
+        return NYQUIST_ROWS_DEFAULT
+    nyquist = rate / 2.0
+    codes = sorted({played_hz(nyquist - 4.0 * cal.NYQUIST_BAND + 0.25 * k, 'low') for k in range(0, int(8.0 * cal.NYQUIST_BAND / 0.25) + 1)})
+    below = [hz for hz in codes if hz <= nyquist - cal.NYQUIST_BAND]
+    above = [hz for hz in codes if hz >= nyquist + cal.NYQUIST_BAND]
+    return (below[-1] if below else nyquist - 2.0 * cal.NYQUIST_BAND, above[0] if above else nyquist + 2.0 * cal.NYQUIST_BAND)
+
+
 def _seated_frequencies(rate=None):
-    """The Switch frequencies the seated sweep plays, played_hz, rising: SEATED_GRID with those within SWEEP_NEAR of the one before left out and
+    """The Switch frequencies the seated sweep plays, played_hz, rising: SEATED_GRID and the two rows around the phone's Nyquist (_nyquist_rows), those within SWEEP_NEAR of the one before left out and
     (with the phone's measured `rate`) those it would refuse (phone_module.tone_line)."""
     out = []
-    for hz in sorted({played_hz(h, 'low') for h in SEATED_GRID}):
+    for hz in sorted({played_hz(h, 'low') for h in SEATED_GRID + _nyquist_rows(rate)}):
         if (not out or hz > out[-1] * SWEEP_NEAR) and not (rate and phone_module.tone_line(hz, rate)[1]):
             out.append(hz)
     return out
@@ -3383,6 +3402,15 @@ def rebound(error):
 
 
 def main(argv=None, tools=None):
+    """The calibration's command line (_main); `--engine-share` (replay's A/B of the Switch engine's cap) is put back as it was when it ends, whatever way it ends."""
+    saved = seat_shaker_engine.ENGINE_SHARE
+    try:
+        return _main(argv, tools)
+    finally:
+        seat_shaker_engine.ENGINE_SHARE = saved
+
+
+def _main(argv=None, tools=None):
     """`tools`: () -> an object with walk(path) -> (meta, (t, Sample) in order), capture_path(name), captures_dir()
     and config_dir(), the analysis scripts' own (scripts/seat-shaker-calibrate.py gives them): --replay reads a
     capture and the app's settings with them."""
@@ -3398,7 +3426,8 @@ def main(argv=None, tools=None):
                         "measured by every sensor (chair empty; nothing stored; raw samples in replay-<date>.npz). CAPTURE: a capture's name or path (default: the newest)")
     parser.add_argument('--capture', dest='replay', metavar='PATH', help="the capture --replay plays from (the same as giving it to --replay)")
     parser.add_argument('--replay-from', '--start', dest='replay_from', type=float, metavar='S', help="where in the capture the stretch starts (default: 4 s before the first launch from a standstill)")
-    parser.add_argument('--replay-seconds', '--seconds', dest='replay_seconds', type=float, default=REPLAY_S, metavar='S', help="the stretch's length (default 45)")
+    parser.add_argument('--replay-seconds', '--seconds', dest='replay_seconds', type=float, default=REPLAY_S, metavar='S', help="the stretch's length (default 120)")
+    parser.add_argument('--engine-share', type=float, metavar='X', help="with --replay: the share of the Switch's capacity its engine is capped at, to compare seated (default {}; 0 or less: no cap)".format(seat_shaker_engine.ENGINE_SHARE))
     parser.add_argument('--mouse', metavar='VID:PID', help="developer's aid: read this mouse along as a third vibration sensor (docs/dev/sensor-mouse.md; scripts/dev-sensor-mouse.sh gives the access)")
     parser.add_argument('--mouse-cpi', type=float, metavar='N', help="the mouse's counts per inch (default: asked of the mouse where it can be, else 800, assumed)")
     parser.add_argument('--phone', metavar='http://HOST:PORT', type=_phone_url, help="developer's aid: a phone running phyphox (remote access on) read along as one more, absolute vibration sensor in --check, --replay and --interact (docs/dev/sensor-phone.md)")
@@ -3414,6 +3443,7 @@ def main(argv=None, tools=None):
     parser.add_argument('--engine-check', action='store_true', help="the seated engine baseline (about 3 minutes, sit still, the phone under you, needs the Switch and a phone): the shaker's own engine synth at the app's settings "
                         "(rpm 900 to 8000 at full throttle, idle closed) played as the Switch both sides, right only, left only, the pad only and the pad with the Switch, read on the phone; nothing stored, "
                         "raw record in engine-check-<date>.npz (--reanalyse reads it again)")
+    parser.add_argument('--engine-legacy', action='store_true', help="with --engine-check: play the old chain (the engine at its own pitch on both actuators) instead of the engine law")
     parser.add_argument('--erm-model', action='store_true', help="the pad's motor model and rhythm learning only (about 2 minutes, sit still with the phone on the seat; needs the pad, the phone and a stored "
                         "calibration of the pad): read from the stored ladder, the result stored into that calibration's 'erm_model' (the rest of it stays)")
     parser.add_argument('--store', action='store_true', help="with --reanalyse: store the recomputed readings (as the pass would have)")
@@ -3421,6 +3451,8 @@ def main(argv=None, tools=None):
                         "the Switch's per-side sweep (1/4 octave, 40-340 Hz, no top tones) and the pad's ladder at the levels a drive plays, about 2 minutes, sit still; stored beside the empty chair's "
                         "calibration, which stays: the shaker then maps what is felt by the seated response and keeps the stricter limits of the two")
     args = parser.parse_args(argv)
+    if args.engine_share is not None and args.replay is None:
+        parser.error('--engine-share goes with --replay (it is the Switch engine\'s cap for the stretch played)')
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     # (seated is the default: one calibration, the driver on the chair, still. --empty is the diagnostic; the pass-only flags and --replay keep to themselves)
     default_run = not (args.check or args.check_first or args.interact or args.no_check or args.off_ab or args.seated or args.replay is not None or args.list or args.reanalyse or args.engine_check or args.erm_model)
@@ -3483,6 +3515,9 @@ def main(argv=None, tools=None):
             if tools is None:
                 out("--replay reads a capture with the analysis scripts: run it as scripts/seat-shaker-calibrate.py --replay")
                 return 2
+            if args.engine_share is not None:
+                seat_shaker_engine.ENGINE_SHARE = min(args.engine_share, 1.0) if args.engine_share > 0.0 else None       # (the shaker's thread in this process reads it per pass)
+                out("The Switch's engine is capped at {} of its capacity (--engine-share).".format(seat_shaker_engine.ENGINE_SHARE or 'none'))
             kit = tools()
             path = kit.capture_path(args.replay) if args.replay else None
             if path is None:

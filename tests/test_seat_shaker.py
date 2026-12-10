@@ -194,20 +194,19 @@ def test_the_clunk_is_the_games_own_jolt_against_the_cars_shifts():
     assert rough['class'] == 'rough' and flat['clunk'] == pytest.approx(rough['clunk'])        # a label only
 
 
-def test_a_game_with_no_estimate_that_tracks_its_jolt_gets_the_small_fixed_clunk_at_the_gear_change():
+def test_a_gear_change_without_the_longitudinal_acceleration_gets_the_small_fixed_clunk_at_the_change_and_with_it_one_sized_by_its_shunt():
     _game(None)
-    for ring in (0.0, None):
-        synth = _learnt()
-        ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, jolt=5.0 if ring is not None else 0.0, ring=ring)
-        assert ev['clunk'] == pytest.approx(ss._Shifts.CLUNK_FIXED) and ev['delay'] == 0.0
-    _game('accel')                                         # an accel estimate but a car with no accel channel at all
-    ev = _shift(_learnt(), 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, ring=None)
+    ev = _shift(_learnt(), 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, ring=None)           # no a_x sent: the fixed one, at the change
     assert ev['clunk'] == pytest.approx(ss._Shifts.CLUNK_FIXED) and ev['delay'] == 0.0
+    hard = _shift(_learnt(), 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, jolt=5.0, ring=0.0)     # a_x sent: the shunt sizes it, SHUNT_S on
+    smooth = _shift(_learnt(), 2, 3, 14.0, RATIOS[3] * 14.0, throttle=0.6, jolt=0.0, ring=0.0)
+    assert hard['clunk'] > smooth['clunk'] >= ss._Shifts.CLUNK_MIN and hard['delay'] >= ss._Shifts.SHUNT_S - 0.011
+    assert hard['clunk'] > ss._Shifts.CLUNK_FIXED > smooth['clunk']                          # (a hard clunk is big, a smooth shift small)
 
 
-def test_every_gear_change_clunks_at_the_change_sized_by_the_games_estimate():
-    # accel: the step GROWTH s after the change (a ramp 4 m/s2 per 10 ms: 8 m/s2 by then), fired then, not at the engagement
-    _game('accel')
+def test_every_gear_change_clunks_sized_by_the_shunt_the_telemetry_shows():
+    # the step and the jerk of the longitudinal acceleration SHUNT_S after the change (a ramp 4 m/s2 per 10 ms: 24 m/s2 and 400 m/s3 by then), fired then, not at the engagement
+    _game(None)
     synth = _learnt()
     synth.line._sizes.extend([6.0] * 10)
     base = dict(throttle=0.6, speed=14.0, max_rpm=8000.0, car='t/1')
@@ -223,18 +222,7 @@ def test_every_gear_change_clunks_at_the_change_sized_by_the_games_estimate():
         synth.render(10)
         if fired is None and synth.line.fired is not None:
             fired = (i * 0.01, synth.line.fired)
-    assert fired is not None and fired[0] <= 0.03 and fired[1]['size'] == pytest.approx(8.0, abs=4.1)
-    # drive / mismatch: known at the change itself, nothing waited for
-    for kind, hard, soft in (('drive', dict(throttle=1.0), dict(throttle=0.1)), ('mismatch', dict(), dict())):
-        _game(kind)
-        out = []
-        for gap, kw in ((1400.0, hard), (0.0, soft)):
-            synth = _learnt()
-            synth.line._sizes.extend([0.5] * 10)
-            ev = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + gap, **dict(dict(throttle=0.6), **kw))
-            assert ev['delay'] == 0.0 and ev['clunk'] is not None
-            out.append(ev['clunk'])
-        assert out[0] > out[1]
+    assert fired is not None and 0.05 <= fired[0] <= 0.09 and fired[1]['size'] > 20.0 and fired[1]['clunk'] == ss._Shifts.CLUNK_MAX
     # a second change before the first was sized (within GROWTH): the first still clunks, from its step so far
     _game('accel')
     synth = _learnt()
@@ -270,7 +258,7 @@ def test_the_surge_is_the_games_own_ringing_and_absent_where_the_data_shows_none
     assert ringing['surge'] > 0.1 and synth._surge > 0.01 and 2.0 < synth.line.surge_hz < 5.5     # (its measured frequency)
     synth = _learnt()
     quiet = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, ring=0.0)     # accel flat: nothing rang
-    assert quiet['surge'] == 0.0 and quiet['clunk'] == pytest.approx(ringing['clunk'])
+    assert quiet['surge'] == 0.0 and quiet['clunk'] < ringing['clunk']                       # (a ring is the driveline's shunt: it sizes the clunk too; a quiet shift's is small)
     synth = _learnt()
     none = _shift(synth, 2, 3, 14.0, RATIOS[3] * 14.0 + 1400.0, throttle=0.6, ring=None)     # no accel channel
     assert none['surge'] == 0.0
@@ -343,11 +331,11 @@ def test_wheelspin_and_lockup_from_each_games_channels():
     # RBR: wheels_speed against speed
     synth = ss.Synth()
     synth.update(frame(rpm=6000.0, throttle=1.0, speed=5.0, wheels_speed=15.0, drivetrain=None))
-    assert synth.target['spin'] > 0.3
+    assert synth.target['spin'] > 0.1               # (strength from the power the slip dissipates: ss.power_amplitude)
     synth.update(frame(rpm=6000.0, throttle=1.0, speed=30.0, wheels_speed=30.5))
     assert synth.target['spin'] == 0.0
     synth.update(frame(rpm=3000.0, throttle=0.0, brake=1.0, speed=30.0, wheels_speed=10.0))
-    assert synth.target['lock'] > 0.3
+    assert synth.target['lock'] > 0.1
     # Forza: normalised ratio, 1 = the peak, per wheel; a front-wheel-drive car's rear wheels are not driven
     s = frame(rpm=6000.0, throttle=1.0, speed=10.0, drivetrain='fwd', slip_kind='normalised',
               slip_ratio=(0.2, 0.2, 3.0, 3.0), slip_angle=(0.1,) * 4)
@@ -355,7 +343,7 @@ def test_wheelspin_and_lockup_from_each_games_channels():
     assert synth.target['spin'] == 0.0
     s.drivetrain = 'rwd'
     synth.update(s)
-    assert synth.target['spin'] > 0.3
+    assert synth.target['spin'] > 0.1
     # ACR: the radius is learnt from free rolling, none is guessed before
     s = frame(rpm=3000.0, throttle=0.0, brake=0.0, speed=30.0, wheel_rot=(30 / 0.27,) * 4)
     synth = ss.Synth()
@@ -364,7 +352,7 @@ def test_wheelspin_and_lockup_from_each_games_channels():
     for _ in range(300):
         synth.update(s)
     synth.update(frame(rpm=6000.0, throttle=1.0, speed=5.0, wheel_rot=(40.0,) * 4))
-    assert synth.target['spin'] > 0.3
+    assert synth.target['spin'] > 0.1
     # ABS flag and sliding (slip angle past the peak, at speed; quiet in the grip)
     synth.update(frame(rpm=3000.0, brake=1.0, speed=30.0, abs_active=True))
     assert synth.target['abs'] > 0
@@ -391,7 +379,9 @@ def test_the_pads_event_levels_rise_from_zero_at_the_peak_and_are_clear_by_1_5_u
     # the full mix and the audio still have the plain slide part, as before
     synth = ss.Synth()
     synth.update(frame(rpm=3000.0, speed=30.0, tyre_slip_angle=(0.3, 0.3, 0.1, 0.1)))
-    assert abs(synth.target['slide'] - ss.slip_target(synth.traction['slide']) * ss.TRACTION_PEAK * 0.7) < 1e-12
+    assert synth.traction['slide'] >= ss.SLIP_BEND
+    plain = ss.power_amplitude(synth.power['slide'], synth.power['rated']) * ss.felt_ratio(ss.EVENT_ANCHOR_HZ or ss.engine_play_hz(synth.target["hz"]), ss.SWITCH_EVENT_HZ)
+    assert abs(synth.target['slide'] - min(plain, 1.0) * 0.7) < 1e-12
     assert ss.TRACTION_HZ['slide'] == 65.0
 
 
@@ -436,14 +426,14 @@ def test_a_spin_leads_over_a_slide_and_the_plain_parts_give_way():
     wheelspin = dict(rpm=6000.0, throttle=1.0, speed=20.0, drivetrain='rwd', slip_kind='normalised', slip_ratio=(0.0, 0.0, 3.0, 3.0))
     synth.update(frame(**wheelspin, slip_angle=(1.1,) * 4))
     waves = synth.render_parts(500)
-    assert max(waves['pad_strong']) > 0.85 * 0.7071 and synth.target['pad_slide'] == 0.0 and synth.pad['spin'] > 0.85   # the spin leads
+    assert max(waves['pad_strong']) > 0.02 and synth.target['pad_slide'] == 0.0 and synth.pad['spin'] > 0.03   # the spin leads
     assert min(waves['pad_gate']) < 0.05                                      # the plain parts are out of the pad while it plays its own
     quiet = ss.Synth()
     quiet.update(frame(rpm=3000.0, speed=30.0))
     assert max(quiet.render_parts(200)['pad_strong']) == 0.0 and min(quiet.render_parts(200)['pad_gate']) == 1.0
     slide = ss.Synth()
     slide.update(frame(rpm=3000.0, speed=30.0, slip_angle=(2.0,) * 4, slip_kind='normalised'))
-    assert max(_pad_strong(slide)) > 0.85 * 0.7071 and slide.target['pad_spin'] == 0.0 and slide.pad['spin'] == 0.0
+    assert max(_pad_strong(slide)) > 0.01 and slide.target['pad_spin'] == 0.0 and slide.pad['spin'] == 0.0
 
 
 def test_the_pad_alone_plays_the_same_events_as_beside_the_switch():
@@ -454,10 +444,10 @@ def test_the_pad_alone_plays_the_same_events_as_beside_the_switch():
                            slip_ratio=(0.0, 0.0, 3.0, 3.0), slip_angle=(0.1,) * 4))
         for _ in range(30):
             amps = ss.pad_feed(synth, xo, 50, ss.SPLIT_HZ, route)
-        return amps, synth.pad['spin']
+        return amps, synth.cue['spin']
     for route in ('low', 'full'):
         amps, level = drive(route)
-        assert amps[0] >= 0.85 and level > 0.85                              # the strong motor at the top, the weak one's drive from the level
+        assert amps[0] >= 0.03 and level > 0.3                              # the strong motor at the top, the weak one's drive from the level
         assert ss.WeakDrive().step(level) >= 0.75
 
 
@@ -469,7 +459,7 @@ def test_a_lock_follows_the_locked_wheels_slip_and_a_slide_the_axles_hop():
         slip = -(1.0 + 0.8 * (1.0 + math.sin(2 * math.pi * 1.0 * i * 0.01)))      # a lock-up cadence of 1 Hz between 1 and 2.6 units
         synth.update(frame(rpm=3000.0, brake=1.0, speed=30.0, slip_kind='normalised', slip_ratio=(slip,) * 4))
         env.append(max(_pad_strong(synth, 0.01) or [0.0]))
-    assert max(env[100:]) - min(env[100:]) > 0.4                            # the level moves with the slip, no pattern of its own
+    assert max(env[100:]) - min(env[100:]) > 0.5 * max(env[100:])                            # the level moves with the slip, no pattern of its own
     synth = ss.Synth()
     z = []
     for i in range(400):
@@ -527,7 +517,7 @@ def test_rbr_slide_is_derived_from_the_cars_motion_when_the_game_sends_no_slip_a
 def test_rbr_slide_reaches_the_shaker_through_the_frame_and_stays_quiet_in_grip():
     synth = ss.Synth()
     synth.update(frame(game='rbr', rpm=4000.0, speed=20.0, vel=(19.4, 5.0, 0.0), yaw_rate=0.0, steer=0.0, car='rbr/unknown'))
-    assert synth.target['slide'] > 0.2
+    assert synth.target['slide'] > 0.1
     synth.update(frame(game='rbr', rpm=4000.0, speed=20.0, vel=(20.0, 0.1, 0.0), yaw_rate=0.0, steer=0.0, car='rbr/unknown'))
     assert synth.target['slide'] == 0.0
 
@@ -761,17 +751,17 @@ def test_acr_wheelspin_follows_the_games_own_slip_ratio_not_the_radius_guess():
     assert synth.target['spin'] == 0.0
     s.throttle, s.brake, s.tyre_slip_ratio = 0.0, 1.0, (-0.4, -0.4, -0.1, -0.1)
     synth.update(s)
-    assert synth.target['lock'] > 0.3
+    assert synth.target['lock'] > 0.1
 
 
 def test_forza_slip_sign_spin_positive_lock_negative():
     synth = ss.Synth()
     s = frame(rpm=6000.0, throttle=1.0, speed=8.0, slip_kind='normalised', slip_ratio=(0.1, 0.1, 6.0, 6.0))
     synth.update(s)
-    assert synth.target['spin'] > 0.5 and synth.target['lock'] == 0.0
+    assert synth.target['spin'] > 0.1 and synth.target['lock'] == 0.0
     s.throttle, s.brake, s.speed, s.slip_ratio = 0.0, 1.0, 30.0, (-2.0, -2.0, -1.5, -1.5)
     synth.update(s)
-    assert synth.target['lock'] > 0.3 and synth.target['spin'] == 0.0
+    assert synth.target['lock'] > 0.1 and synth.target['spin'] == 0.0
 
 
 def test_rbr_lock_needs_the_brake_and_a_straight_line():
@@ -2161,3 +2151,100 @@ def test_the_process_writes_a_trace_of_what_it_commanded_only_when_asked_to(monk
     assert devices and not os.path.exists(str(tmp_path / 'other.jsonl'))
     proc = sp.ShakerProcess(trace='x.jsonl')
     assert proc._trace == 'x.jsonl' and sp.ShakerProcess()._trace is None
+
+
+def test_one_law_maps_power_to_amplitude_anchored_at_the_engines_full_part():
+    assert ss.power_amplitude(0.0, 100e3) == 0.0
+    full = ss.ENGINE_FULL
+    assert ss.power_amplitude(100e3, 100e3) == pytest.approx(full)                 # the rated power: the anchor
+    assert ss.power_amplitude(400e3, 100e3) == pytest.approx(2.0 * full)
+    assert ss.ENGINE_FULL == pytest.approx(0.4125, abs=1e-3)                       # the engine part at full load, not ENGINE_PEAK
+
+
+def test_slip_power_uses_the_games_own_force_else_newtons_total():
+    # ACR: tyre_fy as sent, v tan(slip angle) per wheel past its peak: 4 x 2400 N at 0.2 rad, 20 m/s
+    synth = ss.Synth()
+    synth.update(frame(rpm=3000.0, speed=20.0, tyre_load=(3000.0,) * 4, tyre_fx=(0.0,) * 4, tyre_fy=(2400.0,) * 4,
+                       tyre_slip_angle=(0.2,) * 4))
+    assert synth.power['slide'] == pytest.approx(4 * 2400.0 * math.sin(0.2) * 20.0)
+    # no force sent: Newton's m |a_y| shared by load (car/entry-less: MASS_DEFAULT), the same slip
+    news = ss.Synth()
+    news.update(frame(rpm=3000.0, speed=20.0, tyre_load=(3000.0,) * 4, accel=(0.0, 8.0, 0.0), tyre_slip_angle=(0.2,) * 4))
+    assert news.power['slide'] == pytest.approx(ss.MASS_DEFAULT * 8.0 * math.sin(0.2) * 20.0)
+    heavier = ss.Synth()
+    heavier.update(frame(rpm=3000.0, speed=20.0, tyre_load=(3000.0,) * 4, tyre_fx=(0.0,) * 4, tyre_fy=(4800.0,) * 4,
+                         tyre_slip_angle=(0.2,) * 4))
+    assert heavier.target['pad_slide'] > synth.target['pad_slide'] > 0.0          # more force at the same slip plays stronger
+
+
+def test_the_weak_motors_cue_is_the_spins_onset_not_its_power():
+    synth = ss.Synth()
+    synth.update(frame(rpm=6000.0, throttle=1.0, speed=5.0, wheels_speed=7.0, drivetrain=None))       # spin: 2 m/s over at 5 m/s
+    synth.render(500)
+    assert synth.cue['spin'] == pytest.approx(ss.onset(synth.traction['spin']), abs=0.02)
+    assert synth.cue['spin'] > synth.pad['spin']
+
+
+def test_a_spin_never_dissipates_more_than_the_engine_gives_the_wheels():
+    synth = ss.Synth()
+    synth.update(frame(rpm=6000.0, throttle=0.3, speed=20.0, drivetrain='rwd', slip_kind='normalised', slip_ratio=(0.0, 0.0, 9.0, 9.0),
+                       accel=(6.0, 0.0, 0.0), tyre_load=(4000.0,) * 4))
+    assert synth.power['spin'] <= ss.ETA * max(synth.power['engine'], 0.1 * synth.power['rated']) + 1e-6
+
+
+def test_felt_units_weigh_a_vibration_by_velocity_over_the_corner():
+    assert ss.felt_weight(8.0) == 1.0 and ss.felt_weight(16.0) == 1.0
+    assert ss.felt_weight(160.0) == pytest.approx(0.1)
+    # the same mg feels ten times less at 160 Hz than at 16 Hz, and 10 mg at 160 Hz is 10 mg x g / (2 pi 160)
+    assert ss.seat_felt(10.0, 160.0) == pytest.approx(10.0 * 9.80665e-3 / (2.0 * math.pi * 160.0) * 1000.0)
+    assert ss.seat_felt(10.0, 8.0) == ss.seat_felt(10.0, 16.0)                  # under the corner the sensation follows acceleration
+    assert ss.felt_ratio(160.0, 33.0) == pytest.approx(33.0 / 160.0)             # a pad at 33 Hz plays a fifth of the Switch's acceleration
+    assert ss.engine_play_hz(600.0) == 300.0 and ss.engine_play_hz(0.0) == ss.ENGINE_HZ_DEFAULT and ss.engine_play_hz(20.0) == 41.0
+    # ENGINE_FULL is the engine part at full load, from the same expression _engine plays
+    assert ss.ENGINE_FULL == pytest.approx(ss.engine_part(0.0, 1.0, 1.0))
+
+
+def test_segments_a_rate_read_from_the_two_newest_intervals_has_the_wider_error_so_a_coasting_wheel_is_not_read_as_spin():
+    seg = ss._Segments()
+    out, pos, step = _turn(seg, 600, [1 / 12.0] * 4)
+    steady = list(seg.error)
+    errors = []
+    for _ in range(3):                                               # a wheel that speeds up to three times its rate: the newest two intervals lead the window
+        for _ in range(6):
+            step += 1
+            for i in range(4):
+                pos[i] += 0.25 * ss._Segments.SIGN[i]
+            seg.feed(tuple(int(math.floor(p)) % 8 for p in pos), step)
+        errors.append(list(seg.error))
+    assert max(e[0] for e in errors) > 5.0 * steady[0]                # (good to two intervals, not to the window: the error is the wider)
+
+
+def test_the_extra_seated_sweep_rows_are_placed_outside_the_phones_nyquist_band_from_its_measured_rate():
+    from oversteer import seat_shaker_calrun as run
+    from oversteer import seat_shaker_cal as cal
+    for rate in (380.0, 412.0, 500.0):
+        rows = run._nyquist_rows(rate)
+        assert rows[0] <= rate / 2.0 - cal.NYQUIST_BAND and rows[1] >= rate / 2.0 + cal.NYQUIST_BAND
+        freqs = run._seated_frequencies(rate)
+        assert all(abs(f - rate / 2.0) >= cal.NYQUIST_BAND for f in freqs)                 # (none is refused by the phone's reading)
+        assert any(f < rate / 2.0 - cal.NYQUIST_BAND for f in freqs) and any(f > rate / 2.0 + cal.NYQUIST_BAND for f in freqs)
+    assert run._nyquist_rows(None) == run.NYQUIST_ROWS_DEFAULT
+
+
+def test_the_delivered_amplitude_inverts_the_motors_mapping_and_is_over_the_asked_where_the_start_lifts_it():
+    for asked in (0.3, 0.5, 0.9):
+        m = ss.ErmMapper.magnitude(asked, True, 0.4)
+        assert ss.delivered_amplitude(m, 0.4) == pytest.approx(asked, abs=0.08)
+    assert ss.delivered_amplitude(0.0, 0.4) == 0.0
+    lifted = ss.ErmMapper.magnitude(0.06, True, 0.4)                                        # (a small ask is lifted to the start)
+    assert ss.delivered_amplitude(lifted, 0.4) <= 0.06 + 0.02 or lifted == 0.0
+
+
+def test_the_nyquist_rows_are_never_in_the_refused_band_at_any_phone_rate_from_400_to_460_hz():
+    from oversteer import seat_shaker_calrun as run
+    from oversteer import seat_shaker_phone as phone
+    for k in range(0, 121):
+        rate = 400.0 + 0.5 * k
+        for hz in run._nyquist_rows(rate):
+            assert not phone.tone_line(run.played_hz(hz, 'low'), rate)[1], (rate, hz)
+        assert all(not phone.tone_line(f, rate)[1] for f in run._seated_frequencies(rate))

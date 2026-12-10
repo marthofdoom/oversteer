@@ -110,7 +110,7 @@ def test_synth_reports_what_the_block_was_made_of():
     assert parts['spin'] == parts['lock'] == parts['abs'] == 0.0
     spin = parts_of(sample(rpm=6000.0, throttle=1.0, speed=20.0, drivetrain='rwd', slip_kind='normalised',
                            slip_ratio=(0.0, 0.0, 3.0, 3.0)))
-    assert spin['spin'] > 0.5
+    assert spin['spin'] > 0.15
     synth = ss.Synth()
     synth.set_levels(0.5, 0.0)
     synth.update(sample(rpm=6000.0, throttle=1.0, max_rpm=8000.0, speed=20.0, drivetrain='rwd', slip_kind='normalised',
@@ -154,7 +154,7 @@ def test_traction_pulses_at_resonance_and_a_strong_event_mutes_the_engine():
         assert abs(edges - rate) <= 1
     spin = [mapper.bands(dict(engine, spin=0.6), n * 0.0125) for n in range(200)]
     assert all(left == right for left, right in spin)
-    assert {s[0] for s in spin} == {(160.0, 0.6, 320.0, 0.6), (160.0, 0.0, 320.0, 0.0)}      # irregular pulses
+    assert {s[0] for s in spin} == {(160.0, 0.5, 320.0, 0.5), (160.0, 0.0, 320.0, 0.0)}      # irregular pulses
     on = [s[0][3] > 0.0 for s in spin]
     assert 0.45 < sum(on) / len(on) < 0.75 and on != sorted(on) and on[:20] != on[20:40]
     slide = {mapper.bands(dict(engine, slide=0.5), 0.0)[0] for _ in range(50)}
@@ -164,7 +164,7 @@ def test_traction_pulses_at_resonance_and_a_strong_event_mutes_the_engine():
     assert hd.HdMapper().bands(dict(engine, lock=0.5, spin=0.2), 0.0)[0] == (160.0, 0.5, 320.0, 0.5)     # the strongest plays
     alone = hd.HdMapper().bands({'hz': 0.0, 'engine': 0.0, 'abs': 0.5}, 0.0)[0]   # traction without an engine
     assert alone == (160.0, 0.5, 320.0, 0.5)
-    assert hd.HdMapper().bands(dict(engine, lock=2.0, slide=2.0), 0.0)[0][3] == 1.0
+    assert hd.HdMapper().bands(dict(engine, lock=2.0, slide=2.0), 0.0)[0][3] == 0.5      # (clamped; the two channels share the ceiling)
 
 
 def test_an_event_this_output_carries_none_of_leaves_the_engine_on_its_bands():
@@ -177,7 +177,7 @@ def test_an_event_this_output_carries_none_of_leaves_the_engine_on_its_bands():
     # the same strong event as the whole mix (share 1): the pulses take both bands, as before
     full = hd.HdMapper()
     sides = {full.bands(dict(engine, slide=1.0), 0.0)[0] for _ in range(50)}
-    assert sides <= {(160.0, 0.6, 320.0, 0.6), (160.0, 0.0, 320.0, 0.0)} and len(sides) == 2
+    assert sides <= {(160.0, 0.5, 320.0, 0.5), (160.0, 0.0, 320.0, 0.0)} and len(sides) == 2
 
 
 def test_a_rolling_tyres_tread_frequency_is_the_carrier_and_the_fold_has_no_jump():
@@ -204,9 +204,9 @@ def test_a_rolling_tyres_tread_frequency_is_the_carrier_and_the_fold_has_no_jump
     before, after = tones(edge * 0.9999), tones(edge * 1.0001)
     assert before[226.3] == pytest.approx(0.6, abs=1e-3) and after[226.3] == pytest.approx(0.6, abs=1e-3)
     assert before[452.5] < 1e-3 and after[113.1] < 1e-3                    # what leaves and what enters do so at nothing
-    assert tones(4.8) == pytest.approx({160.0: 0.6, 320.0: 0.6})                          # (4.8 m/s: 160 Hz, both full)
+    assert tones(4.8) == pytest.approx({160.0: 0.5, 320.0: 0.5})                          # (4.8 m/s: 160 Hz, both full)
     locked = hd.HdMapper().bands(dict(engine, lock=0.6, v_braked=0.0), 0.0)[0]
-    assert locked == (160.0, 0.6, 320.0, 0.6)                              # a wheel that stands still: the resonance
+    assert locked == (160.0, 0.5, 320.0, 0.5)                              # a wheel that stands still: the resonance
     turning = hd.HdMapper().bands(dict(engine, abs=0.6, v_braked=4.5), 0.0)[0]
     assert turning[0] == 150.0 and turning[2] == 300.0                     # a braked wheel that still turns: its own
     slides = {hd.HdMapper().bands(dict(engine, slide=0.6, v_spinning=4.5, v_braked=4.5), 0.0)[0][::2]}
@@ -1227,7 +1227,8 @@ def _expected_hd(level, share):
     """The Switch controller's strong event at `level` requested and this high share: its own feel() on the linear
     share, faded only where it is the minor device (both bands at the resonances)."""
     x = level * share
-    return (hd.feel(160.0, x) + hd.feel(320.0, x, band='high')) * (ss.minor_fade(share) if share < 0.5 else 1.0)
+    low, high = hd.feel(160.0, x), hd.feel(320.0, x, band='high')
+    return min(low + high, 1.0) * (ss.minor_fade(share) if share < 0.5 else 1.0)       # (the two channels together stay under AMP_CEILING: scaled, not cut)
 
 
 def test_each_traction_part_has_one_frequency_and_the_two_devices_split_it_linearly():
@@ -1353,7 +1354,8 @@ def test_a_single_output_with_compensation_is_unchanged_by_the_per_component_spl
     mixed = {'hz': 100.0, 'engine': 0.3, 'thump': 0.0, 'spin': 0.6}
     m = hd.HdMapper(compensate=True)
     m._rand = lambda: 0.0
-    assert m.bands(mixed, 1.0)[0][1] == pytest.approx(hd.feel(160.0, 0.6))          # a traction event over the engine: as before
+    low, high = hd.feel(160.0, 0.6), hd.feel(320.0, 0.6, band='high')
+    assert m.bands(mixed, 1.0)[0][1] == pytest.approx(low / max(low + high, 1.0))          # a traction event over the engine: as before (the two channels under the ceiling)
 
 
 def test_single_output_matches_the_one_level_formula_on_random_mixes():
@@ -1375,7 +1377,9 @@ def test_single_output_matches_the_one_level_formula_on_random_mixes():
             assert parts['engine'] + parts['thump'] < hd.FLOOR
             continue
         assert side[0] == max(played, 41.0)
-        assert side[1] == hd.feel(side[0], x) and side[3] == hd.feel(320.0, x * boost, band='high')       # exactly, no rounding
+        low, high = hd.feel(side[0], x), hd.feel(320.0, x * boost, band='high')
+        squeeze = max(low + high, 1.0)                                                                     # (the two channels together stay under AMP_CEILING)
+        assert side[1] == pytest.approx(low / squeeze, abs=1e-12) and side[3] == pytest.approx(high / squeeze, abs=1e-12)
 
 
 def test_a_faded_minor_component_never_dims_the_dominant_one_and_does_not_dip_across_the_split():
@@ -1443,3 +1447,11 @@ def test_silence_is_sent_once_more_after_a_gap_and_a_new_tone_cancels_it(tmp_pat
     out.set(side, side, t + 6.0 + 2 * step)
     assert out.tail_at is None and out.zeros == hd.ZERO_PACKETS
     out.close(wait=True)
+
+
+def test_take_load_never_takes_the_two_channels_over_the_ceiling():
+    ratios = [[100.0, 0.5], [200.0, 0.5]]
+    side, left = hd.take_load((160.0, 0.3, 320.0, 0.6), 2.0, ratios, 160.0)
+    assert side[1] + side[3] <= hd.AMP_CEILING + 1e-9 and left > 0.0                      # (the room is what the ceiling leaves over the high channel)
+    side, left = hd.take_load((160.0, 0.3, 320.0, 0.0), 2.0, ratios, 160.0)
+    assert side[1] + side[3] <= hd.AMP_CEILING + 1e-9

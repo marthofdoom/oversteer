@@ -778,7 +778,7 @@ def test_guard_side_scales_both_bands_of_the_actuators():
     assert sp.guard_side(guard, (160.0, 0.5, 320.0, 0.0), 0.01) == (160.0, 0.5, 320.0, 0.0)
 
 
-def test_protection_engages_on_a_held_limiter_and_not_on_a_lap():
+def test_protection_engages_on_a_held_limiter_and_not_on_a_lap(monkeypatch):
     """The synth itself: three minutes with the throttle flat on the limiter and the wheels spinning hold the strong
     motor down; ordinary driving (part throttle, changing revs) never does."""
     def drive(frame_at, seconds):
@@ -790,7 +790,8 @@ def test_protection_engages_on_a_held_limiter_and_not_on_a_lap():
                 guards[i].feed(m[i], 0.02)
         return guards
     from tests.test_seat_shaker import frame
-    abuse = drive(lambda t: frame(rpm=7000, max_rpm=7000, throttle=1.0, gear=1, speed=3.0, slip_ratio=(0, 0, 3.0, 3.0),
+    monkeypatch.setattr(ss, 'felt_ratio', lambda *_: 20.0)      # (a pad driven as hard as a car at 10 x its power would: events are levelled in felt units, far under the guard's limit otherwise)
+    abuse = drive(lambda t: frame(rpm=7000, max_rpm=7000, throttle=1.0, gear=1, speed=20.0, slip_ratio=(0, 0, 6.0, 6.0),
                                   slip_kind='normalised', drivetrain='rwd'), 180.0)
     assert max(g.held for g in abuse) > 0
     lap = drive(lambda t: frame(rpm=3000 + 2500 * math.sin(t / 3.0), max_rpm=7000, throttle=0.5 + 0.4 * math.sin(t / 2.0),
@@ -1653,6 +1654,12 @@ def test_the_check_fails_by_item():
     rig.imus = {'erm': SimpleNamespace(dropped=2), 'hd': SimpleNamespace(dropped=0)}
     assert failed(rig, lambda: ((False, "open to others: Pad"), (False, "lit: Pro player-1"))) == {
         "Sensor overruns", "Hidden from games", "Lights"}
+    seated = FakeRig()
+    seated.imus = {'erm': SimpleNamespace(dropped=2), 'hd': SimpleNamespace(dropped=0)}
+    seated.phone = SimpleNamespace(start=lambda: False)                # (the phone reads: a controller's overrun is a warning)
+    items = run.check(seated, lambda _line: None, lambda: ((True, "every node root-only"), (True, "all off")), seated=True)
+    assert [ok for name, ok, text in items if name == "Sensor overruns"] == [True] and "warning" in [t for n, _o, t in items if n == "Sensor overruns"][0]
+    assert "Sensor overruns" in failed(rig)                                                 # (an empty chair's stays a failure)
 
 
 def test_beat_and_the_summing_laws():
@@ -1897,12 +1904,8 @@ def test_the_synth_uses_the_measured_laws_delay_and_fill():
     pad.rig = {'motors': 1.0, 'pair': 1.0}
     assert sp._missing(pad, {'wanted': 5.0, 'lost': 2.0, 'blind': False}) == pytest.approx(2.0 / 4.0)
     assert sp._shortfall(pad, {'wanted': 5.0, 'lost': 2.0, 'blind': False}, 0.5) == pytest.approx(0.4)
-    # the hold: only the start, only when the slower motor starts from off; never the stream as a whole
-    hold = sp.OnsetHold(0.04)
-    steps = [('a', 0.00, False), ('b', 0.02, True), ('c', 0.04, False), ('d', 0.06, False), ('e', 0.08, False), ('f', 0.10, True), ('g', 0.15, False)]
-    assert [hold.step(v, t, cold) for v, t, cold in steps] == ['a', 'a', 'a', 'd', 'e', 'e', 'g']
-    assert sp.OnsetHold(0.0).step('x', 1.0, True) == 'x'
-    assert sp.onset_hold([SimpleNamespace(rig=None), SimpleNamespace(rig={'delay': 0.03})]) == 0.03 and sp.onset_hold([]) == 0.0
+    # (no hold: the Switch's onset is never delayed to match a pad's slower start)
+    assert not hasattr(sp, 'OnsetHold') and not hasattr(sp, 'onset_hold')
     # the kick: at a start from off only, at least its level for its time; the guards see it (it is in the magnitude)
     kick = sp.Kick(((0.3, 0.04), (0.6, 0.12)))
     assert kick.rest == cal.KICK_REST
