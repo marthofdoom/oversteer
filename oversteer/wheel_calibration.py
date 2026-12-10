@@ -37,6 +37,7 @@ import time
 from collections import deque
 from locale import gettext as _
 
+from . import ffb_gear
 from . import wheel_calib as wc
 from . import wheel_torque
 from . import wheel_owner
@@ -142,6 +143,13 @@ class Calibration:
     BLIND_DEG = 4.0             # the reported position and the axis's current value may differ this much
     TICK_GAP_S = 0.020          # a pause between writes this long during a pulse above SWEEP_MAX stops the run
     EMERGENCY_BRAKE_S = 0.200   # stopping at the hard margin: brake this long at most, then force 0
+    # The backlash sweep (_backlash): LASH_PAIRS times, a push one way after the gears were loaded the same way (the lash is taken up) and after they
+    # were loaded the other way (the lash is crossed first); the push's onset (command to first movement) is later by the time the gap takes
+    LASH_PAIRS = 8
+    LASH_MOVE_DEG = 0.25        # the push's onset is the first movement of this much (a creeping wheel's single counts are not)
+    LASH_HOLD = 0.75             # the holding force that loads the gears, as a share of the breakaway force (below it: the wheel stays still)
+    LASH_HOLD_S = 0.2
+    LASH_SPAN_DEG = 40.0        # from further from the centre than this the wheel is moved back before a push
     COOL_WAIT_S = 60.0          # a warm wheel (the driver derating, or its heat estimate over COOL_MEAN_PERCENT) is waited for this long
     COOL_MEAN_PERCENT = 50      # ffb_thermal's mean square, in percent of the limit: below this the wheel is cool enough
     STALE_SAMPLES = 3           # ext_force reads taken (50 ms apart) to tell a stale value from a live writer
@@ -183,7 +191,7 @@ class Calibration:
         self._watch_peak = 0.0
         self._pulse_logged = set()      # levels whose first pulse duration is in the log
         self.done_units = 0
-        self.total_units = 4 + self.BREAKAWAY_ANGLES + len(wc.KNOTS) * 2 * self.REPEATS + 1
+        self.total_units = 5 + self.BREAKAWAY_ANGLES + len(wc.KNOTS) * 2 * self.REPEATS + 1
         self._high_since = None
         self._high_end = -1e9
         self._next = 0.0
@@ -204,6 +212,8 @@ class Calibration:
         self.winding_down = False
         self.ending = False             # centring after an early end: a pending cancel no longer stops the writes
         self.timed_out_in = None        # the step the time limit ended a kept run in
+        self.lash = {'same': [], 'reversed': []}      # the backlash sweep's onsets (s)
+        self._onset = None              # the last _kick's command-to-movement time
 
     # --- the public side ---
 
@@ -254,6 +264,7 @@ class Calibration:
                 result = wc.analyse(self.rec)
             except wc.FitError as e:
                 raise Aborted('fit', _("The measurement could not be used: {}").format(e)) from e
+            result.update(backlash_fields(self.lash['same'], self.lash['reversed']))
             result['date'] = datetime.datetime.now().isoformat(timespec='seconds')
             result['range'] = int(round(self.lock * 2))
             result['near_lock_events'] = self.near_lock_events
@@ -922,7 +933,7 @@ class Calibration:
         self.breakaway_max = max(self.breakaway_max, w)
         self._settle(0.15, check=False)
 
-    def _kick(self, d):
+    def _kick(self, d, record=True):
         """The push that starts every pulse: KICK from rest until V_KICK (or KICK_MAX_S). Its acceleration
         is the reference that tells a free wheel from a held one. Returns it.
 
@@ -935,10 +946,13 @@ class Calibration:
         theta0 = self.theta
         still = abs(self.omega) < self.STILL_DEG_S
         first = None
+        moved_at = None
         speeds = []
         while True:
             events = self._tick(d * self.kick)
             now = self._now()
+            if moved_at is None:
+                moved_at = next((t for t, deg in events if abs(deg - theta0) >= self.LASH_MOVE_DEG), None)
             if first is None:
                 first = next((t for t, deg in events if deg != theta0), None)
                 if first is None and now - t_on > self.KICK_START_S:
@@ -946,7 +960,8 @@ class Calibration:
             speeds.append((self.hist[-1][0], d * self.omega))
             if d * self.omega >= self.V_KICK or now - t_on > self.KICK_MAX_S:
                 break
-        if still:
+        self._onset = moved_at - t_on if still and moved_at is not None else None      # (for the backlash sweep: a real movement, not an encoder flicker)
+        if still and record:
             self.rec.onsets.append((t_on, first))
             self._latency = max(self._latency, min(first - t_on, 0.1))
         accel = self._rise(speeds, first)
@@ -1189,6 +1204,9 @@ class Calibration:
             self._unit(_("Breakaway at {:.0f} degrees").format(angle))
         self._step(self._move_to, 0.0)
 
+        # Backlash of a gear drive, for the pathway and the gear guard
+        self._backlash()
+
         # Pulses at each level, both ways, up then down
         self._enter('force response')
         try:
@@ -1199,6 +1217,34 @@ class Calibration:
         except _TimeUp:
             self._wind_down()
         self._unit(_("Done"))
+
+    def _backlash(self):
+        """Hands off, 20 s or so: pushes of the same size and direction (the strength step's KICK) from rest, one after the gears were held
+        loaded the same way (the lash is taken up), one after they were held the other way (the motor must cross the gap first). The held force
+        is LASH_HOLD of the breakaway force: the wheel stays still, the gears take up their side. The extra time to the first movement is the
+        backlash as time (backlash_fields). Alternates the direction so the wheel stays near the centre; a push that turns nothing or a speed
+        far from the rest stops the run as any other (a hand), and the forces are those of the other steps (SWEEP_MAX at most)."""
+        self._enter('backlash')
+        hold = min(self.LASH_HOLD * self.breakaway_max, self.SWEEP_MAX)
+        for i in range(self.LASH_PAIRS):
+            d = 1.0 if i % 2 == 0 else -1.0
+            for loaded, onsets in ((d, self.lash['same']), (-d, self.lash['reversed'])):
+                if abs(self.theta) > self.LASH_SPAN_DEG:
+                    self._step(self._move_to, 0.0)
+                self._step(self._settle, 0.15)
+                end = self._now() + self.LASH_HOLD_S
+                while self._now() < end:
+                    self._tick(loaded * hold)
+                if abs(self.omega) > 2 * self.STILL_DEG_S:
+                    self._step(self._brake)
+                    continue                      # it moved on the holding force: no reading from this one
+                self._onset = None
+                if self._step(self._kick, d, False) is not None and self._onset is not None:
+                    onsets.append(self._onset)
+                self._step(self._brake)
+                self._step(self._settle, 0.1, False)
+            self._report(_("Backlash {}/{}").format(i + 1, self.LASH_PAIRS))
+        self._unit(_("Backlash"))
 
     def _wind_down(self):
         """The time limit passed with the first pass complete: force 0, then (a few seconds at most) brake and
@@ -1748,6 +1794,31 @@ def store_peak(path, usb_id, nm):
         store[key] = nm
     save_store(path, store)
     return nm
+
+
+LASH_MIN_MS = 2.0               # a reversal that starts at least this much later than the same-side push (and 2 x the readings' scatter) is backlash
+LASH_MIN_PAIRS = 3              # readings of each kind needed to say anything
+
+
+def backlash_fields(same, reversed_):
+    """The result's backlash entries from the onset times (s) of the pushes after a same-side hold and after a reversed one: `pathway` ('gear' where
+    the reversal is late by LASH_MIN_MS and twice the scatter, else 'belt': no backlash found, which a belt and a direct drive share), `backlash`
+    (the medians, the delay and its scatter, ms) and for a gear drive the guard's `gear_band` (FS) and `gear_flip` (%) from that delay
+    (ffb_gear.from_backlash). {} where there are too few readings: the result keeps what the fit said ('gear')."""
+    if len(same) < LASH_MIN_PAIRS or len(reversed_) < LASH_MIN_PAIRS:
+        return {}
+    a, b = np.asarray(same) * 1000.0, np.asarray(reversed_) * 1000.0
+    med_a, med_b = float(np.median(a)), float(np.median(b))
+    scatter = 1.4826 * float(max(np.median(np.abs(a - med_a)), np.median(np.abs(b - med_b))))
+    delay = med_b - med_a
+    gear = delay >= max(LASH_MIN_MS, 2.0 * scatter)
+    out = {'pathway': 'gear' if gear else 'belt',
+           'backlash': {'same_ms': round(med_a, 2), 'reversed_ms': round(med_b, 2), 'delay_ms': round(delay, 2),
+                        'scatter_ms': round(scatter, 2), 'pairs': [len(same), len(reversed_)]}}
+    if gear:
+        flip, band = ffb_gear.from_backlash(delay)
+        out['gear_flip'], out['gear_band'] = flip, band
+    return out
 
 
 def new_entry(result, old=None):

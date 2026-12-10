@@ -716,7 +716,7 @@ def test_the_hand_force_figures_say_where_each_value_came_from():
     engine = fe.FfbEngine()
     engine.usb_id = '046d:c24f'
     f = engine.hand_force()
-    assert (f['rim_mm'], f['rim_src'], f['car_wheel_mm'], f['car_src']) == (279.0, 'table', 350.0, 'default')
+    assert (f['rim_mm'], f['rim_src'], f['car_wheel_mm'], f['car_src']) == (279.0, 'table', 350.0, 'class')
     assert f['rho'] == pytest.approx(279 / 350)
     engine.set_rim_mm(300)
     engine.set_car_wheel_mm(400)
@@ -724,9 +724,9 @@ def test_the_hand_force_figures_say_where_each_value_came_from():
     f = engine.hand_force()
     assert (f['rim_mm'], f['rim_src'], f['car_wheel_mm'], f['car_src']) == (300.0, 'profile', 400.0, 'profile')
     assert engine.details()['hand_force'] == f
-    engine.set_car_wheel_mm(wheel_torque.CAR_WHEEL_MM)                   # the profile's default is not a choice
+    engine.set_car_wheel_mm(None)                                        # Auto is not a choice of a number
     engine._requests(0.0)
-    assert engine.hand_force()['car_src'] == 'default'
+    assert engine.hand_force()['car_src'] == 'class'
 
 
 def test_the_hand_force_line_names_forza_s_default_and_never_claims_detection():
@@ -736,9 +736,9 @@ def test_the_hand_force_line_names_forza_s_default_and_never_claims_detection():
     gui.ffb_engine.usb_id = '046d:c24f'
     text = gui.countersteer_hand_force()
     lines = text.split("\n")
-    assert lines[0] == "Hand force: rim 279 mm (wheel table), car wheel 350 mm (default), x 0.80"
+    assert lines[0] == "Hand force: rim 279 mm (wheel table), car wheel 350 mm (car class), x 0.80"
     assert lines[1] == "Usable limit 92 % of the peak (default): 1:1 up to 2.32 Nm, eased into the limit above"
     gui.ffb_engine._verdict = gui.ffb_engine._verdict._replace(game='forza-fh')
     assert gui.ffb_engine.forza_rack.car_wheel_mm == fe.FORZA_CAR_WHEEL_MM
-    assert gui.countersteer_hand_force().split("\n")[0] == "Hand force: rim 279 mm (wheel table), car wheel 375 mm (Forza default), x 0.74"
+    assert gui.countersteer_hand_force().split("\n")[0] == "Hand force: rim 279 mm (wheel table), car wheel 375 mm (Forza road car), x 0.74"
     assert 'detected' not in text

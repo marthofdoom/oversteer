@@ -1456,9 +1456,29 @@ class GtkUi:
         car.set_value(wheel_torque.CAR_WHEEL_MM)
         car.connect('value-changed', lambda w: self.controller.model.set_countersteer_car_wheel_mm(w.get_value_as_int()))
         self.countersteer_car_wheel_mm = car
+        car_auto = Gtk.CheckButton(label=_("Auto"))
+        car_auto.connect('toggled', lambda w: (self.countersteer_car_wheel_mm.set_sensitive(not w.get_active()),
+                                               self.controller.model.set_countersteer_car_wheel_auto(w.get_active())))
+        self.countersteer_car_wheel_auto = car_auto
         self._dependent_rows.append(self._setting_row(
-            _("Car's steering wheel diameter (mm)"), None, _(self.COUNTERSTEER_RIM_TOOLTIP), (car,)))
+            _("Car's steering wheel diameter (mm)"), None,
+            _(self.COUNTERSTEER_RIM_TOOLTIP) + " " + _("Auto: by the car's class, 350 mm for a rally car, 370 mm for a road car."), (car, car_auto)))
         steering.add(self._dependent_rows[-1])
+        row, self.range_match_rbr = self._switch_row(
+            _("Match the car's rotation (RBR, exact)"),
+            _("The wheel's range is set to the car's full lock, twice its steering wheel lock from the car table, so a turn of the wheel is a "
+              "turn of the car's. Between stages; the range comes back with the profile."),
+            lambda state: self.controller.model.set_rbr_auto_range(state))
+        self._dependent_rows.append(row)
+        steering.add(row)
+        self.range_match_text = self._status_label()
+        row, self.range_match_estimated = self._switch_row(
+            _("Match the car's rotation (ACR, Forza: estimated)"),
+            _("The wheel's range follows an estimate of the car's lock to lock: the road-wheel lock learnt from the drive times an assumed "
+              "steering ratio. Best effort, not the car's own figure. A change glides in at 60 degrees a second."),
+            lambda state: self.controller.model.set_range_match_estimated(state), status=self.range_match_text)
+        self._dependent_rows.append(row)
+        steering.add(row)
         row, self.countersteer_match = self._switch_row(
             _("Match torque at the wheel"), _(self.COUNTERSTEER_MATCH_TOOLTIP),
             lambda state: self.controller.model.set_countersteer_match('wheel' if state else 'hands'))
@@ -1553,13 +1573,19 @@ class GtkUi:
         steering.add(self._dependent_rows[-1])
         flip = self._response_scale(3, 30, 1)
         flip.set_size_request(160, -1)
-        flip.connect('value-changed', lambda w: self.controller.model.set_countersteer_gear_flip(int(w.get_value())))
+        self._flip_shown = False            # the slider is being set to the Auto value (not the user's)
+        flip.connect('value-changed', lambda w: None if self._flip_shown else
+                     self.controller.model.set_countersteer_gear_flip(int(w.get_value())))
         self.countersteer_gear_flip = flip
+        flip_auto = Gtk.CheckButton(label=_("Auto"))
+        flip_auto.connect('toggled', lambda w: (self.countersteer_gear_flip.set_sensitive(not w.get_active()),
+                                                self.controller.model.set_countersteer_gear_flip_auto(w.get_active())))
+        self.countersteer_gear_flip_auto = flip_auto
         flip.connect('value-changed', lambda w: self._show_countersteer_delay())
         self.countersteer_flip_delay = self._delay_label()
         self._dependent_rows.append(self._setting_row(
             _("Gear flip point"), None, _(self.COUNTERSTEER_GEAR_FLIP_TOOLTIP),
-            (self._response_row(flip), self.countersteer_flip_delay)))
+            (self._response_row(flip), flip_auto, self.countersteer_flip_delay)))
         steering.add(self._dependent_rows[-1])
         self.countersteer_toggles = {}
         for key, title, tooltip in (
@@ -1792,6 +1818,20 @@ class GtkUi:
                 self.wheel_peak.set_value(float(value))
             finally:
                 self.updating_wheel_peak = False
+
+    def set_range_match(self, rbr, estimated):
+        """Profile loaded: the two "Match the car's rotation" switches."""
+        for switch, value in ((getattr(self, 'range_match_rbr', None), rbr), (getattr(self, 'range_match_estimated', None), estimated)):
+            if switch is not None and value is not None and switch.get_active() != bool(value):
+                switch.set_active(bool(value))
+
+    def set_countersteer_car_wheel_auto(self, value):
+        """Profile loaded: the Auto box of the car's wheel diameter (None where the driver has no replace mode)."""
+        if not hasattr(self, 'countersteer_car_wheel_auto') or value is None:
+            return
+        if self.countersteer_car_wheel_auto.get_active() != bool(value):
+            self.countersteer_car_wheel_auto.set_active(bool(value))
+        self.countersteer_car_wheel_mm.set_sensitive(not value)
 
     def set_countersteer_car_wheel_mm(self, value):
         """The car's steering wheel diameter, mm (None where the driver has no replace mode)."""
@@ -2153,6 +2193,25 @@ class GtkUi:
         if level is not None and int(self.countersteer_gear_guard_level.get_value()) != int(level):
             self.countersteer_gear_guard_level.set_value(int(level))
 
+    def set_countersteer_gear_flip_auto(self, value):
+        """Profile loaded: the Auto box of the flip point (None where the driver has no replace mode)."""
+        if not hasattr(self, 'countersteer_gear_flip_auto') or value is None:
+            return
+        if self.countersteer_gear_flip_auto.get_active() != bool(value):
+            self.countersteer_gear_flip_auto.set_active(bool(value))
+        self.countersteer_gear_flip.set_sensitive(not value)
+
+    def show_auto_gear_flip(self, pct):
+        """The chosen flip point on the slider while Auto is on."""
+        if not hasattr(self, 'countersteer_gear_flip_auto') or pct is None or not self.countersteer_gear_flip_auto.get_active():
+            return
+        self._flip_shown = True
+        try:
+            if int(self.countersteer_gear_flip.get_value()) != int(round(pct)):
+                self.countersteer_gear_flip.set_value(int(round(pct)))
+        finally:
+            self._flip_shown = False
+
     def set_countersteer_gear_flip(self, value):
         """The gear flip point, % of full scale (None where the driver has no replace mode)."""
         if not hasattr(self, 'countersteer_gear_flip') or value is None:
@@ -2238,7 +2297,11 @@ class GtkUi:
                 self.countersteer_hand_force.set_text(text)
         self._show_countersteer_delay()
         self._show_one_to_one()
+        text = self.controller.range_match_text()
+        if self.range_match_text.get_text() != text:
+            self.range_match_text.set_text(text)
         self.show_auto_damping(self.controller.auto_damping_pct())
+        self.show_auto_gear_flip(self.controller.auto_gear_flip())
         warning = self.controller.sensitivity_warning()
         if self.sensitivity_note.get_text() != warning:
             self.sensitivity_note.set_text(warning)

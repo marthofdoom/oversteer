@@ -110,6 +110,7 @@ from . import ffb_rbr
 from .ffb_rbr import RbrForce
 from .ffb_sources import BeamNGForceSource
 from . import ffb_texture
+from . import range_match
 from .ffb_texture import Texture
 
 AC_GAMES = ('acr', 'acc', 'ac')          # the bridge's games (OVST version 3 on names them)
@@ -3352,6 +3353,7 @@ class FfbEngine:
         self._damping_auto = False       # ...or None asked for: Auto
         self._rim_req = None             # the wheel's rim diameter (mm, 0: the table's) from the GUI
         self._car_wheel_req = None       # the car's steering wheel diameter (mm, profile INI only) from the GUI
+        self._car_wheel_auto = False     # ...or None asked for: per car class
         self._power_class_req = None     # the assist class (rally / street / off, profile INI only) from the GUI
         self._dyn = None                 # ffb_dynamics.DynStage of the wheel (the driver's virtual steering dynamics)
         self._fast_spin_relief = False   # "Fast-spin relief" (the profile's): on a gear-driven wheel the column's damping is the total
@@ -3634,9 +3636,9 @@ class FfbEngine:
 
     def set_gear_guard(self, on, level, drive='gear', flip=ffb_gear.OVERALL_GEAR_FLIP):
         """Gear guard (the driver's crossing stage, ffb_gear): on or off, at `level` % (the crossing's speed), the flip point at
-        `flip` % of full scale; `drive`: the wheel's drive type (belt and direct have no backlash: the stage stays off)."""
+        `flip` % of full scale (None: Auto, the stored calibration's measured backlash, else the default; the band is the calibration's too); `drive`: the wheel's drive type (belt and direct have no backlash: the stage stays off)."""
         self._gear_req = (bool(on), min(max(float(level), 0.0), 100.0), drive,
-                          min(max(float(flip), ffb_gear.GEAR_FLIP_RANGE[0]), ffb_gear.GEAR_FLIP_RANGE[1]))
+                          None if flip is None else min(max(float(flip), ffb_gear.GEAR_FLIP_RANGE[0]), ffb_gear.GEAR_FLIP_RANGE[1]))
         self._wake.set()
 
     def set_column_damping(self, pct):
@@ -3655,8 +3657,10 @@ class FfbEngine:
 
     def set_car_wheel_mm(self, value):
         """The car's steering wheel diameter in mm, 280..420: the hand-force scale rho is the wheel's
-        rim over it."""
-        self._car_wheel_req = min(max(float(value), wheel_torque.CAR_WHEEL_RANGE[0]), wheel_torque.CAR_WHEEL_RANGE[1])
+        rim over it. None: Auto, per car class (wheel_torque.car_wheel_for_class: 350 mm for the rally class, about 370 for a road car;
+        Forza's cars are road cars, FORZA_CAR_WHEEL_MM)."""
+        self._car_wheel_auto = value is None
+        self._car_wheel_req = None if value is None else min(max(float(value), wheel_torque.CAR_WHEEL_RANGE[0]), wheel_torque.CAR_WHEEL_RANGE[1])
         self._wake.set()
 
     def set_power_class(self, name):
@@ -3664,6 +3668,15 @@ class FfbEngine:
         'street' (2.0 Nm) or 'off' (unassisted); anything else is rally."""
         self._power_class_req = name or ffb_carprops.DEFAULT_POWER_CLASS
         self._wake.set()
+
+    def rotation_estimate(self):
+        """The car's lock to lock in degrees, estimated, for the game playing (ACR, Forza Horizon): twice the learnt road-wheel lock times the
+        ASSUMED overall ratio (range_match.estimate_deg); None for another game or before a lock is learnt (or stored for the car)."""
+        game = self._verdict.game
+        rack = self.forza_rack if game == 'forza-fh' else self.model if game in AC_GAMES else None
+        if rack is None or not getattr(rack, 'lock_known', False):
+            return None
+        return range_match.estimate_deg(rack.lock, rack.ratio if game == 'forza-fh' else ffb_carprops.STEER_RATIO)
 
     def car_properties(self):
         """(car, caster trail m, scrub radius m) as the ACR model holds them for the current car, None before one."""
@@ -3676,11 +3689,10 @@ class FfbEngine:
         table, 'default'), and rho. The game doesn't send the car's wheel size, so it is the profile's or a default."""
         game = self._verdict.game
         rack = self.forza_rack if game == 'forza-fh' else self.rbr_rack if game == 'rbr' else self.model
-        req = self._car_wheel_req
-        car_set = req is not None and req != wheel_torque.CAR_WHEEL_MM
+        car_set = self._car_wheel_req is not None
         return {'rim_mm': rack.rim_mm(), 'rim_src': 'profile' if rack.rim_user else 'table' if rack.wheel_rim else 'default',
-                'car_wheel_mm': rack.car_wheel_mm, 'car_src': 'profile' if car_set else 'default', 'rho': rack.rho(),
-                'game': game, 'damping_pct': rack.damping_pct, 'damping_auto': self._damping_auto, 'mapping': rack.mapping, 'match': rack.match, 'limit': wheel_torque.usable_limit(rack.limit), 'limit_src': self.usable_limit()[1],
+                'car_wheel_mm': rack.car_wheel_mm, 'car_src': 'profile' if car_set else 'class', 'rho': rack.rho(),
+                'game': game, 'rotation_deg': self.rotation_estimate(), 'damping_pct': rack.damping_pct, 'damping_auto': self._damping_auto, 'mapping': rack.mapping, 'match': rack.match, 'limit': wheel_torque.usable_limit(rack.limit), 'limit_src': self.usable_limit()[1],
                 'knee_nm': wheel_torque.real_knee_nm(rack.wheel_peak, rack.limit),
                 'one_to_one': rack.one_to_one_share() if rack.one_to_one_share() is not None else self._one_last}
 
@@ -3706,7 +3718,7 @@ class FfbEngine:
             'engine_feel': round(self.texture.engine.feel * 100.0, 3),
             'column_damping': model.damping_pct, 'drive_pull': [bool(model.pull_on), round(model.pull_level * 100.0, 3)],
             'kick': [bool(model.kick_on), round(model.kick_level * 100.0, 3)],
-            'gear_guard': [self._gear_on, round(self._gear_level, 3)], 'gear_flip': self._gear_flip, 'wheel_drive': self._gear_drive, 'rim_mm': model.rim_user,
+            'gear_guard': [self._gear_on, round(self._gear_level, 3)], 'gear_flip': self.gear_values()[0], 'wheel_drive': self._gear_drive, 'rim_mm': model.rim_user,
             'car_wheel_mm': model.car_wheel_mm, 'forza_car_wheel_mm': fz.car_wheel_mm,
             'power_class': ffb_carprops.power_class(), 'texture_level': round(self.texture.level, 4),
             'texture_parts': dict(self.texture.parts), 'column': bool(column), 'align': bool(align),
@@ -3999,14 +4011,15 @@ class FfbEngine:
         if self._rim_req is not None:
             for rack in (self.model, self.rbr_rack, self.forza_rack):
                 rack.rim_user = self._rim_req or None
-        if self._car_wheel_req is not None:
+        if self._car_wheel_auto:
+            # Auto: by the car's class, the active power steering class's (rally 350 mm, street and off about 370); Forza's cars are road cars
+            klass = ffb_carprops.parse_power_class(ffb_carprops.power_spec())[0]
             for rack in (self.model, self.rbr_rack):
+                rack.car_wheel_mm = wheel_torque.car_wheel_for_class(klass)
+            self.forza_rack.car_wheel_mm = FORZA_CAR_WHEEL_MM
+        elif self._car_wheel_req is not None:
+            for rack in (self.model, self.rbr_rack, self.forza_rack):
                 rack.car_wheel_mm = self._car_wheel_req
-            # (the profile's default is the rally car's 350 mm: only a value the user changed wins over Forza's 375)
-            if self._car_wheel_req != wheel_torque.CAR_WHEEL_MM:
-                self.forza_rack.car_wheel_mm = self._car_wheel_req
-            else:
-                self.forza_rack.car_wheel_mm = FORZA_CAR_WHEEL_MM
         if self._forza_model_req is not None:
             self._forza_model = self._forza_model_req
         if self._forza_spring_req is not None:
@@ -4517,7 +4530,7 @@ class FfbEngine:
     def _delay_inputs(self):
         """(settings, wheel) of ffb_delay.estimated_total_ms as they play now."""
         stage, rack = self._dyn, self.rbr_rack
-        return ({'gear_guard': self._gear_on, 'gear_level': self._gear_level, 'gear_flip': self._gear_flip, 'friction_removal': bool(stage is not None and stage.removal),
+        return ({'gear_guard': self._gear_on, 'gear_level': self._gear_level, 'gear_flip': self.gear_values()[0], 'friction_removal': bool(stage is not None and stage.removal),
                  'rbr_cut_hz': rack.cut_hz, 'fh_rate': getattr(self._verdict, 'rate', None)},
                 {'drive': self._gear_drive, 'fit_latency_ms': (self._wheel_req or {}).get('fit_latency_ms')})
 
@@ -4680,7 +4693,22 @@ class FfbEngine:
         if pathway is not None and pathway != 'gear':
             return None                  # the calibration measured a belt or direct pathway: no backlash to guard (not calibrated: the table's drive type)
         stage = self._dyn
-        return ffb_gear.text(self._gear_level, bool(stage is not None and stage.removal), self._gear_flip)
+        flip, band = self.gear_values()
+        return ffb_gear.text(self._gear_level, bool(stage is not None and stage.removal), flip, band)
+
+    def gear_values(self):
+        """(flip %, band FS) the guard plays: the profile's flip, or in Auto (None) the calibration's measured one (result 'gear_flip'), else the
+        default; the band is the calibration's (result 'gear_band') where it measured one, else the default."""
+        result = self._wheel_req if isinstance(self._wheel_req, dict) else {}
+        lo, hi = ffb_gear.GEAR_FLIP_RANGE
+        flip = self._gear_flip
+        if flip is None:
+            measured = result.get('gear_flip')
+            flip = min(max(measured, lo), hi) if isinstance(measured, (int, float)) and not isinstance(measured, bool) else ffb_gear.OVERALL_GEAR_FLIP
+        band = result.get('gear_band')
+        lo, hi = ffb_gear.BAND_RANGE
+        band = min(max(band, lo), hi) if isinstance(band, (int, float)) and not isinstance(band, bool) else ffb_gear.BAND
+        return flip, band
 
     def _gear_cross(self):
         """The driver's gear-crossing stage: on for as long as our force fully plays (a change of the slider follows), off

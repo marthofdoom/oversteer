@@ -91,6 +91,7 @@ RIM_MM = {
 }
 DEFAULT_RIM_MM = 279.0                   # an unknown wheel is taken to have a G29's rim
 CAR_WHEEL_MM = 350.0                     # a rally car's steering wheel (profile key countersteer_car_wheel_mm)
+ROAD_WHEEL_MM = 370.0                    # a road car's steering wheel (the street and unassisted classes)
 CAR_WHEEL_RANGE = (280, 420)
 PEAK_RANGE = (1.0, 30.0)                 # Nm: the peak torque setting (the range covers direct-drive wheels)
 RIM_RANGE = (200, 400)                   # mm: the rim diameter setting
@@ -98,6 +99,12 @@ RIM_RANGE = (200, 400)                   # mm: the rim diameter setting
 # Direct drives by name, for later: their USB ids are not in wheel_ids and are NOT FOUND in the repo (not guessed)
 DIRECT_DRIVE_NM = {'moza r5': 5.5, 'moza r9': 9.0, 'moza r12': 12.0, 'moza r16': 16.0, 'moza r21': 21.0,
                    'fanatec csl dd 8': 8.0, 'simucube 2 sport': 17.0}
+
+
+def car_wheel_for_class(power_class):
+    """The car's steering wheel diameter (mm) for a power steering class (ffb_carprops.POWER_CLASSES): a rally car's CAR_WHEEL_MM, a road
+    car's ROAD_WHEEL_MM."""
+    return CAR_WHEEL_MM if power_class == 'rally' else ROAD_WHEEL_MM
 
 
 def peak_nm(usb_id):

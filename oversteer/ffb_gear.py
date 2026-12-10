@@ -36,20 +36,33 @@ REF_AMP = 0.5
 REF_RAMP_S = 0.040
 
 
-def params(level, removal=False, flip_pct=OVERALL_GEAR_FLIP):
-    """(preload, flip, band, rate, rejoin) in FS and FS/s at `level` % (continuous) and a flip point in % of full scale, None
-    at level 0 or under: off."""
+BAND_RANGE = (0.02, 0.12)    # the band the calibration's backlash may set, FS
+FLIP_PER_BAND = 2.5      # the defaults' ratio (flip 10 %, band 4 %): the force must pass the other side by this many bands for the side to change
+
+
+def from_backlash(delay_ms):
+    """(flip %, band FS) for a measured backlash, the extra time a reversed push takes to move the wheel (backlash_fields). The guard crosses the
+    gap (preload + band) at RATE, which must take as long as the gears do (RATE x delay = preload + band), and the flip keeps the defaults'
+    ratio to the band; at the defaults' 8 ms this is the defaults (band 4 %, flip 10 %)."""
+    band = min(max(RATE * delay_ms / 1000.0 - PRELOAD, BAND_RANGE[0]), BAND_RANGE[1])
+    flip = int(min(max(round(100.0 * FLIP_PER_BAND * band), GEAR_FLIP_RANGE[0]), GEAR_FLIP_RANGE[1]))
+    return flip, round(band, 4)
+
+
+def params(level, removal=False, flip_pct=OVERALL_GEAR_FLIP, band=BAND):
+    """(preload, flip, band, rate, rejoin) in FS and FS/s at `level` % (continuous), a flip point in % of full scale and a band
+    in FS, None at level 0 or under: off."""
     if level is None or level <= 0.0:
         return None
     level = min(float(level), 100.0)
     preload = PRELOAD / 2.0 if removal else PRELOAD
     rate = min(RATE * OVERALL_GEAR_GUARD_LEVEL / level, RATE_MAX)
-    return preload, max(flip_pct / 100.0, preload), BAND, rate, max(REJOIN, rate)
+    return preload, max(flip_pct / 100.0, preload), band, rate, max(REJOIN, rate)
 
 
-def text(level, removal=False, flip_pct=OVERALL_GEAR_FLIP):
+def text(level, removal=False, flip_pct=OVERALL_GEAR_FLIP, band=BAND):
     """What ffb_gear_cross gets: 1e-4 FS for preload, flip and band, 1e-3 FS/s for rate and rejoin."""
-    values = params(level, removal, flip_pct)
+    values = params(level, removal, flip_pct, band)
     if values is None:
         return OFF
     p, f, b, r, j = values
