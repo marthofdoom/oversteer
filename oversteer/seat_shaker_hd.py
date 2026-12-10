@@ -79,6 +79,8 @@ CARRIER_STEP_S = 0.02                        # s: a packet
 WEAK_FADE_STEP = 0.2                         # the share of a tone's amplitude it fades (or rises) per packet when a weak event changes tone (5 packets, 100 ms: a carrier of 0.23 rises by under 0.05)
 WEAK_TAIL_STEP = 0.05                        # the amplitude an ended weak event's tone loses per packet
 WEAK_YIELD = 0.15                            # the share of its amplitude the engine gives up at most to a WEAK event (scaled by the event's strength), under the strong yield's continuous blend
+CARRIER_YIELD = 0.40            # the most of the engine a weak event's carrier takes (a choice; the same ratios as at 0.5 on the RBR capture, under the strong events' 1 - ENGINE_KEEP = 0.65)
+CARRIER_FELT = 0.75             # the share of a weak event's felt level over its floor that the carrier is given room for beyond WEAK_YIELD (a choice; half is a ratio of 0.5 at the edge)
 ENGINE_KEEP = 0.35                           # the share of its amplitude the engine keeps under the strongest event: an event takes over by its strength, the engine stays felt (no cutout)
 PAD_GAIN_MAX = 1.5                           # the most the engine's gain into the pad's low path is raised to keep what the Switch cannot reach (pad_engine_gain)
 
@@ -720,6 +722,15 @@ class HdMapper:
         self._carriers[key] = min(kept)[1] if kept else RESONANCE[0]
         return self._carriers[key]
 
+    def _carrier_room(self, budget, want):
+        """What the engine yields (at most) to a weak event playing a CARRIER, over WEAK_YIELD: the carrier's own felt floor is not always inside WEAK_YIELD (the engine's tone keeps it
+        CARRIER_APART away from the low band's best-felt well), and under its floor it is not felt. The event's amplitude `budget` (Hz, amplitude) is given the room for CARRIER_FELT of it over that floor
+        (the carrier at least CARRIER_FELT of the event's felt level), never more than the event needs. 0 for the 320 Hz or no event."""
+        if not budget or budget[0] == RESONANCE[1] or budget[1] <= 0.0:
+            return 0.0
+        floor = feel_floor(budget[0], self.floors.get('low'), 'low')
+        return max(min(budget[1], floor + CARRIER_FELT * (budget[1] - floor)) + want - AMP_CEILING, 0.0)
+
     def _weak_sides(self, level, weak_w, tshare, engine_hz, wants, now, commit, ref):
         """The high channel of (left, right) for a WEAK event at pulse `level`. The 320 Hz band's felt floor is high: where the engine leaves too little room it is clipped under that floor
         and not felt, so the event plays a carrier instead, at the low band's best-felt frequency, chosen at the event's onset and held for the event (it glides, at most CARRIER_GLIDE of an octave
@@ -928,7 +939,7 @@ class HdMapper:
         targets = [min(need, (1.0 - ENGINE_KEEP) * w) * strong_w for need, w in zip(needs, wants)]
         # a weak event takes what it needs of the engine (at most WEAK_YIELD of it) through its own follower (attack and release as the strong yield's: no step of the engine at its start, its end
         # or where its need changes)
-        weak_yields = [f.step(now, min(need, WEAK_YIELD * w)) for f, need, w in zip(self.weak_follow, needs, wants)]
+        weak_yields = [f.step(now, min(need, max(WEAK_YIELD * w, min(self._carrier_room(b, w) if strong_w <= 0.0 else 0.0, CARRIER_YIELD * w)))) for f, need, w, b in zip(self.weak_follow, needs, wants, budget)]
         yields = [min(max(f.step(now, y), wy), (1.0 - ENGINE_KEEP) * w) for f, y, wy, w in zip(self.follow, targets, weak_yields, wants)]      # (never over the floor, even where the want falls faster than the follower releases)
         if engine is not None:
             hz, mg = engine

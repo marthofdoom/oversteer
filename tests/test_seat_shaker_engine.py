@@ -679,7 +679,8 @@ def test_a_weak_event_takes_only_the_room_the_engine_leaves_and_never_mutes_it()
             m._rand = lambda: 0.1
             left, right = _steady(m, dict(engine, **{kind: strength}), passes=30)
             for side in (left, right):
-                assert (1.0 - hd.WEAK_YIELD) * base[1] - 1e-9 <= side[1] <= base[1] + 1e-9      # the engine gives up at most WEAK_YIELD of itself to a weak event
+                give = hd.CARRIER_YIELD if side[2] != hd.RESONANCE[1] else hd.WEAK_YIELD         # (a carrier takes room to reach its floor and CARRIER_FELT of the event's felt level)
+                assert (1.0 - give) * base[1] - 1e-9 <= side[1] <= base[1] + 1e-9      # the engine gives up at most WEAK_YIELD of itself to a weak event (CARRIER_YIELD to its carrier)
                 assert side[1] + side[3] <= hd.AMP_CEILING + 1e-9                     # and the event plays in what room it leaves
                 assert side[3] > 0.0 or base[1] < 0.5                                   # (never silent where the engine is at its cap: it makes the room)
     m = mapper()
@@ -803,7 +804,7 @@ def test_a_weak_event_under_a_capped_engine_starts_and_ends_without_a_step_over_
     assert max(s for s, _k in steps) <= 0.05 + 1e-9, max(steps)
     left = out[10][0]
     assert left[3] > 0.0 and left[2] != hd.RESONANCE[1]                                   # (it plays a carrier, not the 320 Hz clipped under its floor)
-    assert left[1] >= (1.0 - hd.WEAK_YIELD) * out[0][0][1] - 1e-6                         # the engine keeps 85 % or more
+    assert left[1] >= (1.0 - hd.CARRIER_YIELD) * out[0][0][1] - 1e-6                       # the engine keeps 60 % or more (the carrier's room: its floor is not inside WEAK_YIELD)
     assert out[39][0][3] == 0.0 and out[39][0][1] == pytest.approx(out[0][0][1], rel=0.02)       # (and the tone is gone and the engine back after)
 
 
@@ -834,3 +835,12 @@ def test_the_carrier_is_held_for_the_event_and_glides_only_when_the_engine_comes
     m.floors = _MEASURED
     ties = [m._carrier_best(None)]
     assert ties[0] == pytest.approx(hd.RESONANCE[0])                                          # a tie goes to the low resonance, not the scan's edge
+
+
+def test_a_carrier_over_its_felt_floor_is_given_the_room_for_it():
+    m = mapper()
+    floor = hd.feel_floor(233.0, m.floors.get('low'), 'low')
+    assert m._carrier_room(None, 1.0) == 0.0 and m._carrier_room((hd.RESONANCE[1], 0.6), 1.0) == 0.0       # (no event, or the 320 Hz: WEAK_YIELD alone)
+    room = m._carrier_room((233.0, 0.90), 1.0)
+    assert room == pytest.approx(min(0.90, floor + hd.CARRIER_FELT * (0.90 - floor)), abs=1e-9) and room > hd.WEAK_YIELD    # (a carrier over the floor needs more than WEAK_YIELD of a full engine)
+    assert m._carrier_room((233.0, 0.90), 0.1) == 0.0                                                    # (and none where the engine leaves the room already: a weak engine)
