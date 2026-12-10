@@ -39,6 +39,7 @@ import threading
 import time
 
 from . import seat_shaker_cal as cal
+from . import seat_shaker_engine
 from . import seat_shaker_phone as phone_module
 
 LOG = os.path.expanduser('~/.cache/seat-shaker-calibrate/latest.log')
@@ -3417,6 +3418,7 @@ def main(argv=None, tools=None):
     parser.add_argument('--capture', dest='replay', metavar='PATH', help="the capture --replay plays from (the same as giving it to --replay)")
     parser.add_argument('--replay-from', '--start', dest='replay_from', type=float, metavar='S', help="where in the capture the stretch starts (default: 4 s before the first launch from a standstill)")
     parser.add_argument('--replay-seconds', '--seconds', dest='replay_seconds', type=float, default=REPLAY_S, metavar='S', help="the stretch's length (default 120)")
+    parser.add_argument('--engine-share', type=float, metavar='X', help="with --replay: the share of the Switch's capacity its engine is capped at, to compare seated (default {}; 0 or less: no cap)".format(seat_shaker_engine.ENGINE_SHARE))
     parser.add_argument('--mouse', metavar='VID:PID', help="developer's aid: read this mouse along as a third vibration sensor (docs/dev/sensor-mouse.md; scripts/dev-sensor-mouse.sh gives the access)")
     parser.add_argument('--mouse-cpi', type=float, metavar='N', help="the mouse's counts per inch (default: asked of the mouse where it can be, else 800, assumed)")
     parser.add_argument('--phone', metavar='http://HOST:PORT', type=_phone_url, help="developer's aid: a phone running phyphox (remote access on) read along as one more, absolute vibration sensor in --check, --replay and --interact (docs/dev/sensor-phone.md)")
@@ -3502,6 +3504,9 @@ def main(argv=None, tools=None):
             if tools is None:
                 out("--replay reads a capture with the analysis scripts: run it as scripts/seat-shaker-calibrate.py --replay")
                 return 2
+            if args.engine_share is not None:
+                seat_shaker_engine.ENGINE_SHARE = min(args.engine_share, 1.0) if args.engine_share > 0.0 else None       # (the shaker's thread in this process reads it per pass)
+                out("The Switch's engine is capped at {} of its capacity (--engine-share).".format(seat_shaker_engine.ENGINE_SHARE or 'none'))
             kit = tools()
             path = kit.capture_path(args.replay) if args.replay else None
             if path is None:

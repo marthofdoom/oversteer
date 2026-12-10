@@ -286,8 +286,8 @@ def test_a_strong_event_the_left_can_make_up_plays_on_the_left_high_channel_at_t
     base = m.bands(parts(7000.0), 0.0, 'full')[1]
     event = dict(parts(7000.0), spin=0.5, v_spinning=0.0)
     left, right = _steady(m, event)
-    ev = left[2]                                                                       # (the tone an event plays: the strongest of the law's response, a quarter octave off the engine's tone)
-    assert abs(math.log2(ev / base[0])) >= hd.CARRIER_APART - 0.03
+    ev = left[2]                                                                       # (the tone a strong event plays: the strongest of the law's response, whatever the engine's tone)
+    assert ev == pytest.approx(m._event_hz())
     felt = m._felt(ev, 0.5) * m.law.gain('both', ev)                  # the event's mg at the body (both actuators at its amplitude)
     assert left[2] == ev and right[3] == 0.0                              # on the left's high channel; the right adds nothing (the left reaches it)
     want = min(felt / m.law.gain('left', ev), m.law.cap('left', ev))
@@ -925,20 +925,50 @@ def test_a_gear_changes_clunk_is_a_pulse_at_the_event_tone_and_not_a_part_of_the
     m2 = mapper()
     left, right = m2.bands(parts(7000.0, engine=0.4, thump=0.3), 0.0, 'full')
     assert left[3] > 0.0 and right[3] > 0.0 and left[2] != hd.RESONANCE[1]                  # a pulse on the high channel, at the strong tone
-    assert abs(math.log2(left[2] / left[0])) >= hd.CARRIER_APART - 0.03                     # a quarter octave off the engine's tone
+    assert left[2] == pytest.approx(m2._event_hz())                                          # at the event tone, whatever the engine's
     assert left[0] == quiet[0][0] and left[1] <= quiet[0][1] + 1e-9                         # the engine keeps its tone and does not grow with the clunk (it only yields)
     gone = m2.bands(parts(7000.0, engine=0.4), 0.02, 'full')[0]
     assert gone[3] == 0.0                                                                    # (and when the clunk is over the pulse is)
 
 
-def test_the_event_tone_keeps_a_quarter_octave_from_the_engines_tone_and_glides_there():
+def test_the_engine_is_nearness_to_the_event_tone_smooth_and_a_strong_event_plays_where_it_is_while_the_engine_yields_by_it():
     m = mapper()
-    tones = []
-    for k in range(300):
-        left, _right = m.bands(dict(parts(3000.0 + 20.0 * k, engine=0.6), spin=0.9, v_spinning=0.0), 0.02 * (k + 1), 'full')
-        if left is not None and left[3] > 0.0 and left[2] != hd.RESONANCE[1]:
-            tones.append((left[0], left[2]))
-    assert tones
-    for (e0, t0), (e1, t1) in zip(tones, tones[1:]):
-        assert abs(math.log2(t1 / t0)) <= hd.CARRIER_GLIDE + 1e-6                          # at most 1/24 octave a packet
-    assert all(abs(math.log2(t / e)) >= hd.CARRIER_APART - 0.12 for e, t in tones[5:])     # (and never on the engine's tone: it follows within the glide's lag)
+    ev = m._event_hz()
+    near = [m._event_near(ev * 2.0 ** (x / 100.0), ev) for x in range(-30, 31)]
+    assert near[30] == 1.0 and m._event_near(ev * 2.0 ** hd.CARRIER_APART, ev) == pytest.approx(0.0, abs=1e-9) and m._event_near(None, ev) == 0.0
+    assert all(abs(a - b) < 0.12 for a, b in zip(near, near[1:]))                       # (smooth, no step)
+    event = dict(parts(7000.0, engine=0.5), spin=0.4, v_spinning=0.0)                   # (a strong event, not yet over the engine's whole room)
+    amps = {}
+    for label, nearness in (('far', 0.0), ('near', 1.0)):
+        m = mapper()
+        m._event_near = lambda engine_hz, ev_hz, nearness=nearness: nearness
+        left, right = _steady(m, event)
+        assert left[2] == pytest.approx(ev)                                              # the event is at its best tone either way
+        amps[label] = (left[1], right[1])
+    assert amps['near'][1] < amps['far'][1] - 1e-6 or amps['near'][0] < amps['far'][0] - 1e-6   # (the engine yields further where its tone is near)
+
+
+def test_a_pad_event_pushes_the_engine_back_in_the_strong_motors_drive_smoothly_and_an_engine_alone_is_untouched():
+    synth = ss.Synth()
+    synth.update(_car_frame(5000.0))
+    xo = ss.ErmMapper()
+    for _ in range(10):
+        ss.pad_feed(synth, xo, 10, 137.0, 'low')
+    assert xo.displace == 0.0                                                               # (no event: the idle-to-high level is the engine's own)
+    f = _car_frame(5000.0)
+    f.speed, f.drivetrain, f.slip_ratio, f.slip_kind = 30.0, 'awd', (1.5,) * 4, 'normalised'
+    shares, disp = [], []
+    for _ in range(60):
+        synth.update(f)
+        ss.pad_feed(synth, xo, 10, 137.0, 'low')
+        shares.append(synth.pad_engine_share)
+        disp.append(xo.displace)
+    assert disp[-1] > 0.05 and all(0.0 <= b - a < 0.2 for a, b in zip(disp, disp[1:]))          # rises with the event's strength, no step
+    assert shares[-1] < 0.99
+
+
+def test_replay_takes_an_engine_share_to_compare_seated():
+    import inspect
+    from oversteer import seat_shaker_calrun as run
+    assert run.seat_shaker_engine.ENGINE_SHARE == 0.5                                       # (the default stays)
+    assert "'--engine-share'" in inspect.getsource(run.main) and 'seat_shaker_engine.ENGINE_SHARE = ' in inspect.getsource(run.main)

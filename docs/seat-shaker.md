@@ -245,8 +245,13 @@ A gear change's clunk is an event on the Switch (the high channel, at the event 
 tone; on the pad it keeps its own kick. Its size is the driveline's shunt the telemetry shows `SHUNT_S` (0.06 s) after the change:
 the longitudinal acceleration's step from before the change plus `JERK_W` x its jerk, against the car's median (before it is known,
 `SHUNT_REF`); a smooth shift is small (`CLUNK_MIN`), a hard one big (`CLUNK_MAX`). Where a game sends no `accel` (WRC, DiRT in the
-captures), the fixed small clunk (`CLUNK_FIXED`) plays at the change. The event tone keeps `CARRIER_APART` (a quarter octave) from
-the engine's tone and glides there (`CARRIER_GLIDE`), so the two never beat.
+captures), the fixed small clunk (`CLUNK_FIXED`) plays at the change. A strong event and the clunk always play at the best-response tone (`_event_hz`, 179.6 Hz); where the engine's tone is
+within `CARRIER_APART` (a quarter octave) of it, the engine yields further on that actuator, in proportion to the closeness
+(`_event_near`, smoothstep), down to the usual ENGINE_KEEP floor: during a strong event the engine is a background. Weak events and
+carriers keep the separation rule (their carrier stays a quarter octave off the engine and glides there, `CARRIER_GLIDE`).
+On the pad a traction event displaces the engine in the strong motor's drive the same way (`seat_shaker.pad_feed`: the engine's low
+part is scaled by `1 - (1 - PAD_ENGINE_KEEP) x smoothstep(event amplitude)`, followed over `PAD_DISPLACE_S`); with no event the
+engine is untouched. `--engine-share X` on `--replay` overrides ENGINE_SHARE for an A/B seated (0 or less: no cap).
 
 **Where it is checked.** `scripts/seat-shaker-check.py --engine-sweep` (a synthetic engine) and `--engine-bands CAPTURE` (the engine's mm/s at the body per rpm band
 of a drive, pad and Switch, before and after, at the calibrated crossover; the Switch by the seated sweep, not a phone reading), and `scripts/seat-shaker-calibrate.py

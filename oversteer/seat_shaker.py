@@ -465,6 +465,9 @@ def power_amplitude(power, rated):
 # acceleration; felt_weight and seat_felt turn it into felt units; felt_ratio is what an output plays of a part at one frequency
 # to feel as much as the engine does at another.
 FELT_CORNER_HZ = 16.0            # Hz: under it the sensation follows acceleration, over it velocity (the weighting's corner)
+PAD_ENGINE_KEEP = 0.35           # the share of its level the pad's engine keeps under the strongest traction event (the Switch's ENGINE_KEEP: an event displaces the engine by its strength, never to a cutout)
+PAD_DISPLACE_REF = 0.3           # a traction event of this amplitude (0..1) pushes the engine back all the way to PAD_ENGINE_KEEP
+PAD_DISPLACE_S = 0.06            # s: the displacement follows an event's strength with this time constant
 PAD_EVENT_HZ = 33.0              # Hz: the pad's strong motor playing an event (the seated calibration's 24 Hz at 0.45 to 43 Hz at 1.0, geometric mean)
 SWITCH_EVENT_HZ = 160.0          # Hz: the Switch playing an event (the low resonance the events take, seat_shaker_hd.RESONANCE)
 ENGINE_PLAY_HZ = (41.0, 300.0)   # Hz: what an output plays of the engine's firing frequency (seat_shaker_hd.ENGINE_HZ): above, the half order
@@ -1943,6 +1946,11 @@ def pad_feed(synth, xo, n, split, route='low', clunk_high=False, engine_gain=Non
     low = [sum(gains[p][0] * waves[p][i] for p in ENGINE_PARTS) for i in rows]
     high = [sum(gains[p][1] * waves[p][i] for p in ENGINE_PARTS) for i in rows]
     traction_low, traction_high = pad_traction(gains, waves, n)
+    event = min(math.sqrt(2.0 * sum(x * x for x in traction_low) / n) / PAD_DISPLACE_REF, 1.0)             # (the strong motor's traction event, as an amplitude 0..1: what pushes the engine back)
+    xo.displace += (event * event * (3.0 - 2.0 * event) - xo.displace) * (1.0 - math.exp(-n / RATE / PAD_DISPLACE_S))
+    keep = 1.0 - (1.0 - PAD_ENGINE_KEEP) * xo.displace                                  # (the engine is a background while an event plays; idle to high is untouched when none does)
+    if keep < 1.0:
+        low = [x * keep for x in low]
     engine_power, traction_power = sum(x * x for x in low) / n, sum(x * x for x in traction_low) / n
     synth.pad_engine_share = engine_power / (engine_power + traction_power) if engine_power + traction_power > 0.0 else 1.0     # (what the limiter's cut gates on the pad: its engine, not its events)
     return xo.feed_split(low, high, traction_low, traction_high)
@@ -1990,6 +1998,7 @@ class ErmMapper:
         self.high = (_Biquad(split, rate, True), _Biquad(split, rate, True))
         self.p = [0.0, 0.0]
         self._on = [False, False]
+        self.displace = 0.0             # how far a traction event has pushed the engine back in the strong motor's drive (0..1, smoothed: pad_feed)
         self.cap = 1.0                  # the most an amplitude may reach (above 1: the demand's top, for an output whose curve takes it)
 
     GLIDE_OCTAVES_PER_S = 2.0           # the crossover moves at most this fast (glide_split)

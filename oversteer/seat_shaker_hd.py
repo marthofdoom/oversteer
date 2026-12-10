@@ -737,26 +737,13 @@ class HdMapper:
             self._event_key, self._event_away_cache = law, {}
         return self._event_tone
 
-    def _event_hz_now(self, engine_hz, now):
-        """The tone the events play this pass: `_event_hz`, moved off the engine's tone by the carrier's rule (at least CARRIER_APART, a quarter octave, from it: two tones nearer beat into
-        one) to the strongest frequency that is, gliding at most CARRIER_GLIDE of an octave per CARRIER_STEP_S either way."""
-        base = self._event_hz()
-        goal = base
-        law = self.law
-        if law is not None and law.usable and engine_hz and abs(math.log2(base / engine_hz)) < CARRIER_APART:
-            key = round(engine_hz)
-            if key not in self._event_away_cache:
-                free = [hz for hz in self._event_grid if abs(math.log2(hz / engine_hz)) >= CARRIER_APART]
-                self._event_away_cache[key] = max(free, key=lambda hz: (round(law.best_gain(hz), 3), -abs(math.log(hz / base)))) if free else base
-            goal = self._event_away_cache[key]
-        dt = 0.0 if self._ev_now is None else min(max(now - self._ev_now, 0.0), 0.05)
-        self._ev_now = now
-        if self._ev_hz is None:
-            self._ev_hz = goal
-        else:
-            step = CARRIER_GLIDE * dt / CARRIER_STEP_S
-            self._ev_hz *= 2.0 ** min(max(math.log2(goal / self._ev_hz), -step), step)
-        return self._ev_hz
+    def _event_near(self, engine_hz, ev_hz):
+        """How close the engine's tone is to the event's, 0..1 (smoothstep over CARRIER_APART octaves): a strong event plays at its best frequency whatever the engine does and the engine
+        yields further to it as their tones come together (two tones that close would beat), so during a strong event the engine is a background."""
+        if not engine_hz:
+            return 0.0
+        x = max(1.0 - abs(math.log2(ev_hz / engine_hz)) / CARRIER_APART, 0.0)
+        return x * x * (3.0 - 2.0 * x)
 
     def _split_event(self, hz, felt):
         """((hz, left amplitude), (hz, right amplitude)) that plays `felt` mg at the body at `hz`: the left up to its limit, the right the rest as power."""
@@ -770,7 +757,6 @@ class HdMapper:
     def reset_weak(self):
         """The weak events' state to rest: the room each actuator's engine has yielded to them (`_weak_room`, with the event's own amplitude the last pass: how fast it may rise) and the tone state (`_wk`)."""
         self._weak_room, self._weak_ev, self._weak_new, self._weak_last = [0.0, 0.0], [0.0, 0.0], False, None
-        self._ev_hz = self._ev_now = None
         self._wk = {'active': False, 'now': None, 'carrier': RESONANCE[0], 'mode': 'hf', 'tone': ['hf', 'hf'], 'fade': [1.0, 1.0], 'tail': [], 'last': []}      # a weak event's tone state (_weak_sides)
 
     def _carrier_room(self, budget, want):
@@ -954,7 +940,8 @@ class HdMapper:
         high_left = high_right = None
         budget = (None, None)
         self._weak_new = False
-        ev_hz = self._event_hz_now(engine[0] if engine else None, now)
+        ev_hz = self._event_hz()
+        near = self._event_near(engine[0] if engine else None, ev_hz)
         strong_w = 0.0
         if traction is not None:
             pulse, strength, carrier, tshare, peak = traction
@@ -1016,7 +1003,8 @@ class HdMapper:
         # the engine yields to an event by the event's STRENGTH: a weak one (strong_w 0) takes only the room the engine leaves; a strong one takes over what it needs over that room, down to
         # the engine's felt floor (ENGINE_KEEP of its amplitude: never a cutout), the yield attacking over EVENT_ATTACK_S (the event itself plays at once, with the room that is there)
         needs = [max(ev + w - AMP_CEILING, 0.0) for ev, w in zip((ev_left, ev_right), wants)]
-        targets = [min(need, (1.0 - ENGINE_KEEP) * w) * (1.0 if clunk_on else strong_w) for need, w in zip(needs, wants)]
+        active = 1.0 if clunk_on else strong_w
+        targets = [min(max(need, (1.0 - ENGINE_KEEP) * w * near * (1.0 if ev > 0.0 else 0.0)), (1.0 - ENGINE_KEEP) * w) * active for need, w, ev in zip(needs, wants, (ev_left, ev_right))]      # (where the engine's tone is near the event's, the engine yields further, by the closeness)
         # a weak event takes what it needs of the engine (at most WEAK_YIELD of it, its carrier more: _carrier_room): at once on the pass its event starts (the room is there with its first
         # pulse), then it rises by at most max(WEAK_STEP, the event's own rise this pass) and falls by at most WEAK_STEP a pass: no step of the engine in mid-event
         step = WEAK_STEP * (1.0 if self._weak_last is None else min(max(now - self._weak_last, 0.0), 0.1) / CARRIER_STEP_S)      # (WEAK_STEP is per 20 ms packet: the mapper is called every 5 ms and on socket data)
