@@ -225,12 +225,10 @@ def real_share_slope(torque_nm, peak_nm=None, strength=1.0, limit=None):
 SLOPE_FALL = 0.70                        # the usable limit is where the torque curve's local slope falls under this share of its mid-range median
 
 
-def limit_from_result(result, linearised=None):
-    """The wheel's usable limit (share of its peak) from a stored calibration result's torque curve (`knots`: the command, `curve`: the
-    relative torque, 1 at full command): where the local slope, read at the midpoints of the knot segments, falls under SLOPE_FALL of its
-    median over the 0.3..0.8 command range (linear between midpoints), then as the relative torque the curve has there (the share the engine's
-    force must reach once the wheel's correction LUT has linearised command to torque: x = torque / full-scale torque), clamped by usable_limit.
-    None without a usable curve."""
+def _saturation(result):
+    """(knots, curve, at) of a stored result's torque curve: `at` the command where the local slope, read at the midpoints of the knot
+    segments, falls under SLOPE_FALL of its median over the 0.3..0.8 command range (linear between midpoints), None when it never does
+    (the curve does not saturate). None without a usable curve."""
     try:
         knots = [float(k) for k in result['knots']]
         curve = [float(v) for v in result['curve']]
@@ -251,15 +249,41 @@ def limit_from_result(result, linearised=None):
     for i in range(len(mids)):
         if mids[i] > 0.8 and slopes[i] < limit:
             if i == 0 or slopes[i - 1] <= slopes[i]:
-                at = mids[i]
-            else:
-                frac = (slopes[i - 1] - limit) / (slopes[i - 1] - slopes[i])
-                at = mids[i - 1] + frac * (mids[i] - mids[i - 1])
-            full = curve[-1]
-            if linearised is None:
-                linearised = result.get('correction', True) if isinstance(result, dict) else True      # (the GUI says when the LUT is off)
-            return usable_limit(_interp(at, knots, curve) / full if linearised and full > 0.0 else at)
-    return TOP
+                return knots, curve, mids[i]
+            frac = (slopes[i - 1] - limit) / (slopes[i - 1] - slopes[i])
+            return knots, curve, mids[i - 1] + frac * (mids[i] - mids[i - 1])
+    return knots, curve, None
+
+
+def limit_from_result(result, linearised=None):
+    """The wheel's usable limit (share of its peak) from a stored calibration result's torque curve (`knots`: the command, `curve`: the
+    relative torque, 1 at full command): where the local slope falls under SLOPE_FALL of its median (_saturation), then as the relative
+    torque the curve has there (the share the engine's force must reach once the wheel's correction LUT has linearised command to torque:
+    x = torque / full-scale torque), clamped by usable_limit. None without a usable curve."""
+    found = _saturation(result)
+    if found is None:
+        return None
+    knots, curve, at = found
+    if at is None:
+        return TOP
+    full = curve[-1]
+    if linearised is None:
+        linearised = result.get('correction', True) if isinstance(result, dict) else True      # (the GUI says when the LUT is off)
+    return usable_limit(_interp(at, knots, curve) / full if linearised and full > 0.0 else at)
+
+
+SOFT_CLIP_RANGE = (50, 100)              # the auto soft clip's clamp, % of full scale
+
+
+def soft_clip_from_result(result):
+    """The driver's soft clip knee (% of full scale, in the command domain: the driver applies it after the correction LUT) from a stored
+    result's torque curve: the command where the curve saturates (the slope falls under SLOPE_FALL of its mid-range median, about 0.9 on the
+    G29), the same point the usable limit (limit_from_result) is read at, so the clip begins where the motor stops following. 0 (off): the
+    curve does not saturate or is unusable."""
+    found = _saturation(result)
+    if found is None or found[2] is None:
+        return 0
+    return int(min(max(round(found[2] * 100.0), SOFT_CLIP_RANGE[0]), SOFT_CLIP_RANGE[1]))
 
 
 def _interp(x, xs, ys):

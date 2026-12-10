@@ -114,6 +114,26 @@ def column_targets(scale, peak_nm, own=DEFAULT_WHEEL, removal=False, damping_sca
     return (int(_clamp(round(damping), 0, COLUMN_DAMPING_MAX)), int(_clamp(round(friction), 0, COLUMN_FRICTION_MAX)))
 
 
+def own_damping_nms_rad(result, peak_nm=None):
+    """The wheel's own damping at the rim in Nm s/rad from a stored calibration result (`damping`: full scale per deg/s, times the peak torque
+    and 180/pi), None without one."""
+    damping = _num(result, 'damping')
+    if not damping or damping <= 0.0:
+        return None
+    return damping * (peak_nm or wheel_torque.DEFAULT_PEAK_NM) * 180.0 / math.pi
+
+
+def auto_column_pct(result, rho, peak_nm=None, default=None):
+    """The Auto "Column damping" (% of the real column's damping added to the wheel's own): the column's damping at the hands is
+    COLUMN_DAMPING_NMS_RAD x rho^2, the wheel brings its own (measured by the calibration), so what to add is max(0, 0.17 rho^2 - own), as a
+    share of the 0.17 rho^2 that 100 % adds. `default` (None: 0) for a wheel not calibrated."""
+    own = own_damping_nms_rad(result, peak_nm)
+    if own is None:
+        return default
+    want = COLUMN_DAMPING_NMS_RAD * rho * rho
+    return 100.0 * max(0.0, want - own) / want if want > 0.0 else 0.0
+
+
 def align_target(theta_a_left_deg, range_deg):
     """ffb_align's target for an angle in degrees of the wheel's own position, positive to the left (the sign of
     ext_force): + toward increasing ABS_X is the other way, -32767..32767 over the range, clamped to it."""

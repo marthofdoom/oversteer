@@ -1760,13 +1760,58 @@ def new_entry(result, old=None):
         'use': True,
         'dither': old['dither'] if old.get('dither_chosen') else bool(result.get('dither')),
         'dither_chosen': bool(old.get('dither_chosen')),
-        'soft_clip': _clamped_int(old.get('soft_clip'), 0, 100),
-        'friction_comp': _clamped_int(old.get('friction_comp'), 0, FRICTION_COMP_MAX_PERCENT),
+        'soft_clip': manual_setting(old, 'soft_clip', 100),             # None: Auto (from this result's curve)
+        'friction_comp': manual_setting(old, 'friction_comp', FRICTION_COMP_MAX_PERCENT),    # None: Auto
+        'auto_schema': AUTO_SCHEMA,
     }
     return entry
 
 
 ENTRY_VERSION = 1
+AUTO_SCHEMA = 1                 # an entry without it (stored before Auto existed) reads a soft clip or friction compensation of 0, the
+                                # old default, as Auto; any change made in the app writes it, so a later hand-set 0 stays 0
+AUTO_FRICTION_PERCENT = 50      # the Auto friction compensation: this share of the (live) friction, bounded as a manual one
+
+
+def manual_setting(entry, key, high):
+    """The value the user set for `key` of a store entry ('soft_clip', 'friction_comp'), clamped to 0..high; None where it is Auto: unset,
+    or the old default 0 in an entry stored before Auto (no AUTO_SCHEMA)."""
+    value = entry.get(key) if isinstance(entry, dict) else None
+    if value is None or isinstance(value, bool) and not value:
+        return None
+    number = _clamped_int(value, 0, high)
+    if number == 0 and isinstance(entry, dict) and entry.get('auto_schema') != AUTO_SCHEMA:
+        return None
+    return number
+
+
+def effective_soft_clip(entry):
+    """(percent, auto) the soft clip is written at: the user's, else the knee of the stored result's torque curve (wheel_torque.soft_clip_from_result)."""
+    manual = manual_setting(entry, 'soft_clip', 100)
+    if manual is not None:
+        return manual, False
+    result = entry.get('result') if isinstance(entry, dict) else None
+    return (wheel_torque.soft_clip_from_result(result) if isinstance(result, dict) else 0), True
+
+
+def effective_friction_percent(entry):
+    """(percent, auto) of the friction compensation: the user's, else AUTO_FRICTION_PERCENT."""
+    manual = manual_setting(entry, 'friction_comp', FRICTION_COMP_MAX_PERCENT)
+    return (AUTO_FRICTION_PERCENT, True) if manual is None else (manual, False)
+
+
+def lowest_breakaway(result):
+    """The lowest directional breakaway (full-scale share): the median of each direction's ramps in `breakaway_by_angle`, the smaller of the two;
+    the single stored `breakaway` where the directions are not recorded."""
+    by = {}
+    for item in result.get('breakaway_by_angle') or []:
+        try:
+            by.setdefault(int(item[1]), []).append(float(item[2]))
+        except (TypeError, ValueError, IndexError):
+            continue
+    medians = [sorted(v)[len(v) // 2] for v in by.values() if v]
+    low = _share(min(medians)) if medians else None
+    return low if low is not None else _share(result.get('breakaway'))
 FRICTION_COMP_CAP = 0.8         # friction compensation cancels at most this share of the torque at the breakaway
 
 
@@ -1861,13 +1906,13 @@ def compensated_lut(result, percent, friction=None):
     """The ffb_lut for a stored result with `percent` of the measured Coulomb friction cancelled: the torque is
     built for the request x as c + (1 - c) * x (c = share * friction, a share of the full-scale torque), so the
     smallest force just about overcomes the friction and full scale stays full scale. c is at most
-    FRICTION_COMP_CAP of the torque at the breakaway command (past that the wheel would move by itself) and
+    FRICTION_COMP_CAP of the torque at the lowest directional breakaway command (past that the wheel would move by itself) and
     the share at most FRICTION_COMP_MAX_PERCENT. Without a usable curve or friction, the plain LUT. `friction`
     (a share of full scale) replaces the measured one: the driver's live re-identification (ffb_dyn_live)."""
     lut = result['lut']
     share = _clamped_int(percent, 0, FRICTION_COMP_MAX_PERCENT) / 100.0
     friction = _share(result.get('friction') if friction is None else friction)
-    breakaway = _share(result.get('breakaway'))
+    breakaway = lowest_breakaway(result)
     if not share or friction is None or breakaway is None:
         return list(lut)
     try:
@@ -1896,10 +1941,10 @@ def correction_values(entry, live_friction=None):
     use = bool(entry.get('use')) and valid_entry(entry)
     result = entry.get('result') if use else None
     return {
-        'ffb_lut': ' '.join(str(v) for v in compensated_lut(result, entry.get('friction_comp'), live_friction)) if use else 'identity',
-        'ffb_deadband': str(compensated_deadband(result, entry.get('friction_comp'))) if use else '0',
+        'ffb_lut': ' '.join(str(v) for v in compensated_lut(result, effective_friction_percent(entry)[0], live_friction)) if use else 'identity',
+        'ffb_deadband': str(compensated_deadband(result, effective_friction_percent(entry)[0])) if use else '0',
         'ffb_dither': '1' if entry.get('dither') is True else '0',
-        'ffb_soft_clip': str(_clamped_int(entry.get('soft_clip'), 0, 100)),
+        'ffb_soft_clip': str(effective_soft_clip(entry)[0]),
     }
 
 

@@ -3349,6 +3349,7 @@ class FfbEngine:
         self._gear_failed = False        # no attribute or a failed write, on this wheel: not tried again
         self.gear_hook = None            # (wheel, on): the host tells the GUI to turn the stage off if this process dies
         self._damping_req = None         # "Column damping" (% of the real column's) from the GUI
+        self._damping_auto = False       # ...or None asked for: Auto
         self._rim_req = None             # the wheel's rim diameter (mm, 0: the table's) from the GUI
         self._car_wheel_req = None       # the car's steering wheel diameter (mm, profile INI only) from the GUI
         self._power_class_req = None     # the assist class (rally / street / off, profile INI only) from the GUI
@@ -3640,8 +3641,10 @@ class FfbEngine:
 
     def set_column_damping(self, pct):
         """Column damping: 0..100 % of the real steering column's damping added to the wheel's own in the knee mapping; the dynamics stage
-        rewrites ffb_dyn_damping when its target changes."""
-        self._damping_req = min(max(float(pct), 0.0), 100.0)
+        rewrites ffb_dyn_damping when its target changes. None: Auto, from the stored calibration's measured own damping and the hand-force
+        scale (ffb_dynamics.auto_column_pct; OVERALL_COLUMN_DAMPING until the wheel is calibrated)."""
+        self._damping_auto = pct is None
+        self._damping_req = None if pct is None else min(max(float(pct), 0.0), 100.0)
         self._wake.set()
 
     def set_rim_mm(self, value):
@@ -3677,7 +3680,7 @@ class FfbEngine:
         car_set = req is not None and req != wheel_torque.CAR_WHEEL_MM
         return {'rim_mm': rack.rim_mm(), 'rim_src': 'profile' if rack.rim_user else 'table' if rack.wheel_rim else 'default',
                 'car_wheel_mm': rack.car_wheel_mm, 'car_src': 'profile' if car_set else 'default', 'rho': rack.rho(),
-                'game': game, 'mapping': rack.mapping, 'match': rack.match, 'limit': wheel_torque.usable_limit(rack.limit), 'limit_src': self.usable_limit()[1],
+                'game': game, 'damping_pct': rack.damping_pct, 'damping_auto': self._damping_auto, 'mapping': rack.mapping, 'match': rack.match, 'limit': wheel_torque.usable_limit(rack.limit), 'limit_src': self.usable_limit()[1],
                 'knee_nm': wheel_torque.real_knee_nm(rack.wheel_peak, rack.limit),
                 'one_to_one': rack.one_to_one_share() if rack.one_to_one_share() is not None else self._one_last}
 
@@ -3987,7 +3990,10 @@ class FfbEngine:
                 rack.kick_on, rack.kick_level = self._kick_req[0], self._kick_req[1] / 100.0
         if self._gear_req is not None:
             self._gear_on, self._gear_level, self._gear_drive, self._gear_flip = self._gear_req
-        if self._damping_req is not None:
+        if self._damping_auto:
+            for rack in (self.model, self.rbr_rack, self.forza_rack):
+                rack.damping_pct = ffb_dynamics.auto_column_pct(self._wheel_req, rack.rho(), rack.wheel_peak, OVERALL_COLUMN_DAMPING)
+        elif self._damping_req is not None:
             for rack in (self.model, self.rbr_rack, self.forza_rack):
                 rack.damping_pct = self._damping_req
         if self._rim_req is not None:

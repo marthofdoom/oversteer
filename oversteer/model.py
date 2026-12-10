@@ -11,9 +11,10 @@ MAPPINGS = ('real', 'knee', 'classic')   # steering mapping (profile INI only): 
 MATCHES = ('hands', 'wheel')     # what the real mapping matches: the force at the hands (default) or the torque at the wheel
 LIMIT_MIN, LIMIT_MAX = 70, 92    # the usable-limit override, % of the wheel's peak (0: from the stored calibration)
 GEAR_FLIP_RANGE = (3, 30)            # "Gear flip point", % of full scale (ffb_gear.GEAR_FLIP_RANGE)
-COUNTERSTEER_SCHEMA = 2                  # profile schema marker (countersteer_schema): 2 = the 1:1 mapping and the new gear flip defaults
+COUNTERSTEER_SCHEMA = 3                  # profile schema marker (countersteer_schema): 2 = the 1:1 mapping and the new gear flip defaults, 3 = Auto settings
 OLD_MAPPING_DEFAULT = 'knee'             # the defaults a pre-2 profile is migrated from (only a value equal to these moves)
 OLD_GEAR_FLIP_DEFAULT = 15
+OLD_COLUMN_DEFAULT = 15                  # schema 3 (Auto): a pre-3 profile's values at these OLD DEFAULTS become Auto, a hand-set one stays
 
 
 # Keys of older profiles, dropped without a word at the next save. countersteer_column_damping meant a total with the wheel's
@@ -127,6 +128,7 @@ class Model:
         'countersteer_gear_flip': None,
         'countersteer_wheel_drive': None,
         'countersteer_column_added': None,
+        'countersteer_column_auto': None,
         'countersteer_rim_mm': None,
         'countersteer_car_wheel_mm': None,
         'countersteer_power_class': None,
@@ -217,6 +219,7 @@ class Model:
         'countersteer_gear_flip': 'integer',
         'countersteer_wheel_drive': 'string',
         'countersteer_column_added': 'integer',
+        'countersteer_column_auto': 'boolean',
         'countersteer_rim_mm': 'integer',
         'countersteer_car_wheel_mm': 'integer',
         'countersteer_power_class': 'string',
@@ -386,6 +389,7 @@ class Model:
                 'countersteer_gear_flip': OVERALL_GEAR_FLIP if supported else None,
                 'countersteer_wheel_drive': '' if supported else None,       # '': from the wheel table
                 'countersteer_column_added': OVERALL_COLUMN_DAMPING if supported else None,
+                'countersteer_column_auto': True if supported else None,      # Auto: from the calibration's measured own damping
                 'countersteer_rim_mm': 0 if supported else None,       # 0: from the wheel table
                 'countersteer_car_wheel_mm': int(wheel_torque.CAR_WHEEL_MM) if supported else None,
                 'countersteer_power_class': ffb_carprops.DEFAULT_POWER_CLASS if supported else None,
@@ -562,6 +566,9 @@ class Model:
                 data['countersteer_mapping'] = MAPPINGS[0]
             if data['countersteer_gear_flip'] == OLD_GEAR_FLIP_DEFAULT:
                 data['countersteer_gear_flip'] = None          # (filled with the new default just below)
+            data['countersteer_schema'] = 2
+        if (data['countersteer_schema'] or 0) < COUNTERSTEER_SCHEMA and self.data.get('countersteer_ffb') is not None:
+            self._migrate_to_auto(data)
             data['countersteer_schema'] = COUNTERSTEER_SCHEMA
         # A profile from before Countersteer FFB: off (kept None where the driver has no replace mode)
         if data['countersteer_ffb'] is None:
@@ -1011,6 +1018,21 @@ class Model:
         value = min(max(int(value), 0), 100)
         if self.set_if_changed('countersteer_column_added', value) and self.ui is not None:
             self.ui.controller.apply_countersteer_column_added()
+
+    @staticmethod
+    def _migrate_to_auto(data):
+        """Schema 3: the settings a calibration (or the car) determines are Auto. A value still at its OLD DEFAULT becomes Auto; a hand-set one stays."""
+        if data['countersteer_column_auto'] is None:
+            data['countersteer_column_auto'] = data['countersteer_column_added'] in (None, OLD_COLUMN_DEFAULT)
+
+    def set_countersteer_column_auto(self, value):
+        """The column damping from the wheel calibration (Auto) or the slider's value."""
+        if self.set_if_changed('countersteer_column_auto', bool(value)) and self.ui is not None:
+            self.ui.controller.apply_countersteer_column_added()
+
+    def get_countersteer_column_auto(self):
+        value = self.data.get('countersteer_column_auto')
+        return True if value is None else bool(value)
 
     def get_countersteer_column_added(self):
         from .ffb_engine import OVERALL_COLUMN_DAMPING
@@ -1734,6 +1756,7 @@ class Model:
         self.ui.set_countersteer_caster_floor(data['countersteer_caster_floor'])
         self.ui.set_countersteer_engine_feel(data['countersteer_engine_feel'])
         self.ui.set_countersteer_column_added(data['countersteer_column_added'])
+        self.ui.set_countersteer_column_auto(self.get_countersteer_column_auto() if data['countersteer_column_added'] is not None else None)
         self.ui.set_countersteer_rim_mm(None if data['countersteer_rim_mm'] is None else self.get_countersteer_rim_mm())
         self.ui.set_countersteer_car_wheel_mm(data['countersteer_car_wheel_mm'])
         self.ui.set_countersteer_drive_pull(data['countersteer_drive_pull'], data['countersteer_drive_pull_level'])

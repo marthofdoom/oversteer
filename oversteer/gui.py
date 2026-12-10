@@ -956,7 +956,7 @@ class Gui:
 
     def apply_countersteer_column_added(self):
         """The column damping share (FFB tab, under the Countersteer switch) to the engine."""
-        self.ffb_engine.set_column_damping(self.model.get_countersteer_column_added())
+        self.ffb_engine.set_column_damping(None if self.model.get_countersteer_column_auto() else self.model.get_countersteer_column_added())
 
     def apply_countersteer_rim_mm(self):
         """The wheel's rim diameter (FFB tab; 0: the table's) to the engine."""
@@ -1311,6 +1311,11 @@ class Gui:
             auto='' if override else _("Auto: "), share=100.0 * share, nm=share * peak, src=src)
         return mapping, text
 
+    def auto_damping_pct(self):
+        """The Auto column damping the engine plays, % (None until it reports or when it is not Auto)."""
+        values = getattr(self.ffb_engine, 'hand_force', lambda: None)()
+        return values.get('damping_pct') if values and values.get('damping_auto') else None
+
     def countersteer_hand_force(self):
         """The FFB tab's hand-force line: the rim and car wheel the mapping uses now, each with its source, and the
         scale between them ('' before the engine reports). The game doesn't send the car's wheel size: never "detected"."""
@@ -1350,7 +1355,7 @@ class Gui:
         if applied is not None and abs(share - applied) <= self.LIVE_FRICTION_STEP * applied:
             return
         entry = self._wheel_entry()
-        if entry is not None and entry.get('friction_comp') and self._wheel_held() is None and self.calibration is None:
+        if entry is not None and wcal.effective_friction_percent(entry)[0] and self._wheel_held() is None and self.calibration is None:
             self.apply_wheel_correction()
 
     def wheel_calibration_text(self):
@@ -3447,7 +3452,7 @@ class Gui:
         entry = store.get(key)
         if entry is None or all(entry.get(k) == v for k, v in changes.items()):
             return
-        entry.update(changes)
+        entry.update(changes, auto_schema=wcal.AUTO_SCHEMA)       # (a 0 set from now on is the user's, not the old default read as Auto)
         store[key] = entry
         try:
             wcal.save_store(path, store)
@@ -3463,10 +3468,12 @@ class Gui:
         self._change_wheel_entry(dither=bool(state), dither_chosen=True)
 
     def set_wheel_soft_clip(self, value):
-        self._change_wheel_entry(soft_clip=max(0, min(100, int(value))))
+        """The soft clip knee in %; None: Auto, from the stored torque curve."""
+        self._change_wheel_entry(soft_clip=None if value is None else max(0, min(100, int(value))))
 
     def set_wheel_friction_comp(self, value):
-        self._change_wheel_entry(friction_comp=max(0, min(wcal.FRICTION_COMP_MAX_PERCENT, int(value))))
+        """The friction compensation in %; None: Auto (half the live friction, bounded)."""
+        self._change_wheel_entry(friction_comp=None if value is None else max(0, min(wcal.FRICTION_COMP_MAX_PERCENT, int(value))))
 
     def start_calibration(self):
         if self.calibration is not None or not self._wheel_supported():
