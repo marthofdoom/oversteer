@@ -1288,6 +1288,29 @@ class Gui:
         return {'calibration': self.wheel_calibration_text(), 'car': car, 'wheel': wheel,
                 'sensitivity': self.sensitivity_warning()}
 
+    def countersteer_one_to_one(self):
+        """(mapping, text) for the FFB tab's "1:1 up to" row. In the 'real' mapping the text is the computed 1:1 point: REAL_KNEE of the
+        usable limit, the user's override (usable limit setting) or else the one read off the stored calibration's torque curve, as a share
+        of the wheel's peak and in Nm; worked out here from the same inputs the engine has, so it needs no drive."""
+        mapping = self.model.get_countersteer_mapping()
+        if mapping != 'real':
+            return mapping, ''
+        usb_id = getattr(self.device, 'usb_id', None)
+        peak = wcal.stored_peak(self._wheel_peak_path(), usb_id) or wheel_torque.peak_nm(usb_id) or wheel_torque.DEFAULT_PEAK_NM
+        override = self.model.get_countersteer_limit()
+        entry = self._wheel_entry() if self.device is not None else None
+        result = entry.get('result') if isinstance(entry, dict) else None
+        if override:
+            limit, src = wheel_torque.usable_limit(override / 100.0), _("from your usable limit override")
+        else:
+            auto = wheel_torque.limit_from_result(dict(result, correction=bool(entry.get('use')))) if isinstance(result, dict) else None
+            limit, src = (auto, _("from the wheel calibration")) if auto is not None else (None, _("default: not calibrated"))
+        limit = wheel_torque.usable_limit(limit)
+        share = wheel_torque.REAL_KNEE * limit
+        text = _("{auto}{share:.0f} % ({nm:.2f} Nm), {src}").format(
+            auto='' if override else _("Auto: "), share=100.0 * share, nm=share * peak, src=src)
+        return mapping, text
+
     def countersteer_hand_force(self):
         """The FFB tab's hand-force line: the rim and car wheel the mapping uses now, each with its source, and the
         scale between them ('' before the engine reports). The game doesn't send the car's wheel size: never "detected"."""

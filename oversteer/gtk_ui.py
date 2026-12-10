@@ -1388,8 +1388,11 @@ class GtkUi:
         knee.set_size_request(160, -1)
         knee.connect('value-changed', lambda w: self.controller.model.set_countersteer_knee(int(w.get_value())))
         self.countersteer_knee = knee
+        # 'knee' and 'classic' mappings: the slider; 'real' (the default): the computed 1:1 point as a line (_show_one_to_one)
+        self.countersteer_one_to_one = self._status_label()
+        self._knee_box = self._response_row(knee)
         self._dependent_rows.append(self._setting_row(
-            _("1:1 up to"), None, _(self.COUNTERSTEER_KNEE_TOOLTIP), (self._response_row(knee),)))
+            _("1:1 up to"), None, _(self.COUNTERSTEER_KNEE_TOOLTIP), (self._knee_box,), self.countersteer_one_to_one))
         steering.add(self._dependent_rows[-1])
         cut = self._response_scale(15, 120, 5)
         cut.set_size_request(160, -1)
@@ -1661,6 +1664,18 @@ class GtkUi:
             return
         if int(self.countersteer_strength.get_value()) != int(value):
             self.countersteer_strength.set_value(int(value))
+
+    def _show_one_to_one(self):
+        """The "1:1 up to" row: in the 'real' mapping the computed point (Auto: N % (N.NN Nm), from the wheel calibration or the usable limit
+        override), the knee slider only in 'knee' and 'classic'. Called from the poll, so a calibration or an override shows at once."""
+        if not hasattr(self, 'countersteer_one_to_one'):
+            return
+        mapping, text = self.controller.countersteer_one_to_one()
+        real = mapping == 'real'
+        self._knee_box.set_visible(not real)
+        self.countersteer_one_to_one.set_visible(real)
+        if real and self.countersteer_one_to_one.get_text() != text:
+            self.countersteer_one_to_one.set_text(text)
 
     def set_countersteer_knee(self, value):
         """The "1:1 up to" share, 30..60 (None where the driver has no replace mode)."""
@@ -2171,6 +2186,7 @@ class GtkUi:
             if self.countersteer_hand_force.get_text() != text:
                 self.countersteer_hand_force.set_text(text)
         self._show_countersteer_delay()
+        self._show_one_to_one()
         warning = self.controller.sensitivity_warning()
         if self.sensitivity_note.get_text() != warning:
             self.sensitivity_note.set_text(warning)
