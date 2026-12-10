@@ -216,3 +216,29 @@ def test_a_sample_without_its_channel_holds_the_last_force_and_eases_it_out_inst
     torque[0] = 1.0
     rack._now = 2.0
     assert rack.force(object()) == good
+
+
+def test_the_usable_limit_is_the_torque_share_the_linearised_wheel_reaches_there_not_the_command():
+    knots = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+    curve = [0.0, 0.1, 0.2, 0.3, 0.5, 1.0]              # a motor that is soft early and steepens: the command's 0.7 is torque 0.4
+    soft = {'knots': knots, 'curve': [0.0, 0.1, 0.25, 0.4, 0.5, 0.52]}
+    soft['curve'] = [v / 0.52 for v in soft['curve']]
+    command = wt.limit_from_result({'knots': knots, 'curve': [0.0, 0.2, 0.4, 0.6, 0.65, 0.7]})         # (the same shape read as a linear then flat)
+    assert wt.limit_from_result(soft) < 0.92
+    assert wt.limit_from_result(soft) == pytest.approx(wt._interp(0.7, knots, soft['curve']), abs=0.2)
+    assert command is not None
+    # the engine reads it once per stored result
+    from oversteer import ffb_engine as fe
+    eng = fe.FfbEngine.__new__(fe.FfbEngine)
+    eng._limit_req, eng._limit_cache, eng._wheel_req = None, None, soft
+    first = eng.usable_limit()
+    calls = []
+    real = wt.limit_from_result
+    wt.limit_from_result = lambda r: calls.append(r) or real(r)
+    try:
+        assert eng.usable_limit() == first and eng.usable_limit() == first and not calls
+        eng._wheel_req = dict(soft)
+        eng.usable_limit()
+        assert len(calls) == 1
+    finally:
+        wt.limit_from_result = real

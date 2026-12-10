@@ -228,7 +228,9 @@ SLOPE_FALL = 0.70                        # the usable limit is where the torque 
 def limit_from_result(result):
     """The wheel's usable limit (share of its peak) from a stored calibration result's torque curve (`knots`: the command, `curve`: the
     relative torque, 1 at full command): where the local slope, read at the midpoints of the knot segments, falls under SLOPE_FALL of its
-    median over the 0.3..0.8 command range (linear between midpoints), clamped by usable_limit. None without a usable curve."""
+    median over the 0.3..0.8 command range (linear between midpoints), then as the relative torque the curve has there (the share the engine's
+    force must reach once the wheel's correction LUT has linearised command to torque: x = torque / full-scale torque), clamped by usable_limit.
+    None without a usable curve."""
     try:
         knots = [float(k) for k in result['knots']]
         curve = [float(v) for v in result['curve']]
@@ -249,10 +251,24 @@ def limit_from_result(result):
     for i in range(len(mids)):
         if mids[i] > 0.8 and slopes[i] < limit:
             if i == 0 or slopes[i - 1] <= slopes[i]:
-                return usable_limit(mids[i])
-            frac = (slopes[i - 1] - limit) / (slopes[i - 1] - slopes[i])
-            return usable_limit(mids[i - 1] + frac * (mids[i] - mids[i - 1]))
+                at = mids[i]
+            else:
+                frac = (slopes[i - 1] - limit) / (slopes[i - 1] - slopes[i])
+                at = mids[i - 1] + frac * (mids[i] - mids[i - 1])
+            full = curve[-1]
+            return usable_limit(_interp(at, knots, curve) / full if full > 0.0 else at)
     return TOP
+
+
+def _interp(x, xs, ys):
+    """Linear interpolation of ys at x over increasing xs (the ends held)."""
+    if x <= xs[0]:
+        return ys[0]
+    for i in range(1, len(xs)):
+        if x <= xs[i]:
+            span = xs[i] - xs[i - 1]
+            return ys[i - 1] + (ys[i] - ys[i - 1]) * ((x - xs[i - 1]) / span if span > 0.0 else 0.0)
+    return ys[-1]
 
 
 def pathway_of(result):
