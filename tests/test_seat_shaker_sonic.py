@@ -531,3 +531,19 @@ def test_a_tones_amplitude_never_steps_and_a_tone_let_go_fades_out_at_its_own_fr
     after = [(h, a) for h, a in zip(hzs[400:], amps[400:]) if a > 0.01]
     assert after and all(abs(h - 230.0) < 3.0 for h, _a in after)                          # the tail is the tone itself
     assert len(after) >= 2 and all(b <= a + 1e-9 for (_h, a), (_g, b) in zip(after, after[1:]))      # it goes out, it is not cut
+
+
+def test_the_amplitudes_sent_ramp_whatever_moves_them():
+    switch, pad = rig()
+    driver = dr.Driver(switch, pad)
+    t = np.arange(8000) / dr.RATE
+    hz = 40.0 * (300.0 / 40.0) ** (t / 8.0)                                     # a glide over both channels' edges, the sides' blend and the cap, with a pad tone on and off
+    x = np.array([0.5 * dr.unit_rms(f) for f in hz]) * math.sqrt(2.0) * np.sin(2.0 * np.pi * np.cumsum(hz) / dr.RATE)
+    x += 0.25 * dr.unit_rms(63.0) * math.sqrt(2.0) * np.sin(2.0 * np.pi * 63.0 * t) * (np.sin(2.0 * np.pi * 0.7 * t) > 0)
+    sent = []
+    for i in range(0, len(x), 5):
+        out = driver.feed(list(x[i:i + 5]))
+        sent.append([out[side][k] for side in ('left', 'right') for k in (1, 3)])
+    sent = np.array(sent)
+    assert sent.max() > 0.3 and np.abs(np.diff(sent, axis=0)).max() <= dr.OUT_RATE * 0.005 + 1e-9      # no pass moves an amplitude by more than the rate allows
+    assert (sent[:, 0] + sent[:, 1]).max() <= 1.0 + 1e-9 and (sent[:, 2] + sent[:, 3]).max() <= 1.0 + 1e-9     # an actuator's two channels within its range together

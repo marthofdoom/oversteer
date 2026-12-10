@@ -29,7 +29,8 @@ each at a point, flat in power). The Switch alone, or a pad alone, plays the who
 A PASS: the waveform through the crossover; the pad plays the felt level of its ways; the Switch's band is encoded as its two
 strongest components (`Analyser`), each a tone at its own frequency, with the band's felt level kept in them, at the amplitude
 level / sensitivity up to the linear range (the two channels of an actuator never over its range together, scaled alike). A
-tone's amplitude follows in SLEW_S and one let go fades at its own frequency (RELEASE_S): the encoder never steps. The level
+tone's amplitude follows in SLEW_S and one let go fades at its own frequency (RELEASE_S): the encoder never steps. The four
+amplitudes sent go through two one-poles each (OUT_TAU): nothing moves them in a step. The level
 times the rig's most is what is asked (`Driver.volume`: one line, its soft top the safety ceiling only).
 
 SAFETY. The hard rules are enforced on what the driver returns by the output stage it is run in (seat_shaker_process: the
@@ -64,7 +65,9 @@ SETTLE_S, STEADY_S = 0.04, 0.03              # s a tone is followed before its d
 PULL = 0.5                                   # the share of the frequency error read in one scan that is corrected in it
 LOW_ON = (41.0, 48.0)                        # Hz: the Switch's low tone plays from its lowest frequency, in full a little above (below: the pad's)
 HIGH_ON = (82.0, 96.0)                       # Hz: its high tone likewise
-SLEW_S = 0.010                               # s (63 %): a tone's amplitude follows what is asked of it, no step from one pass to the next
+SLEW_S = 0.002                               # s (63 %): a tone's amplitude follows what is asked of it (the output's smoothing below is what takes the steps out)
+OUT_TAU = 0.006                              # s: each of the four amplitudes sent goes through two one-poles of this (critically damped: no overshoot, 50 % in 10 ms)
+OUT_RATE = 28.0                              # per s: and moves at most this fast (full scale in 36 ms: no step over 0.14 in a 5 ms pass)
 RELEASE_S = 0.015                            # s: a tone that is let go (its place taken, or gone from the waveform) is faded out at its own frequency
 EDGE_DB = 10.0                               # dB under an emitter's most where its band ends: the crossover points
 BUTTERWORTH = (0.5412, 1.3066)               # the Q of a 4th-order Butterworth's two sections: low and high part's POWERS add up to the whole (the emitters' phases are not locked)
@@ -498,6 +501,8 @@ class Driver:
             self._outer = (_Level(rate), _Level(rate))           # the felt level under the band, and over it
         self._whole = _Level(rate)                               # the pad alone: the whole waveform's
         self.last = {}
+        self._sent = ([0.0] * 4, [0.0] * 4)                     # the Switch's four amplitudes (left low, left high, right low, right high): the two one-poles' states
+        self._sent_hz = [0.0, 0.0]                               # the frequency each channel was sent last
         self._voices = [{'hz': 0.0, 'amp': 0.0, 'w': (0.0, 0.0), 'felt': 0.0, 'from': 0.0} for _ in (0, 1)]      # what each of the Switch's two bands plays now
 
     @property
@@ -655,7 +660,20 @@ class Driver:
             (hz_l, a_l, w_l, _fl), (hz_h, a_h, w_h, _fh) = sides
             if a_l + a_h > 1.0:                                  # (the two channels of an actuator never over its range together: both scaled alike)
                 a_l, a_h = a_l / (a_l + a_h), a_h / (a_l + a_h)
-            left, right = (hz_l, a_l * w_l[0], hz_h, a_h * w_h[0]), (hz_l, a_l * w_l[1], hz_h, a_h * w_h[1])
+            # the four amplitudes sent, each through two one-poles: whatever moves them (a side's weight along the frequency, a
+            # channel's edge, the cap, the rescale over the range, a release) comes out as a ramp, never a step. The one-poles'
+            # outputs are convex mixes of what was asked, so an actuator's two channels stay within its range together
+            k = 1.0 - math.exp(-dt / OUT_TAU)
+            first, sent = self._sent
+            goal = (a_l * w_l[0], a_h * w_h[0], a_l * w_l[1], a_h * w_h[1])
+            first = [m + (g - m) * k for m, g in zip(first, goal)]
+            most = OUT_RATE * dt
+            sent = [y + min(max((m - y) * k, -most), most) for y, m in zip(sent, first)]
+            sent = [v if v > 1e-5 else 0.0 for v in sent]       # (a tail under any actuator's resolution is silence)
+            self._sent = (first, sent)
+            hz = self._sent_hz = [f if goal[slot] + goal[slot + 2] > 0.0 or sent[slot] + sent[slot + 2] <= 0.0 else was      # (a channel let go rings out at its own frequency)
+                                  for slot, (f, was) in enumerate(zip((hz_l, hz_h), self._sent_hz))]
+            left, right = (hz[0], sent[0], hz[1], sent[1]), (hz[0], sent[2], hz[1], sent[3])
         self.last = {'left': left, 'right': right, 'pad': math.sqrt(outer) * gain * strengths[0] if pad is not None else 0.0, 'target': target, 'level': level,
                      'unit': felt_mg(gain, REF_HZ), 'tones': tuple((t.hz, a) for t, a in zip(analyser.tones, asked)), 'switch': tuple(delivered)}
         return self.last

@@ -1113,8 +1113,12 @@ Sonic target is two layers with a WAVEFORM between them, like an audio system:
   - a pass is then only: waveform -> crossover -> emitters. The pad plays the felt level of its ways. The Switch's band is
     encoded as its two strongest components (a demodulator per tone, the frequency corrected by the demodulator's phase turning,
     a new tone found in a 48 ms window from which the followed ones are taken off), tones at their own frequencies with the
-    band's felt level kept in them; a tone's amplitude follows in 10 ms and a tone let go fades out at its own frequency in
-    15 ms. Noise is not told from tones, nothing is banned, and nothing is handed from one emitter to another by what plays.
+    band's felt level kept in them; a tone's amplitude follows in 2 ms and a tone let go fades out at its own frequency in
+    15 ms. The four amplitudes sent (each side's low and high channel) then go through two one-poles of 6 ms each and move at
+    most 28 per second (full scale in 36 ms), so whatever moves them (a side's weight along the frequency, a channel's edge, the
+    cap, the two channels scaled under the actuator's range, a release) comes out as a ramp, and a channel let go rings out at
+    its own frequency. On a 40 to 300 Hz glide at 0.5 beside a pad tone switching on and off no 5 ms pass moves one by more than
+    0.14 (0.37 before); a tone's onset reaches half of its level in 20 to 25 ms. Noise is not told from tones, nothing is banned, and nothing is handed from one emitter to another by what plays.
     The level times the rig's most is what is asked; the soft top over 0.8 of full scale is the safety ceiling only.
   What an emitter cannot do in its band (the Switch's linear range is about half of full scale from 110 to 150 Hz) is not made
   up elsewhere: there the Switch plays at its linear range and the rest is not played. The
