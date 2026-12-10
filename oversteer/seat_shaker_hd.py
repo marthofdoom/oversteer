@@ -80,7 +80,7 @@ WEAK_FADE_STEP = 0.2                         # the share of a tone's amplitude i
 WEAK_TAIL_STEP = 0.05                        # the amplitude an ended weak event's tone loses per packet
 WEAK_YIELD = 0.15                            # the share of its amplitude the engine gives up at most to a WEAK event (scaled by the event's strength), under the strong yield's continuous blend
 CARRIER_YIELD = 0.40            # the most of the engine a weak event's carrier takes (a choice; the same ratios as at 0.5 on the RBR capture, under the strong events' 1 - ENGINE_KEEP = 0.65)
-WEAK_STEP = 0.05                # the most the room a weak event takes from the engine moves a pass in mid-event (more where the event's own amplitude rises faster)
+WEAK_STEP = 0.05                # the most the room a weak event takes from the engine moves a 20 ms packet in mid-event (more where the event's own amplitude rises faster)
 CARRIER_FELT = 0.75             # the share of a weak event's felt level over its floor that the carrier is given room for beyond WEAK_YIELD (a choice; half is a ratio of 0.5 at the edge)
 ENGINE_KEEP = 0.35                           # the share of its amplitude the engine keeps under the strongest event: an event takes over by its strength, the engine stays felt (no cutout)
 PAD_GAIN_MAX = 1.5                           # the most the engine's gain into the pad's low path is raised to keep what the Switch cannot reach (pad_engine_gain)
@@ -724,7 +724,7 @@ class HdMapper:
 
     def reset_weak(self):
         """The weak events' state to rest: the room each actuator's engine has yielded to them (`_weak_room`, with the event's own amplitude the last pass: how fast it may rise) and the tone state (`_wk`)."""
-        self._weak_room, self._weak_ev, self._weak_new = [0.0, 0.0], [0.0, 0.0], False
+        self._weak_room, self._weak_ev, self._weak_new, self._weak_last = [0.0, 0.0], [0.0, 0.0], False, None
         self._wk = {'active': False, 'now': None, 'carrier': RESONANCE[0], 'mode': 'hf', 'tone': ['hf', 'hf'], 'fade': [1.0, 1.0], 'tail': [], 'last': []}      # a weak event's tone state (_weak_sides)
 
     def _carrier_room(self, budget, want):
@@ -946,14 +946,16 @@ class HdMapper:
         targets = [min(need, (1.0 - ENGINE_KEEP) * w) * strong_w for need, w in zip(needs, wants)]
         # a weak event takes what it needs of the engine (at most WEAK_YIELD of it, its carrier more: _carrier_room): at once on the pass its event starts (the room is there with its first
         # pulse), then it rises by at most max(WEAK_STEP, the event's own rise this pass) and falls by at most WEAK_STEP a pass: no step of the engine in mid-event
+        step = WEAK_STEP * (1.0 if self._weak_last is None else min(max(now - self._weak_last, 0.0), 0.1) / CARRIER_STEP_S)      # (WEAK_STEP is per 20 ms packet: the mapper is called every 5 ms and on socket data)
+        self._weak_last = now
         weak_yields = []
         for i, (need, w, b, ev) in enumerate(zip(needs, wants, budget, (ev_left, ev_right))):
             goal = min(need, max(WEAK_YIELD * w, min(self._carrier_room(b, w) if strong_w <= 0.0 else 0.0, CARRIER_YIELD * w)))
             now_room = self._weak_room[i]
             if goal > now_room:
-                now_room = goal if self._weak_new else min(goal, now_room + max(WEAK_STEP, ev - self._weak_ev[i]))
+                now_room = goal if self._weak_new else min(goal, now_room + max(step, ev - self._weak_ev[i]))
             else:
-                now_room = max(goal, now_room - WEAK_STEP)
+                now_room = max(goal, now_room - step)
             self._weak_room[i], self._weak_ev[i] = now_room, ev
             weak_yields.append(now_room)
         yields = [min(max(f.step(now, y), wy), (1.0 - ENGINE_KEEP) * w) for f, y, wy, w in zip(self.follow, targets, weak_yields, wants)]      # (never over the floor, even where the want falls faster than the follower releases)

@@ -862,3 +862,20 @@ def test_a_weak_event_of_varying_level_steps_the_engine_by_at_most_a_step_but_on
             rise = max(h - ph for h, ph in zip(high, prev[1]))                                  # (the event's own rise this packet: the yield may follow it)
             assert max(abs(a - b) for a, b in zip(low, prev[0])) <= max(hd.WEAK_STEP, rise) + 1e-9, (k, low, prev)
         prev = (low, high)
+
+
+def test_the_weak_yield_steps_per_20_ms_whatever_the_call_rate():
+    rng = random.Random(11)
+    levels = [rng.uniform(0.05, 0.25) for _ in range(100)]
+    m = mapper()
+    m._rand = lambda: 0.1
+    m.floors = _MEASURED
+    lows, highs = [], []
+    for j in range(400):                                                                  # calls every 5 ms, the live rate
+        k = j // 4
+        left, _right = m.bands(parts(7000.0, engine=1.0, slide=(levels[k] if 5 <= k < 80 else 0.0)), 0.005 * (j + 1), 'full')
+        lows.append(left[1] if left else 0.0)
+        highs.append(left[3] if left else 0.0)
+    for j in range(24, 400, 4):                                                           # (past the activation packet)
+        rise = max(highs[j] - highs[j - 4], 0.0)
+        assert abs(lows[j] - lows[j - 4]) <= max(hd.WEAK_STEP, rise) + 1e-9, (j, lows[j], lows[j - 4])
