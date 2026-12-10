@@ -15,7 +15,7 @@ RESEARCH = dict(DEFAULT, gear_flip=15)           # the 2026-11-04 research's fli
 @pytest.fixture
 def research(monkeypatch):
     """The research's band (8 %) and rate (3.3 FS/s at level 61) the gear tests below were written against; the defaults since
-    2026-12-09 are a flip of 6 %, a band of 4 % and 7.5 FS/s."""
+    2026-12-09 are a flip of 10 %, a band of 4 % and 7.5 FS/s."""
     monkeypatch.setattr(fg, 'BAND', 0.08)
     monkeypatch.setattr(fg, 'RATE', 3.3)
 
@@ -24,7 +24,7 @@ def test_the_new_defaults_stay_far_under_the_soft_limit_even_at_the_strongest_le
     for game in fd.SOURCE_MS:
         assert fd.estimated_total_ms(game, dict(DEFAULT, gear_level=100), GEAR) < fd.DELAY_SOFT_MS
         assert fd.soft_level(game, DEFAULT, GEAR) is None
-    assert fd.gear_ms(DEFAULT, GEAR) < 2.0
+    assert fd.gear_ms(DEFAULT, GEAR) < 3.0
 
 
 @pytest.mark.parametrize('game,expect', [('rbr', 2.0 + 5.0), ('acr', 3.0 + 5.0), ('beamng', 3.0 + 5.0),
