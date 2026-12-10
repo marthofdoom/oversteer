@@ -3,6 +3,7 @@
 Two layers, like an audio system, with the WAVEFORM as the only thing between them:
 
   the sound source (here, `Source`)       telemetry -> the waveform a bass shaker under the seat would play; knows no controller
+  the compressor (here, `Compressor`)     the waveform's dynamic range fitted into the rig's usable range; knows neither
   the speaker driver (seat_shaker_driver) any waveform -> the emitters, as faithfully as the hardware allows; knows no car
 
 The waveform is seat_shaker_driver's: seat acceleration in units of the full scale, equalised so that equal levels feel equal at
@@ -48,6 +49,7 @@ ATTACK_S, RELEASE_S = 0.010, 0.040           # s: a level's rise and fall (on to
 PARTIALS = ((-3, 0.125), (-2, 0.25), (-1, 0.5), (0, 1.0), (1, 0.4))      # (octaves from the part's frequency, share) before the band's weight
 NOISE_BAND = (30.0, 130.0)                   # Hz: the band noise of a slide and of the road
 TONE_PARTS = ('engine', 'spin', 'lock', 'abs')
+BANDS = 1                                    # the compressor's bands (Compressor)
 NOISE_PARTS = ('slide', 'road')
 
 
@@ -146,13 +148,84 @@ class Source:
         return out
 
 
+class Compressor:
+    """The stage between the source and the driver: the waveform's dynamic range fitted into the rig's usable range, as a mastering
+    compressor does. It knows neither cars nor controllers: it is given the rig's `threshold` (the feel threshold as a level of the
+    waveform, seat_shaker_driver.Driver.threshold; the range is from there to 1) and measures the content itself.
+
+    The detector is the RMS of the felt-weighted waveform (the driver's own weighting), rising in ATTACK_S, slower than an event's
+    onset, so a jolt or a lock-up punches through before the gain comes down, and falling in RELEASE_S, so the engine does not
+    pump. The curve, in dB: the quietest content played (`quiet`: the detector's low mark, followed down in QUIET_DOWN_S and up in
+    QUIET_UP_S, QUIET at first) arrives at the threshold (the makeup gain) and full scale at 1, so the ratio is the content's
+    range over the rig's, never under 1; a soft knee of KNEE_DB around the quiet level, and under it the gain is constant (a
+    fade goes out to silence, it is not held up). Content already over the threshold is left as it is.
+
+    `bands` 2 splits the waveform at SPLIT_HZ (Linkwitz-Riley, 24 dB per octave: the two add back flat) and compresses each with its own detector
+    and low mark: an event below does not then turn down an engine above. One band is the default: process(samples) -> samples."""
+
+    MEAN_S, ATTACK_S, RELEASE_S = 0.008, 0.02, 0.2      # (the mean square's own 8 ms and the attack's 20: about 25 ms to the gain coming down)
+    KNEE_DB = 6.0
+    QUIET, QUIET_DOWN_S, QUIET_UP_S, GATE = 0.12, 0.5, 30.0, 0.02
+    SPLIT_HZ = 100.0
+
+    def __init__(self, threshold, bands=1, rate=driver.RATE):
+        self.threshold, self.rate, self.bands = threshold, rate, bands
+        self._split = [[ss._Biquad(self.SPLIT_HZ, rate, high) for _ in range(2)] for high in (False, True)]      # Linkwitz-Riley, 4th order: low, high
+        self._state = [{'weigh': driver.Weighting(), 'power': 0.0, 'mean': 0.0, 'quiet': self.QUIET, 'gain': None} for _ in range(bands)]
+        self.gain = [1.0] * bands                        # each band's gain now (for the reports)
+
+    def curve(self, level, quiet):
+        """The level out for a detector `level`, with the content's low mark `quiet` (both of full scale)."""
+        if level <= 0.0:
+            return 0.0
+        floor = max(self.threshold, quiet)               # (content over the threshold already: no makeup, no ratio)
+        span = -20.0 * math.log10(quiet)
+        ratio = max(span / max(-20.0 * math.log10(floor), 1e-6), 1.0) if span > 0.0 else 1.0
+        over, knee = 20.0 * math.log10(level / quiet), self.KNEE_DB
+        if over >= 0.5 * knee:
+            over /= ratio
+        elif over > -0.5 * knee:
+            over += (1.0 / ratio - 1.0) * (over + 0.5 * knee) ** 2 / (2.0 * knee)
+        return floor * 10.0 ** (over / 20.0)
+
+    def _band(self, state, samples, index):
+        dt = 1.0 / self.rate
+        ka, kr = 1.0 - math.exp(-dt / self.ATTACK_S), 1.0 - math.exp(-dt / self.RELEASE_S)
+        km = 1.0 - math.exp(-dt / self.MEAN_S)
+        weigh, power, mean, unit = state['weigh'].step, state['power'], state['mean'], driver.felt_weight(0.0)
+        for x in samples:
+            f = weigh(x) * unit
+            mean += (f * f - mean) * km                    # the mean square first (a rise-and-fall follower on the squares themselves would read a tone's crests)
+            now = math.sqrt(mean)
+            power += (now - power) * (ka if now > power else kr)      # (the rise and fall are the LEVEL's: a fall of the squares would take twice as long)
+        state['power'], state['mean'] = power, mean
+        level, span = power, len(samples) * dt
+        if level > self.GATE:                             # the content's low mark: down soon, up slowly, and hardly moved by what is far over it (an event is not the quietest content)
+            tc = self.QUIET_DOWN_S if level < state['quiet'] else self.QUIET_UP_S * (1.0 if level < 2.0 * state['quiet'] else 10.0)
+            state['quiet'] += (level - state['quiet']) * (1.0 - math.exp(-span / tc))
+        goal = self.curve(level, state['quiet']) / level if level > 1e-6 else (state['gain'] or 1.0)
+        start = state['gain'] if state['gain'] is not None else goal
+        state['gain'] = self.gain[index] = goal
+        n = len(samples)
+        return [x * (start + (goal - start) * (i + 1) / n) for i, x in enumerate(samples)]
+
+    def process(self, samples):
+        if self.bands == 1:
+            return self._band(self._state[0], samples, 0)
+        (l1, l2), (h1, h2) = self._split
+        a = self._band(self._state[0], [l2(l1(x)) for x in samples], 0)
+        b = self._band(self._state[1], [h2(h1(x)) for x in samples], 1)
+        return [x + y for x, y in zip(a, b)]
+
+
 class System:
-    """Sonic target for the process: a Source into a Driver. `law`: the Switch's EngineLaw (None: no Switch plays); `pad`: the
+    """Sonic target for the process: a Source through a Compressor into a Driver. `law`: the Switch's EngineLaw (None: no Switch plays); `pad`: the
     pad's PadModel (None: no pad plays); `fit`: a SwitchModel fit from the speaker suite's record."""
 
     def __init__(self, law=None, pad=None, feel_mg=ss.FEEL_MG, fit=None):
         self.source = Source()
         self.driver = driver.Driver(driver.SwitchModel(law, fit) if law is not None else None, pad, feel_mg)
+        self.compressor = Compressor(self.driver.threshold, BANDS)
         self.pad = self.driver.pad
         self.on = {}                                             # pad id -> [strong, weak] playing
 
@@ -163,7 +236,7 @@ class System:
     def step(self, parts, n, split=ss.SPLIT_HZ, strengths=(1.0, 1.0)):
         """One pass of `n` samples: the driver's answer (seat_shaker_driver.Driver.feed)."""
         self.source.update(parts)
-        return self.driver.feed(self.source.render(n), split, strengths)
+        return self.driver.feed(self.compressor.process(self.source.render(n)), split, strengths)
 
     def magnitudes(self, pid, model=None, scale=1.0):
         """(strong, weak) of the pad `pid` for the last pass (`model`: its own PadModel where it is not the driver's; `scale`: its strength)."""

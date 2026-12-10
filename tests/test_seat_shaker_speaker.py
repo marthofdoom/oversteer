@@ -477,3 +477,23 @@ def test_fit_norm_from_the_command_line_stores_nothing(monkeypatch, tmp_path):
     monkeypatch.setattr(run, 'find', lambda *a, **k: pytest.fail("nothing is looked for"))
     assert run.main(['--speaker-fit-norm', seated, jug]) == 0
     assert 'JUG_TO_PERSON = ' in open(str(tmp_path / 'latest.log')).read()
+
+
+def test_a_block_whose_reading_fails_keeps_its_record_and_the_run_goes_on(tmp_path, monkeypatch):
+    real, calls, saved, real_save = sp.read_block, [], [], sp._save
+
+    def read(got, t_rest, plan, played_, out=print):
+        calls.append(1)
+        if len(calls) == 1:
+            raise KeyError('boom')                         # (not one of the errors a trial's own reading catches)
+        return real(got, t_rest, plan, played_, out)
+    monkeypatch.setattr(sp, 'read_block', read)
+    monkeypatch.setattr(sp, '_save', lambda path, raw, meta, out: (saved.append((len(raw), len(calls))), real_save(path, raw, meta, out)))
+    record = str(tmp_path / 'speaker.npz')
+    got = played(sections=('transfer',), record=record)
+    assert len(got.plan['blocks']) >= 2 and len(calls) == len(got.plan['blocks'])
+    assert any('reading it failed' in line and 'boom' in line for line in got.lines)
+    assert saved[0] == (1, 0)                              # the first block's raw record was on disk before anything read it
+    meta, raw = sp.load_record(record)
+    assert 'error' in meta['blocks'][0] and raw[0] is not None and all('error' not in b for b in meta['blocks'][1:])
+    assert len(got.readings) == len(got.plan['trials']) - len(got.plan['blocks'][0])

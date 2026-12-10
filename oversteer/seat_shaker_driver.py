@@ -14,9 +14,10 @@ WHAT THE DRIVER DOES, each pass:
 1. Reads the waveform (`Analyser`): its felt level now (the weighted signal's mean square, FAST_S), the two strongest tones in the
    Switch's range (a windowed spectrum every SCAN_S gives their frequencies, a demodulator at each frequency its level within
    one or two periods). Tones are what the Switch can play; everything else is level.
-2. ONE limiter (`Driver.volume`): the felt level asked (0..1 of full scale) becomes what the rig is to deliver (mm/s), on one line
-   from the feel threshold to the rig's most with a soft top, and everything in the waveform is scaled by that ONE factor: the
-   proportions inside the mix are kept, and what the weakest emitter cannot do never changes another's share.
+2. ONE factor (`Driver.volume`): the felt level asked (0..1 of full scale) times the rig's most is what the rig is to deliver
+   (mm/s), and everything in the waveform is scaled by that one factor: the proportions inside the mix are kept, and what the
+   weakest emitter cannot do never changes another's share. Its soft top is only a safety ceiling; fitting a content's dynamic
+   range into the rig's (the feel threshold, `Driver.threshold`, up to 1) is a stage before the driver, not the driver's.
 3. Solves the drive. The Switch plays the tones, each at its own frequency (the low tone the stronger, with the pitch kept on
    the tone that had it): a tone is played at the amplitude that delivers its whole level (1:1) where the actuator reaches it; where it does not, it
    takes REACH times the share of the range that its level is of the full scale (so its level still shows), and the two
@@ -41,20 +42,23 @@ from . import seat_shaker as ss
 RATE = ss.RATE                               # Hz of the waveform
 REF_HZ = ss.PAD_EVENT_HZ                     # Hz: where full scale is an RMS of 1 (the waveform's unit)
 BAND = (20.0, 200.0)                         # Hz: the band reproduced as a waveform; above it level only
-FLOOR = 1.0                                  # the share of the feel threshold the line starts at (1: whatever plays is felt; 0: the waveform's proportions exactly, down into what is not felt)
-ONSET = 0.02                                 # the level (of full scale) by which the feel threshold is reached (it fades in, never a step)
 SOFT_TOP = 0.8                               # the line holds to this share of full scale, a tanh rounds the rest (a source over its scale never clips hard)
 FAST_S = 0.025                               # s: the felt level's time constant (two periods of the band's bottom would be 0.1 s: the low end's level ripples a little instead)
-SCAN_S = 0.010                               # s between two spectra (the tones' frequencies)
-WINDOW = 96                                  # samples of a spectrum's window (Hann; its main lobe is 42 Hz wide; longer finds a new tone later)
+SCAN_S = 0.005                               # s between two looks at the tones (every pass)
+WINDOW = 48                                  # samples of the window a NEW tone is looked for in (Hann; short, so that one shows soon: its frequency is then the follower's to correct)
+PAD = 512                                    # the spectrum's length (the window padded: lines 2 Hz apart)
 TONE_HZ = (41.0, 450.0)                      # Hz: where a tone is looked for (the Switch's bottom, the waveform's top)
-TONE_APART = 32.0                            # Hz: two tones are at least this far apart
-TONE_MIN = 0.12                              # a second tone counts from this share of the first's felt level
-TONE_SIDELOBE = 0.06                         # and from this share of its amplitude (the window's own sidelobes are under 0.03)
-TONE_LOST_S = 0.06                           # s without its peak after which a tone is let go
-TONAL = 4.0                                  # a tone stands this far over the spectrum around it (band noise does not: it is level, never a tone)
-TONAL_SPAN = 80.0                            # Hz to each side that "around it" is
-TONE_FOLLOW = 0.25                           # octaves: a peak this near a tone's frequency is the same tone moving (its phase goes on)
+TONE_APART = 32.0                            # Hz: a new tone is at least this far from one followed
+TONE_MIN = 0.12                              # a new tone counts from this share of the strongest followed (felt level times how well it is reached)
+TONE_LOST_S = 0.06                           # s under half of that after which a tone is let go
+REPLACE = 1.5                                # with both tones followed, a new one takes the weaker's place where it is this many times it
+PULL_NEAR, PULL_NEAR_HZ = 0.1, 3.0           # and the share once the error read is under PULL_NEAR_HZ
+SETTLE_S, STEADY_S = 0.04, 0.03              # s a tone is followed before its demodulator narrows; the narrow one's time constant
+PULL = 0.5                                   # the share of the frequency error read in one scan that is corrected in it
+JITTER_HZ = 9.0                              # Hz: a tone whose frequency reads this unsteady is band noise, not a tone
+JITTER_K = 0.2                               # the smoothing of that reading per scan
+JITTER_AFTER_S = 0.06                        # s a tone is followed before that is judged
+BAN_S, BAN_HZ = 0.25, 20.0                   # s and Hz around it that a place let go as noise is left alone
 REACH = 2.0                                  # a tone's share of the actuator's range over its share of the full scale: at half the full scale it may use the whole range to reach its level
 LOW_ON = (41.0, 48.0)                        # Hz: the Switch's low tone plays from its lowest frequency, in full a little above (below: the pad's)
 HIGH_ON = (82.0, 96.0)                       # Hz: its high tone likewise
@@ -253,18 +257,31 @@ class _Tone:
 
     def __init__(self):
         self.hz, self.phase, self.re, self.im, self.k = 0.0, 0.0, 0.0, 0.0, 0.0
-        self.mode, self.weights, self.lost = 'both', [1.0, 1.0], 0.0
+        self.mode, self.weights = 'both', [1.0, 1.0]
+        self.clear()
+
+    def clear(self):
+        self.hz = self.re = self.im = 0.0
+        self.angle, self.jitter, self.age, self.low = None, 0.0, 0.0, 0.0      # the demodulator's phase at the last scan; Hz its frequency reads unsteady by; s followed; s under the release level
 
     def tune(self, hz, rate, amplitude=None):
         """Follow `hz`; `amplitude` (the spectrum's, where the tone is a new one): the demodulator starts from it."""
         self.hz = hz
-        self.k = 1.0 - math.exp(-1.0 / (rate * min(max(2.0 / hz, 0.008), 0.03))) if hz > 0.0 else 0.0
+        # (a new tone is read within a period or two; one followed for SETTLE_S is read over STEADY_S, a narrower band: what else is in the stream, band noise most of all, then hardly moves its level or its frequency)
+        self.k = 1.0 - math.exp(-1.0 / (rate * (STEADY_S if amplitude is None and self.age >= SETTLE_S else min(max(1.5 / hz, 0.006), 0.03))))
         if amplitude is not None:
             self.re, self.im = 0.5 * amplitude, 0.0
+            self.angle, self.jitter, self.age, self.low = None, 0.0, 0.0, 0.0
 
     def level(self):
         """The tone's felt level, in units of full scale."""
         return 2.0 * math.hypot(self.re, self.im) * math.sqrt(0.5) / unit_rms(self.hz) if self.hz > 0.0 else 0.0
+
+    def wave(self, n, rate):
+        """The tone's last `n` samples as the demodulator holds it now (what is taken off the window to look for another tone)."""
+        import numpy as np
+        phase = self.phase - 2.0 * math.pi * self.hz / rate * np.arange(n - 1, -1, -1)
+        return 2.0 * (self.re * np.cos(phase) - self.im * np.sin(phase))
 
     def play(self, model, dt):
         self.mode = model.best(self.hz, self.mode)
@@ -276,18 +293,23 @@ class _Tone:
 
 class Analyser:
     """What the driver reads of the waveform (the module text, 1): `level` (felt, of full scale) and two `tones`
-    (the low tone's, the high tone's)."""
+    (the low tone's, the high tone's). A tone is FOLLOWED, not found again each time: a demodulator at its frequency gives its level
+    within a period or two, and the turning of the demodulator's phase from scan to scan is how far the frequency is off, so the
+    frequency is corrected to well under 1 Hz without a long window. A NEW tone is looked for in a short window (WINDOW) from which
+    the tones followed are taken off first, so one shows within about 15 ms of starting. Band noise is level, never a tone: a
+    tone whose frequency reads unsteady (JITTER_HZ) is let go and its place left alone for BAN_S."""
 
     def __init__(self, rate=RATE):
         from .seat_shaker_hd import LOW_HZ, HIGH_HZ
         self.rate = rate
         self.ranges = (LOW_HZ, HIGH_HZ)
         self.buf = [0.0] * WINDOW
-        self.tones = (_Tone(), _Tone())
-        self._weighting, self._power, self._since = Weighting(), 0.0, 0.0
+        self.tones = [_Tone(), _Tone()]
+        self._weighting, self._power, self._since, self._clock = Weighting(), 0.0, 0.0, 0.0
         self._unit = felt_weight(0.0)                    # (the filter passes 0 Hz at 1: over its response at REF_HZ)
         self._kp = 1.0 - math.exp(-1.0 / (rate * FAST_S))
         self._window = None
+        self._bans = []                                  # (Hz, until): where a tone was let go as noise
         self.rank = None                                 # Hz -> 0..1: how well the emitters that play tones reach one there (the driver's; None: all alike)
 
     @property
@@ -301,6 +323,16 @@ class Analyser:
         for x in samples:
             f = weigh(x) * unit
             power += (f * f - power) * kp
+            if len(tones) == 2:                                  # (each demodulator reads the stream less the other tone as it is held: no cross-talk between two near tones)
+                a, b = tones
+                a.phase, b.phase = (a.phase + steps[0]) % tau, (b.phase + steps[1]) % tau
+                ca, sa, cb, sb = math.cos(a.phase), math.sin(a.phase), math.cos(b.phase), math.sin(b.phase)
+                xa, xb = x - 2.0 * (b.re * cb - b.im * sb), x - 2.0 * (a.re * ca - a.im * sa)
+                a.re += (xa * ca - a.re) * a.k
+                a.im += (-xa * sa - a.im) * a.k
+                b.re += (xb * cb - b.re) * b.k
+                b.im += (-xb * sb - b.im) * b.k
+                continue
             for t, w in zip(tones, steps):
                 t.phase = (t.phase + w) % tau
                 t.re += (x * math.cos(t.phase) - t.re) * t.k
@@ -308,72 +340,90 @@ class Analyser:
         self._power = power
         self.buf = (self.buf + list(samples))[-WINDOW:]
         self._since += len(samples) / self.rate
+        self._clock += len(samples) / self.rate
         if self._since >= SCAN_S:
+            self._follow(self._since)
             self._since = 0.0
-            self._assign(self.peaks())
+            self._find()
 
-    def peaks(self):
-        """[(Hz, amplitude, felt level of full scale)]: the strongest tone in the window and a second at least TONE_APART off."""
+    def _ranked(self, tone):
+        return tone.level() * (self.rank(tone.hz) if self.rank is not None else 1.0) if tone.hz > 0.0 else 0.0
+
+    def _follow(self, dt):
+        """Each tone followed: its frequency corrected by the demodulator's turning, let go where it has faded or reads as noise."""
+        top = max(self._ranked(t) for t in self.tones)
+        for slot, tone in enumerate(self.tones):
+            if tone.hz <= 0.0:
+                continue
+            angle = math.atan2(tone.im, tone.re)
+            if tone.angle is not None and math.hypot(tone.re, tone.im) > 1e-9:
+                off = ((angle - tone.angle + math.pi) % (2.0 * math.pi) - math.pi) / (2.0 * math.pi * dt)       # Hz the tone is off the frequency followed
+                tone.jitter += (abs(off) - tone.jitter) * JITTER_K
+                lo, hi = self.ranges[slot]
+                pull = PULL if abs(off) > PULL_NEAR_HZ else PULL_NEAR      # (gently once it is near: the reading itself wobbles a little)
+                tone.tune(min(max(tone.hz + pull * off, max(lo, TONE_HZ[0])), min(hi, TONE_HZ[1])), self.rate)
+            tone.angle = angle
+            tone.age += dt
+            tone.low = tone.low + dt if self._ranked(tone) < max(0.004, 0.5 * TONE_MIN * top) else 0.0
+            if tone.age >= JITTER_AFTER_S and tone.jitter > JITTER_HZ:
+                self._bans.append((tone.hz, self._clock + BAN_S))
+                tone.clear()
+            elif tone.low >= TONE_LOST_S:
+                tone.clear()
+        a, b = self.tones
+        if a.hz > 0.0 and b.hz > 0.0 and abs(a.hz - b.hz) < 0.5 * TONE_APART:      # (two that ran into one tone)
+            (a if self._ranked(a) < self._ranked(b) else b).clear()
+        self._bans = [ban for ban in self._bans if ban[1] > self._clock]
+
+    def peak(self):
+        """(Hz, amplitude, ranked felt level) of the strongest tone in the window that is not followed yet, or None."""
         import numpy as np
         if self._window is None:
             self._window = np.hanning(WINDOW)
-            self._hz = np.fft.rfftfreq(4 * WINDOW, 1.0 / self.rate)
+            self._hz = np.fft.rfftfreq(PAD, 1.0 / self.rate)
             self._felt = np.array([1.0 / unit_rms(f) if TONE_HZ[0] <= f <= TONE_HZ[1] else 0.0 for f in self._hz])
             self._rank = np.array([self.rank(f) if self.rank is not None and w > 0.0 else 1.0 for f, w in zip(self._hz, self._felt)])
-        amp = np.abs(np.fft.rfft(np.asarray(self.buf) * self._window, 4 * WINDOW)) * 2.0 / self._window.sum()
-        true = amp * math.sqrt(0.5) * self._felt
-        level = true * self._rank                                # (the tones worth a slot: felt level times how well a tone there is reached)
-        out, first = [], 0.0                                     # (the first tone's ranked level: a second counts from TONE_MIN of it)
-        for _ in range(6):
-            i = int(np.argmax(level))
-            if len(out) == 2 or level[i] < (0.01 * float(self._rank[i]) if not out else max(0.01 * float(self._rank[i]), TONE_MIN * first)) or i == 0 or i + 1 >= len(level):
-                break
-            for _step in range(4):                               # (the tone's own crest: the weights lean the weighted one a bin or two)
-                if 1 < i < len(amp) - 2 and (amp[i - 1] > amp[i] or amp[i + 1] > amp[i]) and level[i] > 0.0:
-                    i += 1 if amp[i + 1] > amp[i - 1] else -1
-            a, b, c = amp[i - 1], amp[i], amp[i + 1]
-            near = (np.abs(self._hz - self._hz[i]) <= TONAL_SPAN) & (np.abs(self._hz - self._hz[i]) >= TONE_APART)
-            for taken in out:                                    # (a tone taken nearby is not this one's surroundings)
-                near &= np.abs(self._hz - taken[0]) >= 1.5 * TONE_APART
-            noise = float(np.median(amp[near])) if near.any() else 0.0          # (the median: another tone in the span is a few lines of it, band noise is all of it)
-            if not (b >= a and b >= c) or (out and amp[i] < TONE_SIDELOBE * out[0][1]) or amp[i] < TONAL * noise:
-                # (the skirt or a sidelobe of the tone already taken, or a crest of band noise: not a tone)
-                level[i] = 0.0
-                level = np.where(np.abs(self._hz - self._hz[i]) < 0.25 * TONE_APART, 0.0, level)
-                continue
-            shift = 0.5 * (a - c) / (a - 2.0 * b + c) if a - 2.0 * b + c < 0.0 else 0.0
-            hz = float(self._hz[i] + shift * (self._hz[1] - self._hz[0]))
-            first = first or float(level[i])
-            out.append((hz, float(amp[i]), float(true[i])))
-            level = np.where(np.abs(self._hz - hz) < TONE_APART, 0.0, level)
-        return out
+        rest = np.asarray(self.buf)
+        for tone in self.tones:
+            if tone.hz > 0.0:
+                rest = rest - tone.wave(WINDOW, self.rate)
+        amp = np.abs(np.fft.rfft(rest * self._window, PAD)) * 2.0 / self._window.sum()
+        level = amp * math.sqrt(0.5) * self._felt * self._rank       # (the tones worth a slot: felt level times how well a tone there is reached)
+        for hz, apart in [(t.hz, TONE_APART) for t in self.tones if t.hz > 0.0] + [(ban[0], BAN_HZ) for ban in self._bans]:
+            level = np.where(np.abs(self._hz - hz) < apart, 0.0, level)
+        i = int(np.argmax(level))
+        for _step in range(16):                                  # (the tone's own crest: the weights lean the weighted one some lines off it)
+            if 1 < i < len(amp) - 2 and (amp[i - 1] > amp[i] or amp[i + 1] > amp[i]) and level[i] > 0.0:
+                i += 1 if amp[i + 1] > amp[i - 1] else -1
+        if not 0 < i < len(amp) - 1 or level[i] <= 0.0:
+            return None
+        a, b, c = amp[i - 1], amp[i], amp[i + 1]
+        if not (b >= a and b >= c):
+            return None
+        shift = 0.5 * (a - c) / (a - 2.0 * b + c) if a - 2.0 * b + c < 0.0 else 0.0
+        return float(self._hz[i] + shift * (self._hz[1] - self._hz[0])), float(b), float(level[i])
 
-    def _assign(self, peaks):
-        """Each peak to a tone: the one that follows it already, else the free one; a tone under the high tone's range is the low tone's."""
-        tones, ranges = self.tones, self.ranges
-
-        def cost(tone, hz):
-            return abs(math.log2(hz / tone.hz)) if tone.hz > 0.0 else 1.0 + tone.level()
-
-        def fits(slot, hz):
-            return ranges[slot][0] <= hz <= ranges[slot][1]
-        orders = [o for o in ((0, 1), (1, 0)) if all(fits(slot, peak[0]) for slot, peak in zip(o, peaks))]
-        for tone in tones:
-            tone.lost += SCAN_S
-        if not peaks or not orders:
-            peaks, orders = [], [(0, 1)]
-        order = min(orders, key=lambda o: sum(cost(tones[slot], peak[0]) for slot, peak in zip(o, peaks)))
-        taken = set()
-        for slot, (hz, amp, _felt) in zip(order, peaks):
-            tone = tones[slot]
-            same = tone.hz > 0.0 and abs(math.log2(hz / tone.hz)) <= TONE_FOLLOW
-            tone.tune(hz, self.rate, None if same else amp)
-            tone.lost = 0.0
-            taken.add(slot)
-        for slot, tone in enumerate(tones):                # (a tone left without a peak next to the other's frequency would play the same tone twice)
-            other = tones[1 - slot]
-            if slot not in taken and tone.hz > 0.0 and (tone.lost >= TONE_LOST_S or (other.hz > 0.0 and abs(tone.hz - other.hz) < TONE_APART)):
-                tone.hz = tone.re = tone.im = 0.0
+    def _find(self):
+        """A new tone taken up: in a free tone, else in place of the weaker one followed where it is REPLACE times that one."""
+        found = self.peak()
+        if found is None:
+            return
+        hz, amp, ranked = found
+        tones = self.tones
+        held = [self._ranked(t) for t in tones]
+        if ranked < max(0.01 * (self.rank(hz) if self.rank is not None else 1.0), TONE_MIN * max(held)):
+            return
+        fits = [slot for slot in (0, 1) if self.ranges[slot][0] <= hz <= self.ranges[slot][1]]
+        free = [slot for slot in fits if tones[slot].hz <= 0.0]
+        if not free and fits == [0] and tones[1].hz <= 0.0 and tones[0].hz >= self.ranges[1][0]:      # (the low tone's place made free: what it follows fits the high tone too)
+            tones[0], tones[1] = tones[1], tones[0]
+            free = [0]
+        if not free:
+            slot = min(fits, key=lambda i: held[i]) if fits else None
+            if slot is None or ranked < REPLACE * held[slot]:
+                return
+            free = [slot]
+        tones[free[0]].tune(hz, self.rate, amp)
 
 
 class Driver:
@@ -406,16 +456,20 @@ class Driver:
         mode = self.switch.best(hz)
         return felt(self.switch.delivered(hz, MODES[mode]) * self.switch.cap(hz, MODES[mode]), hz)
 
+    @property
+    def threshold(self):
+        """The feel threshold as a level of the waveform (of full scale): what a stage before the driver (seat_shaker_sonic.Compressor)
+        brings the quietest content up to. The rig's usable range is from here to 1."""
+        return min(felt(self.feel_mg, REF_HZ) / self.capacity, 0.5) if self.capacity > 0.0 else 0.0
+
     def volume(self, level):
-        """The felt level (mm/s) the rig is to deliver for a waveform of felt `level` (of full scale): the feel threshold (reached by
-        ONSET, and only where the rig has range over it) to the rig's most, a line up to SOFT_TOP and a tanh over it."""
+        """The felt level (mm/s) the rig is to deliver for a waveform of felt `level` (of full scale): the level times the rig's most,
+        on a line up to SOFT_TOP, a tanh over it. This is only the SAFETY ceiling (a waveform over its scale is rounded, never
+        clipped, and nothing is ever asked over the rig's most): fitting the content's range into the rig's is the stage before."""
         if level <= 0.0:
             return 0.0
         top = 1.0 - SOFT_TOP
-        v = level if level <= SOFT_TOP else SOFT_TOP + top * math.tanh((level - SOFT_TOP) / top)
-        floor = felt(self.feel_mg, REF_HZ)
-        floor = FLOOR * floor * _sat(v / ONSET) if self.capacity > 2.0 * floor else 0.0
-        return floor + (self.capacity - floor) * v
+        return self.capacity * (level if level <= SOFT_TOP else SOFT_TOP + top * math.tanh((level - SOFT_TOP) / top))
 
     def feed(self, samples, split=ss.SPLIT_HZ, strengths=(1.0, 1.0)):
         """One pass of the waveform (`samples` at the rate): {'left', 'right': the Switch's sides ((low Hz, amplitude, high Hz,

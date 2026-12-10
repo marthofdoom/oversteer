@@ -1111,12 +1111,21 @@ def speaker(rig, limit, out=print, detail=None, record=None, plan=None, **option
             raw.append(data)
             entry = {'t_rest': t_rest, 'played': played, 'started': list(started) if started else None, 'drives': drives}
             meta['blocks'].append(entry)
-            got = None if data is None else phone_module.prepare(data, None, [tuple(w) for w in drives], started, detail, strict=True)
-            if got is None:
+            if record:                                   # the raw record first: whatever the reading below does, what was played and recorded is on disk
+                _save(record, raw, meta, out)
+            try:
+                got = None if data is None else phone_module.prepare(data, None, [tuple(w) for w in drives], started, detail, strict=True)
+                block_read = None if got is None else read_block(got, t_rest, plan, played, detail)
+            except Exception as e:                       # (a reading that fails must not lose the blocks still to play: --reanalyse reads the kept record again)
+                got, block_read = False, None
+                entry['error'] = repr(e)
+                out("  block {} of {}: reading it failed ({!r}): its trials are not read (the record is kept)".format(k + 1, len(plan['blocks']), e))
+            if got is False:
+                pass
+            elif got is None:
                 entry['refused'] = True
                 out("  block {} of {}: the phone's record could not be aligned with what was played: its {} trials are not read (the record is kept)".format(k + 1, len(plan['blocks']), len(block)))
             else:
-                block_read = read_block(got, t_rest, plan, played, detail)
                 entry.update(noise_mg=block_read['noise_mg'], shift=block_read['shift'], rate=block_read['rate'])
                 readings += block_read['readings']
                 failed = sum(1 for r in block_read['readings'] if not r.get('ok'))

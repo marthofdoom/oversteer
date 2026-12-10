@@ -1075,7 +1075,7 @@ frequencies). Each system keeps its own engine and traction levels (`seat_shaker
 the app-wide store like the other shaker settings. Sonic target plays only where every open output has a model (a calibrated pad, a
 Switch with its seated sweep); elsewhere Motor driven plays and the log says why.
 
-Sonic target is two layers with a WAVEFORM between them, like an audio system:
+Sonic target is a chain of stages with a WAVEFORM between them, like an audio system:
 
 - **The sound source** (`seat_shaker_sonic.Source`) knows no controller. From the synth's parts (the telemetry's reading, shared with
   Motor driven) it renders the waveform a bass shaker under the seat would play: the engine's firing order at the true firing
@@ -1084,10 +1084,19 @@ Sonic target is two layers with a WAVEFORM between them, like an audio system:
   shaker's band is 20 to 200 Hz (second order at both ends); a part's level is what is IN the band, so as the firing order leaves
   the band its lower orders carry the level by the band's slope (no order is switched). Levels rise in 10 ms and fall in 40 ms.
   The module's text says per game which channel drives each part.
+- **The compressor** (`seat_shaker_sonic.Compressor`) knows neither. It fits the waveform's dynamic range into the rig's usable range
+  (the feel threshold up to the rig's most, both from the calibration) as a mastering compressor does: an RMS detector in felt
+  units, about 25 ms of attack (slower than an event's onset, so a jolt or a lock-up punches through before the gain comes down)
+  and 200 ms of release (so the engine does not pump); the quietest content, measured from the stream, arrives at the feel
+  threshold (the makeup gain) and full scale at the rig's most, so the ratio is the content's range over the rig's; a 6 dB soft
+  knee; under the quiet level the gain is constant, so a fade goes out to silence. `BANDS` 2 compresses below and above 100 Hz
+  apart.
 - **The speaker driver** (`seat_shaker_driver.Driver`) knows no car. It takes any waveform (seat acceleration in units of full scale,
   equalised so equal levels feel equal at every frequency) and drives the emitters to reproduce it: it reads the waveform's felt
-  level and its two strongest tones, applies ONE limiter to everything (the feel threshold to the rig's most on one line, a soft
-  top), plays the tones on the Switch at their own frequencies (1:1 in level where the actuator reaches it, else a share of its
+  level and follows its two strongest tones (a demodulator per tone, the frequency corrected by the demodulator's phase turning,
+  a new tone found in a 48 ms window from which the followed ones are taken off: half of a new tone's level within 20 to 35 ms,
+  the frequency within 0.1 Hz once settled; band noise is level and never takes a tone), scales everything by ONE factor (the
+  level times the rig's most; its soft top is only a safety ceiling), plays the tones on the Switch at their own frequencies (1:1 in level where the actuator reaches it, else a share of its
   range, both tones scaled alike; left and right are complex emitters, so where they cancel one plays alone, crossfaded) and gives
   what is then missing of the felt power to the pad's motors, which have no pitch to choose. A real bass shaker would be another
   backend of the same `feed(samples)` interface.
