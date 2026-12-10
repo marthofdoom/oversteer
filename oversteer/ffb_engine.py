@@ -2362,7 +2362,7 @@ class ForzaRack(RackForce):
     MOVING_ON = MIN_SPEED                # m/s to start ...
     MOVING_OFF = 0.3                     # ... and to stay
     YAW_GAP = 0.1                        # s: yaw-rate samples further apart than this give no rdot
-    YAW_PREDICT = 0.5                    # the share of the backward difference's half-packet lead that rdot carries to the newest packet (_track_yaw)
+    YAW_PREDICT = 0.0                    # the share of the backward difference's half-packet lead that rdot carries to the newest packet (_track_yaw)
     YAW_LAG_S = 0.11                     # s: the lag of the game's yaw rate behind its force (FH6, measured: see _yaw_lead), modelled first order
     LEAD_MEM_S = 20.0                    # s: the lead gain's regression memory
     LEAD_CORR = 0.5                      # the correlation under which the steer channel's lead is not used

@@ -616,6 +616,15 @@ def t_cross(ts, ys, level, after=0.1):
     return next(t for t, y in zip(ts, ys) if t >= after and y >= level) - after
 
 
+@pytest.fixture
+def fast_filter(monkeypatch):
+    """The OutputFilter's optional fast setting (attack 1.5, slew 0.3 FS per 10 ms on steady changes): shipped off, it bought 2 ms of FH6 lag for +0.003 of
+    15 Hz+ noise (2026-12-09 replay); these tests keep its mechanism honest."""
+    monkeypatch.setattr(fz.OutputFilter, 'ATTACK', 1.5)
+    monkeypatch.setattr(fz.OutputFilter, 'SLEW_FS', 0.3)
+
+
+@pytest.mark.usefixtures('fast_filter')
 def test_the_filter_step_has_no_overshoot_and_a_fast_attack_at_60():
     step = 0.1 * FULL
     flt, ts, ys = run_filter(60.0, step, seconds=0.5)
@@ -641,6 +650,7 @@ def test_the_filter_step_has_no_overshoot_and_a_fast_attack_at_60():
     assert sum(lag) / len(lag) == pytest.approx(0.0145, abs=0.003)
 
 
+@pytest.mark.usefixtures('fast_filter')
 def test_a_release_eases_slower_than_the_rise_that_came_with_it():
     step = 0.1 * FULL
     flt = fz.OutputFilter()
@@ -658,13 +668,14 @@ def test_a_release_eases_slower_than_the_rise_that_came_with_it():
     assert down > 1.4 * up                                          # the release keeps the corner of the symmetric filter
 
 
+@pytest.mark.usefixtures('fast_filter')
 def test_the_filter_slews_a_big_step_at_03_full_scale_per_10_ms():
     flt, ts, ys = run_filter(60.0, 1.0 * FULL, seconds=0.35)
     top = max(abs(b - a) / 0.001 for a, b in zip(ys, ys[1:]))
     assert top <= 0.3 * FULL / 0.010 * 1.001
     assert top > 0.27 * FULL / 0.010                                # and it does bind on a full-scale step (it was 0.15: 67 ms for one, now 33)
     flt, ts, ys = run_filter(60.0, 0.5 * FULL, seconds=0.35)
-    assert t_cross(ts, ys, 0.9 * 0.5 * FULL) < 0.020                # a 50 % step reaches 90 % in about 15 ms (30 ms with the old limit)
+    assert t_cross(ts, ys, 0.9 * 0.5 * FULL) < 0.026                # a 50 % step reaches 90 % in about 23 ms (the first packet interval at the old limit; 30 ms before)
 
 
 def warmed(hz, seconds=4.0):
@@ -679,6 +690,7 @@ def warmed(hz, seconds=4.0):
     return flt
 
 
+@pytest.mark.usefixtures('fast_filter')
 def test_the_corner_and_slew_follow_the_packet_rate_60_and_120():
     f60, f120 = warmed(60.0), warmed(120.0)
     for _ in range(40):                       # the rate is smoothed: it settles
@@ -1846,3 +1858,19 @@ def test_lock_radius_survives_a_pause_packet_without_a_car():
     paused = fsample(2.0, car=None)
     lock.target(paused, 1 / 60.0)
     assert lock.radius == radius
+
+
+@pytest.mark.usefixtures('fast_filter')
+def test_a_one_packet_jump_that_comes_back_is_slewed_at_the_old_limit(monkeypatch):
+    def run(xs):
+        flt = fz.OutputFilter()
+        out, t = [], 0.0
+        for x in xs:
+            for _ in range(17):                                   # (1 kHz ticks, one packet each 17 ms)
+                out.append(flt.step(t, x * fz.OutputFilter.FULL))
+                t += 0.001
+        return out
+    jump = [0.0] * 5 + [2.0] + [0.0] * 5
+    slow = max(run(jump))
+    monkeypatch.setattr(fz.OutputFilter, 'SLEW_SLOW_FS', fz.OutputFilter.SLEW_FS)         # (the old rule's reading of the same input: fast at once)
+    assert slow < 0.9 * max(run(jump))

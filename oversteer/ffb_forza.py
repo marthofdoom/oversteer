@@ -1199,10 +1199,12 @@ class OutputFilter:
     RATE_TAU = 0.5                       # s: the rate the corner follows is smoothed over this
     RATE_EVERY = 0.25                    # s between rate updates
     RATE_REF = 60.0                      # packets/s at which the slew is SLEW_FS per SLEW_S
-    SLEW_FS = 0.3                        # of full scale ...
-    SLEW_S = 0.010                       # ... per this long at RATE_REF
-    ATTACK = 1.5                         # the corner is this many times higher while a stage's input is larger in magnitude than its output (a
-                                         # rising force is not smoothed as a falling one: the staircase's rises come at once, its releases ease)
+    SLEW_FS = 0.15                       # of full scale ...
+    SLEW_S = 0.010                       # ... per this long at RATE_REF, while two packets in a row moved the input the same way (a step) ...
+    SLEW_SLOW_FS = 0.15                  # ... and this otherwise: a one-packet jump that comes back is noise, not a force step. Shipped equal
+                                         # (the rule is inert): SLEW_FS 0.3 with ATTACK 1.5 gave 2 ms less FH6 lag for +0.003 of 15 Hz+ noise
+    ATTACK = 1.0                         # the corner is this many times higher while a stage's input is larger in magnitude than its output (a
+                                         # rising force is not smoothed as a falling one: the staircase's rises come at once, its releases ease); 1.0: off
     ZETA_TAU = 0.6436                    # omega_c tau of a critically damped pair of lags (-3 dB where omega tau = 0.6436)
     GAP = 0.1                            # s between passes past which it starts again at the input
     FULL = 32767.0
@@ -1217,6 +1219,9 @@ class OutputFilter:
         self._rate_at = None
         self._y1 = self._y2 = self._out = None
         self._last = None
+        self._xa = None                  # the input's last value (a new packet when it changes) and the direction of its last two changes
+        self._dir = self._dir_prev = 0
+        self._xt = None
 
     def packet(self, t):
         a = self._arrivals
@@ -1243,16 +1248,19 @@ class OutputFilter:
         """The low-pass corner (Hz)."""
         return min(max(self.rate / self.FC_RATIO, self.FC_MIN), self.FC_MAX)
 
-    def slew(self):
-        """The most the output moves per second (ext_force units)."""
-        return self.SLEW_FS * self.full / self.SLEW_S * (self.rate / self.RATE_REF)
+    def slew(self, steady=True):
+        """The most the output moves per second (ext_force units): the fast limit while the input's last two changes went the same way
+        (`steady`), the old slow one otherwise."""
+        return (self.SLEW_FS if steady else self.SLEW_SLOW_FS) * self.full / self.SLEW_S * (self.rate / self.RATE_REF)
 
     def step(self, t, x):
         last, self._last = self._last, t
         if self._rate_at is None or t - self._rate_at >= self.RATE_EVERY or t < self._rate_at:
             self._update_rate(t)
         if self._out is None or last is None or not 0.0 <= t - last <= self.GAP:
-            self._y1 = self._y2 = self._out = x
+            self._y1 = self._y2 = self._out = self._xa = x
+            self._dir = self._dir_prev = 0
+            self._xt = t
             return x
         dt = t - last
         if dt <= 0.0:
@@ -1262,7 +1270,12 @@ class OutputFilter:
         fast = 1.0 - math.exp(-dt * self.ATTACK / tau)
         self._y1 += (fast if abs(x) > abs(self._y1) else a) * (x - self._y1)
         self._y2 += (fast if abs(self._y1) > abs(self._y2) else a) * (self._y1 - self._y2)
-        limit = self.slew() * dt
+        if x != self._xa:
+            self._dir_prev, self._dir = self._dir, (1 if x > self._xa else -1)
+            self._xa, self._xt = x, t
+        # (two changes the same way, or one that has held a packet interval: a step; an up and back down is not)
+        steady = self._dir != 0 and (self._dir == self._dir_prev or t - self._xt >= 1.0 / max(self.rate, 1.0))
+        limit = self.slew(steady) * dt
         self._out += min(max(self._y2 - self._out, -limit), limit)
         return self._out
 
