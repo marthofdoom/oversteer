@@ -1075,7 +1075,7 @@ frequencies). Each system keeps its own engine and traction levels (`seat_shaker
 the app-wide store like the other shaker settings. Sonic target plays only where every open output has a model (a calibrated pad, a
 Switch with its seated sweep); elsewhere Motor driven plays and the log says why.
 
-Sonic target is a chain of stages with a WAVEFORM between them, like an audio system:
+Sonic target is two layers with a WAVEFORM between them, like an audio system:
 
 - **The sound source** (`seat_shaker_sonic.Source`) knows no controller. From the synth's parts (the telemetry's reading, shared with
   Motor driven) it renders the waveform a bass shaker under the seat would play: the engine's firing order at the true firing
@@ -1084,18 +1084,20 @@ Sonic target is a chain of stages with a WAVEFORM between them, like an audio sy
   shaker's band is 20 to 200 Hz (second order at both ends); a part's level is what is IN the band, so as the firing order leaves
   the band its lower orders carry the level by the band's slope (no order is switched). Levels rise in 10 ms and fall in 40 ms.
   The module's text says per game which channel drives each part.
-- **The compressor** (`seat_shaker_sonic.Compressor`) knows neither. It sits at the driver's input and fits the waveform's dynamic
-  range into the rig's usable range (the feel threshold up to the rig's most per frequency, `Driver.range`) band by band, as a
-  perceptual coder treats a signal in sub-bands: ten third-octave bands from 20 to 200 Hz and one for all above, each with its
-  own RMS detector in felt units, its own curve and gain, about 25 ms of attack (slower than an event's onset, so a jolt or a
-  lock-up punches through before the gain comes down) and 200 ms of release. The quietest content, measured from the stream,
-  arrives at the feel threshold (the makeup gain) and a band's full scale at its top, so the ratio is the content's range over
-  the rig's; a 6 dB soft knee; under the quiet level the gain is constant, so a fade goes out to silence. The waveform is not
-  split: it passes with the gain the bands have in common, and each band's difference from that is added through the band's
-  filter (a parallel equaliser, the neighbours' overlap solved for), so with the gains alike the output is the waveform
-  itself, flat and not a sample late. An event turns an engine order down only where the two are in one band; content spread
-  over many bands (noise, a jolt) is read low in each and comes out louder than one band would make it, up to the driver's
-  ceiling.
+- **Each part compressed on its own, in the source** (`seat_shaker_sonic.Dynamics`, the user's decision of 2026-12-09). Every
+  part (the engine, each event kind, the road, the clunk, the surge) is compressed on ONE static curve in dB with a 6 dB soft
+  knee before the parts are rendered and summed: the quietest engine (the engine's own low mark before the rev limiter's cut,
+  followed down in 0.5 s and up in 30 s) arrives at the feel threshold (`Driver.threshold`, the makeup) and full scale at the
+  top of the driver's line (0.8), so the ratio is the content's range over the rig's (about 2 on the stored calibration and these drives);
+  under the knee the gain is the makeup alone, so a fade goes out to silence. Each part has its own detector (its level, 25 ms
+  attack, 200 ms release) and the gain multiplies the part's level as it is now: a clunk's decay or the ABS's pulses keep their
+  shape, an onset is played at the gain the part had before it (a transient kept), and nothing is shared, so an event never
+  turns the engine down. The waveform leaves the source mastered to the rig's range; the driver's soft top is the ceiling only.
+  Offline on three drives through the models (ACR 20261208-212822 180 to 300 s, RBR 20261207-183449 and FH6
+  20261105-204107 120 to 240 s) the engine beside an event is the engine alone (median 0.0 dB; p5 down to -1.4 dB, all of it
+  where the ceiling rounds an onset), the ceiling acts on 3 to 8 % of passes (median -0.1 dB, the worst -3.8 dB) and the
+  played contrast of events ranks with the telemetry's at 0.81 to 0.88. (The multiband compressor this replaced still ducked
+  the engine 2 to 7 dB, as the engine and events share bands.)
 - **The speaker driver** (`seat_shaker_driver.Driver`) knows no car and looks at nothing in the content: it is a speaker system that
   plays what it is sent. Its configuration is fixed when it is built, from the emitters' measured responses alone
   (`Driver.configuration`; `scripts/seat-shaker-driver-check.py` prints it):
@@ -1115,7 +1117,7 @@ Sonic target is a chain of stages with a WAVEFORM between them, like an audio sy
     15 ms. Noise is not told from tones, nothing is banned, and nothing is handed from one emitter to another by what plays.
     The level times the rig's most is what is asked; the soft top over 0.8 of full scale is the safety ceiling only.
   What an emitter cannot do in its band (the Switch's linear range is about half of full scale from 110 to 150 Hz) is not made
-  up elsewhere: `Driver.range` gives the compressor each band's top, so the content is fitted into it before it is played. The
+  up elsewhere: there the Switch plays at its linear range and the rest is not played. The
   user's crossover setting is Motor driven's; Sonic target's crossover is the configuration's. A real bass shaker would be
   another backend of the same `feed(samples)` interface.
 

@@ -13,8 +13,8 @@ equalises; the driver weighs what it is fed the same way, by a first-order low-p
 THE DRIVER IS A SPEAKER SYSTEM: it plays what it is sent. Nothing in it looks at what the content is; the only processing is
 what any audio chain has, the same for every input: the crossover network and each emitter's compensation (both fixed when the
 driver is built, from the emitters' measured responses alone: `Driver.configuration`), the encoding of a band onto what its
-emitter can represent, and a safety ceiling. (Fitting the content's dynamic range into the rig's is the stage before it:
-seat_shaker_sonic.Compressor, with `Driver.range` per frequency.)
+emitter can represent, and a safety ceiling. (Fitting the content's dynamic range into the rig's is the sound source's, each
+component on its own, before the mix: seat_shaker_sonic.Dynamics, with `Driver.threshold`.)
 
 THE EMITTERS, each a fixed mechanical description from the calibration or the speaker suite's fit:
   the Switch's two LRAs  `SwitchModel`: the sensitivity of the left and of the right at a frequency (mg per unit of amplitude) and
@@ -572,25 +572,14 @@ class Driver:
 
     @property
     def threshold(self):
-        """The feel threshold as a level of the waveform (of full scale): what a stage before the driver (seat_shaker_sonic.Compressor)
-        brings the quietest content up to. The rig's usable range is from here to 1."""
+        """The feel threshold as a level of the waveform (of full scale): what the sound source (seat_shaker_sonic.Dynamics) brings
+        the quietest engine up to. The rig's usable range is from here to 1."""
         return min(felt(self.feel_mg, REF_HZ) / self.capacity, 0.5) if self.capacity > 0.0 else 0.0
-
-    def range(self, hz):
-        """(threshold, top): the rig's usable range for content at `hz`, as levels of the waveform. The threshold is the feel
-        threshold; the top is where the line of `volume` ends, times what the emitters that cover `hz` deliver of a full-scale
-        tone there: the pad's share whole (it plays the level of whatever is in its band), the Switch's up to its linear range
-        (never under twice the threshold)."""
-        if self.capacity <= 0.0:
-            return self.threshold, 1.0
-        pad, switch = self.shares(hz)
-        reach = math.hypot(pad, min(switch, self._reach(hz) / self.capacity) if self.switch is not None else 0.0)
-        return self.threshold, max(SOFT_TOP * min(reach, 1.0), min(2.0 * self.threshold, 1.0))
 
     def volume(self, level):
         """The felt level (mm/s) the rig is to deliver for a waveform of felt `level` (of full scale): the level times the rig's most,
         on a line up to SOFT_TOP, a tanh over it. This is only the SAFETY ceiling (a waveform over its scale is rounded, never
-        clipped, and nothing is ever asked over the rig's most): fitting the content's range into the rig's is the stage before."""
+        clipped, and nothing is ever asked over the rig's most): fitting the content's range into the rig's is the source's."""
         if level <= 0.0:
             return 0.0
         top = 1.0 - SOFT_TOP

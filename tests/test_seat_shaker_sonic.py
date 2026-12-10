@@ -146,9 +146,6 @@ def test_with_a_pad_each_emitter_plays_its_band_and_the_level_is_reproduced():
     assert low[-1]['pad'] == pytest.approx(low[-1]['target'], rel=0.02) and max(drives[-1][0][1], drives[-1][0][3]) < 0.01     # one under it the pad's
     assert driver.shares(33.0) == (pytest.approx(1.0, abs=0.01), pytest.approx(0.0, abs=0.01))
     assert all(math.hypot(*driver.shares(hz)) == pytest.approx(1.0, abs=0.03) for hz in (20.0, 60.0, lo, 150.0, hi, 400.0))     # the ways' powers add up to the whole
-    # the range a stage before is to fit a band's content into: the pad's whole, the Switch's as far as its linear range goes
-    assert driver.range(33.0) == (driver.threshold, pytest.approx(dr.SOFT_TOP, rel=0.01))
-    assert driver.range(180.0)[1] < 0.8 * dr.SOFT_TOP and driver.range(180.0)[1] == pytest.approx(max(dr.SOFT_TOP * math.hypot(driver.shares(180.0)[0], driver._reach(180.0) / driver.capacity), 2.0 * driver.threshold), rel=0.01)
     over = play(tone(150.0, 0.9), switch, pad)[2][-1]
     assert max(over['left'][1] + over['left'][3], over['right'][1] + over['right'][3]) == pytest.approx(0.9, rel=0.01)          # over its linear range: held there, not handed elsewhere
     rows = driver.configuration()
@@ -226,78 +223,78 @@ def test_the_drivers_own_limit_is_only_a_safety_ceiling():
     assert driver.threshold == pytest.approx(dr.felt(100.0, dr.REF_HZ) / driver.capacity)             # where the rig's usable range starts
 
 
-# -- the compressor alone --
+# -- each component's dynamics, in the source --
 
-RIG = lambda hz: (0.25, 1.0)
-
-
-def _through(comp, x, block=5):
-    out = []
-    for i in range(0, len(x), block):
-        out.extend(comp.process(list(x[i:i + block])))
-    return np.array(out)
+def _dynamics(quiet=0.1, threshold=0.25):
+    dyn = so.Dynamics(threshold, top=1.0)
+    dyn.quiet, dyn.QUIET_UP_S, dyn.QUIET_DOWN_S = quiet, 1e9, 1e9              # (the low mark held, for the test)
+    return dyn
 
 
-def _held(quiet=0.1):
-    comp = so.Compressor(RIG)
-    comp.quiet, comp.QUIET_UP_S, comp.QUIET_DOWN_S = quiet, 1e9, 1e9             # (the low mark held, for the test)
-    return comp
-
-
-def test_the_compressor_fits_the_contents_range_into_the_rigs():
-    comp, top = so.Compressor(RIG), so.Compressor.HEADROOM
-    assert len(comp.mids) == 11 and comp.range[0] == (0.25, pytest.approx(top))    # ten third-octave bands and the one above; two full bands together are the top
-    assert comp.curve(0.1, 0.1) == pytest.approx(0.25, rel=0.1)                # the quietest content at the feel threshold (the knee's middle)
-    assert comp.curve(1.0, 0.1) == pytest.approx(top, rel=0.03)                # full scale at the band's top
+def test_one_curve_fits_the_contents_range_into_the_rigs():
+    dyn = _dynamics()
+    assert dyn.curve(0.1) == pytest.approx(0.25, rel=0.1)                      # the quietest engine at the feel threshold (the knee's middle)
+    assert dyn.curve(1.0) == pytest.approx(1.0, rel=0.03)                      # full scale at the top
     levels = [0.01, 0.05, 0.1, 0.2, 0.4, 0.8, 1.0, 1.5]
-    outs = [comp.curve(v, 0.1) for v in levels]
+    outs = [dyn.curve(v) for v in levels]
     assert all(b > a for a, b in zip(outs, outs[1:]))                          # the order of levels is kept everywhere
-    assert comp.curve(0.4, 0.1) / comp.curve(0.2, 0.1) == pytest.approx(2.0 ** (math.log(top / 0.25) / math.log(10.0)), rel=0.01)   # the ratio: the content's 20 dB into the rig's range
-    assert comp.curve(0.01, 0.1) / comp.curve(0.005, 0.1) == pytest.approx(2.0)                      # under the quiet level a fade goes out as it is
-    wide = so.Compressor(lambda hz: (0.05, 1.0 / top))
-    assert wide.curve(0.5, 0.1) == pytest.approx(0.5, rel=0.01)                # a rig with the content's range: left alone
+    assert dyn.curve(0.4) / dyn.curve(0.2) == pytest.approx(2.0 ** (math.log(1.0 / 0.25) / math.log(10.0)), rel=0.01)   # the ratio: the content's 20 dB into the rig's 12
+    assert dyn.curve(0.01) / dyn.curve(0.005) == pytest.approx(2.0)            # under the knee a fade goes out as it is
+    assert so.Dynamics(0.05, top=1.0).curve(0.5, 0.05) == pytest.approx(0.5, rel=0.01)      # a rig with the content's range: left alone
 
 
-def test_the_bands_add_back_to_the_waveform_itself_while_their_gains_are_alike():
-    comp = so.Compressor(RIG)
-    comp.curve = lambda level, quiet, band=0: 0.5 * level                      # every band at one gain
-    x = np.random.default_rng(3).standard_normal(600)
-    assert np.allclose(_through(comp, x), 0.5 * x, atol=1e-9)                  # flat and not a sample late
-    quiet = tone(150.0, 0.02, 1.0) + tone(40.0, 0.03, 1.0)                     # all of it under the knee: the makeup alone
-    comp = _held()
-    assert np.allclose(_through(comp, quiet)[200:], quiet[200:] * comp.curve(0.001, 0.1) / 0.001, atol=1e-6)
-    assert _through(so.Compressor(RIG), np.zeros(50)).tolist() == [0.0] * 50
+def _engine_line(source, parts, seconds):
+    x = np.array(source.render(int(seconds * dr.RATE)))
+    return x, _line(x[-500:], parts['hz_fire'])
 
 
 def _line(v, hz):
     return abs(np.fft.rfft(v * np.hanning(len(v)))[int(round(hz * len(v) / dr.RATE))])
 
 
-@pytest.mark.parametrize('engine, event, least, most', [(150.0, 40.0, -0.3, 0.3), (90.0, 40.0, -0.5, 0.3), (150.0, 75.0, -0.5, 0.3), (90.0, 80.0, -12.0, -1.5)])
-def test_an_event_turns_an_engine_down_only_in_its_own_band(engine, event, least, most):
-    x = tone(engine, 0.15, 3.0)
-    x[1500:2500] += tone(event, 0.8, 3.0)[1500:2500]
-    y = _through(_held(), x)
-    assert least <= 20.0 * math.log10(_line(y[2000:2500], engine) / _line(y[1000:1500], engine)) <= most
+@pytest.mark.parametrize('event, extra', [('lock', {}), ('slide', {}), ('spin', {'v_spinning': 3.0})])
+def test_an_event_never_turns_the_engine_down(event, extra):
+    source = so.Source(dynamics=_dynamics())
+    engine = dict(PARTS, engine=0.12, hz_fire=150.0)
+    source.update(engine)
+    _x, alone = _engine_line(source, engine, 1.5)
+    gain = source.dynamics.gain['engine']
+    source.update(dict(engine, **dict(extra, **{event: 0.7})))
+    _x, beside = _engine_line(source, engine, 1.0)
+    assert source.dynamics.gain['engine'] == pytest.approx(gain, rel=1e-9)     # the engine's gain is its own
+    assert 20.0 * math.log10(beside / alone) == pytest.approx(0.0, abs=0.5), event      # (its line read beside the event's partials)
+    assert source.dynamics.gain[event] < 0.6 * source.dynamics.gain['engine']                 # the event compressed on its own curve
 
 
-def test_an_onset_punches_through_and_a_tones_level_follows_the_curve():
-    x = tone(150.0, 0.1, 3.0)
-    x[1500:2000] += tone(57.0, 0.8, 3.0)[1500:2000]
-    comp = _held()
-    y = _through(comp, x)
-    rms = lambda v: float(np.sqrt(np.mean(v ** 2)))
-    steady = rms(y[1000:1400]) / rms(x[1000:1400])                             # the makeup gain on the quiet engine
-    assert steady == pytest.approx(2.5, rel=0.15)
-    assert rms(y[1500:1510]) / rms(x[1500:1510]) > 0.85 * steady               # the event's first 10 ms at the gain before it: the transient kept
-    assert _line(y[1750:2000], 57.0) / _line(x[1750:2000], 57.0) == pytest.approx(comp.curve(0.8, 0.1) / 0.8, rel=0.12)   # then the event at its band's curve
-    assert rms(y[2800:3000]) / rms(x[2800:3000]) == pytest.approx(steady, rel=0.03)
+def test_a_component_plays_at_the_curve_of_its_level_and_its_onset_at_the_gain_before_it():
+    dyn = _dynamics()
+    source = so.Source(dynamics=dyn)
+    source.update(dict(PARTS, slide=0.6))
+    played = []
+    for _ in range(300):
+        x = source.render(5)
+        played.append(source._now['slide'] * dyn.gain['slide'])
+    level = 0.6 / so.LEVEL_FULL
+    assert played[-1] == pytest.approx(dyn.curve(level), rel=0.01)            # settled: the curve's level
+    assert felt_level(np.array(source.render(1000))) == pytest.approx(dyn.curve(level), rel=0.08)
+    assert max(played[:10]) > 1.3 * dyn.curve(level) and played.index(max(played)) * 5 < 40     # its first tens of ms at the gain it found (a transient kept)
+    source.update(dict(PARTS))
+    tail = np.array(source.render(1500))
+    assert felt_level(tail[-200:]) < 1e-3                                      # and it goes out to silence
+    assert so.Source(dynamics=_dynamics()).render(50) == [0.0] * 50
 
 
-def test_the_low_mark_is_the_whole_waveforms_quietest_level():
-    comp = so.Compressor(RIG)
-    _through(comp, tone(150.0, 0.06, 4.0))
-    assert comp.quiet == pytest.approx(0.06, rel=0.15)
+def test_the_quietest_engine_is_followed_on_the_engines_own_level():
+    dyn = so.Dynamics(0.25)
+    source = so.Source(dynamics=dyn)
+    source.update(dict(PARTS, engine=0.06 * so.LEVEL_FULL, hz_fire=120.0, limit_gate=0.2))     # (the limiter's cut is not the quietest engine)
+    for _ in range(800):
+        source.render(5)
+    assert dyn.quiet == pytest.approx(0.06, rel=0.1)
+    source.update(dict(PARTS, lock=0.7))                                        # events alone do not move it
+    for _ in range(200):
+        source.render(5)
+    assert dyn.quiet == pytest.approx(0.06, rel=0.1)
 
 
 def test_the_pads_motors_from_the_felt_level():
