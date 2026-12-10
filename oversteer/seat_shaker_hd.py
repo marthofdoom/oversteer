@@ -80,6 +80,8 @@ CARRIER_STEP_S = 0.02                        # s: a packet
 WEAK_FADE_STEP = 0.2                         # the share of a tone's amplitude it fades (or rises) per packet when a weak event changes tone (5 packets, 100 ms: a carrier of 0.23 rises by under 0.05)
 WEAK_TAIL_STEP = 0.05                        # the amplitude an ended weak event's tone loses per packet
 WEAK_YIELD = 0.15                            # the share of its amplitude the engine gives up at most to a WEAK event (scaled by the event's strength), under the strong yield's continuous blend
+CLUNK_CURVE = 0.75                           # a clunk's size (0..1 of the biggest) to its event level: size ** this, so the smallest shift is felt a little and the hardest is the whole event, between them a real range
+MODE_FADE_S = 0.05                           # s: the engine's change of way of playing (both / right / left) is a crossfade of the sides' wants over this
 CARRIER_YIELD = 0.40            # the most of the engine a weak event's carrier takes (a choice; the same ratios as at 0.5 on the RBR capture, under the strong events' 1 - ENGINE_KEEP = 0.65)
 WEAK_STEP = 0.05                # the most the room a weak event takes from the engine moves a 20 ms packet in mid-event (more where the event's own amplitude rises faster)
 CARRIER_FELT = 0.75             # the share of a weak event's felt level over its floor that the carrier is given room for beyond WEAK_YIELD (a choice; half is a ratio of 0.5 at the edge)
@@ -732,9 +734,8 @@ class HdMapper:
             return RESONANCE[0]
         if getattr(self, '_event_key', None) is not law:
             grid = [STRONG_HZ[0] * (STRONG_HZ[1] / STRONG_HZ[0]) ** (i / 48.0) for i in range(49)]
-            self._event_grid = grid
             self._event_tone = max(grid, key=lambda hz: (round(law.best_gain(hz), 3), -abs(math.log(hz / RESONANCE[0]))))
-            self._event_key, self._event_away_cache = law, {}
+            self._event_key = law
         return self._event_tone
 
     def _event_near(self, engine_hz, ev_hz):
@@ -757,6 +758,7 @@ class HdMapper:
     def reset_weak(self):
         """The weak events' state to rest: the room each actuator's engine has yielded to them (`_weak_room`, with the event's own amplitude the last pass: how fast it may rise) and the tone state (`_wk`)."""
         self._weak_room, self._weak_ev, self._weak_new, self._weak_last = [0.0, 0.0], [0.0, 0.0], False, None
+        self._mode_now, self._mode_w, self._mode_t = None, None, None                   # the engine's way of playing (mode_at, with hysteresis), its crossfade weights and time
         self._wk = {'active': False, 'now': None, 'carrier': RESONANCE[0], 'mode': 'hf', 'tone': ['hf', 'hf'], 'fade': [1.0, 1.0], 'tail': [], 'last': []}      # a weak event's tone state (_weak_sides)
 
     def _carrier_room(self, budget, want):
@@ -922,20 +924,34 @@ class HdMapper:
         wants, mode = (0.0, 0.0), 'both'
         if engine is not None:
             hz, mg = engine
-            mode = law.mode_at(hz)
-            both, held_both = law.amplitude('both', hz, mg)
-            right, held_right = law.amplitude('right', hz, mg)
-            left, held_left = law.amplitude('left', hz, mg)
+            full = law.wanted_mg(_ss.ENGINE_FULL, hz, 1.0)                          # (the engine at full load: what the cap's compression arrives on)
+            both, held_both = law.amplitude('both', hz, mg, full)
+            right, held_right = law.amplitude('right', hz, mg, full)
+            left, held_left = law.amplitude('left', hz, mg, full)
+            self._mode_now = law.mode_at(hz, self._mode_now)                      # (with hysteresis; the change of way is crossfaded below)
+            mode = self._mode_now
             if mode == 'left' and self.left_pin is not None:                     # (a pinned left, the engine check's diagnostic, keeps the two ways it had)
                 mode = 'right'
-            if mode == 'left':                                                   # the left alone is the stronger where the two actuators partly cancel
-                left_want, right_want = min(left, law.cap('left', hz), AMP_CEILING), 0.0
-            else:
-                want_left = 0.0 if mode == 'right' else both * (1.0 if self.left_pin is None else self.left_pin)
+
+            def ways(way):
+                """(left, right) wants of the engine played the `way`."""
+                if way == 'left':                                                # the left alone is the stronger where the two actuators partly cancel
+                    return min(left, law.cap('left', hz), AMP_CEILING), 0.0
+                want_left = 0.0 if way == 'right' else both * (1.0 if self.left_pin is None else self.left_pin)
                 left_want = min(want_left, law.cap('both', hz), AMP_CEILING)
                 lshare = left_want / both if both > 0.0 else 0.0                  # (the left's share of the engine: the right makes up what it does not play)
-                right_want = min(both * lshare + right * (1.0 - lshare), law.cap('right', hz), AMP_CEILING)
-            wants = (left_want, right_want)
+                return left_want, min(both * lshare + right * (1.0 - lshare), law.cap('right', hz), AMP_CEILING)
+            dt = 0.0 if self._mode_t is None else min(max(now - self._mode_t, 0.0), 0.1)
+            self._mode_t = now
+            if self._mode_w is None:
+                self._mode_w = {w: 1.0 if w == mode else 0.0 for w in ('both', 'right', 'left')}
+            else:                                                                 # the weights follow the way chosen (they stay a share: the sum is 1), over MODE_FADE_S
+                k = 1.0 - math.exp(-dt / MODE_FADE_S)
+                for w in self._mode_w:
+                    self._mode_w[w] += ((1.0 if w == mode else 0.0) - self._mode_w[w]) * k
+            ends = {w: ways(w) for w, v in self._mode_w.items() if v > 1e-4}
+            wants = tuple(sum(self._mode_w[w] * ends[w][i] for w in ends) / max(sum(self._mode_w[w] for w in ends), 1e-9) for i in (0, 1))      # (the sides' wants cross over MODE_FADE_S: linear in amplitude, as a power crossfade would step at the start where a side comes from silence)
+            left_want, right_want = wants
         # the events: per channel, (Hz, amplitude) for the left and the right; and the same at the pulse's peak (the room they take from the engine)
         high_left = high_right = None
         budget = (None, None)
@@ -980,10 +996,13 @@ class HdMapper:
         else:
             self._weak_end(now)
         clunk_on = False
-        if clunk_level > FLOOR:                                  # a gear change's clunk: a pulse at the event tone, sized as an event of that level (felt units of the anchor), over what else plays on the high channel
+        if clunk_level > FLOOR:                                  # a gear change's clunk: a pulse at the event tone over what else plays on the high channel, sized by the driveline's shunt
             clunk_on = True
-            level = min(clunk_level * _ss.felt_ratio(_ss.EVENT_ANCHOR_HZ or _ss.PAD_EVENT_HZ, ev_hz), 1.0)
+            size = min(clunk_level / (_ss._Shifts.CLUNK_MAX * _ss.ENGINE_PEAK), 1.0)           # (the thump part's amplitude over the biggest clunk's: 0..1; the felt_ratio of the tone would put every clunk over 0.18 at the top)
+            gate = min(max((clunk_level - FLOOR) / FLOOR, 0.0), 1.0)                            # (a clunk comes in over FLOOR to 2 x FLOOR and its tail goes out through it, as a traction event does: no step)
+            level = size ** CLUNK_CURVE
             cl, cr = self._split_event(ev_hz, self._felt(ev_hz, level) * law.gain('both', ev_hz))
+            cl, cr = (cl[0], cl[1] * gate), (cr[0], cr[1] * gate)
 
             def over(old, new):
                 if new is None or new[1] <= 0.0:

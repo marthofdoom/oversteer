@@ -243,20 +243,21 @@ def _road_lock(car):
     return _LOCKS[car]
 
 
-def pad_pitch(fire, order, top=None, knee=None, goal=None):
+def pad_pitch(fire, order, top=None, knee=None, goal=None, switch=False):
     """The frequency the pad's engine wave plays for the true firing frequency `fire` with the engine order `order` and the redline's firing frequency `top`: the true one up to `knee`
     (the pad's level and ripple are as before any order there, the whole range of an engine that stays under it), over it knee x (fire / knee) ** p, p the order (<= 1) and no more
     than puts the redline at PAD_PITCH_TOP: continuous, rising, always inside the pad's low path (under the crossover), so the pad can carry what the Switch cannot reach.
     While the order moves to its goal (`goal`, the order chosen: default the order itself) p follows the move's progress, (1 - order) / (1 - goal), from 1 to that p: the pad glides
-    with the Switch, it does not step. Order 1 (no Switch): the true frequency."""
+    with the Switch, it does not step. Order 1 (no Switch): the true frequency. `switch`: a Switch beside it (the engine law is on): even order 1 (the firing order itself)
+    is compressed over `knee` into the pad's low path, or the pad would play nothing where the Switch's tone is over its crossover and the pad is what carries what the Switch's share leaves."""
     knee = PAD_PITCH_KNEE if knee is None else knee
     goal = order if goal is None else goal
-    if order >= 1.0 or goal >= 1.0 or fire <= knee:
+    if fire <= knee or (not switch and (order >= 1.0 or goal >= 1.0)):
         return fire
-    p = goal
+    p = min(goal, 1.0)
     if top and top > knee * 1.01:
-        p = min(goal, math.log(PAD_PITCH_TOP / knee) / math.log(top / knee))
-    progress = min(max((1.0 - order) / (1.0 - goal), 0.0), 1.0)
+        p = min(p, math.log(PAD_PITCH_TOP / knee) / math.log(top / knee))
+    progress = 1.0 if goal >= 1.0 else min(max((1.0 - order) / (1.0 - goal), 0.0), 1.0)
     return knee * (fire / knee) ** (1.0 - progress * (1.0 - p))
 
 
@@ -1221,7 +1222,7 @@ class Synth:
         self._move_order(cylinders, limit)
         self.idleness = _sat(1.0 - (rpm - idle) / (0.35 * idle)) if rpm < 1.35 * idle else 0.0
         t['fire'] = rpm / 60.0 * cylinders / 2.0
-        t['hz'] = pad_pitch(t['fire'], self.order, self.hz_range[1], goal=self._pad_goal)
+        t['hz'] = pad_pitch(t['fire'], self.order, self.hz_range[1], goal=self._pad_goal, switch=self.order_hook is not None)
         t['engine'] = engine_part(self.idleness, frac, load)
         self.limiter = bool(limit and rpm >= 0.985 * limit and throttle > 0.8) or (limit is None and self._pinned(rpm, throttle))
         gear = getattr(s, 'gear', None)

@@ -30,6 +30,7 @@ immediate): the left at min(E / gL, cap), E the felt level the old chain gave (b
 sqrt(E^2 - (gL aL)^2) / gR (powers add). Per actuator the low and high amplitudes together stay under AMP_CEILING (no two-tone stroke data exists): the engine yields
 what the event's smoothed peak takes (PeakFollower: instant attack, EVENT_RELEASE_S release), the left's engine first. Everything is continuous in the event's strength.
 """
+import functools
 import math
 
 from . import seat_shaker as ss
@@ -38,9 +39,10 @@ TARGET_BAND = (127.0, 230.0)     # Hz: the band the engine is played in where th
 BAND_FELT = 1.1                  # mm/s: the engine's felt level at full load (docs/seat-shaker.md, the engine sweep) the right actuator alone must reach, times the Switch's share
 BAND_REACH = 0.9                 # the share of that it must reach for a frequency to be in the band
 ENGINE_SHARE = 0.5               # the most of the Switch's capacity at its played pitch the engine uses (the amplitude a side plays it at: the actuator's ceiling x this), so an event always has room above it (the seated replay,
-                                 # 2026-12-09: the engine alone came through; the user accepts a bit less engine for the balance); the top is compressed toward it from ENGINE_KNEE of it, smoothly, not clipped
-ENGINE_KNEE = 0.5                # the share of ENGINE_SHARE's amplitude up to which the engine is played as asked
+                                 # 2026-12-09: the engine alone came through; the user accepts a bit less engine for the balance); the engine's whole range is compressed into it by a logarithm (`compress`: a slope of 1 at
+                                 # silence, the engine at full load arriving at the share), so load and throttle keep showing; it is not clipped
 BOTH_BIAS = 1.1                  # a side alone is played over both only where it feels this much more (no flapping where the two are close)
+MODE_HOLD = 0.8                  # the way of playing now is kept until another feels 1/MODE_HOLD (25 %) more than it: BOTH_BIAS to take a side, this to leave it, so a pitch gliding over the boundary does not flap
 BAND_STEPS = 200                 # the frequencies checked along the band (log spaced)
 BAND_MIN_RATIO = 1.1             # a band narrower than this (hi / lo) is no band: the engine keeps its true pitch there
 KNEE = 1.1                       # the identity region is [lo x KNEE, hi / KNEE]; the knees' compression is spent in the KNEE beyond each end
@@ -72,6 +74,30 @@ def soft_cap(amplitude, limit, knee=SOFT_KNEE):
     if u <= knee:
         return amplitude, False
     return limit * (knee + (1.0 - knee) * math.tanh((u - knee) / (1.0 - knee))), True
+
+
+@functools.lru_cache(maxsize=4096)
+def _log_scale(cap, full):
+    """b where b ln(1 + full / b) = cap (it rises from 0 at b -> 0 to full at b -> inf: bisect)."""
+    lo, hi = 1e-6 * cap, 1e6 * cap
+    for _ in range(60):
+        b = math.sqrt(lo * hi)
+        if b * math.log1p(full / b) < cap:
+            lo = b
+        else:
+            hi = b
+    return b
+
+
+def compress(x, cap, full):
+    """`x` (the engine's felt mg) compressed so that `full` (its level at full load) arrives at `cap`: cap x ln(1 + x / b) / ln(1 + full / b), b where the slope at 0 is 1 (b ln(1 + full / b) = cap): the
+    engine as asked where it stays under the cap, a logarithm over it, so each step of load keeps showing instead of being flat at the cap. (felt played, whether `x` is over the cap.)"""
+    if cap <= 0.0:
+        return 0.0, x > 0.0
+    if full <= cap:
+        return min(x, cap), x > cap
+    b = _log_scale(round(cap, 5), round(full, 5))
+    return min(cap * math.log1p(x / b) / math.log1p(full / b), cap), x > cap       # (never over the share: above the full load there is nothing more to show)
 
 
 def engine_pos(hz, hz_idle, hz_top):
@@ -216,8 +242,8 @@ class EngineLaw:
 
     def reach(self, hz):
         """How far the strongest way of playing (mode_at), at its ceiling, reaches the engine's felt level at the tone `hz`, 0..1 (reach_ratio): the Switch's share of the engine cannot be
-        more than this where a pad can carry the rest."""
-        return min(ss.seat_felt(self.best_gain(hz), hz) / (BAND_REACH * BAND_FELT), 1.0)
+        more than this where a pad can carry the rest. The engine is played at ENGINE_SHARE of that at most, so the pad carries what is above the share."""
+        return min(ss.seat_felt(self.best_gain(hz), hz) * (ENGINE_SHARE or 1.0) / (BAND_REACH * BAND_FELT), 1.0)
 
     @property
     def usable(self):
@@ -254,13 +280,18 @@ class EngineLaw:
                          pitch_law(order * hz_top, order * hz_idle, order * hz_top, lo, hi) / pitch_law(max(order * hz_idle, lo), order * hz_idle, order * hz_top, lo, hi))
         return self._order[key]
 
-    def mode_at(self, hz):
+    def mode_at(self, hz, current=None):
         """Which way of playing gives the most felt level at `hz` for the same per-actuator amplitude: 'both' (on both actuators), 'right' or 'left' alone. (The sweep's 'both' reading is each
         actuator at that amplitude together: where it is under either one alone, the two partly cancel, as the seated sweep measured at 113 to 144 Hz, left 53 mg, both 36 at 126 Hz.) 'both' keeps
-        a tie, and a side alone must beat it by BOTH_BIAS."""
-        both = self.gain('both', hz) * self.cap('both', hz)
-        sides = {name: self.gain(name, hz) * self.cap(name, hz) for name in ('left', 'right') if name in self.responses}
+        a tie, and a side alone must beat it by BOTH_BIAS. `current`: the way now, kept until another beats it by 1 / MODE_HOLD (hysteresis: the caller crossfades the change)."""
+        scores = {name: self.gain(name, hz) * self.cap(name, hz) for name in ('both', 'left', 'right') if name in self.responses}
+        both = scores.get('both', 0.0)
+        sides = {n: v for n, v in scores.items() if n != 'both'}
         side = max(sides, key=sides.get, default=None)
+        if current == 'both':                                                   # leaving 'both' takes a side that beats it by BOTH_BIAS / MODE_HOLD
+            return side if side is not None and sides[side] > both * BOTH_BIAS / MODE_HOLD else 'both'
+        if current in sides and sides[current] > both * BOTH_BIAS * MODE_HOLD and all(sides[current] >= v * MODE_HOLD for v in sides.values()):
+            return current                                                      # a side stays while it still beats 'both' by about BOTH_BIAS (less MODE_HOLD) and no other side beats it by 1 / MODE_HOLD
         return side if side is not None and sides[side] > both * BOTH_BIAS else 'both'
 
     def best_gain(self, hz):
@@ -272,13 +303,16 @@ class EngineLaw:
         at `hz` (felt_ratio). `floor`: the threshold's share (1, less where this output carries a minor share of the part)."""
         return self.feel_mg * (floor + self.slope * level) * ss.felt_ratio(ss.PAD_EVENT_HZ, hz)
 
-    def amplitude(self, mode, hz, mg):
-        """(the per-actuator amplitude that delivers `mg` at the body at `hz` in `mode`, compressed toward ENGINE_SHARE of its limit (soft_cap from ENGINE_KNEE of that: the engine keeps its rpm
-        shape and leaves the room above it to the events); whether the cap held it)."""
+    def amplitude(self, mode, hz, mg, full=None):
+        """(the per-actuator amplitude that delivers `mg` at the body at `hz` in `mode`, the engine's range compressed (compress) so that `full` (the mg of its level at full load) arrives at
+        ENGINE_SHARE of the actuator's capacity there, the load below it still showing; whether `mg` is over that share). Without `full` (or no share) the line up to SOFT_KNEE of the limit, then a tanh."""
         if mg <= 0.0:
             return 0.0, False
-        share = ENGINE_SHARE if ENGINE_SHARE else 1.0
-        return soft_cap(mg / self.gain(mode, hz), self.cap(mode, hz) * share, ENGINE_KNEE if ENGINE_SHARE else SOFT_KNEE)
+        if ENGINE_SHARE and full:
+            gain = self.gain(mode, hz)
+            felt, held = compress(mg, gain * self.cap(mode, hz) * ENGINE_SHARE, full)
+            return felt / gain, held
+        return soft_cap(mg / self.gain(mode, hz), self.cap(mode, hz))
 
 
 class PeakFollower:

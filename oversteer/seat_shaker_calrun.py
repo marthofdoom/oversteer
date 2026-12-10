@@ -3402,6 +3402,15 @@ def rebound(error):
 
 
 def main(argv=None, tools=None):
+    """The calibration's command line (_main); `--engine-share` (replay's A/B of the Switch engine's cap) is put back as it was when it ends, whatever way it ends."""
+    saved = seat_shaker_engine.ENGINE_SHARE
+    try:
+        return _main(argv, tools)
+    finally:
+        seat_shaker_engine.ENGINE_SHARE = saved
+
+
+def _main(argv=None, tools=None):
     """`tools`: () -> an object with walk(path) -> (meta, (t, Sample) in order), capture_path(name), captures_dir()
     and config_dir(), the analysis scripts' own (scripts/seat-shaker-calibrate.py gives them): --replay reads a
     capture and the app's settings with them."""
@@ -3442,6 +3451,8 @@ def main(argv=None, tools=None):
                         "the Switch's per-side sweep (1/4 octave, 40-340 Hz, no top tones) and the pad's ladder at the levels a drive plays, about 2 minutes, sit still; stored beside the empty chair's "
                         "calibration, which stays: the shaker then maps what is felt by the seated response and keeps the stricter limits of the two")
     args = parser.parse_args(argv)
+    if args.engine_share is not None and args.replay is None:
+        parser.error('--engine-share goes with --replay (it is the Switch engine\'s cap for the stretch played)')
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     # (seated is the default: one calibration, the driver on the chair, still. --empty is the diagnostic; the pass-only flags and --replay keep to themselves)
     default_run = not (args.check or args.check_first or args.interact or args.no_check or args.off_ab or args.seated or args.replay is not None or args.list or args.reanalyse or args.engine_check or args.erm_model)

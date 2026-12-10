@@ -236,15 +236,19 @@ watch's backing off and the onset hold). The Switch's watch reads the two sides 
 reference the engine law levels the Switch's engine in (`seat_shaker.EVENT_ANCHOR_HZ` = `PAD_EVENT_HZ`, felt units at 33 Hz at every rpm); anchored at the engine's own playing
 frequency (None) an event grew relatively weaker the higher the rpm, as the law plays the engine at one felt level at all of them.
 
-The Switch's engine is capped at `ENGINE_SHARE` (0.5) of what the Switch can deliver at its played pitch, in felt units, compressed
-smoothly from `ENGINE_KNEE` of that share (`EngineLaw.amplitude`, `soft_cap`: the rpm shape is kept, the top is pulled in, no flat
-clip), so an event always has room above the engine. This replaces ENGINE_BALANCE. The engine's felt level drops by about a third at
-the top of the rpm range (about 0.54 to 0.34 mm/s at 1000 rpm, 1.03 to 0.66 at 5000, 0.66 to 0.42 at 8000).
+The Switch's engine is capped at `ENGINE_SHARE` (0.5) of what the Switch can deliver at its played pitch, in felt units: `seat_shaker_engine.compress`
+maps the engine's whole range, by a logarithm with a slope of 1 at silence, so that its level at full load (`ENGINE_FULL`) arrives at the share
+(`EngineLaw.amplitude`), so an event always has room above the engine and the engine's load keeps showing (no flat clip: the old soft cap sat
+at the share for 99.8 % of the passes). This replaces ENGINE_BALANCE. `reach` is scaled by the share too, so the pad carries what the Switch
+no longer plays. Measured on the Switch alone at full throttle (mm/s, no cap against the share): 0.70 against 0.27 at 3500 rpm, 1.12 against
+0.56 at 5000, 0.89 against 0.34 at 7000 (about -60 %, -50 %, -62 %); from throttle 0.2 to 1.0 the engine rises 0.24 to 0.27, 0.43 to 0.56,
+0.30 to 0.34 (without the cap 0.58 to 0.70, 0.71 to 1.12, 0.78 to 0.89). The way the engine is played (both, right or left alone: `mode_at`) has
+a hysteresis (`MODE_HOLD`) and its changes are a crossfade over `MODE_FADE_S` (50 ms) of the sides' wants.
 
 A gear change's clunk is an event on the Switch (the high channel, at the event tone, both actuators), not a part of the engine's
 tone; on the pad it keeps its own kick. Its size is the driveline's shunt the telemetry shows `SHUNT_S` (0.06 s) after the change:
 the longitudinal acceleration's step from before the change plus `JERK_W` x its jerk, against the car's median (before it is known,
-`SHUNT_REF`); a smooth shift is small (`CLUNK_MIN`), a hard one big (`CLUNK_MAX`). Where a game sends no `accel` (WRC, DiRT in the
+`SHUNT_REF`); a smooth shift is small (`CLUNK_MIN`), a hard one big (`CLUNK_MAX`); the pulse's level is its size over CLUNK_MAX's to the power `CLUNK_CURVE` (seat_shaker_hd), coming in and going out through FLOOR to 2 x FLOOR. Where a game sends no `accel` (WRC, DiRT in the
 captures), the fixed small clunk (`CLUNK_FIXED`) plays at the change. A strong event and the clunk always play at the best-response tone (`_event_hz`, 179.6 Hz); where the engine's tone is
 within `CARRIER_APART` (a quarter octave) of it, the engine yields further on that actuator, in proportion to the closeness
 (`_event_near`, smoothstep), down to the usual ENGINE_KEEP floor: during a strong event the engine is a background. Weak events and
@@ -751,7 +755,7 @@ this controller's measured limit), through the path the shaker plays (the Switch
 its 20 ms pace, not FF_RUMBLE); 0.7 s each with a 1.3 s rest (a motor's spin-down and the seat's ringing take about 0.6 s on the hardware: 31 mg at 0.1-0.4 s after the off, 10 at 0.3-0.6, under 2 at 0.6-0.9, the same for every way of switching off; silence is read 0.9 to 1.2 s after the off). PASS or FAIL per item with the numbers, in the log:
 the sensors stream (100 Hz or more, gravity within 0.7 to 1.4 g); each motor and the LRA controller have at least
 one step that a sensor measures (SNR 10 or more; every step's SNR is in the line); the LRA controller's input reports kept coming (no gap of 0.25 s in its sensor's samples, which arrive in
-those reports, nor between the last sample and the end of the check, and its output did not fail); no sensor overruns (SYN_DROPPED; seated with the phone running, one is a warning only: the phone is the reading sensor); silence after every step, measured;
+those reports, nor between the last sample and the end of the check, and its output did not fail); no sensor overruns (SYN_DROPPED; seated with the phone running, any overrun of a controller is a warning only (the phone is the reading sensor); an empty chair's is a failure); silence after every step, measured;
 every node of the controllers root-only; every light off as the driver has it; and each sensor's timing against
 the commands ("Sensor timing": the median time from a command to 10 % of the motion it makes, at most 250 ms, the
 time until it is gone, and that the stretch before a command is still, over the steps the sensor saw plainly (half
