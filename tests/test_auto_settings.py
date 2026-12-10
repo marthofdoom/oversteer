@@ -56,18 +56,17 @@ G29 = {'knots': KNOTS, 'curve': CURVE, 'friction': 0.0644, 'breakaway': 0.137, '
        'breakaway_by_angle': [[0, 1, 0.137], [10, -1, 0.116], [20, 1, 0.14], [30, -1, 0.12]]}
 
 
-def test_the_auto_soft_clip_is_the_knee_of_the_saturating_curve():
-    assert wheel_torque.soft_clip_from_result(G29) == 87 or wheel_torque.soft_clip_from_result(G29) in range(85, 96)
+def test_the_auto_soft_clip_is_the_knee_of_the_saturating_curve_in_the_domain_the_driver_clips_in():
+    command = wheel_torque.soft_clip_from_result(G29, linearised=False)
+    linear = wheel_torque.soft_clip_from_result(G29)
+    at = wheel_torque._saturation(G29)[2]
+    assert command == round(at * 100) and 85 <= command <= 95          # the correction off: the command itself
+    # the driver clips the request before the LUT: with the correction on the knee is the torque the curve has at `at`, as limit_from_result reads it
+    assert linear == round(100 * wheel_torque._interp(at, KNOTS, CURVE) / CURVE[-1]) and linear != command
+    assert wheel_torque.limit_from_result(G29) == pytest.approx(wheel_torque.usable_limit(linear / 100.0), abs=0.006)     # same domain (the limit is also clamped)
     flat = {'knots': [0.0, 0.2, 0.4, 0.6, 0.8, 1.0], 'curve': [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]}
     assert wheel_torque.soft_clip_from_result(flat) == 0            # no saturation: off
     assert wheel_torque.soft_clip_from_result({}) == 0 and wheel_torque.soft_clip_from_result(None) == 0
-
-
-def test_the_soft_clip_knee_is_where_the_usable_limit_reads_its_knee():
-    at = wheel_torque._saturation(G29)[2]
-    assert wheel_torque.soft_clip_from_result(G29) == round(at * 100)
-    assert 0.85 < at < 1.0 and wheel_torque.limit_from_result(G29) == pytest.approx(
-        wheel_torque.usable_limit(wheel_torque._interp(at, KNOTS, CURVE)))
 
 
 def test_entries_store_auto_as_none_and_an_old_entry_with_the_old_defaults_reads_auto():
@@ -79,7 +78,7 @@ def test_entries_store_auto_as_none_and_an_old_entry_with_the_old_defaults_reads
     assert zero['soft_clip'] == 0 and zero['friction_comp'] == 0
     assert wcal.effective_soft_clip({'result': G29, 'soft_clip': 0})[1] is True
     assert wcal.effective_soft_clip({'result': G29, 'soft_clip': 0, 'auto_schema': 1}) == (0, False)
-    assert wcal.effective_friction_percent({'friction_comp': 0}) == (0, True)
+    assert wcal.effective_friction_percent({'friction_comp': 0}) == (wcal.AUTO_FRICTION_PERCENT, True)
     assert wcal.effective_friction_percent({'friction_comp': 20, 'auto_schema': 1}) == (20, False)
 
 
@@ -87,25 +86,57 @@ def test_the_correction_writes_the_auto_soft_clip():
     lut, db = wc.build_lut(KNOTS, __import__('numpy').asarray(CURVE), 0.08)
     result = dict(G29, lut=lut, deadband=db)
     values = wcal.correction_values({'version': wcal.ENTRY_VERSION, 'result': result, 'use': True})
-    assert values['ffb_soft_clip'] == str(wheel_torque.soft_clip_from_result(result))
+    assert values['ffb_soft_clip'] == str(wheel_torque.soft_clip_from_result(result, True))
+    off = wcal.correction_values({'version': wcal.ENTRY_VERSION, 'result': result, 'use': False})
+    assert off['ffb_soft_clip'] == str(wheel_torque.soft_clip_from_result(result, False))      # the correction off: the command domain
     manual = wcal.correction_values({'version': wcal.ENTRY_VERSION, 'result': result, 'use': True, 'soft_clip': 70, 'auto_schema': 1})
     assert manual['ffb_soft_clip'] == '70'
 
 
-def test_auto_friction_is_half_the_live_friction_within_80_percent_of_the_lowest_breakaway_and_the_static_lift_stays_off():
+def test_auto_friction_is_half_the_live_friction_within_80_percent_of_the_lowest_breakaway_and_it_is_applied():
     import numpy as np
     lut, db = wc.build_lut(KNOTS, np.asarray(CURVE), 0.08)
     result = dict(G29, lut=lut, deadband=db)
-    entry = {'result': result}
+    entry = {'result': result, 'version': wcal.ENTRY_VERSION, 'use': True}
     assert wcal.lowest_breakaway(result) == pytest.approx(0.12) and wcal.lowest_breakaway({'breakaway': 0.137}) == 0.137
-    assert wcal.effective_friction_percent(entry) == (0, True)                 # Auto: nothing lifted
-    assert wcal.compensated_lut(result, wcal.effective_friction_percent(entry)[0]) == list(lut)
-    assert wcal.auto_friction_amount(entry) == pytest.approx(0.5 * 0.0644)      # half the stored friction
-    assert wcal.auto_friction_amount(entry, 0.02) == pytest.approx(0.01)         # the live figure replaces it
+    assert wcal.effective_friction_percent(entry) == (50, True)
+    applied = wcal.correction_values(entry)['ffb_lut']
+    assert applied == ' '.join(map(str, wcal.compensated_lut(result, 50))) != ' '.join(map(str, lut))     # Auto changes the LUT written
+    live = wcal.correction_values(entry, 0.02)['ffb_lut']
+    assert live != applied                                                     # the live figure replaces the stored one
+    assert wcal.auto_friction_amount(entry) == pytest.approx(0.5 * 0.0644)
+    assert wcal.auto_friction_amount(entry, 0.02) == pytest.approx(0.01)
     assert wcal.auto_friction_amount(entry, 0.9) == pytest.approx(0.8 * wcal._stick_share(result))   # held to 0.8 of the torque at the lowest breakaway
     assert wcal.auto_friction_amount({}) is None
-    # a manual value still lifts, with the same bound
     assert wcal.compensated_lut(result, 50, 0.9) == wcal.compensated_lut(result, 50, 1.0) != wcal.compensated_lut(result, 50, 0.02) != list(lut)
+    assert wcal.correction_values(dict(entry, friction_comp=0, auto_schema=1))['ffb_lut'] == ' '.join(map(str, lut))     # a hand-set 0: nothing lifted
+
+
+def test_the_live_friction_reapplies_in_auto():
+    gui = types.SimpleNamespace(live_friction=None, _live_applied=0.05, calibration=None, _wheel_held=lambda: None, LIVE_FRICTION_STEP=0.15,
+                                _wheel_entry=lambda: {'result': G29, 'friction_comp': None})
+    calls = []
+    gui.apply_wheel_correction = lambda: calls.append(1)
+    Gui._note_live_friction(gui, 0.08)
+    assert calls == [1] and gui.live_friction == 0.08
+
+
+def test_changing_the_correction_or_dither_keeps_a_legacy_auto_soft_clip_and_friction(tmp_path):
+    path = tmp_path / 'store.json'
+    entry = {'version': wcal.ENTRY_VERSION, 'result': G29, 'use': True, 'dither': False, 'soft_clip': 0, 'friction_comp': 0}      # stored before Auto
+    wcal.save_store(str(path), {'k': entry})
+    gui = types.SimpleNamespace(device=object(), _wheel_store=lambda: str(path), apply_wheel_correction=lambda: None,
+                                refresh_wheel_correction=lambda: None)
+    import oversteer.gui as gui_mod
+    orig = gui_mod.wcal.wheel_key
+    gui_mod.wcal.wheel_key = lambda device: 'k'
+    try:
+        Gui._change_wheel_entry(gui, use=False)
+    finally:
+        gui_mod.wcal.wheel_key = orig
+    stored = wcal.load_store(str(path))['k']
+    assert stored['soft_clip'] is None and stored['friction_comp'] is None and stored['auto_schema'] == wcal.AUTO_SCHEMA and stored['use'] is False
+    assert wcal.effective_soft_clip(stored)[1] and wcal.effective_friction_percent(stored)[1]
 
 
 # --- column damping: Auto from the wheel's measured own damping ---
@@ -182,16 +213,20 @@ def test_the_guard_values_follow_the_measured_backlash():
     assert ffb_gear.text(61, False, 10, 0.08) != ffb_gear.text(61)
 
 
-def test_backlash_fields_say_gear_only_for_a_late_reversal():
+def test_backlash_fields_say_gear_only_for_a_late_reversal_and_never_belt_for_a_table_gear_wheel():
     same = [0.012, 0.0121, 0.0119, 0.012, 0.0122, 0.0118]
     late = [s + 0.008 for s in same]
     out = wcal.backlash_fields(same, late)
     assert out['pathway'] == 'gear' and out['backlash']['delay_ms'] == pytest.approx(8.0, abs=0.1)
     assert (out['gear_flip'], out['gear_band']) == (10, 0.04)
-    none = wcal.backlash_fields(same, [s + 0.0005 for s in same])
-    assert none['pathway'] == 'belt' and 'gear_flip' not in none
+    even = [s + 0.0005 for s in same]
+    assert wcal.backlash_fields(same, even, 'gear')['pathway'] == 'gear'                # a G29 never reads as a belt...
+    assert 'gear_flip' not in wcal.backlash_fields(same, even, 'gear')                  # ...and keeps the default band and flip
+    assert wcal.backlash_fields(same, even)['pathway'] == 'belt'                        # an unknown wheel: strong evidence (under 1 ms, 6 pairs)
+    assert 'pathway' not in wcal.backlash_fields(same[:4], even[:4])                    # too few pairs for that
+    assert 'pathway' not in wcal.backlash_fields(same, [s + 0.0015 for s in same])      # 1.5 ms: no proof either way
     noisy = wcal.backlash_fields([0.010, 0.016, 0.011, 0.018, 0.012, 0.015], [0.014, 0.020, 0.015, 0.022, 0.016, 0.019])
-    assert noisy['pathway'] == 'belt'                                       # 4 ms later but the readings scatter more than that
+    assert 'pathway' not in noisy
     assert wcal.backlash_fields([0.01], [0.02]) == {}
 
 
@@ -217,9 +252,19 @@ def test_a_sim_wheel_with_backlash_is_a_gear_drive_with_guard_values(lashed):
     assert all(b - a <= Calibration.PULSE_MAX_S + 0.0045 for a, b in sim.high_runs)      # the sweep plays nothing above the run's own limits
 
 
-def test_a_sim_wheel_without_backlash_is_not_guarded(free):
+def test_a_sim_wheel_without_backlash_gets_no_guard_values(free):
     _sim, _cal, result = free
-    assert result['pathway'] == 'belt' and 'gear_flip' not in result and abs(result['backlash']['delay_ms']) < 2.0
+    assert 'gear_flip' not in result and 'gear_band' not in result and abs(result['backlash']['delay_ms']) < 2.0
+    assert result['pathway'] in ('belt', 'gear')                          # belt only on strong evidence, else the fit's pathway stands
+
+
+def test_a_g29_with_slow_jittery_reports_is_never_a_belt():
+    from oversteer import wheel_ids as wid
+    for lash in (0.0, 0.008):
+        sim = SimWheel(lash_s=lash, report=0.002, read_batch=0.004, read_delay=0.003, tick=0.003)       # 2 ms reports, batched, a coarse and uneven tick
+        cal = Calibration(sim, usb_id=wid.LG_G29)
+        result = cal.run()
+        assert result['pathway'] == 'gear', result.get('backlash')
 
 
 def test_the_sweep_does_not_change_the_latency_the_pushes_measure(free, lashed):
@@ -304,18 +349,11 @@ def test_the_estimate_is_twice_the_lock_times_the_assumed_ratio_and_clamps():
     assert range_match.clamp(2000, 900) == 900 and range_match.clamp(50, 900) == range_match.RANGE_MIN and range_match.clamp(540.4, 900) == 540
 
 
-def test_the_range_glides_at_a_bounded_rate_and_never_jumps():
-    glide = range_match.RangeGlide()
-    glide.start(900, 540)
-    seen, steps = [900], 0
-    while glide.active:
-        seen.append(glide.step(0.1))
-        steps += 1
-    assert seen[-1] == 540 and steps == 60                            # 360 degrees at 60 deg/s in 0.1 s steps
-    assert max(abs(a - b) for a, b in zip(seen, seen[1:])) <= 6.0 + 1
-    assert glide.step(0.1) is None
-    glide.start(540, 900)
-    assert glide.step(0.1) == 546
+def test_the_range_may_change_only_stopped_and_near_the_centre():
+    assert range_match.may_apply(0.0, 32768, 900) and range_match.may_apply(0.5, 32768 + 500, 900)       # 500/32768 x 450 = 6.9 deg
+    assert not range_match.may_apply(1.0, 32768, 900) and not range_match.may_apply(8.0, 32768, 900)
+    assert not range_match.may_apply(0.0, 32768 + 800, 900)                                              # 11 degrees
+    assert not range_match.may_apply(None, 32768, 900) and not range_match.may_apply(0.0, None, 900)
 
 
 def test_the_engine_estimates_the_rotation_for_acr_and_forza_only_once_a_lock_is_known():
@@ -335,30 +373,60 @@ def test_the_engine_estimates_the_rotation_for_acr_and_forza_only_once_a_lock_is
     assert engine.rotation_estimate() is None
 
 
-def _range_gui(estimate, current=900, on=True, game='acr'):
+def _range_gui(estimate, current=900, on=True, game='acr', speed=0.0, axis=32768, car='c1'):
     writes = []
     device = types.SimpleNamespace(get_max_range=lambda: 900, get_range=lambda: writes[-1] if writes else current,
                                    set_range=lambda v: writes.append(v) or True)
-    gui = types.SimpleNamespace(device=device, model=types.SimpleNamespace(get_range_match_estimated=lambda: on),
-                                ffb_engine=types.SimpleNamespace(hand_force=lambda: {'game': game, 'rotation_deg': estimate}),
-                                _range_glide=range_match.RangeGlide(), _range_glide_timer=None, _range_est=None, RANGE_GLIDE_MS=100)
-    gui._range_glide_step = lambda: Gui._range_glide_step(gui)
+    state = {'car': car, 'speed': speed, 'on': on}
+    gui = types.SimpleNamespace(device=device, model=types.SimpleNamespace(get_range_match_estimated=lambda: state['on'], get_range=lambda: 900),
+                                ffb_engine=types.SimpleNamespace(hand_force=lambda: {'game': game, 'rotation_deg': estimate, 'car': state['car']}),
+                                telemetry=types.SimpleNamespace(live=types.SimpleNamespace(speed=state['speed'])),
+                                last_wheel_axis_value=axis, _range_est=None, _range_car=None)
+    gui.state = state
     return gui, writes
 
 
-def test_the_estimated_range_follows_only_when_on_for_acr_and_forza_and_changes_enough(monkeypatch):
-    from oversteer import gui as gui_mod
-    monkeypatch.setattr(gui_mod.GLib, 'timeout_add', lambda ms, fn: 7)
-    for kwargs in ({'on': False}, {'game': 'rbr'}, {'estimate': None}, {'estimate': 880}):
-        g, _w = _range_gui(**{'estimate': 700, **kwargs})
+def test_the_estimated_range_is_written_once_per_car_stopped_and_centred_and_comes_back_when_off():
+    for kwargs in ({'on': False}, {'game': 'rbr'}, {'estimate': None}):                    # nothing to do
+        g, w = _range_gui(**{'estimate': 700, **kwargs})
         Gui.update_range_match(g)
-        assert g._range_glide_timer is None
-    g, writes = _range_gui(700)
+        assert w == []
+    for kwargs in ({'speed': 5.0}, {'axis': 32768 + 2000}):                                # moving, or the wheel turned: deferred
+        g, w = _range_gui(700, **kwargs)
+        Gui.update_range_match(g)
+        assert w == [] and g._range_car is None
+    g, w = _range_gui(700)
     Gui.update_range_match(g)
-    assert g._range_glide_timer == 7 and g._range_glide.target == 700
-    g._range_glide_timer = None
-    while g._range_glide.active:
-        Gui._range_glide_step(g)
-    assert writes[0] == 894 and writes[-1] == 700 and len(writes) == 34
-    Gui.update_range_match(g)                                          # the same estimate: no second glide
-    assert g._range_glide_timer is None
+    assert w == [700] and g._range_car == 'c1'
+    Gui.update_range_match(g)
+    assert w == [700]                                                                      # once per car, never a stream of writes
+    g.state['car'] = 'c2'
+    g.telemetry.live.speed = 3.0                                                           # a new car, but driving: waits
+    Gui.update_range_match(g)
+    assert w == [700]
+    g.telemetry.live.speed = 0.0
+    Gui.update_range_match(g)
+    assert w == [700] and g._range_car == 'c2'                                             # (the same estimate: already there)
+    g.state['on'] = False
+    Gui.update_range_match(g)
+    assert w == [700, 900] and g._range_est is None                                        # the profile's range is back
+    Gui.update_range_match(g)
+    assert w == [700, 900]
+
+
+def test_the_migration_survives_a_save_and_reload(tmp_path):
+    from tests.fake_wheel import FakeDevice
+    from oversteer.model import Model
+    old = tmp_path / 'old.ini'
+    old.write_text('[DEFAULT]\ncountersteer_ffb = 1\ncountersteer_column_added = 15\ncountersteer_gear_flip = 12\ncountersteer_car_wheel_mm = 350\n')
+    model = Model(FakeDevice(ext_force_support=True))
+    model.load(str(old), force=True)
+    model.set_countersteer_column_auto(False)                              # the user picks a hand value after the migration
+    saved = tmp_path / 'saved.ini'
+    model.save(str(saved))
+    again = Model(FakeDevice(ext_force_support=True))
+    again.load(str(saved), force=True)
+    assert again.data['countersteer_schema'] == 3
+    assert again.get_countersteer_column_auto() is False and again.get_countersteer_column_added() == 15       # stays: not migrated twice
+    assert again.get_countersteer_gear_flip_auto() is False and again.get_countersteer_gear_flip() == 12
+    assert again.get_countersteer_car_wheel_auto() is True

@@ -150,9 +150,8 @@ class Gui:
         self.launch_inputs = {'clutch': None, 'throttle': None, 'handbrake': None, 'shift_press': None}
         self.shift_buttons = {}           # evdev key code -> 'gear', 'sequential' or 'paddle'
         self.telemetry_status = lambda: None
-        self._range_glide = range_match.RangeGlide()   # the estimated range on its way (update_range_match)
-        self._range_glide_timer = None
-        self._range_est = None                  # the estimate the range was last set to
+        self._range_est = None                  # the estimated range last written (update_range_match), None: none
+        self._range_car = None                  # ...for this car
         self._rbr_range = None                  # the range the RBR car last set (apply_rbr_auto_range)
         self._rbr_key = self._rbr_name = None   # ... and that car: a profile load writes the profile's range back over it
         from .shift_learner import ShiftLearner
@@ -3208,8 +3207,6 @@ class Gui:
         self._rbr_range = wrange
         return self.device.set_range(wrange)
 
-    RANGE_GLIDE_MS = 100
-
     def range_match_text(self):
         """The FFB tab's line for the range options: what the car's rotation is taken to be and how sure ('' when nothing applies)."""
         values = getattr(self.ffb_engine, 'hand_force', lambda: None)() or {}
@@ -3224,38 +3221,32 @@ class Gui:
         return ''
 
     def update_range_match(self):
-        """Once a second (and when the switch moves): with "Match the car's rotation" on for ACR or Forza Horizon, the wheel's range follows the
-        estimate (range_match.estimate_deg), taken there at a bounded rate (RangeGlide) so the game's steering never jumps under the
-        hands. Not while a glide is under way, and only for a change of 5 % or more of the range it was last set to."""
-        if self.device is None or not self.model.get_range_match_estimated() or self._range_glide_timer is not None:
+        """Once a second (and when the switch moves): "Match the car's rotation" for ACR or Forza Horizon writes the estimated range (range_match.
+        estimate_deg) once per car, only while the car is stationary and the wheel within 10 degrees of the centre (a write resets the driver's
+        dynamics for 100 ms: never while driving; until then it waits). Switched off, the profile's range comes back."""
+        if self.device is None:
+            return
+        if not self.model.get_range_match_estimated():
+            if self._range_est is not None:
+                logging.info("Match the car: off, the profile's range is back")
+                self._range_est = self._range_car = None
+                self.device.set_range(self.model.get_range())
             return
         values = getattr(self.ffb_engine, 'hand_force', lambda: None)()
         if not values or values.get('game') not in ('forza-fh', 'acr', 'acc', 'ac'):
             return
         deg = values.get('rotation_deg')
-        if not deg:
+        car = values.get('car')
+        if not deg or car is None or car == self._range_car:
+            return
+        live = self.telemetry.live if self.telemetry is not None else None
+        if not range_match.may_apply(getattr(live, 'speed', None), getattr(self, 'last_wheel_axis_value', None), self.device.get_range()):
             return
         target = range_match.clamp(deg, self.device.get_max_range())
-        current = self.device.get_range()
-        if current is None or abs(target - current) < range_match.APPLY_BELOW * current or target == self._range_est:
-            return
-        self._range_est = target
-        logging.info("Match the car: wheel range %s -> %d degrees (estimated), gliding", current, target)
-        self._range_glide.start(current, target)
-        self._range_glide_timer = GLib.timeout_add(self.RANGE_GLIDE_MS, self._range_glide_step)
-
-    def _range_glide_step(self):
-        step = self._range_glide.step(self.RANGE_GLIDE_MS / 1000.0)
-        if step is not None and self.device is not None:
-            try:
-                self.device.set_range(step)
-            except OSError as e:
-                logging.warning("Match the car: %s", e)
-                self._range_glide.target = None
-        if self._range_glide.active:
-            return True
-        self._range_glide_timer = None
-        return False
+        self._range_car, self._range_est = car, target
+        if self.device.get_range() != target:
+            logging.info("Match the car: wheel range %s -> %d degrees (estimated)", self.device.get_range(), target)
+            self.device.set_range(target)
 
     def add_range(self, delta):
         max_range = self.device.get_max_range()
@@ -3516,6 +3507,9 @@ class Gui:
         entry = store.get(key)
         if entry is None or all(entry.get(k) == v for k, v in changes.items()):
             return
+        for name, high in (('soft_clip', 100), ('friction_comp', wcal.FRICTION_COMP_MAX_PERCENT)):
+            if name not in changes and wcal.manual_setting(entry, name, high) is None:
+                entry[name] = None                # (a legacy 0 read as Auto stays Auto: the stamp below would make it a hand-set 0)
         entry.update(changes, auto_schema=wcal.AUTO_SCHEMA)       # (a 0 set from now on is the user's, not the old default read as Auto)
         store[key] = entry
         try:
@@ -3563,7 +3557,7 @@ class Gui:
             self.ui.safe_call(self.ui.set_calibration_progress, fraction, text)
 
         cal = wcal.Calibration(wcal.DeviceIO(device), progress, pending_path=self._wheel_pending(),
-                               pending_key=wcal.instance_key(device),
+                               pending_key=wcal.instance_key(device), usb_id=getattr(device, 'usb_id', None),
                                record_dir=os.path.join(self.config_path, 'calibration-runs'))
         cal.store_key = wcal.wheel_key(device)          # the active device when it started: where it is kept
         self.calibration = cal

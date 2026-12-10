@@ -3351,6 +3351,8 @@ class FfbEngine:
         self.gear_hook = None            # (wheel, on): the host tells the GUI to turn the stage off if this process dies
         self._damping_req = None         # "Column damping" (% of the real column's) from the GUI
         self._damping_auto = False       # ...or None asked for: Auto
+        self._damping_cache = {}         # rack -> (inputs, the Auto percent)
+        self._wheel_class = (None, None)  # (power spec, its class): parse_power_class only when the spec changes
         self._rim_req = None             # the wheel's rim diameter (mm, 0: the table's) from the GUI
         self._car_wheel_req = None       # the car's steering wheel diameter (mm, profile INI only) from the GUI
         self._car_wheel_auto = False     # ...or None asked for: per car class
@@ -3692,7 +3694,7 @@ class FfbEngine:
         car_set = self._car_wheel_req is not None
         return {'rim_mm': rack.rim_mm(), 'rim_src': 'profile' if rack.rim_user else 'table' if rack.wheel_rim else 'default',
                 'car_wheel_mm': rack.car_wheel_mm, 'car_src': 'profile' if car_set else 'class', 'rho': rack.rho(),
-                'game': game, 'rotation_deg': self.rotation_estimate(), 'damping_pct': rack.damping_pct, 'damping_auto': self._damping_auto, 'mapping': rack.mapping, 'match': rack.match, 'limit': wheel_torque.usable_limit(rack.limit), 'limit_src': self.usable_limit()[1],
+                'game': game, 'rotation_deg': self.rotation_estimate(), 'car': getattr(rack, 'car', None), 'damping_pct': rack.damping_pct, 'damping_auto': self._damping_auto, 'mapping': rack.mapping, 'match': rack.match, 'limit': wheel_torque.usable_limit(rack.limit), 'limit_src': self.usable_limit()[1],
                 'knee_nm': wheel_torque.real_knee_nm(rack.wheel_peak, rack.limit),
                 'one_to_one': rack.one_to_one_share() if rack.one_to_one_share() is not None else self._one_last}
 
@@ -4004,7 +4006,12 @@ class FfbEngine:
             self._gear_on, self._gear_level, self._gear_drive, self._gear_flip = self._gear_req
         if self._damping_auto:
             for rack in (self.model, self.rbr_rack, self.forza_rack):
-                rack.damping_pct = ffb_dynamics.auto_column_pct(self._wheel_req, rack.rho(), rack.wheel_peak, OVERALL_COLUMN_DAMPING)
+                key = (id(self._wheel_req), rack.rho(), rack.wheel_peak)          # (worked out again only when one of these changes)
+                cached = self._damping_cache.get(id(rack))
+                if cached is None or cached[0] != key:
+                    cached = self._damping_cache[id(rack)] = (key, ffb_dynamics.auto_column_pct(
+                        self._wheel_req, key[1], rack.wheel_peak, OVERALL_COLUMN_DAMPING))
+                rack.damping_pct = cached[1]
         elif self._damping_req is not None:
             for rack in (self.model, self.rbr_rack, self.forza_rack):
                 rack.damping_pct = self._damping_req
@@ -4013,7 +4020,10 @@ class FfbEngine:
                 rack.rim_user = self._rim_req or None
         if self._car_wheel_auto:
             # Auto: by the car's class, the active power steering class's (rally 350 mm, street and off about 370); Forza's cars are road cars
-            klass = ffb_carprops.parse_power_class(ffb_carprops.power_spec())[0]
+            spec = ffb_carprops.power_spec()
+            if self._wheel_class[0] != spec:
+                self._wheel_class = (spec, ffb_carprops.parse_power_class(spec)[0])
+            klass = self._wheel_class[1]
             for rack in (self.model, self.rbr_rack):
                 rack.car_wheel_mm = wheel_torque.car_wheel_for_class(klass)
             self.forza_rack.car_wheel_mm = FORZA_CAR_WHEEL_MM

@@ -684,7 +684,7 @@ def test_correction_values_and_applying_them(g29_like):
     _sim, _cal, result = g29_like
     entry = wcal.new_entry(result)
     values = wcal.correction_values(entry)
-    assert values['ffb_lut'] == ' '.join(map(str, result['lut']))
+    assert values['ffb_lut'] == ' '.join(map(str, wcal.compensated_lut(result, wcal.AUTO_FRICTION_PERCENT)))     # (friction Auto lifts)
     assert values['ffb_deadband'] == str(result['deadband'])
     assert values['ffb_dither'] == '1' and values['ffb_soft_clip'] == str(wcal.wheel_torque.soft_clip_from_result(result))     # (Auto)
     off = wcal.correction_values(dict(entry, use=False))
@@ -801,7 +801,7 @@ def test_a_finished_calibration_is_stored_and_applied(tmp_path, g29_like):
     assert gui.calibration is None
     store = wcal.load_store(str(tmp_path / wcal.STORE_NAME))
     assert store['046d:c24f']['use'] is True
-    assert wheel.attrs['ffb_lut'] == ' '.join(map(str, result['lut']))
+    assert wheel.attrs['ffb_lut'] == ' '.join(map(str, wcal.compensated_lut(result, wcal.AUTO_FRICTION_PERCENT)))
     assert wheel.attrs['ffb_deadband'] == str(result['deadband']) and wheel.attrs['ffb_dither'] == '1'
     names = [c[0] for c in gui.ui.calls]
     assert 'close_calibration_dialog' in names and 'info_dialog' in names
@@ -821,7 +821,7 @@ def test_a_finished_calibration_is_stored_and_applied(tmp_path, g29_like):
     assert wheel.attrs['ffb_lut'] != 'identity'
     wheel.attrs = {}
     gui.apply_wheel_correction()
-    assert wheel.attrs['ffb_lut'] == ' '.join(map(str, result['lut'])) and wheel.attrs['ffb_soft_clip'] == '80'
+    assert wheel.attrs['ffb_lut'] == ' '.join(map(str, wcal.compensated_lut(result, wcal.AUTO_FRICTION_PERCENT))) and wheel.attrs['ffb_soft_clip'] == '80'
 
 
 def test_a_failed_or_cancelled_calibration_changes_nothing(tmp_path):
@@ -1036,7 +1036,7 @@ def test_a_damaged_entry_writes_identity(g29_like, damage):
 def test_friction_compensation_is_folded_into_the_lut_in_torque_terms(g29_like):
     result = g29_like[2]
     entry = _entry(result)
-    plain = wcal.correction_values(entry)
+    plain = wcal.correction_values(dict(entry, friction_comp=0, auto_schema=wcal.AUTO_SCHEMA))        # a hand-set 0: no lift
     assert plain['ffb_lut'] == ' '.join(str(v) for v in result['lut'])
     half_values = wcal.correction_values(dict(entry, friction_comp=50))
     full_values = wcal.correction_values(dict(entry, friction_comp=100))

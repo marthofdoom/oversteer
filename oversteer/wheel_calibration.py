@@ -154,8 +154,9 @@ class Calibration:
     COOL_MEAN_PERCENT = 50      # ffb_thermal's mean square, in percent of the limit: below this the wheel is cool enough
     STALE_SAMPLES = 3           # ext_force reads taken (50 ms apart) to tell a stale value from a live writer
 
-    def __init__(self, io, progress=None, pending_path=None, pending_key=None, record_dir=None):
+    def __init__(self, io, progress=None, pending_path=None, pending_key=None, record_dir=None, usb_id=None):
         self.io = io
+        self.table_drive = wheel_torque.DRIVE.get(str(usb_id).lower()) if usb_id else None     # the wheel table's drive type, None: unknown wheel
         self.progress = progress
         self.pending_path = pending_path    # crash record: what to put back if this process dies mid-run
         self.pending_key = pending_key
@@ -264,7 +265,7 @@ class Calibration:
                 result = wc.analyse(self.rec)
             except wc.FitError as e:
                 raise Aborted('fit', _("The measurement could not be used: {}").format(e)) from e
-            result.update(backlash_fields(self.lash['same'], self.lash['reversed']))
+            result.update(backlash_fields(self.lash['same'], self.lash['reversed'], self.table_drive))
             result['date'] = datetime.datetime.now().isoformat(timespec='seconds')
             result['range'] = int(round(self.lock * 2))
             result['near_lock_events'] = self.near_lock_events
@@ -967,7 +968,8 @@ class Calibration:
         accel = self._rise(speeds, first)
         if accel <= 0:
             raise self._grabbed(_("it turned the wrong way when pushed"))
-        self._check_push(accel, d)
+        if record:
+            self._check_push(accel, d)          # (the backlash sweep's pushes are not references for the pulses' strength)
         return accel
 
     def _check_push(self, accel, d):
@@ -1218,6 +1220,12 @@ class Calibration:
             self._wind_down()
         self._unit(_("Done"))
 
+    def _lash_hold(self, w):
+        """Hold the force `w` for LASH_HOLD_S (below the breakaway: the gears take up their side, the wheel stays)."""
+        end = self._now() + self.LASH_HOLD_S
+        while self._now() < end:
+            self._tick(w)
+
     def _backlash(self):
         """Hands off, 20 s or so: pushes of the same size and direction (the strength step's KICK) from rest, one after the gears were held
         loaded the same way (the lash is taken up), one after they were held the other way (the motor must cross the gap first). The held force
@@ -1232,9 +1240,7 @@ class Calibration:
                 if abs(self.theta) > self.LASH_SPAN_DEG:
                     self._step(self._move_to, 0.0)
                 self._step(self._settle, 0.15)
-                end = self._now() + self.LASH_HOLD_S
-                while self._now() < end:
-                    self._tick(loaded * hold)
+                self._step(self._lash_hold, loaded * hold)
                 if abs(self.omega) > 2 * self.STILL_DEG_S:
                     self._step(self._brake)
                     continue                      # it moved on the holding force: no reading from this one
@@ -1801,24 +1807,38 @@ LASH_MIN_MS = 2.0               # a reversal that starts at least this much late
 LASH_MIN_PAIRS = 3              # readings of each kind needed to say anything
 
 
-def backlash_fields(same, reversed_):
-    """The result's backlash entries from the onset times (s) of the pushes after a same-side hold and after a reversed one: `pathway` ('gear' where
-    the reversal is late by LASH_MIN_MS and twice the scatter, else 'belt': no backlash found, which a belt and a direct drive share), `backlash`
-    (the medians, the delay and its scatter, ms) and for a gear drive the guard's `gear_band` (FS) and `gear_flip` (%) from that delay
-    (ffb_gear.from_backlash). {} where there are too few readings: the result keeps what the fit said ('gear')."""
+LASH_BELT_MS = 1.0              # a wheel the table does not call a gear drive is a belt (no backlash) only when the delay and its scatter are both under this...
+LASH_BELT_PAIRS = 6             # ...from at least this many pairs
+
+
+def backlash_fields(same, reversed_, table_drive=None):
+    """The result's backlash entries from the onset times (s) of the pushes after a same-side hold and after a reversed one.
+    `backlash`: the medians, the delay and its scatter (ms). A reversal late by LASH_MIN_MS and twice the scatter is backlash: `pathway` 'gear',
+    and the guard's `gear_band` (FS) and `gear_flip` (%) from the delay (ffb_gear.from_backlash). Otherwise:
+    - a wheel the table calls a gear drive (`table_drive` 'gear': every Logitech wheel here) keeps 'gear' with the default band and flip: a
+      reading under the USB report rate's resolution is no proof of no backlash, and a wrong 'belt' would turn the guard off;
+    - any other wheel is 'belt' only on strong evidence (|delay| and scatter under LASH_BELT_MS from LASH_BELT_PAIRS pairs); weaker readings
+      set no pathway (the fit's 'gear' stands).
+    {} where there are too few readings."""
     if len(same) < LASH_MIN_PAIRS or len(reversed_) < LASH_MIN_PAIRS:
         return {}
     a, b = np.asarray(same) * 1000.0, np.asarray(reversed_) * 1000.0
     med_a, med_b = float(np.median(a)), float(np.median(b))
     scatter = 1.4826 * float(max(np.median(np.abs(a - med_a)), np.median(np.abs(b - med_b))))
     delay = med_b - med_a
-    gear = delay >= max(LASH_MIN_MS, 2.0 * scatter)
-    out = {'pathway': 'gear' if gear else 'belt',
-           'backlash': {'same_ms': round(med_a, 2), 'reversed_ms': round(med_b, 2), 'delay_ms': round(delay, 2),
+    out = {'backlash': {'same_ms': round(med_a, 2), 'reversed_ms': round(med_b, 2), 'delay_ms': round(delay, 2),
                         'scatter_ms': round(scatter, 2), 'pairs': [len(same), len(reversed_)]}}
-    if gear:
+    if delay >= max(LASH_MIN_MS, 2.0 * scatter):
         flip, band = ffb_gear.from_backlash(delay)
-        out['gear_flip'], out['gear_band'] = flip, band
+        out.update(pathway='gear', gear_flip=flip, gear_band=band)
+    elif table_drive == 'gear':
+        out['pathway'] = 'gear'
+        logging.info("calibration: backlash reading %.1f ms (scatter %.1f ms, %d pairs) is not significant; this wheel is a gear drive by its "
+                     "table: pathway stays 'gear', default guard band and flip", delay, scatter, len(same))
+    elif abs(delay) < LASH_BELT_MS and scatter < LASH_BELT_MS and min(len(same), len(reversed_)) >= LASH_BELT_PAIRS:
+        out['pathway'] = 'belt'
+    else:
+        logging.info("calibration: backlash reading %.1f ms (scatter %.1f ms) settles nothing: the pathway is not changed", delay, scatter)
     return out
 
 
@@ -1858,19 +1878,22 @@ def manual_setting(entry, key, high):
 
 
 def effective_soft_clip(entry):
-    """(percent, auto) the soft clip is written at: the user's, else the knee of the stored result's torque curve (wheel_torque.soft_clip_from_result)."""
+    """(percent, auto) the soft clip is written at: the user's, else the knee of the stored result's torque curve (wheel_torque.soft_clip_from_result;
+    in the linearised domain while the correction is on)."""
     manual = manual_setting(entry, 'soft_clip', 100)
     if manual is not None:
         return manual, False
     result = entry.get('result') if isinstance(entry, dict) else None
-    return (wheel_torque.soft_clip_from_result(result) if isinstance(result, dict) else 0), True
+    if not isinstance(result, dict):
+        return 0, True
+    return wheel_torque.soft_clip_from_result(result, bool(entry.get('use')) and valid_entry(entry)), True
 
 
 def effective_friction_percent(entry):
-    """(percent the static LUT lift is written at, auto) of the friction compensation: the user's, else 0 in Auto: the static lift stays off (it
-    steps at zero: a "notchy" centre); Auto is the amount the compensation may cancel (auto_friction_amount), shown, not lifted."""
+    """(percent of the friction the static LUT lift cancels, auto): the user's, else AUTO_FRICTION_PERCENT. compensated_lut bounds the lift at
+    FRICTION_COMP_CAP of the torque at the lowest directional breakaway, so Auto is min(half the friction, 0.8 of that torque) (auto_friction_amount)."""
     manual = manual_setting(entry, 'friction_comp', FRICTION_COMP_MAX_PERCENT)
-    return (0, True) if manual is None else (manual, False)
+    return (AUTO_FRICTION_PERCENT, True) if manual is None else (manual, False)
 
 
 def auto_friction_amount(entry, live_friction=None):

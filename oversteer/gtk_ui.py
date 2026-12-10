@@ -1113,9 +1113,8 @@ class GtkUi:
                       "effects get through the gears and belt instead of being eaten by them. At most 50 % (a warm "
                       "wheel has less friction than measured) and never more than 80 % of the force that starts "
                       "the wheel moving (the lower of the two directions). High values make the centre feel notchy "
-                      "(the force jumps as it changes side). Auto: no lift (it steps at zero); the status line "
-                      "shows how much, half the friction the driver sees live within those bounds, "
-                      "could be cancelled. 0: off."),
+                      "(the force jumps as it changes side). Auto: half the friction the driver sees live "
+                      "(the calibration's until it has), within those bounds. 0: off."),
             controls=(self.wheel_friction_comp, self.wheel_friction_comp_auto)))
         for row in rows:
             listbox.add(row)
@@ -1155,8 +1154,8 @@ class GtkUi:
             self.wheel_friction_comp_auto.set_active(friction_auto)
             amount = auto_friction_amount(entry, getattr(self.controller, 'live_friction', None)) if have else None
             self.wheel_friction_comp_auto.set_tooltip_text(
-                _("Auto: no lift is written. Up to {:.1f} % of full scale could be cancelled here (half the friction, within 80 % of the "
-                  "lowest breakaway).").format(100.0 * amount) if amount is not None else _("Auto: no lift is written."))
+                _("Auto: {:.1f} % of full scale is cancelled (half the friction, within 80 % of the lowest breakaway).").format(100.0 * amount)
+                if amount is not None else _("Auto: half the friction, within 80 % of the lowest breakaway."))
             self.wheel_soft_clip.set_sensitive(have and not running and not soft_auto)
             self.wheel_friction_comp.set_sensitive(have and not running and not friction_auto)
         finally:
@@ -1480,7 +1479,7 @@ class GtkUi:
         row, self.range_match_estimated = self._switch_row(
             _("Match the car's rotation (ACR, Forza: estimated)"),
             _("The wheel's range follows an estimate of the car's lock to lock: the road-wheel lock learnt from the drive times an assumed "
-              "steering ratio. Best effort, not the car's own figure. A change glides in at 60 degrees a second."),
+              "steering ratio. Best effort, not the car's own figure. Applied once per car, while you are stopped with the wheel near the centre."),
             lambda state: self.controller.model.set_range_match_estimated(state), status=self.range_match_text)
         self._dependent_rows.append(row)
         steering.add(row)

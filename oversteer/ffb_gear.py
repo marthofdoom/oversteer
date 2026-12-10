@@ -43,7 +43,8 @@ FLIP_PER_BAND = 2.5      # the defaults' ratio (flip 10 %, band 4 %): the force 
 def from_backlash(delay_ms):
     """(flip %, band FS) for a measured backlash, the extra time a reversed push takes to move the wheel (backlash_fields). The guard crosses the
     gap (preload + band) at RATE, which must take as long as the gears do (RATE x delay = preload + band), and the flip keeps the defaults'
-    ratio to the band; at the defaults' 8 ms this is the defaults (band 4 %, flip 10 %)."""
+    ratio to the band; at the defaults' 8 ms this is the defaults (band 4 %, flip 10 %). The measured delay is the reversed push's extra onset: it
+    includes the stiction crossing and the driver's slew as well as the gap, so it reads high; the band is clamped to BAND_RANGE."""
     band = min(max(RATE * delay_ms / 1000.0 - PRELOAD, BAND_RANGE[0]), BAND_RANGE[1])
     flip = int(min(max(round(100.0 * FLIP_PER_BAND * band), GEAR_FLIP_RANGE[0]), GEAR_FLIP_RANGE[1]))
     return flip, round(band, 4)

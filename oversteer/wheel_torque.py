@@ -282,15 +282,18 @@ def limit_from_result(result, linearised=None):
 SOFT_CLIP_RANGE = (50, 100)              # the auto soft clip's clamp, % of full scale
 
 
-def soft_clip_from_result(result):
-    """The driver's soft clip knee (% of full scale, in the command domain: the driver applies it after the correction LUT) from a stored
-    result's torque curve: the command where the curve saturates (the slope falls under SLOPE_FALL of its mid-range median, about 0.9 on the
-    G29), the same point the usable limit (limit_from_result) is read at, so the clip begins where the motor stops following. 0 (off): the
-    curve does not saturate or is unusable."""
+def soft_clip_from_result(result, linearised=True):
+    """The driver's soft clip knee (% of full scale) from a stored result's torque curve. The driver runs soft clip, then the derate, then the
+    correction LUT (hid-lg4ff.c lg4ff_shape_force), so the soft clip acts on the linearised request: with the correction on (`linearised`) the
+    knee is the relative torque the curve has where it saturates (the slope falls under SLOPE_FALL of its mid-range median), interp(at) / curve[-1],
+    as limit_from_result reads it; with the correction off the command itself, `at`. 0 (off): the curve does not saturate or is unusable."""
     found = _saturation(result)
     if found is None or found[2] is None:
         return 0
-    return int(min(max(round(found[2] * 100.0), SOFT_CLIP_RANGE[0]), SOFT_CLIP_RANGE[1]))
+    knots, curve, at = found
+    full = curve[-1]
+    share = _interp(at, knots, curve) / full if linearised and full > 0.0 else at
+    return int(min(max(round(share * 100.0), SOFT_CLIP_RANGE[0]), SOFT_CLIP_RANGE[1]))
 
 
 def _interp(x, xs, ys):
