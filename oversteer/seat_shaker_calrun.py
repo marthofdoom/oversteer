@@ -3429,7 +3429,7 @@ def _main(argv=None, tools=None):
                         "measured by every sensor (chair empty; nothing stored; raw samples in replay-<date>.npz). CAPTURE: a capture's name or path (default: the newest)")
     parser.add_argument('--capture', dest='replay', metavar='PATH', help="the capture --replay plays from (the same as giving it to --replay)")
     parser.add_argument('--replay-from', '--start', dest='replay_from', type=float, metavar='S', help="where in the capture the stretch starts (default: 4 s before the first launch from a standstill)")
-    parser.add_argument('--replay-seconds', '--seconds', dest='replay_seconds', type=float, default=REPLAY_S, metavar='S', help="the stretch's length (default 120)")
+    parser.add_argument('--replay-seconds', '--seconds', dest='replay_seconds', type=float, metavar='S', help="the stretch's length (default 120; with --speaker-ab 30, 120 at most)")
     parser.add_argument('--engine-share', type=float, metavar='X', help="with --replay: the share of the Switch's capacity its engine is capped at, to compare seated (default {}; 0 or less: no cap)".format(seat_shaker_engine.ENGINE_SHARE))
     parser.add_argument('--mouse', metavar='VID:PID', help="developer's aid: read this mouse along as a third vibration sensor (docs/dev/sensor-mouse.md; scripts/dev-sensor-mouse.sh gives the access)")
     parser.add_argument('--mouse-cpi', type=float, metavar='N', help="the mouse's counts per inch (default: asked of the mouse where it can be, else 800, assumed)")
@@ -3588,7 +3588,7 @@ def _main(argv=None, tools=None):
                 return 2
             try:
                 _meta, samples = kit.walk(path)
-                frames, marks, start, holds = pick_stretch(samples, max(min(args.replay_seconds, 120.0), 5.0), args.replay_from)
+                frames, marks, start, holds = pick_stretch(samples, max(min(REPLAY_S if args.replay_seconds is None else args.replay_seconds, 120.0), 5.0), args.replay_from)
             except (OSError, ValueError) as e:
                 out("The capture could not be read ({}).".format(e))
                 return 2

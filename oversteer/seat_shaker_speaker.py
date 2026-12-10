@@ -1264,6 +1264,121 @@ def feed(variant, capture, start, seconds, executable=None, timeout=None, popen=
             return json.load(f)
 
 
+def ab_seconds(asked):
+    """The length of a play: `asked` (--seconds) within 10 to 120 s, AB_SECONDS where nothing was asked."""
+    return AB_SECONDS if asked is None else max(min(float(asked), 120.0), 10.0)
+
+
+def ab_stretch(meta):
+    """(rows, marks) of an A/B record's stretch, read again from its capture and walked through a synth of this build off the devices: the trace's
+    rows ({'t': s from the stretch's start, 'parts'}) for the replay's event detector (cal.replay_events) and the gear changes. None where the
+    capture or the analysis scripts' reader is not there."""
+    try:
+        import ffb_benchmark
+        _meta, samples = ffb_benchmark._walk(meta['capture'])
+        frames, marks, _start, _holds = run.pick_stretch(samples, float(meta['seconds']), float(meta['start']))
+    except (ImportError, OSError, KeyError, ValueError):
+        return None
+    synth, rows, last = ss.Synth(), [], None
+    for t, sample in frames:
+        n = 0 if last is None else int(round(min(max(t - last, 0.0), 0.2) * ss.RATE))
+        last = t
+        synth.idle_time = lambda t=t: t                      # (the idle learner on the capture's time)
+        synth.update(ss.Frame(ss.frame_of(sample)))
+        if n:
+            synth.render(n)
+        rows.append({'t': t, 'parts': {k: v for k, v in synth.parts.items() if isinstance(v, (int, float))}})
+    return rows, marks
+
+
+AB_ENGINE_BAND = (110.0, 200.0)      # Hz: where the Switch plays the engine and no pad motor turns
+AB_ENGINE_LEVEL = 0.05               # the synth's engine part at this or more: the engine plays
+AB_CLEAR = 0.3                       # s from any event part for a moment to be outside the events
+
+
+def ab_event_report(meta, raw, stretch, out=print, detail=None):
+    """What an A/B is decided on, from the stretch's events (`stretch`: ab_stretch's) at the phone, per variant: per kind of event how many the seat
+    shows, the peak, the contrast (the peak over the level before it), the onset's delay (half way from the level before to the peak) and the
+    peak's (cal.event_seen, as --replay reports); and the pumping
+    check: the level in AB_ENGINE_BAND per unit of the synth's engine part while its firing order is in that band, in moments with an event part
+    playing against moments AB_CLEAR s from any (their ratio is 1 where an event leaves the engine alone). A play's clock against the phone's is known to the phone's start window (about
+    +-0.1 s), which is in every delay. {'events': {kind: [per variant {...}]}, 'engine': [per variant {...}]}."""
+    import numpy as np
+    detail = detail or out
+    rows, marks = stretch
+    listed = cal.replay_events(rows, marks)
+    times = np.asarray([row['t'] for row in rows], float)
+    engine = np.asarray([row['parts'].get('engine') or 0.0 for row in rows], float)
+    event = np.asarray([max(row['parts'].get(p) or 0.0 for p in cal.EVENT_PARTS) for row in rows], float)
+    firing = np.asarray([row['parts'].get('hz_fire') or 0.0 for row in rows], float)
+    seen, ratios, slack = [{}, {}], [[[], []], [[], []]], []
+    for play, data in zip(meta['plays'], raw):
+        started = play.get('started')
+        if data is None or not started:
+            continue
+        shift = play['t0'] - 0.5 * (started[0] + started[1])         # the stretch's start on the phone's clock
+        slack.append(0.5 * (started[1] - started[0]))
+        t, a = np.asarray(data['t'], float), np.asarray(data['a'], float)
+        stream = cal.Stream(t - shift, a, np.zeros_like(a))
+        floor = cal.rms(stream.cut(0.3 - shift, AB_REST - 0.5 - shift)) or 0.0
+        for when, name in listed:
+            got = cal.event_seen(stream, when, floor)
+            if got is not None:
+                at, env = cal._envelope(stream, when - cal.EVENT_BEFORE[0], when + cal.EVENT_AFTER, floor)
+                risen = np.nonzero((at >= when - slack[-1]) & (env >= got['before'] + 0.5 * (got['peak'] - got['before'])))[0]
+                got['onset'] = float(at[risen[0]] - when) if len(risen) and got['peak'] > got['before'] else None      # half way from the level before to the peak
+                seen[play['variant']].setdefault({'thump': 'clunk'}.get(name.split(' ')[0], name.split(' ')[0]), []).append(got)
+        env, _rate = band_levels(t, a, AB_ENGINE_BAND)
+        noise = float(np.sqrt((env[3:int(AB_REST / 0.1) - 5] ** 2).mean())) if len(env) > int(AB_REST / 0.1) + 20 else 0.0
+        for k, level in enumerate(env):
+            at = (k + 0.5) * 0.1 - shift
+            if not times[0] + 0.5 <= at <= times[-1]:
+                continue
+            i = int(np.searchsorted(times, at))
+            near = event[(times >= at - AB_CLEAR) & (times <= at + AB_CLEAR)]
+            lo, hi = np.searchsorted(times, (at - 0.05, at + 0.05))
+            part = float(engine[lo:max(hi, lo + 1)].mean()) if lo < len(engine) else float(engine[min(i, len(engine) - 1)])
+            fire = float(firing[min(lo, len(firing) - 1)])
+            if part < AB_ENGINE_LEVEL or not len(near) or not AB_ENGINE_BAND[0] <= fire <= AB_ENGINE_BAND[1]:      # (the engine's firing order in the band, with and without)
+                continue
+            net = math.sqrt(max(float(level) ** 2 - noise * noise, 0.0)) * 1000.0 / cal.G
+            during = float(event[lo:max(hi, lo + 1)].max()) >= cal.EVENT_LEVEL
+            if during or float(near.max()) < cal.EVENT_LEVEL:
+                ratios[play['variant']][0 if during else 1].append(net / part)
+    med = lambda v: sorted(v)[len(v) // 2]
+    result = {'events': {}, 'engine': []}
+    if not slack:
+        out("Events: no play's clock is known against the phone's: not read.")
+        return result
+    out("Events of the stretch ({} in it: gear changes from the telemetry, the rest from the synth's parts), at the phone, A against B; a delay holds the phone's start window, +-{:.0f} ms:".format(
+        len(listed), 1000.0 * max(slack)))
+    for kind in sorted(set(seen[0]) | set(seen[1])):
+        cells, row = [], []
+        for which in (0, 1):
+            mine = seen[which].get(kind, [])
+            shows = [v for v in mine if v['shows']]
+            contrast = [v['peak'] / v['before'] for v in mine if v['before'] > 0.0]
+            row.append({'n': len(mine), 'shows': len(shows), 'peak': med([v['peak'] for v in shows]) * 1000.0 / cal.G if shows else None,
+                        'contrast': med(contrast) if contrast else None, 'delay': med([v['delay'] for v in shows]) if shows else None,
+                        'onset': med([v['onset'] for v in shows if v['onset'] is not None] or [None]) if shows else None})
+            cells.append("{} shows in {} of {}{}".format('AB'[which], len(shows), len(mine), '' if not shows else ", peak {:.0f} mg, x{} the level before, half way up {} ms after it (the peak {:.0f} ms)".format(
+                row[-1]['peak'], _n(row[-1]['contrast'], '{:.1f}'), _n(None if row[-1]['onset'] is None else 1000.0 * row[-1]['onset']), 1000.0 * row[-1]['delay'])))
+        result['events'][kind] = row
+        out("  {}: {}".format('gear changes' if kind == 'gear' else kind, '; '.join(cells)))
+    cells = []
+    for which in (0, 1):
+        during, outside = ratios[which]
+        row = {'during': med(during) if during else None, 'outside': med(outside) if outside else None, 'n': [len(during), len(outside)]}
+        row['ratio'] = row['during'] / row['outside'] if during and outside and row['outside'] > 0.0 else None
+        result['engine'].append(row)
+        cells.append("{} {} mg per unit of the engine part with an event, {} without ({} and {} moments): x{}{}".format(
+            'AB'[which], _n(row['during'], '{:.0f}'), _n(row['outside'], '{:.0f}'), len(during), len(outside), _n(row['ratio'], '{:.2f}'),
+            '' if row['ratio'] is None else " ({:+.1f} dB)".format(20.0 * math.log10(row['ratio'])) if row['ratio'] > 0.0 else ''))
+    out("Engine under events ({:.0f}-{:.0f} Hz, the Switch's band; 1 where an event leaves the engine alone, more where the event itself plays there): {}".format(
+        AB_ENGINE_BAND[0], AB_ENGINE_BAND[1], '; '.join(cells)))
+    return result
+
+
 def ab_order(rounds):
     """A, B, A, B, ...: [0, 1] x rounds."""
     return [k % 2 for k in range(2 * rounds)]
@@ -1298,7 +1413,7 @@ def ab(phone, variants, capture, start, seconds=AB_SECONDS, rounds=AB_ROUNDS, lo
     return ab_report(meta, raw, out, detail)
 
 
-def ab_report(meta, raw, out=print, detail=None):
+def ab_report(meta, raw, out=print, detail=None, stretch=None):
     """The A/B read: per band the level of every play (the whole play's band level with the opening rest's noise power taken off, mg, and as a person's), each
     variant's mean and spread over its plays, B over A, and the verdict: 'differs' only where the two means are further apart (in log level) than twice the
     standard error the plays' own spread gives (both variants' plays pooled about their own means, at least 2 %), else 'within the spread'. {'bands': [{'name', 'a', 'b', 'ratio', 'spread', 'verdict', 'plays'}]}."""
@@ -1342,7 +1457,14 @@ def ab_report(meta, raw, out=print, detail=None):
             name, a, b, "as a person" if load == 'jug' else "as read", a * factor, b * factor, _n(ratio, '{:.2f}'), _n(None if spread is None else 100 * spread, '{:.0f} %'), verdict))
     if not rows:
         out("No play could be read.")
-    return {'bands': rows}
+        return {'bands': rows}
+    result = {'bands': rows}
+    stretch = ab_stretch(meta) if stretch is None else stretch
+    if stretch and stretch[0]:
+        result.update(ab_event_report(meta, raw, stretch, out, detail))
+    else:
+        out("Events: the capture ({}) could not be read here (scripts/seat-shaker-calibrate.py --reanalyse RECORD reads it with the analysis scripts): band levels only.".format(meta.get('capture')))
+    return result
 
 
 # ---- the command line ----
@@ -1411,7 +1533,7 @@ def main(args, found, phone_url, tools, out, detail=None):
                 return 2
             phone = phone_module.Phone(phone_url, out=out)
             record = os.path.join(os.path.dirname(run.LOG), time.strftime('speaker-ab-%Y%m%d-%H%M%S.npz'))
-            seconds = AB_SECONDS if args.replay_seconds == run.REPLAY_S else max(min(args.replay_seconds, 120.0), 10.0)
+            seconds = ab_seconds(args.replay_seconds)
             ab(phone, variants, path, args.replay_from or 0.0, seconds, args.speaker_rounds or AB_ROUNDS, args.speaker_load, out, detail, record)
         else:
             quiet = {which: (dict(target, imu=None) if target else None) for which, target in found.items()}        # (no controller sensor is read: the phone is the reference)

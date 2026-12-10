@@ -497,3 +497,33 @@ def test_a_block_whose_reading_fails_keeps_its_record_and_the_run_goes_on(tmp_pa
     meta, raw = sp.load_record(record)
     assert 'error' in meta['blocks'][0] and raw[0] is not None and all('error' not in b for b in meta['blocks'][1:])
     assert len(got.readings) == len(got.plan['trials']) - len(got.plan['blocks'][0])
+
+
+def test_seconds_asked_for_an_ab_are_played():
+    assert sp.ab_seconds(None) == sp.AB_SECONDS and sp.ab_seconds(120.0) == 120.0          # (120 is the replay's own default: it is still what was asked)
+    assert sp.ab_seconds(500.0) == 120.0 and sp.ab_seconds(1.0) == 10.0
+
+
+def test_ab_reads_the_events_and_the_engine_under_them_per_variant():
+    rate, rng = 400.0, np.random.default_rng(5)
+    rows = [{'t': 0.01 * k, 'parts': {'engine': 0.3, 'hz_fire': 150.0, 'lock': 0.5 if 500 <= k < 580 or 1200 <= k < 1280 else 0.0}} for k in range(2000)]
+
+    def record(duck, burst):
+        """A play: 3 s of rest, then the stretch from 3.5 s: an engine tone at 150 Hz (`duck` x under the events) and the lock-up at 40 Hz (`burst`)."""
+        t = np.arange(int(25.0 * rate)) / rate
+        at = t - 3.5
+        event = ((at >= 5.0) & (at < 5.8)) | ((at >= 12.0) & (at < 12.8))
+        a = 0.02 * rng.standard_normal((len(t), 3))
+        a[:, 2] += np.where(at >= 0.0, 1.0, 0.0) * np.where(event, duck, 1.0) * np.sin(2 * np.pi * 150.0 * t) + np.where(event, burst, 0.0) * np.sin(2 * np.pi * 40.0 * t)
+        return {'t': t, 'a': a}
+    meta = {'load': 'jug', 'capture': 'x', 'plays': [{'variant': k % 2, 't0': 103.5, 't1': 123.5, 'started': [99.9, 100.1]} for k in range(4)]}
+    raw = [record(0.3, 1.5), record(1.0, 3.0), record(0.3, 1.5), record(1.0, 3.0)]
+    lines = []
+    got = sp.ab_event_report(meta, raw, (rows, [(8.0, 'gear 2>3')]), lines.append)
+    a, b = got['events']['lock']
+    assert (a['n'], a['shows'], b['shows']) == (4, 4, 4) and b['peak'] == pytest.approx(2.0 * a['peak'], rel=0.25)     # two lock-ups in each of two plays
+    assert b['contrast'] > 1.5 * a['contrast'] and -0.1 <= a['onset'] <= 0.1 and a['onset'] <= a['delay']
+    assert got['events']['gear'][0]['shows'] == 0                              # the gear change the seat does not show
+    assert got['engine'][0]['ratio'] == pytest.approx(0.3, rel=0.2) and got['engine'][1]['ratio'] == pytest.approx(1.0, rel=0.1)   # A's engine goes down under the events, B's does not
+    assert any('lock: A shows in 4 of 4' in line for line in lines) and any('Engine under events' in line for line in lines)
+    assert 'events' not in sp.ab_report(dict(meta, kind=sp.KIND_AB), raw, lambda _l: None, stretch=([], []))           # no stretch read: the bands alone
