@@ -2594,7 +2594,7 @@ def shaker_settings(config_dir):
     logging.info("seat shaker: crossover in effect %s Hz, from %s", crossover, source)
     return {'crossover_source': source, 'device': model.get_seat_shaker_device(), 'engine': model.get_seat_shaker_engine(), 'traction': model.get_seat_shaker_traction(),
             'output': model.get_seat_shaker_output(), 'outputs': outputs, 'crossover': model.get_seat_shaker_crossover(),
-            'strengths': model.get_seat_shaker_output_strengths(), 'phone': model.get_seat_shaker_phone()}
+            'strengths': model.get_seat_shaker_output_strengths(), 'phone': model.get_seat_shaker_phone(), 'system': model.get_seat_shaker_system()}
 
 
 def pick_stretch(samples, seconds=REPLAY_S, start=None):
@@ -2655,6 +2655,7 @@ def live_player(settings, log=None, out=print, clock=time.monotonic, sleep=time.
         trace = os.path.join(os.path.dirname(LOG), 'replay-trace-{}.jsonl'.format(os.getpid()))
         process = ShakerProcess(trace=trace, output=log)
         process.set_crossover(settings['crossover'])
+        process.set_system(settings.get('system') or 'motor')        # (the controller system: 'motor' or 'sonic')
         process.set_strengths(settings['strengths'])
         process.set_config(True, settings['device'], settings['engine'], settings['traction'], settings['output'], None, settings['outputs'])
         process.start()
@@ -3048,9 +3049,11 @@ def _run_reanalyse(data, meta, out):
     return {}, []
 
 
-def _reanalyse(path, store, out):
+def _reanalyse(path, store, out, detail=None):
     """--reanalyse: a saved record read with today's code, printed; stored (a seated top-up pass only) with --store. Returns the exit code."""
-    from . import seat_shaker_engchk
+    from . import seat_shaker_engchk, seat_shaker_speaker
+    if seat_shaker_speaker.is_record(path):
+        return seat_shaker_speaker.reanalyse_main(path, out, detail)
     if seat_shaker_engchk.is_record(path):
         return seat_shaker_engchk.reanalyse_main(path, out)
     try:
@@ -3426,7 +3429,7 @@ def _main(argv=None, tools=None):
                         "measured by every sensor (chair empty; nothing stored; raw samples in replay-<date>.npz). CAPTURE: a capture's name or path (default: the newest)")
     parser.add_argument('--capture', dest='replay', metavar='PATH', help="the capture --replay plays from (the same as giving it to --replay)")
     parser.add_argument('--replay-from', '--start', dest='replay_from', type=float, metavar='S', help="where in the capture the stretch starts (default: 4 s before the first launch from a standstill)")
-    parser.add_argument('--replay-seconds', '--seconds', dest='replay_seconds', type=float, default=REPLAY_S, metavar='S', help="the stretch's length (default 120)")
+    parser.add_argument('--replay-seconds', '--seconds', dest='replay_seconds', type=float, metavar='S', help="the stretch's length (default 120; with --speaker-ab 30, 120 at most)")
     parser.add_argument('--engine-share', type=float, metavar='X', help="with --replay: the share of the Switch's capacity its engine is capped at, to compare seated (default {}; 0 or less: no cap)".format(seat_shaker_engine.ENGINE_SHARE))
     parser.add_argument('--mouse', metavar='VID:PID', help="developer's aid: read this mouse along as a third vibration sensor (docs/dev/sensor-mouse.md; scripts/dev-sensor-mouse.sh gives the access)")
     parser.add_argument('--mouse-cpi', type=float, metavar='N', help="the mouse's counts per inch (default: asked of the mouse where it can be, else 800, assumed)")
@@ -3450,13 +3453,29 @@ def _main(argv=None, tools=None):
     parser.add_argument('--seated', action='store_true', help="the SEATED pass, started only once you sit on the chair (needs the empty-chair calibration of these controllers, and the phone): "
                         "the Switch's per-side sweep (1/4 octave, 40-340 Hz, no top tones) and the pad's ladder at the levels a drive plays, about 2 minutes, sit still; stored beside the empty chair's "
                         "calibration, which stays: the shaker then maps what is felt by the seated response and keeps the stricter limits of the two")
+    parser.add_argument('--speaker', action='store_true', help="the speaker characterization suite (unattended, a water jug on the seat stands in for the driver; the phone under it; about 10 minutes): "
+                        "every actuator as an emitter: the Switch's complex transfer per side, band and frequency, linearity, two tones, left + right and pad + Switch summation, attack "
+                        "and release, the pad's motors' speed and dynamics; every condition repeated in a random order; nothing stored; raw record in speaker-<date>.npz (--reanalyse reads it again)")
+    parser.add_argument('--speaker-ab', nargs=2, metavar=('A', 'B'), help="two builds or settings compared on the phone, interleaved A, B, A, B: each is TREE[@key=value,...] (a source tree, '.' this one, "
+                        "and settings beyond the app's), played on --capture PATH [--start S] [--seconds N] through that build's own shaker process; nothing stored")
+    parser.add_argument('--speaker-plan', action='store_true', help="print the speaker suite's plan and stop: nothing is opened or played")
+    parser.add_argument('--speaker-fit', metavar='RECORD', help="fit Sonic target's model of the Switch's emitters from a speaker suite record (levels as a person's) and write it beside the calibration; nothing played")
+    parser.add_argument('--speaker-fit-out', metavar='FILE', help="where --speaker-fit writes (default: seat-shaker-sonic-fit.json beside the calibration)")
+    parser.add_argument('--speaker-fit-norm', nargs=2, metavar=('SEATED_NPZ', 'JUG_NPZ'), help="fit the jug-to-person factors again from two --replay records of the same stretch; nothing played or stored")
+    parser.add_argument('--speaker-sections', metavar='LIST', help="only these sections of the suite, comma separated (transfer, linearity, twotone, detune, padsum, erm)")
+    parser.add_argument('--speaker-repeats', type=int, metavar='N', help="how often every condition is played (default: 2 or 3 by section)")
+    parser.add_argument('--speaker-seed', type=int, metavar='N', help="the seed of the suite's random order (default: drawn, printed and stored)")
+    parser.add_argument('--speaker-rounds', type=int, metavar='N', help="with --speaker-ab: plays of each variant (default 3)")
+    parser.add_argument('--speaker-load', choices=('jug', 'seated', 'empty'), default='jug', help="what is on the seat (default jug: readings are also given as a person's by the fitted "
+                        "jug-to-person factors; seated and empty: as read)")
     args = parser.parse_args(argv)
+    speaker_run = bool(args.speaker or args.speaker_ab or args.speaker_plan or args.speaker_fit_norm or args.speaker_fit)
     if args.engine_share is not None and args.replay is None:
         parser.error('--engine-share goes with --replay (it is the Switch engine\'s cap for the stretch played)')
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     # (seated is the default: one calibration, the driver on the chair, still. --empty is the diagnostic; the pass-only flags and --replay keep to themselves)
-    default_run = not (args.check or args.check_first or args.interact or args.no_check or args.off_ab or args.seated or args.replay is not None or args.list or args.reanalyse or args.engine_check or args.erm_model)
-    seated_run = not (args.empty or args.seated or args.off_ab or args.replay is not None or args.list or args.reanalyse or args.engine_check or args.erm_model)
+    default_run = not (args.check or args.check_first or args.interact or args.no_check or args.off_ab or args.seated or args.replay is not None or args.list or args.reanalyse or args.engine_check or args.erm_model or speaker_run)
+    seated_run = not (args.empty or args.seated or args.off_ab or args.replay is not None or args.list or args.reanalyse or args.engine_check or args.erm_model or speaker_run)
     if default_run and not args.empty:
         args.check_first = True
     with open(LOG, 'w') as log:
@@ -3466,8 +3485,42 @@ def _main(argv=None, tools=None):
             log.flush()
         logging.basicConfig(level=logging.INFO, format='%(message)s', handlers=[logging.StreamHandler(), logging.StreamHandler(log)], force=True)
         out("Seat shaker calibration, {}".format(time.strftime('%Y-%m-%d %H:%M:%S')))
+        def detail(line):                                    # (the log only: a pass that prints a summary keeps its rows here)
+            log.write(line + '\n')
+            log.flush()
         if args.reanalyse:
-            return _reanalyse(args.reanalyse, args.store, out)
+            return _reanalyse(args.reanalyse, args.store, out, detail)
+        if speaker_run and (args.check or args.check_first or args.interact or args.off_ab or args.seated or args.engine_check or args.erm_model or args.store or args.empty
+                            or args.replay is not None and not args.speaker_ab):
+            out("The speaker suite is a pass of its own: leave out the other passes' options (--capture, --start and --seconds go with --speaker-ab).")
+            return 2
+        if args.speaker_fit:
+            import json
+            from . import seat_shaker_speaker, seat_shaker_driver
+            try:
+                _plan, results, _readings = seat_shaker_speaker.reanalyse(args.speaker_fit, detail, detail)
+                fit = seat_shaker_driver.fit_switch(results)
+                fit['source'] = os.path.basename(args.speaker_fit)
+                dest = args.speaker_fit_out or seat_shaker_driver.fit_path()
+                with open(dest, 'w') as f:
+                    json.dump(fit, f)
+            except (OSError, ValueError, KeyError, RuntimeError) as e:
+                out("Stopped: {}.".format(e))
+                return 1
+            out("Sonic target's model of the Switch from {}: {} frequencies, {:.0f} to {:.0f} Hz, the sides add as waveforms at {} of them (in power elsewhere), "
+                "high tone x{:.2f}; written to {} (the calibration is not touched; delete the file to go back to the calibration's sweep)".format(
+                    fit['source'], fit['rows'], fit['left'][0][0], fit['left'][-1][0], sum(1 for _hz, c in fit['cos'] if c), fit['high'], dest))
+            return 0
+        if args.speaker_fit_norm:
+            from . import seat_shaker_speaker
+            out("Jug to person, from {} (seated) and {} (jug):".format(*args.speaker_fit_norm))
+            try:
+                table = seat_shaker_speaker.fit_norm(args.speaker_fit_norm[0], args.speaker_fit_norm[1], out)
+            except (OSError, ValueError, KeyError) as e:
+                out("Stopped: {}.".format(e))
+                return 1
+            out("JUG_TO_PERSON = {!r}".format(table))
+            return 0
         found = find(args.pad, not args.no_pad, not args.no_hd)
         for which, label in (('erm', "ERM pad (FF_RUMBLE)"), ('hd', "LRA controller (HD rumble)")):
             target = found[which]
@@ -3487,10 +3540,13 @@ def _main(argv=None, tools=None):
                 else "{} ({}), raw node {}".format(mouse['name'], mouse['event'], mouse['hidraw'] or "none")))
         if args.list:
             return 0
+        if args.speaker_plan:
+            from . import seat_shaker_speaker
+            return seat_shaker_speaker.main(args, found if any(found.values()) else {'erm': True, 'hd': True}, None, tools, out, detail)
         if not any(found.values()):
             out("No seat-shaker controller found: tick the controllers on the seat shaker page first (or name one with --pad).")
             return 2
-        if not args.engine_check and not any(t and t['imu'] for t in found.values()):
+        if not args.engine_check and not speaker_run and not any(t and t['imu'] for t in found.values()):
             out("Neither controller has a motion sensor node: nothing can be measured.")
             return 2
         phone_url = args.phone
@@ -3504,6 +3560,9 @@ def _main(argv=None, tools=None):
         if shaker_running():
             out("The seat shaker is running: switch it off in the app first (the calibration plays the controllers itself).")
             return 2
+        if speaker_run:
+            from . import seat_shaker_speaker
+            return seat_shaker_speaker.main(args, found, phone_url, tools, out, detail, refind=lambda: find(args.pad, not args.no_pad, not args.no_hd))
         if args.engine_check:
             if args.check or args.check_first or args.interact or args.off_ab or args.seated or args.replay is not None or args.store:
                 out("--engine-check is a pass of its own: leave out --check, --check-first, --interact, --off-ab, --seated, --replay and --store.")
@@ -3529,7 +3588,7 @@ def _main(argv=None, tools=None):
                 return 2
             try:
                 _meta, samples = kit.walk(path)
-                frames, marks, start, holds = pick_stretch(samples, max(min(args.replay_seconds, 120.0), 5.0), args.replay_from)
+                frames, marks, start, holds = pick_stretch(samples, max(min(REPLAY_S if args.replay_seconds is None else args.replay_seconds, 120.0), 5.0), args.replay_from)
             except (OSError, ValueError) as e:
                 out("The capture could not be read ({}).".format(e))
                 return 2

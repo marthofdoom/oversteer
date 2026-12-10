@@ -1647,6 +1647,14 @@ class GtkUi:
                                                        (self.seat_shaker_audio_device,))
         shaker.add(self.seat_shaker_audio_row)
         self._build_seat_shaker_channels(shaker)
+        self.seat_shaker_system = Gtk.ComboBoxText()
+        for system, name in (('motor', _("Motor driven")), ('sonic', _("Sonic target"))):
+            self.seat_shaker_system.append(system, name)
+        self.seat_shaker_system.set_active_id('motor')
+        self._seat_shaker_filling_system = False
+        self.seat_shaker_system.connect('changed', lambda w: None if self._seat_shaker_filling_system or not w.get_active_id() else
+                                        self.controller.model.set_seat_shaker_system(w.get_active_id()))
+        shaker.add(self._setting_row(_("Controller system"), None, _(self.SEAT_SHAKER_SYSTEM_TOOLTIP), (self.seat_shaker_system,)))
         self.seat_shaker_crossover = Gtk.SpinButton.new_with_range(*self.SEAT_SHAKER_CROSSOVER_RANGE, 1)
         self.seat_shaker_crossover.set_value(80)
         self._seat_shaker_filling_xo = False
@@ -1946,6 +1954,7 @@ class GtkUi:
     SEAT_SHAKER_CROSSOVER_TOOLTIP = ("Where the vibration is split between a rumble pad and the Switch Pro Controller when both are ticked: the pad plays "
                                      "what is below this frequency (its heavy motor), the Switch controller what is above (24 dB per octave, the two "
                                      "add up flat). 80 Hz by default. The sound output always plays everything.")
+    SEAT_SHAKER_SYSTEM_TOOLTIP = ("How the controllers are driven. Motor driven: each part of the vibration is mixed for each motor (the default). Sonic target: a sound source makes the waveform a bass shaker under the seat would play and a speaker driver has all the motors reproduce it together as one speaker. Changing it in a drive crossfades; each keeps its own engine and traction levels. Sonic target needs the outputs calibrated, and Motor driven plays where they are not.")
     SEAT_SHAKER_CHANNEL_TOOLTIP = ("What this channel of the sound output plays: the seat's share of the vibration, the pedals' share "
                                      "(brake pulses, engine and clunks through the floor), both as one mix (the default) or nothing. "
                                      "Strength is applied after the engine and traction levels. Test plays a short signal on this "
@@ -2162,6 +2171,21 @@ class GtkUi:
             row.set_visible(visible)
             if visible:
                 row.show_all()
+
+    def set_seat_shaker_system(self, system):
+        """The controller system's choice ('motor', 'sonic') shown, without writing it back."""
+        if hasattr(self, 'seat_shaker_system') and self.seat_shaker_system.get_active_id() != system:
+            self._seat_shaker_filling_system = True
+            self.seat_shaker_system.set_active_id(system)
+            self._seat_shaker_filling_system = False
+
+    def set_seat_shaker_levels(self, engine, traction):
+        """The engine and traction sliders at the chosen system's own levels."""
+        if not hasattr(self, 'seat_shaker_engine'):
+            return
+        for scale, level in ((self.seat_shaker_engine, engine), (self.seat_shaker_traction, traction)):
+            if int(scale.get_value()) != int(level):
+                scale.set_value(int(level))
 
     def set_seat_shaker(self, value, device, engine, traction, output='controller', audio_device=None, outputs=None,
                         channels=None, crossover=None):

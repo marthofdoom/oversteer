@@ -1065,6 +1065,148 @@ so the strongest felt drive of the strong motor). What protects stays the empty 
 the lower of the two per frequency, and a motor never starts under the empty chair's start (its own turning threshold; a seated curve that begins
 lower is cut there). The Switch's two bands' linear shares keep the empty run's on purpose: a linear share needs the amplitude ladder up to its top (where the response stops being linear), and the seated pass plays one amplitude, which cannot show that.
 
+## Sonic target: the second controller system
+
+Shaker settings have a **Controller system** choice: **Motor driven** (everything above: each part mixed for each motor; the default,
+and what a profile or store written before the choice existed plays) and **Sonic target**. Changing it in a drive crossfades over
+0.4 s (the pads' magnitudes are mixed; the Switch's old tones fade out, then the new ones in, as two systems' tones are not the same
+frequencies). Each system keeps its own engine and traction levels (`seat_shaker_engine` / `seat_shaker_traction` and
+`seat_shaker_sonic_engine` / `seat_shaker_sonic_traction`); the system is `seat_shaker_system` (`motor`, `sonic`), in the profile and
+the app-wide store like the other shaker settings. Sonic target plays only where every open output has a model (a calibrated pad, a
+Switch with its seated sweep); elsewhere Motor driven plays and the log says why.
+
+Sonic target is two layers with a WAVEFORM between them, like an audio system:
+
+- **The sound source** (`seat_shaker_sonic.Source`) knows no controller. From the synth's parts (the telemetry's reading, shared with
+  Motor driven) it renders the waveform a bass shaker under the seat would play: the engine's firing order at the true firing
+  frequency with the orders an octave and more below it down to the half crank order, wheelspin, lock-up and ABS at the tread
+  frequency with sub-harmonics, the clunk and the surge at their own frequencies, slide and road as 30 to 130 Hz band noise. A
+  shaker's band is 20 to 200 Hz (second order at both ends); a part's level is what is IN the band, so as the firing order leaves
+  the band its lower orders carry the level by the band's slope (no order is switched). Levels rise in 10 ms and fall in 40 ms.
+  The module's text says per game which channel drives each part.
+- **Each part compressed on its own, in the source** (`seat_shaker_sonic.Dynamics`, the user's decision of 2026-12-09). Every
+  part (the engine, each event kind, the road, the clunk, the surge) is compressed on ONE static curve in dB with a 6 dB soft
+  knee before the parts are rendered and summed: the quietest engine (the engine's own low mark before the rev limiter's cut,
+  followed down in 0.5 s and up in 30 s) arrives at the feel threshold (`Driver.threshold`, the makeup) and full scale at the
+  top of the driver's line (0.8), so the ratio is the content's range over the rig's (about 2 on the stored calibration and these drives);
+  under the knee the gain is the makeup alone, so a fade goes out to silence. Each part has its own detector (its level, 25 ms
+  attack, 200 ms release) and the gain multiplies the part's level as it is now: a clunk's decay or the ABS's pulses keep their
+  shape, an onset is played at the gain the part had before it (a transient kept), and nothing is shared, so an event never
+  turns the engine down. The waveform leaves the source mastered to the rig's range; the driver's soft top is the ceiling only.
+  Offline on three drives through the models (ACR 20261208-212822 180 to 300 s, RBR 20261207-183449 and FH6
+  20261105-204107 120 to 240 s) the engine beside an event is the engine alone (median 0.0 dB; p5 down to -1.4 dB, all of it
+  where the ceiling rounds an onset), the ceiling acts on 3 to 8 % of passes (median -0.1 dB, the worst -3.9 dB) and the
+  played contrast of events (what the models predict at the seat) ranks with the telemetry's at 0.78 to 0.86. (The multiband compressor this replaced still ducked
+  the engine 2 to 7 dB, as the engine and events share bands.)
+- **The speaker driver** (`seat_shaker_driver.Driver`) knows no car and looks at nothing in the content: it is a speaker system that
+  plays what it is sent. Its configuration is fixed when it is built, from the emitters' measured responses alone
+  (`Driver.configuration`; `scripts/seat-shaker-driver-check.py` prints it):
+  - each emitter is a fixed mechanical description: the Switch's two LRAs (sensitivity per frequency and side, the phase between
+    the sides, the linear range; per actuator a low and a high channel of ONE tone each; where the two sides cancel at the seat the
+    stronger plays alone, by the frequency, blended along it), the pad's ERMs (felt level over magnitude; a motor's speed is its
+    level, so it plays a LEVEL and no pitch; the weak motor the levels under the strong motor's start);
+  - a crossover network: the Switch's band is where its most is within 10 dB of its best (98 to 201 Hz with the fit of
+    2026-12-09), under and over it the pad's; Butterworth ways (-3 dB at a point: the emitters' phases are not locked, so their
+    powers add, and the ways are flat in power) as steep as the Switch's linear range ends: the lowest order (4 to 12) whose ways
+    fall over the third of an octave outside each point at least as far as the Switch's linear range falls there, so content
+    just past a point is never asked of the Switch in a larger share of its range than at the point. The fit of 2026-12-09 falls
+    about 11 dB in that third of an octave on both sides, which gives order 8 (48 dB per octave). At 4th order the Switch was
+    asked past its range at the band's edges (80 to 90 Hz and 210 to 230 Hz: up to -1.2 dB on a tone at 0.5); at 8th order
+    these are within 0.5 dB and the felt level delivered over the three drives above has a median of 0.98 to 1.00 of what was
+    asked (0.92 to 0.99 at 4th order). Its cost: the Switch's band is 6 to 11 ms later through the filters (group delay), and at full
+    scale 100 to 150 Hz now rests more on the Switch, whose linear range there is about half (a tone at 0.8: -2.4 dB at 104 Hz,
+    -3.9 dB at 120 Hz, against -1.6 and -2.8 dB);
+  - per-emitter compensation: the Switch's amplitude is level / sensitivity up to its linear range, the pad's magnitude its
+    curve inverted;
+  - a pass is then only: waveform -> crossover -> emitters. The pad plays the felt level of its ways. The Switch's band is
+    encoded as its two strongest components (a demodulator per tone, the frequency corrected by the demodulator's phase turning,
+    a new tone found in a 48 ms window from which the followed ones are taken off), tones at their own frequencies with the
+    band's felt level kept in them; a tone's amplitude follows in 2 ms and a tone let go fades out at its own frequency in
+    15 ms. The four amplitudes sent (each side's low and high channel) then go through two one-poles of 4 ms each and move at
+    most 28 per second (full scale in 36 ms), so whatever moves them (a side's weight along the frequency, a channel's edge, the
+    cap, the two channels scaled under the actuator's range, a release) comes out as a ramp, and a channel let go rings out at
+    its own frequency. On a 40 to 300 Hz glide at 0.5 beside a pad tone switching on and off no 5 ms pass moves one by more than
+    0.14 (0.37 before); a tone's onset reaches half of its level in 20 to 30 ms (the crossover's delay counted). Noise is not told from tones, nothing is banned, and nothing is handed from one emitter to another by what plays.
+    The level times the rig's most is what is asked; the soft top over 0.8 of full scale is the safety ceiling only.
+  What an emitter cannot do in its band (the Switch's linear range is about half of full scale from 110 to 150 Hz) is not made
+  up elsewhere: there the Switch plays at its linear range and the rest is not played. The
+  user's crossover setting is Motor driven's; Sonic target's crossover is the configuration's. A real bass shaker would be
+  another backend of the same `feed(samples)` interface.
+
+Every hard rule (limits, duty guards, sag watch, start, kick, weak motor rule, load sharing, silence) is the output loop's and acts on
+the driver's answer exactly as on Motor driven's (`seat_shaker_process.SonicStage` only replaces what is ASKED of the outputs). The
+Switch's stored amplitude limits and the ceiling on an actuator's two bands together are put on Sonic target's sides there too
+(`limit_side`), and an answer that holds a value that is no number drops the system for a second and builds it again (Motor driven
+plays meanwhile).
+
+`scripts/seat-shaker-driver-check.py [--rig both|switch|pad] [--wave FILE.npy]` tests the driver alone, offline: the configuration,
+then waveforms (sines, two and three tones, a sweep, bursts, AM, noise bands, a tone in noise, any waveform of your own) through the
+driver and its own models of the emitters, the predicted seat against what was asked, band by band. With the fit of 2026-12-09 the
+whole felt level is within 0.5 dB on all of them but three tones (+1.1 dB) and a 180 Hz tone at 0.4 of full scale (+0.7 dB); in
+the Switch's band a tone inside its linear range is within 1 dB (120 to 150 Hz), a noise band 110 to 150 Hz within 1.2 dB; what is
+in the pad's ways (under 98 Hz, over 201 Hz) is played at the motor's own 24 to 43 Hz. The models are the stored calibration's (levels; the left/right phase only as
+far as the 'both' sweep implies it) until a speaker suite record is fitted: `scripts/seat-shaker-calibrate.py --speaker-fit RECORD.npz`
+writes the Switch's model (`seat-shaker-sonic-fit.json` beside the calibration, which is not touched; delete the file to go back):
+each side's level per frequency as a person's (the jug's factors), the two sides adding in POWER where the record's left/right
+phase ran free and by what 'both' measured where it repeated within 25 degrees. The record of 2026-12-09 (jug, 205 trials): the
+phase was locked at 2 of 16 frequencies only, so both sides play nearly everywhere; two tones on one actuator keep their levels
+(x0.95 to 1.19, 10.7 Hz apart and more) but the SAME frequency on both tones of one actuator cancels (60 mg against 167), which
+the driver never does (two tones nearer than 16 Hz are followed as one). With that fit the driver's own prediction is 1:1 from
+120 to 180 Hz (-0.4 dB at 120 Hz) and -18 dB at 80 Hz. The pad's model stays the seated calibration's (a jug moves its levels).
+
+## The speaker characterization suite (`--speaker`, `--speaker-ab`)
+
+`scripts/seat-shaker-calibrate.py --speaker [--phone URL]` measures every actuator as an EMITTER of one speaker system (`oversteer/seat_shaker_speaker.py`): the phone on the seat
+reads the waveform they make together, so what is measured is each emitter's transfer to the seat as a waveform (amplitude AND phase on the three axes), not only its level. It is the
+data the Sonic target mixer's emitter models are fitted from. It runs unattended, about 11 minutes, with a water jug on the seat in place of the driver and the phone under it; the
+shaker must be off in the app. **It stores nothing in the calibration file, whatever is on the seat** (a jug is never a calibration): the raw phone record of every block, the plan, what
+was played and every reading go to `~/.cache/seat-shaker-calibrate/speaker-<date>.npz` (rewritten after every block, so a run that stops keeps what it had; `--reanalyse FILE` reads it again
+with today's code), every row to `latest.log`, and the terminal gets a short summary.
+
+| Section | What is played | What is read |
+| --- | --- | --- |
+| `transfer` | Each Switch band (low, high) per frequency: one hold of left, left + right, right at ONE frequency without stopping the tone (the order drawn per repeat). Low band 41 to 80 Hz coarse, 100 to 200 Hz in 1/12 octaves, 226 to 320 Hz; high band 113 to 200 Hz and 226 to 640 Hz; at 0.9 or the stored limit | Each side's line and both, as complex amplitudes against one phase reference: the left/right phase and its spread over the repeats (within `PHASE_LOCKED`, 25 degrees: locked, it can be modelled; else free-running), whether both is left + right as waveforms (`SUPERPOSE`), both against the power sum, the transfer in mg per unit of amplitude per axis. Over 200 Hz (and over half the phone's rate) the level only: the tone folds, its phase is not used. Attack (10/63/90 %) and release (37/10 %) from the same holds' ends |
+| `linearity` | Per side, band and frequency (127, 160, 180 Hz low; 160, 320 Hz high) a rising amplitude ladder in two holds (0.1, 0.2, 0.35; 0.5, 0.7, 0.9) | mg per step and its phase against the first; the amplitude up to which the level stays within 10 % of the low steps' line |
+| `twotone` | One actuator's two tones: low alone, low + high, high alone (160 + 320, 143 + 180, 127 + 180, 160 + 170 Hz, and 180 Hz on BOTH bands), 0.5 and 0.45 | Each line's level with the other on, the intermodulation lines (f2 - f1, 2 f1 - f2, 2 f2 - f1, f1 + f2, the harmonics) in the middle segment against the first, and for one frequency on both bands whether the two add as waveforms and at what phase |
+| `detune` | Both sides at one frequency, then the left one encoder step (1/32 octave) up for 0.75 s, then both in tune again | The beat's top and bottom (left + right in and out of phase), the left/right phase before and after (cosine law), against the turn the detune predicts: whether the phase can be STEERED by playing one side a step off for a moment |
+| `padsum` | A Switch tone, then the pad's motor with it, then the motor alone (strong 0.6 and 1.0, weak 1.0); the strong motor, then both motors | How the levels add (power, amplitude, less, unclear where the two sums are within four spreads), whether the Switch's line changes while the motor turns, the motor's spin frequency. The ERM's phase is free-running: powers are expected |
+| `erm` | Each motor's steps (strong 0.4 to 1.0, weak 0.75, 0.85, 1.0: 1.2 s) and steps between two drives while turning | Spin frequency and level per drive (the speed <-> frequency map), rise and fall of the level, the pitch track (level and Hz every 40 ms, in the record), the time the pitch takes to settle after a step |
+
+**Order and repeats.** Every condition is played 2 or 3 times (`REPEATS`, `--speaker-repeats N`) and ALL trials are shuffled together (`--speaker-seed N`; the seed is printed and stored), so a drift of
+the seat or the load falls on every condition alike. Every figure is a mean with its spread over the repeats. One run still ranks nothing against another run: jug runs differ by up to 2 x.
+`--speaker-sections transfer,erm` plays only those; `--speaker-plan` prints the plan and stops (nothing is opened or played).
+
+**Hard rules**, checked over the whole plan before anything is played (`validate`) and again at each hold: a run of drive at most 1.35 s (`HOLD_S`, under `MAX_ON`); a rest after it at least as long, 1.15 x
+as long after a trial that drives the pad (`REST_PAD`); the weak motor 0 or 0.75 to 1.0; no Switch amplitude over the stored limit or `AMP_CEILING`, one actuator's two tones together at most `AMP_CEILING`; every
+actuator's mean square over `DutyGuard.TAU` under 0.5 along the schedule as played; silence in a `finally`; every phone request bounded. The phone records one block of about 100 s at a time; each block is aligned by
+its own schedule (strict, as the seated passes: a block that cannot be placed is not read and said, its record is kept), then by the Switch's own onsets (`onset_shift`: an LRA answers in about 3 ms, so the median
+lag of its onsets is the alignment's error; the attack and release times are bounded by the envelope's 24 ms window and by this).
+
+**Reading.** A hold's tones are fitted on the phone's sample times with one clock scale for the whole hold (searched within 3 %: the Switch plays about 1.4 % low), fixed by the lines that run on through several
+segments; each segment's line is then read at that scale with nothing assumed between segments (`fit_lines`). Phases inside one hold share one reference, which is what makes the left/right phase and the superposition
+readable without knowing a tone's absolute phase (its spread against the command is logged too: it says whether a tone's phase can be known from when it was started).
+
+**Jug to person.** A jug is not a body: under it the pad reads more than twice as high, the Switch about as a person does. Every level is therefore also given as a person's, the reading times a factor per
+actuator and band (`JUG_TO_PERSON`: pad 18 to 70 Hz x0.42; Switch 110 to 150 Hz x1.07, 150 to 200 Hz x0.84, 300 to 340 Hz x1.28), fitted from the same 120 s ACR replay (20261208-212822 from 180 s) played
+seated and on the jug on 2026-12-09 (`--speaker-fit-norm SEATED.npz JUG.npz` fits it again from two `--replay` records: per second and band the level over its noise, the two aligned by their envelopes, a line
+through the origin; quartiles of the per-second ratios 0.35 to 0.48, 0.90 to 1.49, 0.77 to 1.05, 1.09 to 1.40). The jug run is replay-20261209-205316 on the rebuilt jug setup (two runs on it agree within a few %;
+an earlier setup with the phone moved varied up to 2 x and is not used). It is ONE pair of runs, and the 320 Hz band is the least certain (read through its alias, 2 mg and 9 s of it in the replay). Outside the fitted bands the nearest band's factor is used and said. The drive is never lowered for a jug (that would change the motors' behaviour, the
+ERM's start for one). `--speaker-load seated` (or `empty`) gives the readings as read.
+
+**A/B (`--speaker-ab A B --capture PATH [--start S] [--seconds N] [--speaker-rounds N]`).** Two builds or settings compared on a stretch of a drive (default 30 s, 3 rounds), interleaved A, B, A, B, ..., each play
+through that variant's OWN shaker process (its `live_player`, with all its guards) in a process of its own, recorded on the phone play by play (`speaker-ab-<date>.npz`). A variant is `TREE[@key=value,...]`: a
+source tree (`.`: this one) and settings beyond the app's (e.g. `.@system=motor` against `.@system=sonic`, or two worktrees). Per band (pad 18 to 70 Hz, Switch 110 to 150, 150 to 200, 300 to 340 Hz) it prints
+each variant's level, B over A, the plays' own spread, and a verdict: `differs` only where the two means are further apart than twice the standard error the plays' own spread gives; otherwise `within the
+spread`. Per kind of event it also says how many the seat shows, their peak, delay and contrast (the peak over the level before it, of
+the events that showed; where some did not, the contrast over all of them as well), and the engine's level under events against
+without. Nothing is stored.
+
+A Switch that re-enumerates under the suite (the daemon's hang recovery binding its driver again) is waited for (`REBIND_SETTLE`),
+its nodes are fetched again and the suite starts over once, as the calibration's passes do; the first attempt's record is kept.
+
+Not verified on hardware yet: the suite and the A/B have run on a simulated chair only (`tests/speaker_fakes.py`: known complex transfers, locked or free-running phases, a knee, intermodulation, ERM motors
+with a rise and a fall). Whether the Switch's two sides (and its two bands) keep a fixed phase to each other, and whether a detune steers it, is exactly what the first run answers.
+
 ## The seated engine check (`--engine-check`)
 
 `scripts/seat-shaker-calibrate.py --engine-check [--phone URL]` is a seated baseline of what the shaker's engine gives at the body, for deciding how the engine should be

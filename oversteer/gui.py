@@ -1152,6 +1152,7 @@ class Gui:
                                     model.get_seat_shaker_audio_device(), model.get_seat_shaker_outputs())
         self.seat_shaker.set_channels(*model.get_seat_shaker_channels())
         self.seat_shaker.set_crossover(model.get_seat_shaker_crossover())
+        self.seat_shaker.set_system(model.get_seat_shaker_system())
         self.seat_shaker.set_strengths(model.get_seat_shaker_output_strengths())
         self.prune_shaker_holds()
         telemetry = self.telemetry
