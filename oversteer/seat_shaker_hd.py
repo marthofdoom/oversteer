@@ -498,7 +498,7 @@ class HdMapper:
         self._chatter, self._last = 0.0, None        # the pulse's phase (cycles) and when it was last moved on
         self.law = None                              # seat_shaker_engine.EngineLaw: the engine as a tone of its own in the band the actuators work in, at a felt level, on the right actuator
                                                      # (the left too while no event needs it); None: the engine at its own pitch on both, as before (bands_split)
-        self.weak_follow = (PeakFollower(), PeakFollower())      # the room a WEAK event takes (at most WEAK_YIELD of the engine): attack EVENT_ATTACK_S, release EVENT_RELEASE_S
+        self.weak_follow = (PeakFollower(attack=0.0), PeakFollower(attack=0.0))      # the room a WEAK event takes (at most WEAK_YIELD of the engine): instant attack (it lands with the event's own onset), release EVENT_RELEASE_S
         self._wk = {'active': False, 'now': None, 'carrier': RESONANCE[0], 'mode': 'hf', 'tone': ['hf', 'hf'], 'fade': [1.0, 1.0], 'tail': [], 'last': []}      # a weak event's tone state (_weak_sides)
         self.follow = (PeakFollower(), PeakFollower())   # the room an event takes from the engine on each actuator (left, right): its peak, not its pulses (bands_split)
         self.left_pin = None                         # the share of the engine the left plays, held (the engine check plays the right alone with 0.0): None free
