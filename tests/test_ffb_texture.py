@@ -386,7 +386,8 @@ def test_a_frame_hitch_or_rate_dip_keeps_the_texture_playing_instead_of_going_si
     hitch = ft.GAP + 0.03                                          # 80 ms: over the 50 ms the filters took before, under GAP_HOLD
     resume = int(2.5 * HZ)
     after = drive(tx, samples[resume:resume + int(0.4 * HZ)], t0=2.5 * HZ * DT + hitch)
-    assert max(abs(v) for v in after[:int(0.05 * HZ)]) > 0.3 * before          # at once, not ramped in over 0.3 s from nothing
+    assert max(abs(v) for v in after[:int(0.05 * HZ)]) > 0.0                    # playing at once, ramped in over GAP_FADE, not 0.4 s of nothing
+    assert max(abs(v) for v in after[int(0.15 * HZ):int(0.3 * HZ)]) > 0.3 * before
     # a real stall (over GAP_HOLD) still starts again from nothing
     stalled = drive(tx, samples[resume + int(0.4 * HZ):resume + int(0.5 * HZ)], t0=3.0 + ft.GAP_HOLD + 0.1)
     assert max(abs(v) for v in stalled[:int(0.05 * HZ)]) < 0.3 * before
@@ -664,3 +665,14 @@ def test_engine_feel_is_outside_the_limiter_and_can_be_felt_with_little_steering
     tx.engine.feel = 6.0
     loud = drive(tx, [revving(900.0, throttle=1.0)] * int(1.5 * HZ), steering=500.0)
     assert peak(loud) == pytest.approx(6.0 * ft.EngineHum.CAP * FULL, rel=0.1)
+
+
+@pytest.mark.parametrize('gap', [0.1, 0.2, 0.24])
+def test_a_held_gap_plays_no_spike_over_smooth_body_roll(gap):
+    samples = rough(6.0, amp=0.0, roll=0.03, roll_hz=1.5)               # smooth body roll alone: a steady peak, nothing sharp
+    tx = texture(1.0, road=True, impact=True, lock=True)
+    out = drive(tx, samples[:int(3 * HZ)])
+    steady = max(abs(v) for v in out[int(1.5 * HZ):])
+    assert steady > 0.0
+    after = drive(tx, samples[int(3 * HZ) + int(gap * HZ):int(5 * HZ)], t0=3 * HZ * DT + gap)
+    assert max(abs(v) for v in after) <= 1.15 * steady                   # (it was 3.5 to 6.3 x: a difference across the gap against dt = GAP)

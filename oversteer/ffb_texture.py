@@ -76,6 +76,7 @@ LIMIT_RELEASE = 0.3                      # s: the limiter's peak follower lets g
 ONSET = 0.3                              # s: it ramps in after a start or a gap
 SLEW = 0.3                               # s: the level and the switches move 0 -> 1 in this
 GAP = 0.05                               # s between samples: the longest step the filters take (a longer gap up to GAP_HOLD counts as one step of this)
+GAP_FADE = 0.15                          # s: the texture ramps back in over this after a held gap (the restarted filters' own transient is not played)
 GAP_HOLD = 0.25                          # s between samples past which everything starts again (a frame hitch or a rate dip is shorter: the texture holds its state
                                          # and carries on; it used to start again after 50 ms: 0.3 s ramp-in on a 0.3 s level, about 0.4 s of silence)
 G = 9.80665                              # m/s^2
@@ -720,6 +721,7 @@ class Texture:
         self._level = 0.0                # the slewed level
         self._last = None
         self._since = None               # when it last started (the onset ramp)
+        self._resume = None              # when it last carried on after a held gap
         self._out = 0.0                  # the last value sent
         self.peak = 0.0                  # the largest |texture| sent (tests, the log)
 
@@ -747,7 +749,7 @@ class Texture:
         self.forza.reset()
         self._env = 0.0
         self._dc.reset()
-        self._last = self._since = None
+        self._last = self._since = self._resume = None
         self._out = 0.0
         self._level = 0.0
         self._gains = dict.fromkeys(PARTS, 0.0)
@@ -766,7 +768,13 @@ class Texture:
                 self._last = last
                 return self._out         # the same instant again: the value stands (no drop to 0)
             if dt is not None and dt <= GAP_HOLD and self._since is not None:
-                dt = GAP                 # a short gap: hold the state and carry on from the sample that ended it
+                dt = GAP                 # a short gap: carry on (the level, gains and onset stand) but the parts' filters and
+                self.road.reset()        # differentiators start again: their last sample is up to GAP_HOLD old, and a difference
+                self.impact.reset()      # across it against a step of dt = GAP plays a spike (60 x the steady peak on body roll)
+                self.lock.reset()
+                self.forza.reset()
+                self._dc.reset()
+                self._resume = t
             else:
                 self.reset()
                 self._last = self._since = t
@@ -780,6 +788,8 @@ class Texture:
         speed = sample.speed if sample.speed is not None and math.isfinite(sample.speed) else 0.0
         moving = min(max((speed - MIN_SPEED) / MIN_SPEED, 0.0), 1.0)
         onset = min((t - self._since) / ONSET, 1.0)
+        if self._resume is not None:
+            onset = min(onset, (t - self._resume) / GAP_FADE)
         # The road, the landings and the lock need the car rolling; the engine's idle shake does not
         if sample.game in FORZA_GAMES:
             road, impact, lock = self.forza.step(t, dt, sample)
