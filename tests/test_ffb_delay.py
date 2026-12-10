@@ -154,7 +154,7 @@ def test_the_guis_view(research):
     from oversteer.gui import Gui
     model = types.SimpleNamespace(
         get_countersteer_wheel_drive=lambda: 'gear', get_countersteer_gear_guard=lambda: True,
-        get_countersteer_gear_guard_level=lambda: 100, get_countersteer_gear_flip=lambda: 15, get_countersteer_rbr_cut=lambda: 30, data={})
+        get_countersteer_gear_guard_level=lambda: 100, get_countersteer_gear_flip=lambda: 15, get_countersteer_gear_flip_auto=lambda: False, get_countersteer_rbr_cut=lambda: 30, data={})
     gui = types.SimpleNamespace(model=model, device=None, ffb_engine=types.SimpleNamespace(status=types.SimpleNamespace(game='rbr', rate=300.0)),
                                 _wheel_entry=lambda: None)
     view = Gui.countersteer_delay(gui)

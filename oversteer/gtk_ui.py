@@ -1113,8 +1113,9 @@ class GtkUi:
                       "effects get through the gears and belt instead of being eaten by them. At most 50 % (a warm "
                       "wheel has less friction than measured) and never more than 80 % of the force that starts "
                       "the wheel moving (the lower of the two directions). High values make the centre feel notchy "
-                      "(the force jumps as it changes side). Auto: half the friction the driver sees live "
-                      "(the calibration's until it has), within those bounds. 0: off."),
+                      "(the force jumps as it changes side). Auto: no lift (it steps at zero); the status line "
+                      "shows how much, half the friction the driver sees live within those bounds, "
+                      "could be cancelled. 0: off."),
             controls=(self.wheel_friction_comp, self.wheel_friction_comp_auto)))
         for row in rows:
             listbox.add(row)
@@ -1124,7 +1125,7 @@ class GtkUi:
     def set_wheel_calibration(self, supported, entry, running):
         if not hasattr(self, 'calibrate_button'):
             return
-        from .wheel_calibration import summary, effective_soft_clip, effective_friction_percent
+        from .wheel_calibration import summary, effective_soft_clip, effective_friction_percent, auto_friction_amount
         self.updating_calibration = True
         try:
             self.calibrate_button.set_sensitive(bool(supported) and not running)
@@ -1152,6 +1153,10 @@ class GtkUi:
             self.wheel_friction_comp.set_value(friction)
             self.wheel_soft_clip_auto.set_active(soft_auto)
             self.wheel_friction_comp_auto.set_active(friction_auto)
+            amount = auto_friction_amount(entry, getattr(self.controller, 'live_friction', None)) if have else None
+            self.wheel_friction_comp_auto.set_tooltip_text(
+                _("Auto: no lift is written. Up to {:.1f} % of full scale could be cancelled here (half the friction, within 80 % of the "
+                  "lowest breakaway).").format(100.0 * amount) if amount is not None else _("Auto: no lift is written."))
             self.wheel_soft_clip.set_sensitive(have and not running and not soft_auto)
             self.wheel_friction_comp.set_sensitive(have and not running and not friction_auto)
         finally:

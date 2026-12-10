@@ -49,18 +49,18 @@ def from_backlash(delay_ms):
     return flip, round(band, 4)
 
 
-def params(level, removal=False, flip_pct=OVERALL_GEAR_FLIP, band=BAND):
+def params(level, removal=False, flip_pct=OVERALL_GEAR_FLIP, band=None):
     """(preload, flip, band, rate, rejoin) in FS and FS/s at `level` % (continuous), a flip point in % of full scale and a band
-    in FS, None at level 0 or under: off."""
+    in FS (None: BAND), None at level 0 or under: off."""
     if level is None or level <= 0.0:
         return None
     level = min(float(level), 100.0)
     preload = PRELOAD / 2.0 if removal else PRELOAD
     rate = min(RATE * OVERALL_GEAR_GUARD_LEVEL / level, RATE_MAX)
-    return preload, max(flip_pct / 100.0, preload), band, rate, max(REJOIN, rate)
+    return preload, max(flip_pct / 100.0, preload), BAND if band is None else band, rate, max(REJOIN, rate)
 
 
-def text(level, removal=False, flip_pct=OVERALL_GEAR_FLIP, band=BAND):
+def text(level, removal=False, flip_pct=OVERALL_GEAR_FLIP, band=None):
     """What ffb_gear_cross gets: 1e-4 FS for preload, flip and band, 1e-3 FS/s for rate and rejoin."""
     values = params(level, removal, flip_pct, band)
     if values is None:

@@ -79,7 +79,7 @@ def test_entries_store_auto_as_none_and_an_old_entry_with_the_old_defaults_reads
     assert zero['soft_clip'] == 0 and zero['friction_comp'] == 0
     assert wcal.effective_soft_clip({'result': G29, 'soft_clip': 0})[1] is True
     assert wcal.effective_soft_clip({'result': G29, 'soft_clip': 0, 'auto_schema': 1}) == (0, False)
-    assert wcal.effective_friction_percent({'friction_comp': 0}) == (50, True)
+    assert wcal.effective_friction_percent({'friction_comp': 0}) == (0, True)
     assert wcal.effective_friction_percent({'friction_comp': 20, 'auto_schema': 1}) == (20, False)
 
 
@@ -92,17 +92,20 @@ def test_the_correction_writes_the_auto_soft_clip():
     assert manual['ffb_soft_clip'] == '70'
 
 
-def test_auto_friction_is_half_the_live_friction_within_80_percent_of_the_lowest_breakaway():
+def test_auto_friction_is_half_the_live_friction_within_80_percent_of_the_lowest_breakaway_and_the_static_lift_stays_off():
     import numpy as np
     lut, db = wc.build_lut(KNOTS, np.asarray(CURVE), 0.08)
     result = dict(G29, lut=lut, deadband=db)
+    entry = {'result': result}
     assert wcal.lowest_breakaway(result) == pytest.approx(0.12) and wcal.lowest_breakaway({'breakaway': 0.137}) == 0.137
-    plain = list(lut)
-    auto = wcal.compensated_lut(result, wcal.AUTO_FRICTION_PERCENT)
-    live = wcal.compensated_lut(result, wcal.AUTO_FRICTION_PERCENT, 0.02)           # the live figure replaces the stored one
-    assert auto != plain and live != auto and live[1] < auto[1]
-    # the bound: past it more friction changes nothing (held to 0.8 of the torque at the lowest breakaway)
-    assert wcal.compensated_lut(result, 50, 0.9) == wcal.compensated_lut(result, 50, 1.0) != wcal.compensated_lut(result, 50, 0.02)
+    assert wcal.effective_friction_percent(entry) == (0, True)                 # Auto: nothing lifted
+    assert wcal.compensated_lut(result, wcal.effective_friction_percent(entry)[0]) == list(lut)
+    assert wcal.auto_friction_amount(entry) == pytest.approx(0.5 * 0.0644)      # half the stored friction
+    assert wcal.auto_friction_amount(entry, 0.02) == pytest.approx(0.01)         # the live figure replaces it
+    assert wcal.auto_friction_amount(entry, 0.9) == pytest.approx(0.8 * wcal._stick_share(result))   # held to 0.8 of the torque at the lowest breakaway
+    assert wcal.auto_friction_amount({}) is None
+    # a manual value still lifts, with the same bound
+    assert wcal.compensated_lut(result, 50, 0.9) == wcal.compensated_lut(result, 50, 1.0) != wcal.compensated_lut(result, 50, 0.02) != list(lut)
 
 
 # --- column damping: Auto from the wheel's measured own damping ---

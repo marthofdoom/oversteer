@@ -1244,6 +1244,7 @@ class Calibration:
                 self._step(self._brake)
                 self._step(self._settle, 0.1, False)
             self._report(_("Backlash {}/{}").format(i + 1, self.LASH_PAIRS))
+        self._step(self._move_to, 0.0)          # (the pulses that follow start from the centre)
         self._unit(_("Backlash"))
 
     def _wind_down(self):
@@ -1841,7 +1842,7 @@ def new_entry(result, old=None):
 ENTRY_VERSION = 1
 AUTO_SCHEMA = 1                 # an entry without it (stored before Auto existed) reads a soft clip or friction compensation of 0, the
                                 # old default, as Auto; any change made in the app writes it, so a later hand-set 0 stays 0
-AUTO_FRICTION_PERCENT = 50      # the Auto friction compensation: this share of the (live) friction, bounded as a manual one
+AUTO_FRICTION_PERCENT = 50      # the Auto friction compensation (auto_friction_amount): this share of the (live) friction, bounded as a manual one
 
 
 def manual_setting(entry, key, high):
@@ -1866,9 +1867,40 @@ def effective_soft_clip(entry):
 
 
 def effective_friction_percent(entry):
-    """(percent, auto) of the friction compensation: the user's, else AUTO_FRICTION_PERCENT."""
+    """(percent the static LUT lift is written at, auto) of the friction compensation: the user's, else 0 in Auto: the static lift stays off (it
+    steps at zero: a "notchy" centre); Auto is the amount the compensation may cancel (auto_friction_amount), shown, not lifted."""
     manual = manual_setting(entry, 'friction_comp', FRICTION_COMP_MAX_PERCENT)
-    return (AUTO_FRICTION_PERCENT, True) if manual is None else (manual, False)
+    return (0, True) if manual is None else (manual, False)
+
+
+def auto_friction_amount(entry, live_friction=None):
+    """The Auto friction compensation as a share of full scale: min(AUTO_FRICTION_PERCENT of the friction, FRICTION_COMP_CAP of the torque at the
+    lowest directional breakaway); `live_friction` (the driver's re-identification) is the single source when present, the stored calibration's
+    friction otherwise. None without usable figures."""
+    result = entry.get('result') if isinstance(entry, dict) else None
+    if not isinstance(result, dict):
+        return None
+    friction = _share(result.get('friction') if live_friction is None else live_friction)
+    stick = _stick_share(result)
+    if friction is None or stick is None:
+        return None
+    return min(AUTO_FRICTION_PERCENT / 100.0 * friction, FRICTION_COMP_CAP * stick)
+
+
+def _stick_share(result):
+    """The relative torque the motor makes at the lowest directional breakaway command, None without a usable curve."""
+    breakaway = lowest_breakaway(result)
+    if breakaway is None:
+        return None
+    try:
+        knots = [float(k) for k in result['knots']]
+        curve = np.asarray([float(v) for v in result['curve']])
+        if len(knots) != len(curve) or len(knots) < 3 or not np.all(np.isfinite(curve)):
+            return None
+        xs, ys = wc.torque_model(knots, curve, compensated_deadband(result) / wc.FULL)
+        return float(np.interp(breakaway, xs, ys) / ys[-1])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
 
 
 def lowest_breakaway(result):
