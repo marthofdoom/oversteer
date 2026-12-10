@@ -426,3 +426,73 @@ def test_two_tones_of_one_actuator_are_never_at_one_frequency():
     for p in passes[100:]:
         active = [hz for hz, asked in p['tones'] if hz > 0.0 and asked > 0.0]
         assert len(active) < 2 or abs(active[0] - active[1]) >= 0.5 * dr.TONE_APART
+
+
+# -- the review's items --
+
+def test_no_partial_is_rendered_near_half_the_rate():
+    assert all(450.0 * 2.0 ** k < so.ALIAS * dr.RATE for k, _w in so.partials(450.0))
+    assert all(240.0 * 2.0 ** k < so.ALIAS * dr.RATE for k, _w in so.partials(240.0))
+    assert sum(w * w for _k, w in so.partials(450.0)) == pytest.approx(1.0)                # the level is still what is in the band
+
+
+def test_a_switch_side_is_held_to_the_controllers_limits():
+    from oversteer.seat_shaker_process import limit_side
+    limits = ((100.0, 0.5), (200.0, 0.8))
+    assert limit_side(None, limits) is None
+    assert limit_side((150.0, 0.3, 320.0, 0.2), limits) == (150.0, 0.3, 320.0, 0.2)       # under them: as it is
+    side = limit_side((100.0, 0.9, 200.0, 0.9), limits)
+    assert side[1] == pytest.approx(0.5 / 1.3) and side[3] == pytest.approx(0.8 / 1.3)     # each band at its limit, then the two together under the ceiling
+    assert limit_side((160.0, 0.7, 320.0, 0.6), ())[1::2] == (pytest.approx(0.7 / 1.3), pytest.approx(0.6 / 1.3))
+    assert limit_side((160.0, 1.4, 320.0, -0.2), ()) == (160.0, 1.0, 320.0, 0.0)
+
+
+def test_a_value_that_is_no_number_drops_the_system_and_builds_it_again(monkeypatch):
+    from oversteer import seat_shaker_process as proc
+    stage = proc.SonicStage()
+    law = Law()
+    args = ('sonic', dict(PARTS, engine=0.3, hz_fire=150.0, hz=150.0), 5, 80.0, law, True, {}, {})
+    for _ in range(40):
+        stage.step(*args)
+    assert stage.system is not None and stage.x > 0.0 and stage.out is not None
+    first = stage.system
+    monkeypatch.setattr(first, 'step', lambda *a, **k: {'left': (150.0, float('nan'), 320.0, 0.0), 'right': None, 'pad': 0.0})
+    assert stage.step(*args) == 0.0 and stage.out is None and stage.system is None        # nothing of it reaches the guards
+    assert stage.sides('L', 'R') == ('L', 'R')
+    for _ in range(100):                                                                   # (not built again at once)
+        stage.step(*args)
+    assert stage.system is None
+    for _ in range(150):
+        stage.step(*args)
+    assert stage.system is not None and stage.system is not first and stage.x > 0.0
+    assert proc._finite({'a': (1.0, [2.0, None]), 'b': 'x'}) and not proc._finite({'a': (1.0, [float('inf')])})
+
+
+def test_several_pads_share_the_pads_part():
+    from oversteer import seat_shaker_process as proc
+    stage = proc.SonicStage()
+    pads = {'a': _pad(), 'b': _pad()}
+    for _ in range(200):
+        stage.step('sonic', dict(PARTS, engine=0.4, hz_fire=60.0, hz=60.0), 5, 80.0, None, False, pads, {})
+    assert stage.shares == {'a': pytest.approx(math.sqrt(0.5)), 'b': pytest.approx(math.sqrt(0.5))}
+    model = stage.models['a']
+    both = [model.felt(*stage.magnitudes(pid, pads[pid], [0.0, 0.0], 1.0)) for pid in ('a', 'b')]
+    assert math.hypot(*both) == pytest.approx(stage.out['pad'], rel=0.08)                  # together the pads' part, not twice it
+
+
+def test_a_tones_amplitude_never_steps_and_a_tone_let_go_fades_out_at_its_own_frequency():
+    driver = dr.Driver(dr.SwitchModel(Law()), None, 100.0)
+    x = np.concatenate([tone(150.0, 0.5, 1.0), tone(230.0, 0.5, 1.0), np.zeros(400)])
+    amps, hzs = [], []
+    for i in range(0, len(x), 5):
+        out = driver.feed(list(x[i:i + 5]))
+        band = max(((out['left'][k], out['left'][k + 1] + out['right'][k + 1]) for k in (0, 2)), key=lambda b: b[1])
+        hzs.append(band[0])
+        amps.append(sum(out[side][k] for side in ('left', 'right') for k in (1, 3)))
+    amps = np.array(amps)
+    top = amps.max()
+    assert top > 0.2 and np.abs(np.diff(amps)).max() < 0.36 * top                          # no pass steps by more than a third of the most (a fade of 15 ms in 5 ms passes)
+    assert amps[-40:].max() == 0.0 and amps[150:195].min() > 0.9 * amps[190]               # steady while the tone is, silent after
+    after = [(h, a) for h, a in zip(hzs[400:], amps[400:]) if a > 0.01]
+    assert after and all(abs(h - 230.0) < 3.0 for h, _a in after)                          # the tail is the tone itself
+    assert len(after) >= 2 and all(b <= a + 1e-9 for (_h, a), (_g, b) in zip(after, after[1:]))      # it goes out, it is not cut

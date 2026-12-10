@@ -1103,11 +1103,17 @@ Sonic target is a chain of stages with a WAVEFORM between them, like an audio sy
   the frequency within 0.1 Hz once settled; band noise is level and never takes a tone), scales everything by ONE factor (the
   level times the rig's most; its soft top is only a safety ceiling), plays the tones on the Switch at their own frequencies (1:1 in level where the actuator reaches it, else a share of its
   range, both tones scaled alike; left and right are complex emitters, so where they cancel one plays alone, crossfaded) and gives
-  what is then missing of the felt power to the pad's motors, which have no pitch to choose. A real bass shaker would be another
+  what is then missing of the felt power to the pad's motors, which have no pitch to choose (several pads share it by what each
+  reaches). A tone's amplitude follows what is asked in 10 ms and a new tone comes in from three quarters (whole after 60 ms, when
+  it has proved to be no noise); a tone let go fades out at its own frequency in 15 ms before another takes its band, or over
+  0.13 s where nothing does and the waveform still holds its level (the pad's motor takes that long to bring it). A real bass shaker would be another
   backend of the same `feed(samples)` interface.
 
 Every hard rule (limits, duty guards, sag watch, start, kick, weak motor rule, load sharing, silence) is the output loop's and acts on
-the driver's answer exactly as on Motor driven's (`seat_shaker_process.SonicStage` only replaces what is ASKED of the outputs).
+the driver's answer exactly as on Motor driven's (`seat_shaker_process.SonicStage` only replaces what is ASKED of the outputs). The
+Switch's stored amplitude limits and the ceiling on an actuator's two bands together are put on Sonic target's sides there too
+(`limit_side`), and an answer that holds a value that is no number drops the system for a second and builds it again (Motor driven
+plays meanwhile).
 
 `scripts/seat-shaker-driver-check.py [--rig both|switch|pad]` tests the driver alone, offline: synthetic waveforms through the driver
 and its own models of the emitters, the predicted seat against what the limiter asked, band by band. With the seated calibration of

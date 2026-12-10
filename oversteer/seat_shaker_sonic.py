@@ -50,6 +50,7 @@ ATTACK_S, RELEASE_S = 0.010, 0.040           # s: a level's rise and fall (on to
 PARTIALS = ((-3, 0.125), (-2, 0.25), (-1, 0.5), (0, 1.0), (1, 0.4))      # (octaves from the part's frequency, share) before the band's weight
 NOISE_BAND = (30.0, 130.0)                   # Hz: the band noise of a slide and of the road
 TONE_PARTS = ('engine', 'spin', 'lock', 'abs')
+ALIAS = 0.45                                 # of the rate: no partial is rendered at or over this
 NOISE_PARTS = ('slide', 'road')
 
 
@@ -61,10 +62,11 @@ def band_weight(hz, band=BAND):
     return 1.0 / math.sqrt((1.0 + lo * lo) * (1.0 + hi * hi))
 
 
-def partials(hz, least=0.0):
-    """[(octaves, share)] of a part at `hz`: PARTIALS at `least` Hz or more, each weighed by the band, the shares' power 1 (the
-    part's level is what is in the band); [] where nothing of it is."""
-    rows = [(k, w * band_weight(hz * 2.0 ** k)) for k, w in PARTIALS if hz * 2.0 ** k >= least]
+def partials(hz, least=0.0, most=ALIAS * driver.RATE):
+    """[(octaves, share)] of a part at `hz`: PARTIALS at `least` Hz or more and under `most` (nothing is rendered near half the
+    rate: it would fold back into the band), each weighed by the band, the shares' power 1 (the part's level is what is in the
+    band); [] where nothing of it is."""
+    rows = [(k, w * band_weight(hz * 2.0 ** k)) for k, w in PARTIALS if least <= hz * 2.0 ** k < most]
     norm = math.sqrt(sum(w * w for _k, w in rows))
     return [(k, w / norm) for k, w in rows if w / norm > 0.02] if norm > 1e-3 else []
 
@@ -127,7 +129,7 @@ class Source:
                 hz[part] = f                                     # (a part that ends rings out at its last frequency)
             if part in NOISE_PARTS or hz[part] < 0.5 or (level <= 0.0 and now[part] < 1e-4):
                 continue
-            rows = partials(hz[part], self._least if part == 'engine' else 0.0) if part in TONE_PARTS else [(0, band_weight(hz[part]))]
+            rows = partials(hz[part], self._least if part == 'engine' else 0.0, ALIAS * self.rate) if part in TONE_PARTS else [(0, band_weight(hz[part]))]
             tones.append((part, tau * hz[part] * dt, [(2.0 ** k, w * driver.unit_rms(hz[part] * 2.0 ** k) * root2) for k, w in rows]))
         noises = [part for part in NOISE_PARTS if goal.get(part, (0.0,))[0] > 0.0 or now[part] >= 1e-4]
         out = []

@@ -292,21 +292,37 @@ def _weak_hz(item):
         return None
 
 
+def _finite(value):
+    """Every number in `value` (numbers, sequences and dicts of them, nested) is finite."""
+    if isinstance(value, dict):
+        return all(_finite(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_finite(v) for v in value)
+    return not isinstance(value, float) or math.isfinite(value)
+
+
 class SonicStage:
     """The Sonic target system inside the output loop (seat_shaker_sonic.System): built for the outputs that are open, and built again
     when they change. It plays only where EVERY open output has a model (a calibrated pad, a Switch with its engine law): otherwise
     the loop stays Motor driven and `why` says so. `x` is the crossfade, 0 (Motor driven) to 1 (Sonic target)."""
 
+    RESET_S = 1.0                                        # s before it is built again after a value that is no number
+
     def __init__(self):
         self.x, self.key, self.system, self.models, self.why, self.out = 0.0, None, None, {}, None, None
+        self.shares, self.wait, self.resets = {}, 0.0, 0
 
     def step(self, wanted, parts, n, split, law, hd_open, pads, strengths):
         """One pass: the crossfade moved toward `wanted` ('sonic' or 'motor'), the system stepped while any of it plays. Returns x."""
         from . import seat_shaker_sonic as sonic
         key = (id(law) if hd_open else None, tuple(sorted((pid, id(pad)) for pid, pad in pads.items())))
-        if wanted == 'sonic' and key != self.key:
+        self.wait = max(self.wait - n / ss.RATE, 0.0)
+        if wanted == 'sonic' and key != self.key and self.wait <= 0.0:
             self.key, self.system, self.why = key, None, None
             self.models = {pid: sonic.driver.pad_model(pad) for pid, pad in pads.items() if pid != 'hd'}
+            tops = {pid: m.top for pid, m in self.models.items() if m is not None and m.usable}
+            whole = math.sqrt(sum(top * top for top in tops.values()))
+            self.shares = {pid: top / whole for pid, top in tops.items()} if whole > 0.0 else {}      # several pads share the pads' part (their powers add up to it), each by what its model reaches
             if 'hd' in pads or (hd_open and law is None) or any(m is None for m in self.models.values()) or not (hd_open or pads):
                 self.why = "an output that plays has no calibration to model it by"
             else:
@@ -325,6 +341,12 @@ class SonicStage:
         step = n / ss.RATE / sonic.SYSTEM_FADE_S
         self.x += min(max(goal - self.x, -step), step)
         self.out = self.system.step(parts, n, split, (1.0, strengths.get('hd', 1.0))) if self.system is not None and (self.x > 0.0 or goal > 0.0) else None
+        if self.out is not None and not (math.isfinite(self.x) and _finite(self.out)):
+            # (a figure that is no number would stay in the system's state and reach the guards' accounts: the system is dropped and built again)
+            self.resets += 1
+            if self.resets <= 3:
+                logging.warning("Seat shaker: Sonic target gave a value that is no number: it is built again, Motor driven plays meanwhile")
+            self.key, self.system, self.out, self.wait = None, None, None, self.RESET_S
         if self.out is None:
             self.x = 0.0
         return self.x
@@ -341,7 +363,7 @@ class SonicStage:
         from .seat_shaker_driver import blend_magnitudes
         if self.out is None or self.x <= 0.0 or pid not in self.models:
             return m
-        own = self.system.magnitudes(pid, self.models[pid], scale)
+        own = self.system.magnitudes(pid, self.models[pid], scale * self.shares.get(pid, 1.0))
         out = blend_magnitudes(m, own, self.x, (pad.starts[0], ss.WEAK_MIN))
         return [out[0], out[1] if out[1] >= ss.WEAK_MIN else 0.0]
 
@@ -368,6 +390,19 @@ def guard_side(guard, side, dt):
 def side_level(side):
     """The level of a Switch side ((low Hz, amplitude, high Hz, amplitude) or None) the guard counts: the two bands together (the root of their squares' sum)."""
     return 0.0 if side is None else min((side[1] * side[1] + side[3] * side[3]) ** 0.5, 1.0)
+
+
+def limit_side(side, limits):
+    """A Switch side under the controller's amplitude limits: each band at its frequency's measured limit at most (seat_shaker_hd.amp_limit; the
+    encoding's ceiling where none is stored), then the two bands together under AMP_CEILING, scaled alike."""
+    from .seat_shaker_hd import AMP_CEILING, amp_limit
+    if side is None:
+        return None
+    low = min(max(side[1], 0.0), amp_limit(limits, side[0]) if limits else AMP_CEILING, AMP_CEILING)
+    high = min(max(side[3], 0.0), amp_limit(limits, side[2]) if limits else AMP_CEILING, AMP_CEILING)
+    if low + high > AMP_CEILING:
+        low, high = low * AMP_CEILING / (low + high), high * AMP_CEILING / (low + high)
+    return side[0], low, side[2], high
 
 
 def clamp_side(guard, side):
@@ -1583,6 +1618,8 @@ def _child_main(sock, parent, opener=None, clock=time.monotonic, audio_opener=No
                     hd_mapper.law.slope = slope or hd_mapper.law.own_slope
                 left, right = hd_mapper.bands(synth.parts, now, hd_route, split_now, strengths.get('hd', 1.0))
                 left, right = sonic_stage.sides(left, right)             # (Sonic target's, through the crossfade; every guard below acts on it alike)
+                if sonic_x > 0.0:                            # (its amplitudes under this controller's measured limits, as the mapper's own are)
+                    left, right = limit_side(left, hd_mapper.limits), limit_side(right, hd_mapper.limits)
                 asked = (side_level(left), side_level(right))
                 if hd_guards is not None:                    # (held under each guard's ceiling here; what is really sent is accounted below)
                     left, right = (clamp_side(g, x) for g, x in zip(hd_guards, (left, right)))

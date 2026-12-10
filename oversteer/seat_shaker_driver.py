@@ -30,7 +30,9 @@ WHAT THE DRIVER DOES, each pass:
 SAFETY. The hard rules are enforced on what the driver returns by the output stage it is run in (seat_shaker_process: the
 Switch's limits, per-side duty guards and sag watch; the pads' start, kick, weak motor rule, duty guards, load sharing, MAX_ON
 and silence on stop). They are the same code for both controller systems and nothing here can go round them. The driver itself
-never asks an amplitude over the stored limit or AMP_CEILING, nor two tones of one actuator over its range together.
+holds a tone to what its MODEL says the actuator plays linearly there (SwitchModel.cap) and two tones of one actuator to its
+range together; the controller's stored amplitude limits and AMP_CEILING are not the driver's to know: the output stage holds
+each band and each actuator's two bands together to them after the crossfade (seat_shaker_process.limit_side).
 
 `plant` predicts the seat's waveform from a drive with the same models (for the driver's own tests and reports, and for a model
 fitted from the speaker suite's record to be checked against a recording); `reproduction` compares two waveforms band by band.
@@ -63,6 +65,10 @@ REACH = 2.0                                  # a tone's share of the actuator's 
 LOW_ON = (41.0, 48.0)                        # Hz: the Switch's low tone plays from its lowest frequency, in full a little above (below: the pad's)
 HIGH_ON = (82.0, 96.0)                       # Hz: its high tone likewise
 MODE_HOLD = 1.1                              # a way of playing (both, left, right) is left for one that delivers this much more
+NEW_FROM = 0.75                              # of its amplitude: where a new tone starts, whole after JITTER_AFTER_S
+SLEW_S = 0.010                               # s (63 %): a tone's amplitude follows what is asked of it, no step from one pass to the next
+RELEASE_S = 0.015                            # s: a tone that is let go (its place taken, or gone from the waveform) is faded out at its own frequency
+HANDOVER_S = 0.13                            # s: one let go while the waveform still holds its level fades this long: a pad's motor takes that long to bring the level
 MODE_FADE_S = 0.12                           # s: the crossfade from one to the other
 PAD_HOLD = 0.85                              # a motor playing keeps playing down to this share of where it starts
 BANDS = ((20.0, 40.0), (40.0, 80.0), (80.0, 140.0), (140.0, 200.0), (200.0, 450.0))     # reproduction's bands
@@ -438,6 +444,7 @@ class Driver:
             table = [(hz, min(self._reach(hz) / self.capacity, 1.0)) for hz in (TONE_HZ[0] * (TONE_HZ[1] / TONE_HZ[0]) ** (i / 48.0) for i in range(49))]
             self.analyser.rank = lambda hz: _interp(table, hz)
         self.last = {}
+        self._voices = [{'hz': 0.0, 'amp': 0.0, 'w': (0.0, 0.0), 'felt': 0.0, 'target': 0.0, 'from': 0.0} for _ in (0, 1)]      # what each of the Switch's two bands plays now
 
     @property
     def usable(self):
@@ -478,6 +485,33 @@ class Driver:
         top = 1.0 - SOFT_TOP
         return self.capacity * (level if level <= SOFT_TOP else SOFT_TOP + top * math.tanh((level - SOFT_TOP) / top))
 
+    def _voice(self, slot, want, target, dt, rest_hz):
+        """What a band of the Switch plays this pass for what is asked of it (`want`: Hz, amplitude, the sides' weights, felt per unit):
+        (Hz, amplitude, weights, the felt level the pad is NOT to add for it). The amplitude follows what is asked in SLEW_S. A tone
+        that is let go (none asked, or another one: over half of TONE_APART away) is faded out at its own frequency, in RELEASE_S,
+        before the new one comes in; in HANDOVER_S where nothing takes its place and the waveform still holds its level (the Switch
+        no longer plays it: the pad is asked for it at once and brings it as its motor spins up, so the level does not dip)."""
+        voice = self._voices[slot]
+        hz, amp, w, per_unit = want
+        gone = hz <= 0.0 or amp <= 0.0
+        if voice['amp'] > 0.004 and (gone or abs(hz - voice['hz']) > 0.5 * TONE_APART):
+            if voice['from'] <= 0.0:
+                voice['from'] = voice['amp']                     # (the fade is a line from where it was let go)
+            held = gone and self.pad is not None and target >= 0.7 * voice['target']
+            voice['amp'] = max(voice['amp'] - voice['from'] * dt / (HANDOVER_S if held else RELEASE_S), 0.0)
+            if voice['amp'] > 0.004:
+                return voice['hz'], voice['amp'], voice['w'], 0.0 if held else felt(voice['amp'] * voice['felt'], voice['hz'])
+        if gone:
+            voice.update(amp=0.0, hz=0.0)
+            voice['from'] = 0.0
+            return (hz if hz > 0.0 else rest_hz), 0.0, (0.0, 0.0), 0.0
+        if voice['hz'] <= 0.0 or abs(hz - voice['hz']) > 0.5 * TONE_APART:
+            voice['amp'] = 0.0                                   # (another tone: from nothing; the same one back keeps where it was)
+        voice['from'] = 0.0
+        voice['amp'] += (amp - voice['amp']) * (1.0 - math.exp(-dt / SLEW_S))
+        voice.update(hz=hz, w=w, felt=felt_mg(per_unit, hz) if per_unit > 0.0 else 0.0, target=target)
+        return hz, voice['amp'], w, felt(voice['amp'] * voice['felt'], hz)
+
     def feed(self, samples, split=ss.SPLIT_HZ, strengths=(1.0, 1.0)):
         """One pass of the waveform (`samples` at the rate): {'left', 'right': the Switch's sides ((low Hz, amplitude, high Hz,
         amplitude)) or None, 'pad': the felt level (mm/s) the pads are to add, 'target': the felt level the rig is to deliver,
@@ -506,18 +540,20 @@ class Driver:
             total = max(shares[0] + shares[1], 1.0)
             sides = []
             for slot, tone in enumerate(analyser.tones):
-                if tone.hz <= 0.0:
-                    sides.append((analyser.ranges[slot][0], 0.0, (0.0, 0.0)))
-                    continue
-                w = tone.play(model, dt)
-                per_unit, cap = model.delivered(tone.hz, w, high=slot == 1), model.cap(tone.hz, w)
-                amp = shares[slot] / total * cap
-                if per_unit > 0.0:                               # (never more than the tone's own level: 1:1 where the Switch reaches it)
-                    amp = min(amp, felt_mg(asked[slot] * reach[slot], tone.hz) / per_unit)
-                amp *= strengths[1]
-                delivered[slot] = felt(amp * per_unit, tone.hz) if amp > 0.0 else 0.0
-                sides.append((tone.hz, amp, w))
-            (hz_l, a_l, w_l), (hz_h, a_h, w_h) = sides
+                want = (tone.hz, 0.0, (0.0, 0.0), 0.0)           # (Hz, amplitude, the sides' weights, felt per unit of amplitude) asked of this band now
+                if tone.hz > 0.0:
+                    w = tone.play(model, dt)
+                    per_unit, cap = model.delivered(tone.hz, w, high=slot == 1), model.cap(tone.hz, w)
+                    amp = shares[slot] / total * cap
+                    if per_unit > 0.0:                           # (never more than the tone's own level: 1:1 where the Switch reaches it)
+                        amp = min(amp, felt_mg(asked[slot] * reach[slot], tone.hz) / per_unit)
+                    amp *= strengths[1] * min(NEW_FROM + (1.0 - NEW_FROM) * tone.age / JITTER_AFTER_S, 1.0)       # (a new tone comes in from a share: it may still prove to be noise)
+                    want = (tone.hz, amp, tuple(w), felt(per_unit, tone.hz) if per_unit > 0.0 else 0.0)
+                sides.append(self._voice(slot, want, target, dt, analyser.ranges[slot][0]))
+                delivered[slot] = sides[-1][3]
+            (hz_l, a_l, w_l, _fl), (hz_h, a_h, w_h, _fh) = sides
+            if a_l + a_h > 1.0:                                  # (a tone coming in beside one going out: the two bands of an actuator never over its range together)
+                a_l, a_h = a_l / (a_l + a_h), a_h / (a_l + a_h)
             left, right = (hz_l, a_l * w_l[0], hz_h, a_h * w_h[0]), (hz_l, a_l * w_l[1], hz_h, a_h * w_h[1])
         rest = math.sqrt(max(target * target - delivered[0] ** 2 - delivered[1] ** 2, 0.0)) if pad is not None else 0.0
         self.last = {'left': left, 'right': right, 'pad': rest * strengths[0], 'target': target, 'level': level, 'unit': felt_mg(gain, REF_HZ),
