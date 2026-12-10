@@ -9,6 +9,9 @@ oversteer/seat_shaker_cal.py the analysis and the stored file).
     scripts/seat-shaker-calibrate.py --erm-model [--phone URL]   (the pad's motor model and rhythm learning alone, about 2 minutes, sit still, from the stored seated ladder; stores only 'erm_model')
     scripts/seat-shaker-calibrate.py --seated   (a top-up pass: needs an empty-chair calibration (--empty) and the phone; about 2 minutes 20)
     scripts/seat-shaker-calibrate.py --replay [CAPTURE] [--replay-from S] [--replay-seconds S]   (or --replay --capture PATH --start S --seconds N)
+    scripts/seat-shaker-calibrate.py --speaker [--phone URL] [--speaker-load jug|seated]   (the speaker characterization suite, about 11 minutes, unattended with a water jug on the seat: every actuator as an emitter; nothing stored; docs/seat-shaker.md)
+    scripts/seat-shaker-calibrate.py --speaker-ab A B --capture PATH [--start S] [--seconds N]   (two builds or settings, TREE[@key=value,...], interleaved A, B, A, B on a stretch of a drive)
+    scripts/seat-shaker-calibrate.py --speaker-plan | --speaker-fit-norm SEATED.npz JUG.npz   (the suite's plan, or the jug-to-person factors fitted again; nothing played)
     (a developer's third sensor with any of them: --mouse VID:PID [--mouse-cpi N], docs/dev/sensor-mouse.md)
 
 Every reading is logged with its SNR (over its sensor's noise at rest) and used as a number only at 10 or more

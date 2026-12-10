@@ -1065,6 +1065,54 @@ so the strongest felt drive of the strong motor). What protects stays the empty 
 the lower of the two per frequency, and a motor never starts under the empty chair's start (its own turning threshold; a seated curve that begins
 lower is cut there). The Switch's two bands' linear shares keep the empty run's on purpose: a linear share needs the amplitude ladder up to its top (where the response stops being linear), and the seated pass plays one amplitude, which cannot show that.
 
+## The speaker characterization suite (`--speaker`, `--speaker-ab`)
+
+`scripts/seat-shaker-calibrate.py --speaker [--phone URL]` measures every actuator as an EMITTER of one speaker system (`oversteer/seat_shaker_speaker.py`): the phone on the seat
+reads the waveform they make together, so what is measured is each emitter's transfer to the seat as a waveform (amplitude AND phase on the three axes), not only its level. It is the
+data the Sonic target mixer's emitter models are fitted from. It runs unattended, about 11 minutes, with a water jug on the seat in place of the driver and the phone under it; the
+shaker must be off in the app. **It stores nothing in the calibration file, whatever is on the seat** (a jug is never a calibration): the raw phone record of every block, the plan, what
+was played and every reading go to `~/.cache/seat-shaker-calibrate/speaker-<date>.npz` (rewritten after every block, so a run that stops keeps what it had; `--reanalyse FILE` reads it again
+with today's code), every row to `latest.log`, and the terminal gets a short summary.
+
+| Section | What is played | What is read |
+| --- | --- | --- |
+| `transfer` | Each Switch band (low, high) per frequency: one hold of left, left + right, right at ONE frequency without stopping the tone (the order drawn per repeat). Low band 41 to 80 Hz coarse, 100 to 200 Hz in 1/12 octaves, 226 to 320 Hz; high band 113 to 200 Hz and 226 to 640 Hz; at 0.9 or the stored limit | Each side's line and both, as complex amplitudes against one phase reference: the left/right phase and its spread over the repeats (within `PHASE_LOCKED`, 25 degrees: locked, it can be modelled; else free-running), whether both is left + right as waveforms (`SUPERPOSE`), both against the power sum, the transfer in mg per unit of amplitude per axis. Over 200 Hz (and over half the phone's rate) the level only: the tone folds, its phase is not used. Attack (10/63/90 %) and release (37/10 %) from the same holds' ends |
+| `linearity` | Per side, band and frequency (127, 160, 180 Hz low; 160, 320 Hz high) a rising amplitude ladder in two holds (0.1, 0.2, 0.35; 0.5, 0.7, 0.9) | mg per step and its phase against the first; the amplitude up to which the level stays within 10 % of the low steps' line |
+| `twotone` | One actuator's two tones: low alone, low + high, high alone (160 + 320, 143 + 180, 127 + 180, 160 + 170 Hz, and 180 Hz on BOTH bands), 0.5 and 0.45 | Each line's level with the other on, the intermodulation lines (f2 - f1, 2 f1 - f2, 2 f2 - f1, f1 + f2, the harmonics) in the middle segment against the first, and for one frequency on both bands whether the two add as waveforms and at what phase |
+| `detune` | Both sides at one frequency, then the left one encoder step (1/32 octave) up for 0.75 s, then both in tune again | The beat's top and bottom (left + right in and out of phase), the left/right phase before and after (cosine law), against the turn the detune predicts: whether the phase can be STEERED by playing one side a step off for a moment |
+| `padsum` | A Switch tone, then the pad's motor with it, then the motor alone (strong 0.6 and 1.0, weak 1.0); the strong motor, then both motors | How the levels add (power, amplitude, less, unclear where the two sums are within four spreads), whether the Switch's line changes while the motor turns, the motor's spin frequency. The ERM's phase is free-running: powers are expected |
+| `erm` | Each motor's steps (strong 0.4 to 1.0, weak 0.75, 0.85, 1.0: 1.2 s) and steps between two drives while turning | Spin frequency and level per drive (the speed <-> frequency map), rise and fall of the level, the pitch track (level and Hz every 40 ms, in the record), the time the pitch takes to settle after a step |
+
+**Order and repeats.** Every condition is played 2 or 3 times (`REPEATS`, `--speaker-repeats N`) and ALL trials are shuffled together (`--speaker-seed N`; the seed is printed and stored), so a drift of
+the seat or the load falls on every condition alike. Every figure is a mean with its spread over the repeats. One run still ranks nothing against another run: jug runs differ by up to 2 x.
+`--speaker-sections transfer,erm` plays only those; `--speaker-plan` prints the plan and stops (nothing is opened or played).
+
+**Hard rules**, checked over the whole plan before anything is played (`validate`) and again at each hold: a run of drive at most 1.35 s (`HOLD_S`, under `MAX_ON`); a rest after it at least as long, 1.15 x
+as long after a trial that drives the pad (`REST_PAD`); the weak motor 0 or 0.75 to 1.0; no Switch amplitude over the stored limit or `AMP_CEILING`, one actuator's two tones together at most `AMP_CEILING`; every
+actuator's mean square over `DutyGuard.TAU` under 0.5 along the schedule as played; silence in a `finally`; every phone request bounded. The phone records one block of about 100 s at a time; each block is aligned by
+its own schedule (strict, as the seated passes: a block that cannot be placed is not read and said, its record is kept), then by the Switch's own onsets (`onset_shift`: an LRA answers in about 3 ms, so the median
+lag of its onsets is the alignment's error; the attack and release times are bounded by the envelope's 24 ms window and by this).
+
+**Reading.** A hold's tones are fitted on the phone's sample times with one clock scale for the whole hold (searched within 3 %: the Switch plays about 1.4 % low), fixed by the lines that run on through several
+segments; each segment's line is then read at that scale with nothing assumed between segments (`fit_lines`). Phases inside one hold share one reference, which is what makes the left/right phase and the superposition
+readable without knowing a tone's absolute phase (its spread against the command is logged too: it says whether a tone's phase can be known from when it was started).
+
+**Jug to person.** A jug is not a body: under it the pad reads about twice as high and the Switch's 110 to 150 Hz a third lower. Every level is therefore also given as a person's, the reading times a factor per
+actuator and band (`JUG_TO_PERSON`: pad 18 to 70 Hz x0.42; Switch 110 to 150 Hz x1.53, 150 to 200 Hz x1.08, 300 to 340 Hz x0.76), fitted from the same 120 s ACR replay (20261208-212822 from 180 s) played
+seated and on the jug on 2026-12-09 (`--speaker-fit-norm SEATED.npz JUG.npz` fits it again from two `--replay` records: per second and band the level over its noise, the two aligned by their envelopes, a line
+through the origin; quartiles of the per-second ratios 0.40 to 0.51, 1.47 to 1.73, 0.98 to 1.31, 0.63 to 0.90). It is ONE pair of runs, so the jug's own run-to-run spread is in it, and the 320 Hz band is the least
+certain (read through its alias, 2 to 3 mg in the replay). Outside the fitted bands the nearest band's factor is used and said. The drive is never lowered for a jug (that would change the motors' behaviour, the
+ERM's start for one). `--speaker-load seated` (or `empty`) gives the readings as read.
+
+**A/B (`--speaker-ab A B --capture PATH [--start S] [--seconds N] [--speaker-rounds N]`).** Two builds or settings compared on a stretch of a drive (default 30 s, 3 rounds), interleaved A, B, A, B, ..., each play
+through that variant's OWN shaker process (its `live_player`, with all its guards) in a process of its own, recorded on the phone play by play (`speaker-ab-<date>.npz`). A variant is `TREE[@key=value,...]`: a
+source tree (`.`: this one) and settings beyond the app's (e.g. `.@system=motor` against `.@system=sonic`, or two worktrees). Per band (pad 18 to 70 Hz, Switch 110 to 150, 150 to 200, 300 to 340 Hz) it prints
+each variant's level, B over A, the plays' own spread, and a verdict: `differs` only where the two means are further apart than twice the standard error the plays' own spread gives; otherwise `within the
+spread`. Nothing is stored.
+
+Not verified on hardware yet: the suite and the A/B have run on a simulated chair only (`tests/speaker_fakes.py`: known complex transfers, locked or free-running phases, a knee, intermodulation, ERM motors
+with a rise and a fall). Whether the Switch's two sides (and its two bands) keep a fixed phase to each other, and whether a detune steers it, is exactly what the first run answers.
+
 ## The seated engine check (`--engine-check`)
 
 `scripts/seat-shaker-calibrate.py --engine-check [--phone URL]` is a seated baseline of what the shaker's engine gives at the body, for deciding how the engine should be
