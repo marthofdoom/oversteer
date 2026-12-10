@@ -91,6 +91,7 @@ class Chain:
         self.law = None if legacy or not hd_item else engine_law(hd_item, log=_QUIET, split=self.split)
         self.mapper = self._mapper(hd_item)
         self.solo = self._mapper(hd_item)                 # the same, the engine on the right actuator alone (what an event that takes the left leaves)
+        self.mapper.reset_weak(); self.solo.reset_weak()
         self.solo.left_pin = 0.0
         self.ceiling = AMP_CEILING
         self.limit = lambda hz: min(amp_limit(self.mapper.limits, hz), AMP_CEILING)

@@ -1,6 +1,7 @@
 """The Switch's engine (oversteer/seat_shaker_engine.py): its pitch law, felt level, split between the actuators and the torque curve, and how
 seat_shaker_hd.HdMapper.bands_split and the synth use them."""
 import math
+import random
 
 import pytest
 
@@ -784,7 +785,7 @@ def _packets(frames, onset=()):
             worst = 0.0
             for (lo, hi, hz), (plo, phi, phz) in zip(amps, prev):
                 worst = max(worst, abs(lo - plo))
-                if phz != hz and phi > 0.0:                                 # (the handover of one tone to the other: equal in felt units, not in amplitude)
+                if phz != hz and phi > 0.0 and hd.RESONANCE[1] in (phz, hz):        # (the handover of the 320 Hz to the carrier or back: equal in felt units, not in amplitude; a carrier's glide is checked)
                     continue
                 if phi == 0.0:                                              # (a silent channel starting a tone, the carrier where the 320 Hz was cut under its floor, is an onset)
                     pass
@@ -800,7 +801,7 @@ def _packets(frames, onset=()):
 
 def test_a_weak_event_under_a_capped_engine_starts_and_ends_without_a_step_over_a_packet_but_its_own_onset():
     frames = [parts(7000.0, engine=1.0, slide=(0.2 if 5 <= k < 15 else 0.0)) for k in range(40)]
-    out, steps = _packets(frames, onset={5, 6, 7, 8})
+    out, steps = _packets(frames, onset={5})
     assert max(s for s, _k in steps) <= 0.05 + 1e-9, max(steps)
     left = out[10][0]
     assert left[3] > 0.0 and left[2] != hd.RESONANCE[1]                                   # (it plays a carrier, not the 320 Hz clipped under its floor)
@@ -810,8 +811,8 @@ def test_a_weak_event_under_a_capped_engine_starts_and_ends_without_a_step_over_
 
 def test_a_weak_event_over_a_slow_engine_sweep_hands_to_its_carrier_without_a_step_and_never_plays_the_320_under_its_floor():
     frames = [parts(7000.0, engine=0.2 + 0.004 * k, slide=0.12) for k in range(200)]
-    out, steps = _packets(frames, onset={0, 1, 2})
-    assert max(s for s, _k in steps) <= 0.05 + 1e-9, max(steps)
+    out, steps = _packets(frames, onset={0})
+    assert max(s for s, _k in steps) <= 0.05 + 0.004 + 1e-9, max(steps)                       # (a step of the yield and the engine's own 0.004 a packet)
     floor = hd.feel_floor(hd.RESONANCE[1], _MEASURED['high'], 'high')
     for i in (0, 1):
         high = [(o[i][3] if o[i] and o[i][2] == hd.RESONANCE[1] else 0.0) for o in out]
@@ -822,7 +823,7 @@ def test_a_weak_event_over_a_slow_engine_sweep_hands_to_its_carrier_without_a_st
 
 def test_the_carrier_is_held_for_the_event_and_glides_only_when_the_engine_comes_within_a_quarter_octave():
     frames = [parts(3000.0 + 15.0 * k, engine=1.0, slide=0.2) for k in range(400)]
-    out, steps = _packets(frames, onset={0, 1, 2, 3})
+    out, steps = _packets(frames, onset={0})
     assert max(s for s, _k in steps) <= 0.05 + 1e-9, max(steps)
     hz = [(l[2], l[0]) for l, _r in out if l and l[3] > 0.0]
     assert hz
@@ -844,3 +845,20 @@ def test_a_carrier_over_its_felt_floor_is_given_the_room_for_it():
     room = m._carrier_room((233.0, 0.90), 1.0)
     assert room == pytest.approx(min(0.90, floor + hd.CARRIER_FELT * (0.90 - floor)), abs=1e-9) and room > hd.WEAK_YIELD    # (a carrier over the floor needs more than WEAK_YIELD of a full engine)
     assert m._carrier_room((233.0, 0.90), 0.1) == 0.0                                                    # (and none where the engine leaves the room already: a weak engine)
+
+
+def test_a_weak_event_of_varying_level_steps_the_engine_by_at_most_a_step_but_on_its_activation_pass():
+    rng = random.Random(7)
+    frames = [parts(7000.0, engine=1.0, slide=(rng.uniform(0.05, 0.25) if 5 <= k < 80 else 0.0)) for k in range(100)]
+    m = mapper()
+    m._rand = lambda: 0.1
+    m.floors = _MEASURED
+    prev = None
+    for k, p in enumerate(frames):
+        left, right = m.bands(p, 0.02 * (k + 1), 'full')
+        low = (left[1] if left else 0.0, right[1] if right else 0.0)
+        high = (left[3] if left else 0.0, right[3] if right else 0.0)
+        if prev is not None and k != 5:
+            rise = max(h - ph for h, ph in zip(high, prev[1]))                                  # (the event's own rise this packet: the yield may follow it)
+            assert max(abs(a - b) for a, b in zip(low, prev[0])) <= max(hd.WEAK_STEP, rise) + 1e-9, (k, low, prev)
+        prev = (low, high)
