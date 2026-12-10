@@ -24,8 +24,8 @@ THE EMITTERS, each a fixed mechanical description from the calibration or the sp
   the pad's two ERMs     `PadModel`: felt level over magnitude (a motor's speed is its level: it represents a LEVEL, no pitch);
                          the weak motor plays the levels under the strong motor's start.
 THE CROSSOVER NETWORK (`Driver._edges`): the Switch's band is where its most is within EDGE_DB of its best; under and over it the
-pad's. 4th-order Butterworth ways (the emitters' phases are not locked to each other, so it is their POWERS that add: -3 dB
-each at a point, flat in power). The Switch alone, or a pad alone, plays the whole waveform.
+pad's. Butterworth ways (the emitters' phases are not locked to each other, so it is their POWERS that add: -3 dB each at a
+point, flat in power), as steep as the Switch's linear range falls outside its band (`Driver._order`). The Switch alone, or a pad alone, plays the whole waveform.
 A PASS: the waveform through the crossover; the pad plays the felt level of its ways; the Switch's band is encoded as its two
 strongest components (`Analyser`), each a tone at its own frequency, with the band's felt level kept in them, at the amplitude
 level / sensitivity up to the linear range (the two channels of an actuator never over its range together, scaled alike). A
@@ -66,11 +66,11 @@ PULL = 0.5                                   # the share of the frequency error 
 LOW_ON = (41.0, 48.0)                        # Hz: the Switch's low tone plays from its lowest frequency, in full a little above (below: the pad's)
 HIGH_ON = (82.0, 96.0)                       # Hz: its high tone likewise
 SLEW_S = 0.002                               # s (63 %): a tone's amplitude follows what is asked of it (the output's smoothing below is what takes the steps out)
-OUT_TAU = 0.006                              # s: each of the four amplitudes sent goes through two one-poles of this (critically damped: no overshoot, 50 % in 10 ms)
+OUT_TAU = 0.004                              # s: each of the four amplitudes sent goes through two one-poles of this (critically damped: no overshoot, 50 % in 7 ms)
 OUT_RATE = 28.0                              # per s: and moves at most this fast (full scale in 36 ms: no step over 0.14 in a 5 ms pass)
 RELEASE_S = 0.015                            # s: a tone that is let go (its place taken, or gone from the waveform) is faded out at its own frequency
 EDGE_DB = 10.0                               # dB under an emitter's most where its band ends: the crossover points
-BUTTERWORTH = (0.5412, 1.3066)               # the Q of a 4th-order Butterworth's two sections: low and high part's POWERS add up to the whole (the emitters' phases are not locked)
+ORDERS = (4, 6, 8, 10, 12)                   # the crossover's Butterworth orders to choose from (Driver._order: from where the Switch's linear range ends)
 SIDES_SMOOTH = 2                             # steps (a 24th of an octave) either side over which the Switch's way of playing is blended along the frequency
 PAD_HOLD = 0.85                              # a motor playing keeps playing down to this share of where it starts
 BANDS = ((20.0, 40.0), (40.0, 80.0), (80.0, 140.0), (140.0, 200.0), (200.0, 450.0))     # reproduction's bands
@@ -438,8 +438,13 @@ class Analyser:
         tones[free[0]].tune(hz, self.rate, amp)
 
 
+def butterworth(order):
+    """The Qs of an even-order Butterworth's 2nd-order sections (its low and high pass at one point: their POWERS add up to the whole)."""
+    return tuple(1.0 / (2.0 * math.cos((2 * k - 1) * math.pi / (2 * order))) for k in range(1, order // 2 + 1))
+
+
 class _Section(ss._Biquad):
-    """A 2nd-order low or high pass section with its own Q (two of them: a 4th-order Butterworth, BUTTERWORTH)."""
+    """A 2nd-order low or high pass section with its own Q (order / 2 of them: a Butterworth, `butterworth`)."""
 
     def __init__(self, hz, rate, high, q):
         self.q = q
@@ -456,18 +461,20 @@ class _Section(ss._Biquad):
 
 
 class _Way:
-    """One way of a crossover: 4th-order Butterworth low or high pass at `hz` on a stream."""
+    """One way of a crossover: a Butterworth low or high pass of `order` at `hz` on a stream."""
 
-    def __init__(self, hz, rate, high):
-        self.a, self.b = (_Section(hz, rate, high, q) for q in BUTTERWORTH)
+    def __init__(self, hz, rate, high, order=4):
+        self.sections = [_Section(hz, rate, high, q) for q in butterworth(order)]
 
     def __call__(self, x):
-        return self.b(self.a(x))
+        for section in self.sections:
+            x = section(x)
+        return x
 
 
-def way_share(hz, corner, high):
-    """The share of a tone at `hz` that a 4th-order Butterworth way at `corner` lets through (low and high: powers add to 1)."""
-    x = (hz / corner) ** 4
+def way_share(hz, corner, high, order=4):
+    """The share of a tone at `hz` that a Butterworth way of `order` at `corner` lets through (low and high: powers add to 1)."""
+    x = (hz / corner) ** order
     return (x if high else 1.0) / math.sqrt(1.0 + x * x)
 
 
@@ -496,9 +503,11 @@ class Driver:
         self.capacity = self._capacity()
         # (a crossover only where both play: a Switch that reaches nothing, or a rig with no range, leaves the whole waveform to the pad)
         self.edges = self._edges() if self.switch is not None and self.pad is not None and self.capacity > 0.0 and self._best() > 0.0 else None
+        self.order = self._order() if self.edges else ORDERS[0]
         if self.edges:                                           # the crossover network: under and over the Switch's band the pad's
             lo, hi = self.edges
-            self._ways = (_Way(lo, rate, False), _Way(lo, rate, True), _Way(hi, rate, False), _Way(hi, rate, True))
+            n = self.order
+            self._ways = (_Way(lo, rate, False, n), _Way(lo, rate, True, n), _Way(hi, rate, False, n), _Way(hi, rate, True, n))
             self._outer = (_Level(rate), _Level(rate))           # the felt level under the band, and over it
         self._whole = _Level(rate)                               # the pad alone: the whole waveform's
         self.last = {}
@@ -542,13 +551,31 @@ class Driver:
             hi += 1
         return grid[lo], grid[hi]
 
+    def _order(self):
+        """The crossover's slope: the lowest Butterworth order (ORDERS) whose ways fall, over the third of an octave outside each
+        point, at least as far as the Switch's linear range falls there (`_reach`). Content just past a point is then never asked of
+        the Switch in a larger share of its range than at the point: what it cannot play there is the pad's, by the configuration
+        alone. Nothing but the emitters' measured responses sets it."""
+        lo, hi = self.edges
+        falls = []
+        for edge, out in ((lo, lo * 2.0 ** (-1.0 / 3.0)), (hi, hi * 2.0 ** (1.0 / 3.0))):
+            at, past = self._reach(edge), self._reach(out)
+            falls.append(20.0 * math.log10(at / past) if at > 0.0 and past > 0.0 else float('inf'))
+        for order in ORDERS:
+            way = [20.0 * math.log10(way_share(lo, lo, True, order) / way_share(lo * 2.0 ** (-1.0 / 3.0), lo, True, order)),
+                   20.0 * math.log10(way_share(hi, hi, False, order) / way_share(hi * 2.0 ** (1.0 / 3.0), hi, False, order))]
+            if all(w >= f for w, f in zip(way, falls)):
+                return order
+        return ORDERS[-1]
+
     def shares(self, hz):
         """(the pad's, the Switch's) share of a tone at `hz` through the crossover network (powers add to 1)."""
         if self.edges is None:
             return (1.0, 0.0) if self.pad is not None else (0.0, 1.0)
         lo, hi = self.edges
-        return (math.hypot(way_share(hz, lo, False), way_share(hz, lo, True) * way_share(hz, hi, True)),
-                way_share(hz, lo, True) * way_share(hz, hi, False))
+        n = self.order
+        return (math.hypot(way_share(hz, lo, False, n), way_share(hz, lo, True, n) * way_share(hz, hi, True, n)),
+                way_share(hz, lo, True, n) * way_share(hz, hi, False, n))
 
     def configuration(self):
         """The speaker configuration as rows for a report: [{'emitter', 'band', 'crossover', 'represents', 'compensation'}]."""
@@ -557,7 +584,7 @@ class Driver:
             pad = self.pad
             rows.append({'emitter': "pad, strong motor (ERM)",
                          'band': "all of the band" if self.edges is None else "under {:.0f} Hz and over {:.0f} Hz".format(*self.edges),
-                         'crossover': "none" if self.edges is None else "{:.0f} Hz low pass and {:.0f} Hz high pass, 4th-order Butterworth (24 dB per octave, -3 dB at the point: powers add)".format(*self.edges),
+                         'crossover': "none" if self.edges is None else "{:.0f} Hz low pass and {:.0f} Hz high pass, Butterworth of order {} ({} dB per octave, -3 dB at the point: powers add)".format(*self.edges, self.order, 6 * self.order),
                          'represents': "the felt level of its band as its speed ({:.0f} to {:.0f} Hz): no pitch".format(pad.speeds[0][1], pad.speeds[-1][1]),
                          'compensation': "the calibration's curve inverted: {:.2f} to {:.2f} mm/s felt over magnitude {:.2f} to {:.2f}".format(
                              pad.strong[0][1], pad.strong[-1][1], pad.strong[0][0], pad.strong[-1][0])})
@@ -575,7 +602,7 @@ class Driver:
             marks = [f for f in (60.0, 80.0, 100.0, 120.0, 135.0, 150.0, 165.0, 180.0, 200.0, 250.0, 300.0) if lo * 0.9 <= f <= hi * 1.1]
             alone = [f for f in (TONE_HZ[0] * 2.0 ** (k / 24.0) for k in range(96)) if lo <= f <= hi and min(self.switch.sides(f)) < 0.5]
             rows.append({'emitter': "Switch, two LRAs (left, right)", 'band': "{:.0f} to {:.0f} Hz".format(lo, hi),
-                         'crossover': "none (it plays alone)" if self.edges is None else "{:.0f} Hz high pass and {:.0f} Hz low pass, 4th-order Butterworth".format(lo, hi),
+                         'crossover': "none (it plays alone)" if self.edges is None else "{:.0f} Hz high pass and {:.0f} Hz low pass, Butterworth of order {}".format(lo, hi, self.order),
                          'represents': "the two strongest components of its band as tones (low channel {:.0f}-{:.0f} Hz, high channel {:.0f}-{:.0f} Hz, at least {:.0f} Hz apart), the band's felt level kept".format(
                              LOW_HZ[0], LOW_HZ[1], HIGH_HZ[0], HIGH_HZ[1], 0.5 * TONE_APART),
                          'compensation': "amplitude = level / sensitivity, up to the linear range; mm/s felt per unit of amplitude (linear range as a share of full scale): " + ', '.join(

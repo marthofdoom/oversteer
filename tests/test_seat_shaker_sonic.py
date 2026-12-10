@@ -571,3 +571,22 @@ def test_what_a_channel_delivers_is_read_from_what_is_sent():
         mg = switch.delivered(last['left'][2 * slot], (last['left'][k], last['right'][k]), high=slot == 1)
         assert last['switch'][slot] == pytest.approx(dr.felt(mg, last['left'][2 * slot]), rel=1e-9)
     assert sum(last['switch']) < sum(a for _hz, a in last['tones'])            # less than asked: the scaling counted
+
+
+def test_the_crossovers_slope_is_as_steep_as_the_switchs_linear_range_ends():
+    driver = dr.Driver(*rig())
+    lo, hi = driver.edges
+    third = 2.0 ** (1.0 / 3.0)
+
+    def falls(order):
+        way = (dr.way_share(lo, lo, True, order) / dr.way_share(lo / third, lo, True, order), dr.way_share(hi, hi, False, order) / dr.way_share(hi * third, hi, False, order))
+        reach = (driver._reach(lo) / driver._reach(lo / third), driver._reach(hi) / driver._reach(hi * third))
+        return all(w >= r for w, r in zip(way, reach))
+    assert driver.order in dr.ORDERS and falls(driver.order)
+    assert all(not falls(order) for order in dr.ORDERS if order < driver.order)            # the lowest that does
+    assert [round(q, 4) for q in dr.butterworth(4)] == [0.5412, 1.3066]
+    for order in (4, 8):
+        assert all(math.hypot(dr.way_share(hz, 100.0, False, order), dr.way_share(hz, 100.0, True, order)) == pytest.approx(1.0) for hz in (50.0, 100.0, 170.0))
+        way, x = dr._Way(100.0, dr.RATE, True, order), tone(100.0, 1.0, 1.0)
+        y = np.array([way(v) for v in x])
+        assert math.sqrt(np.mean(y[500:] ** 2) / np.mean(x[500:] ** 2)) == pytest.approx(math.sqrt(0.5), rel=0.02)      # -3 dB at its point

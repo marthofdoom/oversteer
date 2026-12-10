@@ -1095,8 +1095,8 @@ Sonic target is two layers with a WAVEFORM between them, like an audio system:
   turns the engine down. The waveform leaves the source mastered to the rig's range; the driver's soft top is the ceiling only.
   Offline on three drives through the models (ACR 20261208-212822 180 to 300 s, RBR 20261207-183449 and FH6
   20261105-204107 120 to 240 s) the engine beside an event is the engine alone (median 0.0 dB; p5 down to -1.4 dB, all of it
-  where the ceiling rounds an onset), the ceiling acts on 3 to 8 % of passes (median -0.1 dB, the worst -3.8 dB) and the
-  played contrast of events ranks with the telemetry's at 0.81 to 0.88. (The multiband compressor this replaced still ducked
+  where the ceiling rounds an onset), the ceiling acts on 3 to 8 % of passes (median -0.1 dB, the worst -3.9 dB) and the
+  played contrast of events (what the models predict at the seat) ranks with the telemetry's at 0.78 to 0.86. (The multiband compressor this replaced still ducked
   the engine 2 to 7 dB, as the engine and events share bands.)
 - **The speaker driver** (`seat_shaker_driver.Driver`) knows no car and looks at nothing in the content: it is a speaker system that
   plays what it is sent. Its configuration is fixed when it is built, from the emitters' measured responses alone
@@ -1106,19 +1106,27 @@ Sonic target is two layers with a WAVEFORM between them, like an audio system:
     stronger plays alone, by the frequency, blended along it), the pad's ERMs (felt level over magnitude; a motor's speed is its
     level, so it plays a LEVEL and no pitch; the weak motor the levels under the strong motor's start);
   - a crossover network: the Switch's band is where its most is within 10 dB of its best (98 to 201 Hz with the fit of
-    2026-12-09), under and over it the pad's; 4th-order Butterworth ways (24 dB per octave, -3 dB at a point: the emitters' phases
-    are not locked, so their powers add, and the ways are flat in power);
+    2026-12-09), under and over it the pad's; Butterworth ways (-3 dB at a point: the emitters' phases are not locked, so their
+    powers add, and the ways are flat in power) as steep as the Switch's linear range ends: the lowest order (4 to 12) whose ways
+    fall over the third of an octave outside each point at least as far as the Switch's linear range falls there, so content
+    just past a point is never asked of the Switch in a larger share of its range than at the point. The fit of 2026-12-09 falls
+    about 11 dB in that third of an octave on both sides, which gives order 8 (48 dB per octave). At 4th order the Switch was
+    asked past its range at the band's edges (80 to 90 Hz and 210 to 230 Hz: up to -1.2 dB on a tone at 0.5); at 8th order
+    these are within 0.5 dB and the felt level delivered over the three drives above has a median of 0.98 to 1.00 of what was
+    asked (0.92 to 0.99 at 4th order). Its cost: the Switch's band is 6 to 11 ms later through the filters (group delay), and at full
+    scale 100 to 150 Hz now rests more on the Switch, whose linear range there is about half (a tone at 0.8: -2.4 dB at 104 Hz,
+    -3.9 dB at 120 Hz, against -1.6 and -2.8 dB);
   - per-emitter compensation: the Switch's amplitude is level / sensitivity up to its linear range, the pad's magnitude its
     curve inverted;
   - a pass is then only: waveform -> crossover -> emitters. The pad plays the felt level of its ways. The Switch's band is
     encoded as its two strongest components (a demodulator per tone, the frequency corrected by the demodulator's phase turning,
     a new tone found in a 48 ms window from which the followed ones are taken off), tones at their own frequencies with the
     band's felt level kept in them; a tone's amplitude follows in 2 ms and a tone let go fades out at its own frequency in
-    15 ms. The four amplitudes sent (each side's low and high channel) then go through two one-poles of 6 ms each and move at
+    15 ms. The four amplitudes sent (each side's low and high channel) then go through two one-poles of 4 ms each and move at
     most 28 per second (full scale in 36 ms), so whatever moves them (a side's weight along the frequency, a channel's edge, the
     cap, the two channels scaled under the actuator's range, a release) comes out as a ramp, and a channel let go rings out at
     its own frequency. On a 40 to 300 Hz glide at 0.5 beside a pad tone switching on and off no 5 ms pass moves one by more than
-    0.14 (0.37 before); a tone's onset reaches half of its level in 20 to 25 ms. Noise is not told from tones, nothing is banned, and nothing is handed from one emitter to another by what plays.
+    0.14 (0.37 before); a tone's onset reaches half of its level in 20 to 30 ms (the crossover's delay counted). Noise is not told from tones, nothing is banned, and nothing is handed from one emitter to another by what plays.
     The level times the rig's most is what is asked; the soft top over 0.8 of full scale is the safety ceiling only.
   What an emitter cannot do in its band (the Switch's linear range is about half of full scale from 110 to 150 Hz) is not made
   up elsewhere: there the Switch plays at its linear range and the rest is not played. The
