@@ -11,6 +11,11 @@ MAPPINGS = ('real', 'knee', 'classic')   # steering mapping (profile INI only): 
 MATCHES = ('hands', 'wheel')     # what the real mapping matches: the force at the hands (default) or the torque at the wheel
 LIMIT_MIN, LIMIT_MAX = 70, 92    # the usable-limit override, % of the wheel's peak (0: from the stored calibration)
 GEAR_FLIP_RANGE = (3, 30)            # "Gear flip point", % of full scale (ffb_gear.GEAR_FLIP_RANGE)
+COUNTERSTEER_SCHEMA = 2                  # profile schema marker (countersteer_schema): 2 = the 1:1 mapping and the new gear flip defaults
+OLD_MAPPING_DEFAULT = 'knee'             # the defaults a pre-2 profile is migrated from (only a value equal to these moves)
+OLD_GEAR_FLIP_DEFAULT = 15
+
+
 # Keys of older profiles, dropped without a word at the next save. countersteer_column_damping meant a total with the wheel's
 # own damping included (0 was off, 5-15 took damping out); countersteer_column_added, on top of the wheel's own, replaces it
 # with no conversion: a profile with only the old key gets the new default.
@@ -93,6 +98,7 @@ class Model:
         'countersteer_mapping': None,
         'countersteer_match': None,
         'countersteer_limit': None,
+        'countersteer_schema': None,
         'countersteer_forza_model': None,
         'countersteer_forza_spring': None,
         'countersteer_rbr_spring': None,
@@ -182,6 +188,7 @@ class Model:
         'countersteer_mapping': 'string',
         'countersteer_match': 'string',
         'countersteer_limit': 'integer',
+        'countersteer_schema': 'integer',
         'countersteer_forza_model': 'boolean',
         'countersteer_forza_spring': 'boolean',
         'countersteer_rbr_spring': 'boolean',
@@ -365,6 +372,7 @@ class Model:
                 'countersteer_mapping': OVERALL_MAPPING if supported else None,
                 'countersteer_match': OVERALL_MATCH if supported else None,
                 'countersteer_limit': 0 if supported else None,      # 0: from the stored calibration
+                'countersteer_schema': COUNTERSTEER_SCHEMA if supported else None,
                 'countersteer_forza_model': OVERALL_FORZA_MODEL if supported else None,
                 'countersteer_forza_spring': OVERALL_FORZA_SPRING if supported else None,
                 'countersteer_rbr_spring': OVERALL_RBR_SPRING if supported else None,
@@ -547,6 +555,14 @@ class Model:
             data['profile_note'] = ''
         if data['apply_on_plug'] is None:
             data['apply_on_plug'] = False
+        # A profile saved before the 1:1 mapping (no schema marker) keeps nothing of the OLD DEFAULTS: knee becomes real, the flip 15 the new
+        # default. A value the user changed by hand stays; the marker makes it happen once.
+        if data['countersteer_schema'] is None and self.data.get('countersteer_ffb') is not None:
+            if data['countersteer_mapping'] == OLD_MAPPING_DEFAULT:
+                data['countersteer_mapping'] = MAPPINGS[0]
+            if data['countersteer_gear_flip'] == OLD_GEAR_FLIP_DEFAULT:
+                data['countersteer_gear_flip'] = None          # (filled with the new default just below)
+            data['countersteer_schema'] = COUNTERSTEER_SCHEMA
         # A profile from before Countersteer FFB: off (kept None where the driver has no replace mode)
         if data['countersteer_ffb'] is None:
             data['countersteer_ffb'] = None if self.data.get('countersteer_ffb') is None else False

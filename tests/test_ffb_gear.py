@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import random
+import shutil
 import types
 
 import pytest
@@ -32,9 +33,9 @@ def reversals(x, swing=0.0):
 
 
 def test_the_defaults_and_100_about_2_fs_per_s():
-    assert fg.text(fg.OVERALL_GEAR_GUARD_LEVEL) == '200 600 400 7500 40000'
+    assert fg.text(fg.OVERALL_GEAR_GUARD_LEVEL) == '200 1000 400 7500 40000'
     p, flip, band, rate, rejoin = fg.params(100)
-    assert (p, flip, band, rejoin) == (0.02, 0.06, 0.04, 40.0) and 4.5 < rate < 4.65
+    assert (p, flip, band, rejoin) == (0.02, 0.10, 0.04, 40.0) and 4.5 < rate < 4.65
     assert (fg.PRELOAD + fg.BAND) / fg.RATE == pytest.approx(0.008)          # a crossing of 8 ms
 
 
@@ -42,7 +43,7 @@ def test_the_flip_point_is_its_own_setting():
     assert fg.text(61, flip_pct=3) == '200 300 400 7500 40000' and fg.text(61, flip_pct=30) == '200 3000 400 7500 40000'
     assert fg.params(61)[3] == fg.params(61, flip_pct=30)[3]
     assert fg.reversal_late_ms(61, flip_pct=30) > fg.reversal_late_ms(61) > fg.reversal_late_ms(61, flip_pct=3)
-    assert fg.reversal_late_ms(61) < 2.0 and fg.reversal_late_ms(61, flip_pct=15) > 5 * fg.reversal_late_ms(61)
+    assert fg.reversal_late_ms(61) < 3.0 and fg.reversal_late_ms(61, flip_pct=30) > 2 * fg.reversal_late_ms(61)
 
 
 def test_level_is_continuous_in_steps_of_1_percent():
@@ -62,7 +63,7 @@ def test_level_zero_is_off_and_low_levels_stay_inside_the_drivers_limits():
 
 
 def test_friction_removal_halves_the_preload():
-    assert fg.text(fg.OVERALL_GEAR_GUARD_LEVEL, True) == '100 600 400 7500 40000'
+    assert fg.text(fg.OVERALL_GEAR_GUARD_LEVEL, True) == '100 1000 400 7500 40000'
 
 
 def test_small_noise_does_not_reverse_and_the_preload_holds():
@@ -181,7 +182,7 @@ def test_written_while_our_force_plays_and_off_at_hand_back(tmp_path):
     engine, path, t = gear_play(tmp_path)
     engine.set_gear_guard(True, 61, 'gear')
     t = step_for(engine, t)
-    assert gear(path) == '200 600 400 7500 40000'
+    assert gear(path) == '200 1000 400 7500 40000'
     engine._fade_out(t, 'test')
     assert gear(path) == '0 0 0 0 0'
     engine.stop()
@@ -217,7 +218,7 @@ def test_removal_halves_what_is_written(tmp_path):
     engine.set_gear_guard(True, 61, 'gear')
     engine.set_dynamics(True, True, True)
     step_for(engine, t)
-    assert gear(path) == '100 600 400 7500 40000'
+    assert gear(path) == '100 1000 400 7500 40000'
     engine.stop()
 
 
@@ -274,12 +275,12 @@ def test_drive_table_and_unknown():
 
 
 def test_profile_flip_default_clamp_and_the_retired_column_key(tmp_path, caplog):
-    assert Model._texture_defaults(True, wid.LG_G29)['countersteer_gear_flip'] == 6
+    assert Model._texture_defaults(True, wid.LG_G29)['countersteer_gear_flip'] == 10
     assert Model._texture_defaults(False, wid.LG_G29)['countersteer_gear_flip'] is None
     model = object.__new__(Model)
     model.ui, model.data = None, {}
     model.set_if_changed = lambda key, value: model.data.update({key: value}) or True
-    assert model.get_countersteer_gear_flip() == 6
+    assert model.get_countersteer_gear_flip() == 10
     model.set_countersteer_gear_flip(99)
     assert model.get_countersteer_gear_flip() == 30
     model.set_countersteer_gear_flip(1)
@@ -368,3 +369,52 @@ def _sub(tmp_path, name):
     path = tmp_path / name
     path.mkdir()
     return path
+
+
+PROFILES = os.path.expanduser('~/.var/app/io.github.berarma.Oversteer/config/oversteer/profiles')
+
+
+def _migrated(path):
+    from tests.fake_wheel import FakeDevice
+    model = Model(FakeDevice(ext_force_support=True))
+    model.load(str(path), force=True)
+    return model
+
+
+def test_an_old_profile_with_the_old_defaults_moves_to_the_new_ones_once(tmp_path):
+    old = tmp_path / 'old.ini'
+    old.write_text('[DEFAULT]\ncountersteer_ffb = 1\ncountersteer_mapping = knee\ncountersteer_gear_flip = 15\n')
+    model = _migrated(old)
+    assert model.get_countersteer_mapping() == 'real' and model.get_countersteer_gear_flip() == 10
+    assert model.data['countersteer_schema'] == 2
+    saved = tmp_path / 'saved.ini'
+    model.save(str(saved))
+    model.data['countersteer_mapping'] = 'knee'                         # the user picks the old one on purpose after the migration
+    model.save(str(saved))
+    again = _migrated(saved)
+    assert again.get_countersteer_mapping() == 'knee'                    # the marker keeps it from moving again
+    assert again.get_countersteer_gear_flip() == 10
+
+
+def test_values_the_user_changed_by_hand_stay_through_the_migration(tmp_path):
+    old = tmp_path / 'old.ini'
+    old.write_text('[DEFAULT]\ncountersteer_ffb = 1\ncountersteer_mapping = classic\ncountersteer_gear_flip = 12\n')
+    model = _migrated(old)
+    assert model.get_countersteer_mapping() == 'classic' and model.get_countersteer_gear_flip() == 12
+
+
+@pytest.mark.parametrize('name', ['AC Rally.ini', 'RBR.ini', 'Forza.ini'])
+def test_copies_of_the_real_profiles_migrate(tmp_path, name):
+    src = os.path.join(PROFILES, name)
+    if not os.path.exists(src):
+        pytest.skip('no such profile on this machine')
+    copy = tmp_path / name                                               # (a copy: the live file is never edited)
+    shutil.copy(src, copy)
+    text = copy.read_text()
+    model = _migrated(copy)
+    if 'countersteer_schema' in text:
+        return                                                           # already migrated by a later save of the app
+    if 'countersteer_mapping = knee' in text:
+        assert model.get_countersteer_mapping() == 'real'
+    if 'countersteer_gear_flip = 15' in text:
+        assert model.get_countersteer_gear_flip() == 10
