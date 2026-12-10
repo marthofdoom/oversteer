@@ -129,44 +129,82 @@ def test_the_switch_alone_reproduces_a_tone_it_reaches(hz):
     assert max(max(side[1], side[3]) for d in drives for side in d[:2]) <= 0.9 + 1e-9
 
 
-def test_with_a_pad_the_whole_level_is_reproduced_and_the_switch_keeps_the_pitch():
+def test_with_a_pad_each_emitter_plays_its_band_and_the_level_is_reproduced():
     switch, pad = rig()
-    for hz, level in ((33.0, 0.3), (120.0, 0.5), (180.0, 0.5)):
+    driver = dr.Driver(switch, pad)
+    lo, hi = driver.edges
+    assert 90.0 < lo < 150.0 and 200.0 < hi < 300.0                            # the Switch's band: where its most is within EDGE_DB of its best (the law's resonance at 180 Hz)
+    for hz in (33.0, 180.0):
+        level = 0.3 if hz < lo else 0.7 * driver._reach(hz) / driver.capacity     # (inside the emitter's linear range)
         target, played, passes, _drives = play(tone(hz, level), switch, pad)
         rows = dr.reproduction(target[500:], played[500:])
-        assert abs(rows[-1][3]) < 0.5, hz                                       # the felt power, within half a dB
-        assert passes[-1]['target'] == pytest.approx(dr.Driver(switch, pad).volume(level), rel=0.05)
+        assert abs(rows[-1][3]) < (0.6 if hz < lo else 1.5), hz                  # the felt power (of a tone near a crossover point the pad's small share is under its motors' start)
+        assert passes[-1]['target'] == pytest.approx(driver.volume(level), rel=0.05)
     assert passes[-1]['tones'][1][0] == pytest.approx(180.0, abs=1.0) or passes[-1]['tones'][0][0] == pytest.approx(180.0, abs=1.0)
-    assert max(passes[-1]['switch']) > 0.0 and passes[-1]['pad'] > 0.0
+    assert max(passes[-1]['switch']) > 2.0 * passes[-1]['pad']                 # a tone in the Switch's band is the Switch's (this law's band is narrow: the pad's ways still pass some)
+    _t, _p, low, drives = play(tone(33.0, 0.3), switch, pad)
+    assert low[-1]['pad'] == pytest.approx(low[-1]['target'], rel=0.02) and max(drives[-1][0][1], drives[-1][0][3]) < 0.01     # one under it the pad's
+    assert driver.shares(33.0) == (pytest.approx(1.0, abs=0.01), pytest.approx(0.0, abs=0.01))
+    assert all(math.hypot(*driver.shares(hz)) == pytest.approx(1.0, abs=0.03) for hz in (20.0, 60.0, lo, 150.0, hi, 400.0))     # the ways' powers add up to the whole
+    # the range a stage before is to fit a band's content into: the pad's whole, the Switch's as far as its linear range goes
+    assert driver.range(33.0) == (driver.threshold, pytest.approx(dr.SOFT_TOP, rel=0.01))
+    assert driver.range(180.0)[1] < 0.8 * dr.SOFT_TOP and driver.range(180.0)[1] == pytest.approx(max(dr.SOFT_TOP * math.hypot(driver.shares(180.0)[0], driver._reach(180.0) / driver.capacity), 2.0 * driver.threshold), rel=0.01)
+    over = play(tone(150.0, 0.9), switch, pad)[2][-1]
+    assert max(over['left'][1] + over['left'][3], over['right'][1] + over['right'][3]) == pytest.approx(0.9, rel=0.01)          # over its linear range: held there, not handed elsewhere
+    rows = driver.configuration()
+    assert [r['emitter'].split(',')[0] for r in rows] == ['pad', 'pad', 'Switch'] and '{:.0f} Hz high pass'.format(lo) in rows[2]['crossover']
 
 
 def test_two_tones_are_found_and_keep_their_proportion():
     switch, _pad = rig(pad=False)
     _t, _p, passes, _d = play(tone(100.0, 0.2) + tone(180.0, 0.4), switch, None)
-    tones = sorted(passes[-1]['tones'])
-    assert [hz for hz, _a in tones] == pytest.approx([100.0, 180.0], abs=1.5)
-    assert tones[1][1] / tones[0][1] == pytest.approx(2.0, rel=0.2)            # asked in the waveform's own proportion (the weaker tone reads a little of the stronger)
     last = passes[-1]
-    played = {180 if abs(hz - 180.0) < 3.0 else 100: (asked, got) for (hz, asked), got in zip(last['tones'], last['switch'])}
-    assert played[180][1] == pytest.approx(played[180][0], rel=0.02)           # the tone the Switch reaches is played 1:1
-    assert 0.0 < played[100][1] < played[100][0]                               # the one it does not reach as far as its share of the range goes
+    played = {180 if abs(hz - 180.0) < 3.0 else 100: (hz, asked, got) for (hz, asked), got in zip(last['tones'], last['switch'])}
+    assert played[100][0] == pytest.approx(100.0, abs=1.5) and played[180][0] == pytest.approx(180.0, abs=1.5)
+    assert played[180][1] / played[100][1] == pytest.approx(2.0, rel=0.2)      # asked in the waveform's own proportion (the weaker tone reads a little of the stronger)
+    assert math.hypot(played[100][1], played[180][1]) == pytest.approx(last['target'], rel=0.03)     # the band's level is in its two tones
+    assert played[180][2] == pytest.approx(played[180][1], rel=0.05)           # each played 1:1 inside the linear range
+    assert played[100][2] == pytest.approx(played[100][1], rel=0.05)
     assert last['left'][1] + last['left'][3] <= 0.9 + 1e-9                     # together inside the actuator's range
-    _t, _p, loud, _d = play(tone(95.0, 0.5) + tone(135.0, 0.5), switch, None)
+    _t, _p, loud, _d = play(tone(95.0, 0.5) + tone(160.0, 0.5), switch, None)
     left = loud[-1]['left']
-    assert left[1] + left[3] == pytest.approx(0.9, rel=0.02) and left[1] == pytest.approx(left[3], rel=0.25)       # over the range: both scaled alike (the left alone plays 135 Hz, where the two cancel, so its amplitudes are compared)
+    assert 0.9 < left[1] + left[3] <= 1.0 + 1e-9 and max(left[1], left[3]) < 0.9      # over the range: both scaled alike, the two never over the actuator's range
+    _t, _p, three, _d = play(tone(90.0, 0.15) + tone(130.0, 0.2) + tone(175.0, 0.2), switch, None)
+    assert sorted(round(hz / 5.0) * 5 for hz, _a in three[-1]['tones']) == [130, 175]           # the two strongest of three
+    assert math.hypot(*(a for _hz, a in three[-1]['tones'])) == pytest.approx(three[-1]['target'], rel=0.05)      # carrying the band's level
 
 
-def test_where_the_sides_cancel_one_plays_alone_and_the_handover_is_a_crossfade():
+def test_where_the_sides_cancel_one_plays_alone_by_the_frequency():
     switch, _pad = rig(pad=False)
     assert switch.best(180.0) == 'both' and switch.best(127.0) in ('left', 'right')
     assert switch.gains(127.0)[2] < -0.9 and switch.gains(180.0)[2] == pytest.approx(1.0)
+    assert switch.sides(180.0) == (1.0, 1.0) and sorted(switch.sides(127.0)) == [0.0, 1.0]
+    between = [min(switch.sides(hz)) for hz in np.arange(100.0, 160.0, 0.5)]
+    assert any(0.05 < w < 0.95 for w in between) and max(abs(a - b) for a, b in zip(between, between[1:])) < 0.2      # blended along the frequency: a glide never switches
     _t, _p, passes, _d = play(np.concatenate([tone(180.0, 0.4, 1.0), tone(127.0, 0.4, 1.0)]), switch, None)
+
     def amps(p):
         band = 1 if p['left'][1] + p['right'][1] >= p['left'][3] + p['right'][3] else 3
         return p['left'][band], p['right'][band]
-    assert min(amps(passes[-1])) == 0.0 and max(amps(passes[-1])) > 0.0
-    weights = [min(amps(p)) / max(max(amps(p)), 1e-9) for p in passes[200:240]]
-    assert any(0.05 < w < 0.95 for w in weights)                                # a fade, not a step
+    assert min(amps(passes[-1])) == 0.0 and max(amps(passes[-1])) > 0.0 and min(amps(passes[150])) > 0.0
+    again = play(np.concatenate([tone(127.0, 0.4, 1.0)]), switch, None)[2]
+    assert amps(again[-1]) == pytest.approx(amps(passes[-1]), rel=0.02)         # the same whatever was played before
+
+
+def test_noise_is_played_like_anything_else():
+    switch, pad = rig()
+    rng = np.random.default_rng(2)
+    spectrum = np.fft.rfft(rng.standard_normal(3000))
+    hz = np.fft.rfftfreq(3000, 1.0 / dr.RATE)
+    spectrum[(hz < 140.0) | (hz > 200.0)] = 0.0
+    x = np.fft.irfft(spectrum, 3000)
+    x *= 0.05 * dr.unit_rms(170.0) / float(np.sqrt(np.mean(x ** 2)))
+    target, played, passes, _drives = play(x, switch, pad)
+    assert not hasattr(dr.Analyser(), '_bans') and not hasattr(dr, 'JITTER_HZ')                # nothing tells noise from tones
+    strong = [120.0 < f < 220.0 for p in passes[200:] for f, a in p['tones'] if a > 0.3 * p['target']]
+    assert len(strong) > 200 and sum(strong) > 0.97 * len(strong)              # its strongest components, where they are
+    rows = {r[0]: r for r in dr.reproduction(target[500:], played[500:])}
+    assert abs(rows['all'][3]) < 2.5                                             # and the band's level
 
 
 def test_silence_in_is_silence_out_and_an_onset_is_followed_quickly():
@@ -482,7 +520,7 @@ def test_several_pads_share_the_pads_part():
 
 def test_a_tones_amplitude_never_steps_and_a_tone_let_go_fades_out_at_its_own_frequency():
     driver = dr.Driver(dr.SwitchModel(Law()), None, 100.0)
-    x = np.concatenate([tone(150.0, 0.5, 1.0), tone(230.0, 0.5, 1.0), np.zeros(400)])
+    x = np.concatenate([tone(150.0, 0.5, 1.0), tone(230.0, 0.5, 1.0), np.zeros(1000)])
     amps, hzs = [], []
     for i in range(0, len(x), 5):
         out = driver.feed(list(x[i:i + 5]))

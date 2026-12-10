@@ -1096,18 +1096,28 @@ Sonic target is a chain of stages with a WAVEFORM between them, like an audio sy
   itself, flat and not a sample late. An event turns an engine order down only where the two are in one band; content spread
   over many bands (noise, a jolt) is read low in each and comes out louder than one band would make it, up to the driver's
   ceiling.
-- **The speaker driver** (`seat_shaker_driver.Driver`) knows no car. It takes any waveform (seat acceleration in units of full scale,
-  equalised so equal levels feel equal at every frequency) and drives the emitters to reproduce it: it reads the waveform's felt
-  level and follows its two strongest tones (a demodulator per tone, the frequency corrected by the demodulator's phase turning,
-  a new tone found in a 48 ms window from which the followed ones are taken off: half of a new tone's level within 20 to 35 ms,
-  the frequency within 0.1 Hz once settled; band noise is level and never takes a tone), scales everything by ONE factor (the
-  level times the rig's most; its soft top is only a safety ceiling), plays the tones on the Switch at their own frequencies (1:1 in level where the actuator reaches it, else a share of its
-  range, both tones scaled alike; left and right are complex emitters, so where they cancel one plays alone, crossfaded) and gives
-  what is then missing of the felt power to the pad's motors, which have no pitch to choose (several pads share it by what each
-  reaches). A tone's amplitude follows what is asked in 10 ms and a new tone comes in from three quarters (whole after 60 ms, when
-  it has proved to be no noise); a tone let go fades out at its own frequency in 15 ms before another takes its band, or over
-  0.13 s where nothing does and the waveform still holds its level (the pad's motor takes that long to bring it). A real bass shaker would be another
-  backend of the same `feed(samples)` interface.
+- **The speaker driver** (`seat_shaker_driver.Driver`) knows no car and looks at nothing in the content: it is a speaker system that
+  plays what it is sent. Its configuration is fixed when it is built, from the emitters' measured responses alone
+  (`Driver.configuration`; `scripts/seat-shaker-driver-check.py` prints it):
+  - each emitter is a fixed mechanical description: the Switch's two LRAs (sensitivity per frequency and side, the phase between
+    the sides, the linear range; per actuator a low and a high channel of ONE tone each; where the two sides cancel at the seat the
+    stronger plays alone, by the frequency, blended along it), the pad's ERMs (felt level over magnitude; a motor's speed is its
+    level, so it plays a LEVEL and no pitch; the weak motor the levels under the strong motor's start);
+  - a crossover network: the Switch's band is where its most is within 10 dB of its best (98 to 201 Hz with the fit of
+    2026-12-09), under and over it the pad's; 4th-order Butterworth ways (24 dB per octave, -3 dB at a point: the emitters' phases
+    are not locked, so their powers add, and the ways are flat in power);
+  - per-emitter compensation: the Switch's amplitude is level / sensitivity up to its linear range, the pad's magnitude its
+    curve inverted;
+  - a pass is then only: waveform -> crossover -> emitters. The pad plays the felt level of its ways. The Switch's band is
+    encoded as its two strongest components (a demodulator per tone, the frequency corrected by the demodulator's phase turning,
+    a new tone found in a 48 ms window from which the followed ones are taken off), tones at their own frequencies with the
+    band's felt level kept in them; a tone's amplitude follows in 10 ms and a tone let go fades out at its own frequency in
+    15 ms. Noise is not told from tones, nothing is banned, and nothing is handed from one emitter to another by what plays.
+    The level times the rig's most is what is asked; the soft top over 0.8 of full scale is the safety ceiling only.
+  What an emitter cannot do in its band (the Switch's linear range is about half of full scale from 110 to 150 Hz) is not made
+  up elsewhere: `Driver.range` gives the compressor each band's top, so the content is fitted into it before it is played. The
+  user's crossover setting is Motor driven's; Sonic target's crossover is the configuration's. A real bass shaker would be
+  another backend of the same `feed(samples)` interface.
 
 Every hard rule (limits, duty guards, sag watch, start, kick, weak motor rule, load sharing, silence) is the output loop's and acts on
 the driver's answer exactly as on Motor driven's (`seat_shaker_process.SonicStage` only replaces what is ASKED of the outputs). The
@@ -1115,11 +1125,12 @@ Switch's stored amplitude limits and the ceiling on an actuator's two bands toge
 (`limit_side`), and an answer that holds a value that is no number drops the system for a second and builds it again (Motor driven
 plays meanwhile).
 
-`scripts/seat-shaker-driver-check.py [--rig both|switch|pad]` tests the driver alone, offline: synthetic waveforms through the driver
-and its own models of the emitters, the predicted seat against what the limiter asked, band by band. With the seated calibration of
-2026-12-09: the whole felt level is reproduced within 0.5 dB with a pad; the Switch reproduces a tone 1:1 from about 150 Hz to its
-resonance (-0.6 dB at 150 Hz, -0.2 dB at 180 Hz), -7 dB at 120 Hz, and hardly anything under 100 Hz or over 250 Hz, where the level
-is the pad's and lands at the motor's own 24 to 43 Hz. The models are the stored calibration's (levels; the left/right phase only as
+`scripts/seat-shaker-driver-check.py [--rig both|switch|pad] [--wave FILE.npy]` tests the driver alone, offline: the configuration,
+then waveforms (sines, two and three tones, a sweep, bursts, AM, noise bands, a tone in noise, any waveform of your own) through the
+driver and its own models of the emitters, the predicted seat against what was asked, band by band. With the fit of 2026-12-09 the
+whole felt level is within 0.5 dB on all of them but three tones (+1.1 dB) and a 180 Hz tone at 0.4 of full scale (+0.7 dB); in
+the Switch's band a tone inside its linear range is within 1 dB (120 to 150 Hz), a noise band 110 to 150 Hz within 1.2 dB; what is
+in the pad's ways (under 98 Hz, over 201 Hz) is played at the motor's own 24 to 43 Hz. The models are the stored calibration's (levels; the left/right phase only as
 far as the 'both' sweep implies it) until a speaker suite record is fitted: `scripts/seat-shaker-calibrate.py --speaker-fit RECORD.npz`
 writes the Switch's model (`seat-shaker-sonic-fit.json` beside the calibration, which is not touched; delete the file to go back):
 each side's level per frequency as a person's (the jug's factors), the two sides adding in POWER where the record's left/right

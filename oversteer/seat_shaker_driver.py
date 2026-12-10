@@ -10,22 +10,27 @@ sensation follows velocity above seat_shaker.FELT_CORNER_HZ, so the same felt le
 equalises; the driver weighs what it is fed the same way, by a first-order low-pass at the corner). The band is about 20 to
 200 Hz; content above is played for its level only (the models hold no phase there).
 
-WHAT THE DRIVER DOES, each pass:
-1. Reads the waveform (`Analyser`): its felt level now (the weighted signal's mean square, FAST_S), the two strongest tones in the
-   Switch's range (a windowed spectrum every SCAN_S gives their frequencies, a demodulator at each frequency its level within
-   one or two periods). Tones are what the Switch can play; everything else is level.
-2. ONE factor (`Driver.volume`): the felt level asked (0..1 of full scale) times the rig's most is what the rig is to deliver
-   (mm/s), and everything in the waveform is scaled by that one factor: the proportions inside the mix are kept, and what the
-   weakest emitter cannot do never changes another's share. Its soft top is only a safety ceiling; fitting a content's dynamic
-   range into the rig's (the feel threshold, `Driver.threshold`, up to 1) is a stage before the driver, not the driver's.
-3. Solves the drive. The Switch plays the tones, each at its own frequency (the low tone the stronger, with the pitch kept on
-   the tone that had it): a tone is played at the amplitude that delivers its whole level (1:1) where the actuator reaches it; where it does not, it
-   takes REACH times the share of the range that its level is of the full scale (so its level still shows), and the two
-   together never more than the range, both scaled alike (their proportion kept). What that
-   delivers at the seat is predicted from the emitters' transfer at that frequency (`SwitchModel`: left and right as complex
-   emitters; where they cancel, one plays alone, and the handover is a crossfade through which the level is corrected). What
-   is then missing of the mix's felt POWER is the pad's: an ERM has no pitch to choose (its speed is its level) and its phase
-   runs free, so it adds power (`PadModel`: the strong motor from its floor up, the weak motor under it, nothing below).
+THE DRIVER IS A SPEAKER SYSTEM: it plays what it is sent. Nothing in it looks at what the content is; the only processing is
+what any audio chain has, the same for every input: the crossover network and each emitter's compensation (both fixed when the
+driver is built, from the emitters' measured responses alone: `Driver.configuration`), the encoding of a band onto what its
+emitter can represent, and a safety ceiling. (Fitting the content's dynamic range into the rig's is the stage before it:
+seat_shaker_sonic.Compressor, with `Driver.range` per frequency.)
+
+THE EMITTERS, each a fixed mechanical description from the calibration or the speaker suite's fit:
+  the Switch's two LRAs  `SwitchModel`: the sensitivity of the left and of the right at a frequency (mg per unit of amplitude) and
+                         the phase between them; the linear range (the amplitude cap); what it can represent: per actuator a low
+                         and a high channel, ONE tone each. Its way of playing at a frequency (both sides, or the stronger alone
+                         where the two cancel at the seat) is a property of the frequency (`SwitchModel.sides`).
+  the pad's two ERMs     `PadModel`: felt level over magnitude (a motor's speed is its level: it represents a LEVEL, no pitch);
+                         the weak motor plays the levels under the strong motor's start.
+THE CROSSOVER NETWORK (`Driver._edges`): the Switch's band is where its most is within EDGE_DB of its best; under and over it the
+pad's. 4th-order Butterworth ways (the emitters' phases are not locked to each other, so it is their POWERS that add: -3 dB
+each at a point, flat in power). The Switch alone, or a pad alone, plays the whole waveform.
+A PASS: the waveform through the crossover; the pad plays the felt level of its ways; the Switch's band is encoded as its two
+strongest components (`Analyser`), each a tone at its own frequency, with the band's felt level kept in them, at the amplitude
+level / sensitivity up to the linear range (the two channels of an actuator never over its range together, scaled alike). A
+tone's amplitude follows in SLEW_S and one let go fades at its own frequency (RELEASE_S): the encoder never steps. The level
+times the rig's most is what is asked (`Driver.volume`: one line, its soft top the safety ceiling only).
 
 SAFETY. The hard rules are enforced on what the driver returns by the output stage it is run in (seat_shaker_process: the
 Switch's limits, per-side duty guards and sag watch; the pads' start, kick, weak motor rule, duty guards, load sharing, MAX_ON
@@ -57,19 +62,13 @@ REPLACE = 1.5                                # with both tones followed, a new o
 PULL_NEAR, PULL_NEAR_HZ = 0.1, 3.0           # and the share once the error read is under PULL_NEAR_HZ
 SETTLE_S, STEADY_S = 0.04, 0.03              # s a tone is followed before its demodulator narrows; the narrow one's time constant
 PULL = 0.5                                   # the share of the frequency error read in one scan that is corrected in it
-JITTER_HZ = 9.0                              # Hz: a tone whose frequency reads this unsteady is band noise, not a tone
-JITTER_K = 0.2                               # the smoothing of that reading per scan
-JITTER_AFTER_S = 0.06                        # s a tone is followed before that is judged
-BAN_S, BAN_HZ = 0.25, 20.0                   # s and Hz around it that a place let go as noise is left alone
-REACH = 2.0                                  # a tone's share of the actuator's range over its share of the full scale: at half the full scale it may use the whole range to reach its level
 LOW_ON = (41.0, 48.0)                        # Hz: the Switch's low tone plays from its lowest frequency, in full a little above (below: the pad's)
 HIGH_ON = (82.0, 96.0)                       # Hz: its high tone likewise
-MODE_HOLD = 1.1                              # a way of playing (both, left, right) is left for one that delivers this much more
-NEW_FROM = 0.75                              # of its amplitude: where a new tone starts, whole after JITTER_AFTER_S
 SLEW_S = 0.010                               # s (63 %): a tone's amplitude follows what is asked of it, no step from one pass to the next
 RELEASE_S = 0.015                            # s: a tone that is let go (its place taken, or gone from the waveform) is faded out at its own frequency
-HANDOVER_S = 0.13                            # s: one let go while the waveform still holds its level fades this long: a pad's motor takes that long to bring the level
-MODE_FADE_S = 0.12                           # s: the crossfade from one to the other
+EDGE_DB = 10.0                               # dB under an emitter's most where its band ends: the crossover points
+BUTTERWORTH = (0.5412, 1.3066)               # the Q of a 4th-order Butterworth's two sections: low and high part's POWERS add up to the whole (the emitters' phases are not locked)
+SIDES_SMOOTH = 2                             # steps (a 24th of an octave) either side over which the Switch's way of playing is blended along the frequency
 PAD_HOLD = 0.85                              # a motor playing keeps playing down to this share of where it starts
 BANDS = ((20.0, 40.0), (40.0, 80.0), (80.0, 140.0), (140.0, 200.0), (200.0, 450.0))     # reproduction's bands
 
@@ -208,6 +207,7 @@ class SwitchModel:
         self.law = law
         self.fit = dict(fit or {})
         self.high_gain = float(self.fit.get('high') or 1.0)
+        self._sides = None
 
     def gains(self, hz):
         """(left, right mg per unit of amplitude, cos of the phase between them) at `hz`."""
@@ -234,14 +234,30 @@ class SwitchModel:
         a, b = weights[0] * left, weights[1] * right
         return math.sqrt(max(a * a + b * b + 2.0 * a * b * cos, 0.0)) * (self.high_gain if high else 1.0)
 
-    def best(self, hz, current=None):
-        """The way of playing that delivers the most at `hz` at its cap: 'both', 'left' or 'right'; `current` is kept until
-        another delivers MODE_HOLD times it."""
+    def best(self, hz):
+        """The way of playing that delivers the most at `hz` at its cap: 'both', 'left' or 'right' (where the two sides cancel at
+        the seat, the stronger one alone)."""
         scores = {mode: self.delivered(hz, w) * self.cap(hz, w) for mode, w in MODES.items()}
-        best = max(scores, key=lambda mode: (scores[mode], mode == 'both'))
-        if current in scores and scores[best] < scores[current] * MODE_HOLD:
-            return current
-        return best
+        return max(scores, key=lambda mode: (scores[mode], mode == 'both'))
+
+    def sides(self, hz):
+        """(left, right) weights a tone at `hz` is played with: a fixed property of the two actuators (the way that delivers the
+        most at each frequency, `best`), blended along the frequency over SIDES_SMOOTH steps so a tone that glides never
+        switches. Nothing in it depends on what is played."""
+        if self._sides is None:
+            grid = [TONE_HZ[0] * 2.0 ** (k / 24.0) for k in range(int(24 * math.log2(700.0 / TONE_HZ[0])) + 1)]
+            raw = [MODES[self.best(f)] for f in grid]
+            n = SIDES_SMOOTH
+            self._sides = [(f, tuple(sum(raw[min(max(i + d, 0), len(raw) - 1)][side] for d in range(-n, n + 1)) / (2 * n + 1) for side in (0, 1)))
+                           for i, f in enumerate(grid)]
+        rows = self._sides
+        if hz <= rows[0][0]:
+            return rows[0][1]
+        for (f0, w0), (f1, w1) in zip(rows, rows[1:]):
+            if hz <= f1:
+                x = math.log(hz / f0) / math.log(f1 / f0)
+                return (w0[0] + (w1[0] - w0[0]) * x, w0[1] + (w1[1] - w0[1]) * x)
+        return rows[-1][1]
 
 
 MODES = {'both': (1.0, 1.0), 'left': (1.0, 0.0), 'right': (0.0, 1.0)}
@@ -259,16 +275,15 @@ def _loglog(rows, x):
 
 
 class _Tone:
-    """One of the Switch's tones over both sides: the frequency it follows, its demodulator, the way it is played."""
+    """One of the Switch's tones over both sides: the frequency it follows and its demodulator."""
 
     def __init__(self):
         self.hz, self.phase, self.re, self.im, self.k = 0.0, 0.0, 0.0, 0.0, 0.0
-        self.mode, self.weights = 'both', [1.0, 1.0]
         self.clear()
 
     def clear(self):
         self.hz = self.re = self.im = 0.0
-        self.angle, self.jitter, self.age, self.low = None, 0.0, 0.0, 0.0      # the demodulator's phase at the last scan; Hz its frequency reads unsteady by; s followed; s under the release level
+        self.angle, self.age, self.low = None, 0.0, 0.0      # the demodulator's phase at the last scan; s followed; s under the release level
 
     def tune(self, hz, rate, amplitude=None):
         """Follow `hz`; `amplitude` (the spectrum's, where the tone is a new one): the demodulator starts from it."""
@@ -277,7 +292,7 @@ class _Tone:
         self.k = 1.0 - math.exp(-1.0 / (rate * (STEADY_S if amplitude is None and self.age >= SETTLE_S else min(max(1.5 / hz, 0.006), 0.03))))
         if amplitude is not None:
             self.re, self.im = 0.5 * amplitude, 0.0
-            self.angle, self.jitter, self.age, self.low = None, 0.0, 0.0, 0.0
+            self.angle, self.age, self.low = None, 0.0, 0.0
 
     def level(self):
         """The tone's felt level, in units of full scale."""
@@ -289,21 +304,17 @@ class _Tone:
         phase = self.phase - 2.0 * math.pi * self.hz / rate * np.arange(n - 1, -1, -1)
         return 2.0 * (self.re * np.cos(phase) - self.im * np.sin(phase))
 
-    def play(self, model, dt):
-        self.mode = model.best(self.hz, self.mode)
-        step = dt / MODE_FADE_S
-        for i, goal in enumerate(MODES[self.mode]):
-            self.weights[i] += min(max(goal - self.weights[i], -step), step)
-        return self.weights
-
 
 class Analyser:
     """What the driver reads of the waveform (the module text, 1): `level` (felt, of full scale) and two `tones`
     (the low tone's, the high tone's). A tone is FOLLOWED, not found again each time: a demodulator at its frequency gives its level
     within a period or two, and the turning of the demodulator's phase from scan to scan is how far the frequency is off, so the
     frequency is corrected to well under 1 Hz without a long window. A NEW tone is looked for in a short window (WINDOW) from which
-    the tones followed are taken off first, so one shows within about 15 ms of starting. Band noise is level, never a tone: a
-    tone whose frequency reads unsteady (JITTER_HZ) is let go and its place left alone for BAN_S."""
+    the tones followed are taken off first, so one shows within about 15 ms of starting. The rules are the same for whatever is
+    fed: the strongest components by felt level, a new one at least TONE_APART from one followed (nearer, the window cannot tell
+    them apart, and two tones of one actuator at one frequency cancel), a tone let go once it has been under TONE_MIN of the
+    strongest for TONE_LOST_S, a followed one replaced only by one REPLACE times it (no flutter between two alike). Noise is
+    not told from tones: of a noise band the two strongest components are followed like any other, wherever they move."""
 
     def __init__(self, rate=RATE):
         from .seat_shaker_hd import LOW_HZ, HIGH_HZ
@@ -315,8 +326,6 @@ class Analyser:
         self._unit = felt_weight(0.0)                    # (the filter passes 0 Hz at 1: over its response at REF_HZ)
         self._kp = 1.0 - math.exp(-1.0 / (rate * FAST_S))
         self._window = None
-        self._bans = []                                  # (Hz, until): where a tone was let go as noise
-        self.rank = None                                 # Hz -> 0..1: how well the emitters that play tones reach one there (the driver's; None: all alike)
 
     @property
     def level(self):
@@ -353,10 +362,10 @@ class Analyser:
             self._find()
 
     def _ranked(self, tone):
-        return tone.level() * (self.rank(tone.hz) if self.rank is not None else 1.0) if tone.hz > 0.0 else 0.0
+        return tone.level() if tone.hz > 0.0 else 0.0
 
     def _follow(self, dt):
-        """Each tone followed: its frequency corrected by the demodulator's turning, let go where it has faded or reads as noise."""
+        """Each tone followed: its frequency corrected by the demodulator's turning, let go where it has faded."""
         top = max(self._ranked(t) for t in self.tones)
         for slot, tone in enumerate(self.tones):
             if tone.hz <= 0.0:
@@ -364,22 +373,17 @@ class Analyser:
             angle = math.atan2(tone.im, tone.re)
             if tone.angle is not None and math.hypot(tone.re, tone.im) > 1e-9:
                 off = ((angle - tone.angle + math.pi) % (2.0 * math.pi) - math.pi) / (2.0 * math.pi * dt)       # Hz the tone is off the frequency followed
-                tone.jitter += (abs(off) - tone.jitter) * JITTER_K
                 lo, hi = self.ranges[slot]
                 pull = PULL if abs(off) > PULL_NEAR_HZ else PULL_NEAR      # (gently once it is near: the reading itself wobbles a little)
                 tone.tune(min(max(tone.hz + pull * off, max(lo, TONE_HZ[0])), min(hi, TONE_HZ[1])), self.rate)
             tone.angle = angle
             tone.age += dt
             tone.low = tone.low + dt if self._ranked(tone) < max(0.004, 0.5 * TONE_MIN * top) else 0.0
-            if tone.age >= JITTER_AFTER_S and tone.jitter > JITTER_HZ:
-                self._bans.append((tone.hz, self._clock + BAN_S))
-                tone.clear()
-            elif tone.low >= TONE_LOST_S:
+            if tone.low >= TONE_LOST_S:
                 tone.clear()
         a, b = self.tones
         if a.hz > 0.0 and b.hz > 0.0 and abs(a.hz - b.hz) < 0.5 * TONE_APART:      # (two that ran into one tone)
             (a if self._ranked(a) < self._ranked(b) else b).clear()
-        self._bans = [ban for ban in self._bans if ban[1] > self._clock]
 
     def peak(self):
         """(Hz, amplitude, ranked felt level) of the strongest tone in the window that is not followed yet, or None."""
@@ -388,14 +392,13 @@ class Analyser:
             self._window = np.hanning(WINDOW)
             self._hz = np.fft.rfftfreq(PAD, 1.0 / self.rate)
             self._felt = np.array([1.0 / unit_rms(f) if TONE_HZ[0] <= f <= TONE_HZ[1] else 0.0 for f in self._hz])
-            self._rank = np.array([self.rank(f) if self.rank is not None and w > 0.0 else 1.0 for f, w in zip(self._hz, self._felt)])
         rest = np.asarray(self.buf)
         for tone in self.tones:
             if tone.hz > 0.0:
                 rest = rest - tone.wave(WINDOW, self.rate)
         amp = np.abs(np.fft.rfft(rest * self._window, PAD)) * 2.0 / self._window.sum()
-        level = amp * math.sqrt(0.5) * self._felt * self._rank       # (the tones worth a slot: felt level times how well a tone there is reached)
-        for hz, apart in [(t.hz, TONE_APART) for t in self.tones if t.hz > 0.0] + [(ban[0], BAN_HZ) for ban in self._bans]:
+        level = amp * math.sqrt(0.5) * self._felt                    # (the components worth a tone: by felt level)
+        for hz, apart in [(t.hz, TONE_APART) for t in self.tones if t.hz > 0.0]:
             level = np.where(np.abs(self._hz - hz) < apart, 0.0, level)
         i = int(np.argmax(level))
         for _step in range(16):                                  # (the tone's own crest: the weights lean the weighted one some lines off it)
@@ -417,7 +420,7 @@ class Analyser:
         hz, amp, ranked = found
         tones = self.tones
         held = [self._ranked(t) for t in tones]
-        if ranked < max(0.01 * (self.rank(hz) if self.rank is not None else 1.0), TONE_MIN * max(held)):
+        if ranked < max(0.01, TONE_MIN * max(held)):
             return
         fits = [slot for slot in (0, 1) if self.ranges[slot][0] <= hz <= self.ranges[slot][1]]
         free = [slot for slot in fits if tones[slot].hz <= 0.0]
@@ -432,19 +435,70 @@ class Analyser:
         tones[free[0]].tune(hz, self.rate, amp)
 
 
+class _Section(ss._Biquad):
+    """A 2nd-order low or high pass section with its own Q (two of them: a 4th-order Butterworth, BUTTERWORTH)."""
+
+    def __init__(self, hz, rate, high, q):
+        self.q = q
+        super().__init__(hz, rate, high)
+
+    def tune(self, hz, rate, high):
+        k = math.tan(math.pi * hz / rate)
+        norm = 1.0 / (1.0 + k / self.q + k * k)
+        self.b0 = (1.0 if high else k * k) * norm
+        self.b1 = (-2.0 if high else 2.0) * self.b0
+        self.b2 = self.b0
+        self.a1 = 2.0 * (k * k - 1.0) * norm
+        self.a2 = (1.0 - k / self.q + k * k) * norm
+
+
+class _Way:
+    """One way of a crossover: 4th-order Butterworth low or high pass at `hz` on a stream."""
+
+    def __init__(self, hz, rate, high):
+        self.a, self.b = (_Section(hz, rate, high, q) for q in BUTTERWORTH)
+
+    def __call__(self, x):
+        return self.b(self.a(x))
+
+
+def way_share(hz, corner, high):
+    """The share of a tone at `hz` that a 4th-order Butterworth way at `corner` lets through (low and high: powers add to 1)."""
+    x = (hz / corner) ** 4
+    return (x if high else 1.0) / math.sqrt(1.0 + x * x)
+
+
+class _Level:
+    """The felt level of a stream (of full scale): the weighted signal's mean square over FAST_S."""
+
+    def __init__(self, rate):
+        self.weigh, self.power, self.k, self.unit = Weighting(), 0.0, 1.0 - math.exp(-1.0 / (rate * FAST_S)), felt_weight(0.0)
+
+    def feed(self, samples):
+        weigh, power, k, unit = self.weigh.step, self.power, self.k, self.unit
+        for x in samples:
+            f = weigh(x) * unit
+            power += (f * f - power) * k
+        self.power = power
+
+
 class Driver:
-    """The solver (the module text). `switch`: a SwitchModel or None (no Switch plays); `pad`: a PadModel or None; `feel_mg`:
-    the seat's mg at the feel threshold."""
+    """The speaker system (the module text). `switch`: a SwitchModel or None (no Switch plays); `pad`: a PadModel or None;
+    `feel_mg`: the seat's mg at the feel threshold. Its configuration is fixed when it is built, from the emitters' models
+    alone (`configuration`); a pass only plays what it is fed through it."""
 
     def __init__(self, switch=None, pad=None, feel_mg=ss.FEEL_MG, rate=RATE):
         self.switch, self.pad, self.feel_mg, self.rate = switch, pad if pad is not None and pad.usable else None, feel_mg, rate
         self.analyser = Analyser(rate)
         self.capacity = self._capacity()
-        if self.switch is not None and self.capacity > 0.0:      # the tones are the Switch's to play: one it reaches is worth a slot before one it hardly plays
-            table = [(hz, min(self._reach(hz) / self.capacity, 1.0)) for hz in (TONE_HZ[0] * (TONE_HZ[1] / TONE_HZ[0]) ** (i / 48.0) for i in range(49))]
-            self.analyser.rank = lambda hz: _interp(table, hz)
+        self.edges = self._edges() if self.switch is not None and self.pad is not None and self.capacity > 0.0 else None
+        if self.edges:                                           # the crossover network: under and over the Switch's band the pad's
+            lo, hi = self.edges
+            self._ways = (_Way(lo, rate, False), _Way(lo, rate, True), _Way(hi, rate, False), _Way(hi, rate, True))
+            self._outer = (_Level(rate), _Level(rate))           # the felt level under the band, and over it
+        self._whole = _Level(rate)                               # the pad alone: the whole waveform's
         self.last = {}
-        self._voices = [{'hz': 0.0, 'amp': 0.0, 'w': (0.0, 0.0), 'felt': 0.0, 'target': 0.0, 'from': 0.0} for _ in (0, 1)]      # what each of the Switch's two bands plays now
+        self._voices = [{'hz': 0.0, 'amp': 0.0, 'w': (0.0, 0.0), 'felt': 0.0, 'from': 0.0} for _ in (0, 1)]      # what each of the Switch's two bands plays now
 
     @property
     def usable(self):
@@ -459,9 +513,62 @@ class Driver:
         return max(self._reach(TONE_HZ[0] * (BAND[1] / TONE_HZ[0]) ** (i / 32.0)) for i in range(33))
 
     def _reach(self, hz):
-        """The felt level (mm/s) the Switch delivers at `hz` at its most (its best way of playing there)."""
-        mode = self.switch.best(hz)
-        return felt(self.switch.delivered(hz, MODES[mode]) * self.switch.cap(hz, MODES[mode]), hz)
+        """The felt level (mm/s) the Switch delivers at `hz` at its most: its linear range there (the amplitude cap through its
+        transfer), the low band's edge counted."""
+        w = self.switch.sides(hz)
+        return felt(self.switch.delivered(hz, w) * self.switch.cap(hz, w), hz) * _ramp(hz, LOW_ON)
+
+    def _edges(self):
+        """(low, high) Hz: the Switch's band beside a pad, where its most falls EDGE_DB under its best (searched outward from the
+        best over a 24th-octave grid). The crossover points: nothing but the emitters' measured responses sets them."""
+        grid = [TONE_HZ[0] * 2.0 ** (k / 24.0) for k in range(int(24 * math.log2(TONE_HZ[1] / TONE_HZ[0])) + 1)]
+        reach = [self._reach(f) for f in grid]
+        peak = max(range(len(grid)), key=lambda i: reach[i])
+        floor = reach[peak] * 10.0 ** (-EDGE_DB / 20.0)
+        lo = hi = peak
+        while lo > 0 and reach[lo - 1] >= floor:
+            lo -= 1
+        while hi < len(grid) - 1 and reach[hi + 1] >= floor:
+            hi += 1
+        return grid[lo], grid[hi]
+
+    def shares(self, hz):
+        """(the pad's, the Switch's) share of a tone at `hz` through the crossover network (powers add to 1)."""
+        if self.edges is None:
+            return (1.0, 0.0) if self.switch is None else (0.0, 1.0)
+        lo, hi = self.edges
+        return (math.hypot(way_share(hz, lo, False), way_share(hz, lo, True) * way_share(hz, hi, True)),
+                way_share(hz, lo, True) * way_share(hz, hi, False))
+
+    def configuration(self):
+        """The speaker configuration as rows for a report: [{'emitter', 'band', 'crossover', 'represents', 'compensation'}]."""
+        rows = []
+        if self.pad is not None:
+            pad = self.pad
+            rows.append({'emitter': "pad, strong motor (ERM)",
+                         'band': "all of the band" if self.edges is None else "under {:.0f} Hz and over {:.0f} Hz".format(*self.edges),
+                         'crossover': "none" if self.edges is None else "{:.0f} Hz low pass and {:.0f} Hz high pass, 4th-order Butterworth (24 dB per octave, -3 dB at the point: powers add)".format(*self.edges),
+                         'represents': "the felt level of its band as its speed ({:.0f} to {:.0f} Hz): no pitch".format(pad.speeds[0][1], pad.speeds[-1][1]),
+                         'compensation': "the calibration's curve inverted: {:.2f} to {:.2f} mm/s felt over magnitude {:.2f} to {:.2f}".format(
+                             pad.strong[0][1], pad.strong[-1][1], pad.strong[0][0], pad.strong[-1][0])})
+            if pad.weak:
+                rows.append({'emitter': "pad, weak motor (ERM)", 'band': "the pad's band, levels under the strong motor's start", 'crossover': "by level: under {:.2f} mm/s felt (hold {:.2f})".format(
+                                 math.sqrt(pad.weak[-1][1] * pad.strong[0][1]), PAD_HOLD),
+                             'represents': "the felt level at {:.0f} Hz".format(pad.weak_hz),
+                             'compensation': "its curve inverted: {:.2f} to {:.2f} mm/s felt".format(pad.weak[0][1], pad.weak[-1][1])})
+        if self.switch is not None:
+            from .seat_shaker_hd import LOW_HZ, HIGH_HZ
+            lo, hi = self.edges or (LOW_ON[0], TONE_HZ[1])
+            marks = [f for f in (60.0, 80.0, 100.0, 120.0, 135.0, 150.0, 165.0, 180.0, 200.0, 250.0, 300.0) if lo * 0.9 <= f <= hi * 1.1]
+            alone = [f for f in (TONE_HZ[0] * 2.0 ** (k / 24.0) for k in range(96)) if lo <= f <= hi and min(self.switch.sides(f)) < 0.5]
+            rows.append({'emitter': "Switch, two LRAs (left, right)", 'band': "{:.0f} to {:.0f} Hz".format(lo, hi),
+                         'crossover': "none (it plays alone)" if self.edges is None else "{:.0f} Hz high pass and {:.0f} Hz low pass, 4th-order Butterworth".format(lo, hi),
+                         'represents': "the two strongest components of its band as tones (low channel {:.0f}-{:.0f} Hz, high channel {:.0f}-{:.0f} Hz, at least {:.0f} Hz apart), the band's felt level kept".format(
+                             LOW_HZ[0], LOW_HZ[1], HIGH_HZ[0], HIGH_HZ[1], 0.5 * TONE_APART),
+                         'compensation': "amplitude = level / sensitivity, up to the linear range; mm/s felt per unit of amplitude (linear range as a share of full scale): " + ', '.join(
+                             '{:.0f} Hz {:.2f} ({:.2f})'.format(f, felt(self.switch.delivered(f, self.switch.sides(f)), f), self._reach(f) / self.capacity) for f in marks)
+                         + ("; both sides at every frequency" if not alone else "; one side alone around {}".format(', '.join('{:.0f}'.format(f) for f in alone[::4]) + ' Hz'))})
+        return rows
 
     @property
     def threshold(self):
@@ -471,10 +578,14 @@ class Driver:
 
     def range(self, hz):
         """(threshold, top): the rig's usable range for content at `hz`, as levels of the waveform. The threshold is the feel
-        threshold; the top is where the line of `volume` ends, times what the rig reaches at `hz`: all of it with a pad (the
-        pad plays the level of content at any frequency), the Switch's reach there without one (never under twice the threshold)."""
-        reach = 1.0 if self.pad is not None or self.switch is None or self.capacity <= 0.0 else min(self._reach(hz) / self.capacity, 1.0)
-        return self.threshold, max(SOFT_TOP * reach, min(2.0 * self.threshold, 1.0))
+        threshold; the top is where the line of `volume` ends, times what the emitters that cover `hz` deliver of a full-scale
+        tone there: the pad's share whole (it plays the level of whatever is in its band), the Switch's up to its linear range
+        (never under twice the threshold)."""
+        if self.capacity <= 0.0:
+            return self.threshold, 1.0
+        pad, switch = self.shares(hz)
+        reach = math.hypot(pad, min(switch, self._reach(hz) / self.capacity) if self.switch is not None else 0.0)
+        return self.threshold, max(SOFT_TOP * min(reach, 1.0), min(2.0 * self.threshold, 1.0))
 
     def volume(self, level):
         """The felt level (mm/s) the rig is to deliver for a waveform of felt `level` (of full scale): the level times the rig's most,
@@ -485,22 +596,20 @@ class Driver:
         top = 1.0 - SOFT_TOP
         return self.capacity * (level if level <= SOFT_TOP else SOFT_TOP + top * math.tanh((level - SOFT_TOP) / top))
 
-    def _voice(self, slot, want, target, dt, rest_hz):
-        """What a band of the Switch plays this pass for what is asked of it (`want`: Hz, amplitude, the sides' weights, felt per unit):
-        (Hz, amplitude, weights, the felt level the pad is NOT to add for it). The amplitude follows what is asked in SLEW_S. A tone
-        that is let go (none asked, or another one: over half of TONE_APART away) is faded out at its own frequency, in RELEASE_S,
-        before the new one comes in; in HANDOVER_S where nothing takes its place and the waveform still holds its level (the Switch
-        no longer plays it: the pad is asked for it at once and brings it as its motor spins up, so the level does not dip)."""
+    def _voice(self, slot, want, dt, rest_hz):
+        """What a band of the Switch plays this pass for what is asked of it (`want`: Hz, amplitude, the sides' weights, mg per unit of amplitude):
+        (Hz, amplitude, weights, the felt level it delivers). The amplitude follows what is asked in SLEW_S. A tone that is let
+        go (none asked, or another one: over half of TONE_APART away) is faded out at its own frequency, in RELEASE_S, before
+        another comes in."""
         voice = self._voices[slot]
         hz, amp, w, per_unit = want
         gone = hz <= 0.0 or amp <= 0.0
         if voice['amp'] > 0.004 and (gone or abs(hz - voice['hz']) > 0.5 * TONE_APART):
             if voice['from'] <= 0.0:
                 voice['from'] = voice['amp']                     # (the fade is a line from where it was let go)
-            held = gone and self.pad is not None and target >= 0.7 * voice['target']
-            voice['amp'] = max(voice['amp'] - voice['from'] * dt / (HANDOVER_S if held else RELEASE_S), 0.0)
+            voice['amp'] = max(voice['amp'] - voice['from'] * dt / RELEASE_S, 0.0)
             if voice['amp'] > 0.004:
-                return voice['hz'], voice['amp'], voice['w'], 0.0 if held else felt(voice['amp'] * voice['felt'], voice['hz'])
+                return voice['hz'], voice['amp'], voice['w'], felt(voice['amp'] * voice['felt'], voice['hz'])
         if gone:
             voice.update(amp=0.0, hz=0.0)
             voice['from'] = 0.0
@@ -509,55 +618,57 @@ class Driver:
             voice['amp'] = 0.0                                   # (another tone: from nothing; the same one back keeps where it was)
         voice['from'] = 0.0
         voice['amp'] += (amp - voice['amp']) * (1.0 - math.exp(-dt / SLEW_S))
-        voice.update(hz=hz, w=w, felt=felt_mg(per_unit, hz) if per_unit > 0.0 else 0.0, target=target)
+        voice.update(hz=hz, w=w, felt=per_unit)
         return hz, voice['amp'], w, felt(voice['amp'] * voice['felt'], hz)
 
-    def feed(self, samples, split=ss.SPLIT_HZ, strengths=(1.0, 1.0)):
-        """One pass of the waveform (`samples` at the rate): {'left', 'right': the Switch's sides ((low Hz, amplitude, high Hz,
-        amplitude)) or None, 'pad': the felt level (mm/s) the pads are to add, 'target': the felt level the rig is to deliver,
-        'level': the waveform's (of full scale), 'unit': mg at the seat per unit of the waveform now (the limiter's factor),
-        'tones': ((Hz, felt mm/s asked), ...) the low tone's and the high tone's, 'switch': the felt each is predicted to deliver}.
-        `strengths` (pad, Switch) 0..1 scale each output's part."""
+    def feed(self, samples, split=None, strengths=(1.0, 1.0)):
+        """One pass of the waveform (`samples` at the rate) played: {'left', 'right': the Switch's sides ((low Hz, amplitude, high Hz,
+        amplitude)) or None, 'pad': the felt level (mm/s) the pads play, 'target': the felt level the rig is to deliver,
+        'level': the waveform's (of full scale), 'unit': mg at the seat per unit of the waveform now (1 unit of level times the
+        rig's most, less only what the ceiling takes), 'tones': ((Hz, felt mm/s asked), ...) the low channel's and the high
+        channel's, 'switch': the felt each is predicted to deliver}. `strengths` (pad, Switch) 0..1 scale each output's part.
+        `split` is not used (the crossover is the configuration's, from the emitters' responses)."""
         analyser, model, pad = self.analyser, self.switch, self.pad
-        analyser.feed(samples)
         dt = len(samples) / self.rate
-        level = analyser.level
+        if self.edges:                                           # the crossover network
+            low_way, rest_way, mid_way, high_way = self._ways
+            rest = [rest_way(x) for x in samples]
+            self._outer[0].feed([low_way(x) for x in samples])
+            self._outer[1].feed([high_way(x) for x in rest])
+            analyser.feed([mid_way(x) for x in rest])
+            outer, inner = self._outer[0].power + self._outer[1].power, analyser.level
+        elif model is not None:
+            analyser.feed(samples)
+            outer, inner = 0.0, analyser.level
+        else:
+            self._whole.feed(samples)
+            outer, inner = self._whole.power, 0.0
+        level = math.sqrt(outer + inner * inner)
         target = self.volume(level)
-        gain = target / level if level > 0.0 else 0.0            # mm/s per unit of level: the ONE factor
-        asked = [min(t.level(), level) * gain for t in analyser.tones]
-        over = math.hypot(*asked)
-        if over > target > 0.0:                                  # (two tones are never more than the whole)
-            asked = [a * target / over for a in asked]
+        gain = target / level if level > 0.0 else 0.0            # mm/s per unit of level: the rig's most, less only what the ceiling takes
+        asked = [t.level() for t in analyser.tones]
+        held = math.hypot(*asked)
+        asked = [a * inner / held * gain for a in asked] if held > 0.0 else [0.0, 0.0]      # the band's felt level kept in its tones (two tones are all an actuator plays)
         left = right = None
         delivered = [0.0, 0.0]
         if model is not None and self.capacity > 0.0:
-            reach = [_ramp(t.hz, on) for t, on in zip(analyser.tones, (LOW_ON, HIGH_ON))]
-            if pad is not None:                                  # beside a pad the crossover's share (as power)
-                for i, t in enumerate(analyser.tones):
-                    low, high = ss.lr_weights(t.hz, split)
-                    reach[i] *= high / math.hypot(low, high)
-            shares = [REACH * r * a / self.capacity for r, a in zip(reach, asked)]
-            total = max(shares[0] + shares[1], 1.0)
             sides = []
-            for slot, tone in enumerate(analyser.tones):
-                want = (tone.hz, 0.0, (0.0, 0.0), 0.0)           # (Hz, amplitude, the sides' weights, felt per unit of amplitude) asked of this band now
+            for slot, (tone, edge) in enumerate(zip(analyser.tones, (LOW_ON, HIGH_ON))):
+                want = (tone.hz, 0.0, (0.0, 0.0), 0.0)           # (Hz, amplitude, the sides' weights, mg per unit of amplitude) asked of this channel now
                 if tone.hz > 0.0:
-                    w = tone.play(model, dt)
-                    per_unit, cap = model.delivered(tone.hz, w, high=slot == 1), model.cap(tone.hz, w)
-                    amp = shares[slot] / total * cap
-                    if per_unit > 0.0:                           # (never more than the tone's own level: 1:1 where the Switch reaches it)
-                        amp = min(amp, felt_mg(asked[slot] * reach[slot], tone.hz) / per_unit)
-                    amp *= strengths[1] * min(NEW_FROM + (1.0 - NEW_FROM) * tone.age / JITTER_AFTER_S, 1.0)       # (a new tone comes in from a share: it may still prove to be noise)
-                    want = (tone.hz, amp, tuple(w), felt(per_unit, tone.hz) if per_unit > 0.0 else 0.0)
-                sides.append(self._voice(slot, want, target, dt, analyser.ranges[slot][0]))
+                    w = model.sides(tone.hz)
+                    per_unit = model.delivered(tone.hz, w, high=slot == 1)                             # the sensitivity there
+                    # level / sensitivity, up to the linear range; the channel comes in over its own bottom edge (a fixed fade along the frequency)
+                    amp = min(felt_mg(asked[slot], tone.hz) * _ramp(tone.hz, edge) / per_unit, model.cap(tone.hz, w)) if per_unit > 0.0 else 0.0
+                    want = (tone.hz, amp * strengths[1], w, per_unit)
+                sides.append(self._voice(slot, want, dt, analyser.ranges[slot][0]))
                 delivered[slot] = sides[-1][3]
             (hz_l, a_l, w_l, _fl), (hz_h, a_h, w_h, _fh) = sides
-            if a_l + a_h > 1.0:                                  # (a tone coming in beside one going out: the two bands of an actuator never over its range together)
+            if a_l + a_h > 1.0:                                  # (the two channels of an actuator never over its range together: both scaled alike)
                 a_l, a_h = a_l / (a_l + a_h), a_h / (a_l + a_h)
             left, right = (hz_l, a_l * w_l[0], hz_h, a_h * w_h[0]), (hz_l, a_l * w_l[1], hz_h, a_h * w_h[1])
-        rest = math.sqrt(max(target * target - delivered[0] ** 2 - delivered[1] ** 2, 0.0)) if pad is not None else 0.0
-        self.last = {'left': left, 'right': right, 'pad': rest * strengths[0], 'target': target, 'level': level, 'unit': felt_mg(gain, REF_HZ),
-                     'tones': tuple((t.hz, a) for t, a in zip(analyser.tones, asked)), 'switch': tuple(delivered)}
+        self.last = {'left': left, 'right': right, 'pad': math.sqrt(outer) * gain * strengths[0] if pad is not None else 0.0, 'target': target, 'level': level,
+                     'unit': felt_mg(gain, REF_HZ), 'tones': tuple((t.hz, a) for t, a in zip(analyser.tones, asked)), 'switch': tuple(delivered)}
         return self.last
 
 
