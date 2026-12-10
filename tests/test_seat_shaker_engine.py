@@ -864,18 +864,28 @@ def test_a_weak_event_of_varying_level_steps_the_engine_by_at_most_a_step_but_on
         prev = (low, high)
 
 
-def test_the_weak_yield_steps_per_20_ms_whatever_the_call_rate():
-    rng = random.Random(11)
-    levels = [rng.uniform(0.05, 0.25) for _ in range(100)]
+def _room_every_5_ms(frames_of, calls):
+    """The weak room each call of a mapper called every 5 ms, and the event's amplitude (what `_weak_room` and `_weak_ev` hold): [(room, ev)]."""
     m = mapper()
     m._rand = lambda: 0.1
     m.floors = _MEASURED
-    lows, highs = [], []
-    for j in range(400):                                                                  # calls every 5 ms, the live rate
-        k = j // 4
-        left, _right = m.bands(parts(7000.0, engine=1.0, slide=(levels[k] if 5 <= k < 80 else 0.0)), 0.005 * (j + 1), 'full')
-        lows.append(left[1] if left else 0.0)
-        highs.append(left[3] if left else 0.0)
-    for j in range(24, 400, 4):                                                           # (past the activation packet)
-        rise = max(highs[j] - highs[j - 4], 0.0)
-        assert abs(lows[j] - lows[j - 4]) <= max(hd.WEAK_STEP, rise) + 1e-9, (j, lows[j], lows[j - 4])
+    out = []
+    for j in range(calls):
+        m.bands(frames_of(j // 4, j), 0.005 * (j + 1), 'full')
+        out.append((m._weak_room[0], m._weak_ev[0]))
+    return out
+
+
+def test_the_weak_yield_steps_per_20_ms_whatever_the_call_rate():
+    rng = random.Random(11)
+    levels = [rng.uniform(0.05, 0.25) for _ in range(100)]
+    scenarios = {
+        'random': lambda k, j: parts(7000.0, engine=1.0, slide=(levels[k] if 5 <= k < 80 else 0.0)),
+        'drop': lambda k, j: parts(7000.0, engine=1.0, slide=(0.3 if k < 40 else 0.05)),                      # the event's level falls 0.3 to 0.05 mid-event
+        'engine step': lambda k, j: parts(7000.0, engine=(0.4 if k < 40 else 1.0), slide=0.15),               # the engine's want steps 0.4 to 1.0 at a constant slide
+    }
+    for name, frames_of in scenarios.items():
+        rec = _room_every_5_ms(frames_of, 400)
+        for j in range(32, 400):                                                          # (past the activation packet)
+            (room, ev), (room0, ev0) = rec[j], rec[j - 4]
+            assert abs(room - room0) <= max(hd.WEAK_STEP, ev - ev0) + 1e-9, (name, j, room, room0)

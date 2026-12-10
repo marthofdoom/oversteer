@@ -231,7 +231,36 @@ CONTRAST_MIN = 1.5               # and the phone's high-passed level in the driv
 SCHEDULE_EDGE_S = 6.0            # s of the model either side of the first and last step
 
 
-def align_schedule(data, windows, started, scale_range=SCHEDULE_SCALE, why=None):
+SCHEDULE_TAUS = {'erm': (0.13, 0.2), 'lra': (0.005, 0.005)}   # s (rise, fall) of the vibration's envelope after a drive starts / stops, per actuator kind: ERM's spin-up and its fall as the phone sees it (0.2 s: validated against the engine-check records' LRA-anchored offset; the motor's own coast-down is longer)
+
+
+def expected_envelope(windows, r0, n, default_kind=None, taus=None, delay=0.0):
+    """The envelope the drives should make, on the grid of n steps of ENV_DT from r0: each window (t0, t1[, kind]) is 1 while driven and the vibration follows it by a
+    first-order rise and fall of its kind's (SCHEDULE_TAUS, or `taus`: {kind: (rise, fall)}); windows without a kind take `default_kind`, and where that is None too the
+    window is plain on/off (no lag). `delay` (s) is the ERM pad's latency, where it is known (its own sensor's): the ERM windows are shifted by it. Each kind is filtered on its own, then they are summed (at most 1). The motor's coast-down otherwise skews the fit early."""
+    import numpy as np
+    taus = SCHEDULE_TAUS if taus is None else taus      # ({} makes every window plain; a dict of some kinds: those kinds only)
+    drive = {}
+    for w in windows:
+        kind = w[2] if len(w) > 2 else default_kind
+        d = drive.setdefault(kind, np.zeros(n))
+        late = delay if kind == 'erm' else 0.0
+        d[max(int((w[0] + late - r0) / ENV_DT), 0):max(int((w[1] + late - r0) / ENV_DT), 0)] = 1.0
+    total = np.zeros(n)
+    for kind, d in drive.items():
+        if kind not in taus:
+            total += d
+            continue
+        up, down = taus[kind]
+        y, out = 0.0, np.empty(n)
+        for i in range(n):
+            y += (d[i] - y) * (1.0 - math.exp(-ENV_DT / (up if d[i] > y else down)))
+            out[i] = y
+        total += out
+    return np.minimum(total, 1.0)
+
+
+def align_schedule(data, windows, started, scale_range=SCHEDULE_SCALE, why=None, default_kind=None, taus=None, delay=0.0):
     """Where the phone's record lies on the run's clock, found from what the run played: `windows` [(t0, t1)] are the stretches of the run clock
     that something was driven, and the offset (and a scale within `scale_range`) is the one at which the envelope of the phone's high-passed record
     follows that on/off pattern best, the offset within [asked - START_BEFORE_S, answered + START_AFTER_S] of `started` (the run's clock when the phone was
@@ -240,15 +269,16 @@ def align_schedule(data, windows, started, scale_range=SCHEDULE_SCALE, why=None)
     well), or the drives are not clearly over the rests (CONTRAST_MIN). `why` (a list) gets the reason. The seated body damps the controllers' own sensors,
     so the reference of align is weak there; the schedule is exact (the drive times are the run's own clock), and the phone's clock is good to 0.05 %."""
     import numpy as np
-    windows = sorted((float(a), float(b)) for a, b in windows or () if b > a)
+    windows = sorted((float(w[0]), float(w[1])) + tuple(w[2:3]) for w in windows or () if w[1] > w[0])
     if not windows or data is None or len(data['t']) < 200 or started is None:
         return None
     first, last = (started, started) if isinstance(started, (int, float)) else started
     r0 = windows[0][0] - SCHEDULE_EDGE_S
     n = int((windows[-1][1] + SCHEDULE_EDGE_S - r0) / ENV_DT) + 1
-    model = np.zeros(n)
-    for a, b in windows:
-        model[max(int((a - r0) / ENV_DT), 0):max(int((b - r0) / ENV_DT), 0)] = 1.0
+    plain = np.zeros(n)
+    for w in windows:
+        plain[max(int((w[0] - r0) / ENV_DT), 0):max(int((w[1] - r0) / ENV_DT), 0)] = 1.0
+    model = expected_envelope(windows, r0, n, default_kind, taus, delay)         # (what the drives should look like on the phone: the plain windows are for the contrast below)
     power = _power(data['t'], data['a'])
     low, high = int((first - START_BEFORE_S - r0) / ENV_DT), int((last + START_AFTER_S - r0) / ENV_DT)
     best = None
@@ -278,7 +308,7 @@ def align_schedule(data, windows, started, scale_range=SCHEDULE_SCALE, why=None)
         return refuse("the schedule does not say where the record lies: the best fit {:.2f} is only {:.2f} over one half a second or more away".format(score, score - other))
     i = np.arange(len(env))
     inside = (i + lag >= 0) & (i + lag < n)
-    on = model[(i + lag)[inside]] > 0.5
+    on = plain[(i + lag)[inside]] > 0.5
     level = env[inside]
     if on.sum() < 10 or (~on).sum() < 10 or float(level[on].mean()) < CONTRAST_MIN * float(level[~on].mean()):
         return refuse("the phone's level in the drives is not clearly over its level between them: the steps were not seen")
@@ -313,7 +343,7 @@ def tone_line(hz, rate):
     return hz, bool(rate) and (abs(hz - rate / 2.0) < cal.NYQUIST_BAND or abs(hz - rate) < cal.RATE_BAND)
 
 
-def prepare(data, reference, drives, started, out=print, strict=False):
+def prepare(data, reference, drives, started, out=print, strict=False, default_kind=None, taus=None, delay=0.0):
     """A fetched record `data` aligned to the run's clock and read for its noise: {'stream', 'noise' (at its quietest stretch), 'scale', 'rate', 'fit':
     {'offset', 'scale', 'score'}, 'raw': data, 'drives', 'how'} or None (said). The offset and scale come from what the run played (`drives` [(start, end)],
     `started` the run's clock when the phone was told to start: align_schedule) where there is a schedule; from the correlation with `reference` (a
@@ -325,7 +355,7 @@ def prepare(data, reference, drives, started, out=print, strict=False):
             # (what the run played is exact on the run's clock and needs no controller sensor: the seated body damps those, and a free scale fitted to
             # their envelope found +0.46 % on a clock that is good to 0.05 %, and an offset half a second out)
             reasons = []
-            fit = align_schedule(data, drives, started, why=reasons)
+            fit = align_schedule(data, drives, started, why=reasons, default_kind=default_kind, taus=taus, delay=delay)
             how = 'the schedule'
             if fit is None and strict:
                 out("  phone: its record could not be aligned with the run: {}: refused (a controller's sensor is not asked seated)".format(reasons[0] if reasons else "no schedule fit"))
@@ -352,7 +382,7 @@ def prepare(data, reference, drives, started, out=print, strict=False):
     return {'stream': stream, 'noise': n, 'scale': cal.scale_of(n), 'rate': n['rate'], 'fit': fit, 'raw': data, 'drives': drives, 'how': how}
 
 
-def attach(rig, reference, out=print):
+def attach(rig, reference, out=print, taus=None, delay=0.0):
     """The phone's record, fetched and aligned to the run's clock (prepare) by the run's drive log (rig.drive_log since the phone was started) where
     the rig keeps one, else by `reference` ({sensor: cal.Stream}). Returns prepare's dict or None (said): nothing here may stop a pass, whatever the
     phone or the record is. The phone is a report, never an input of a decision."""
@@ -369,4 +399,4 @@ def attach(rig, reference, out=print):
     except Exception as e:
         out("  phone: its record could not be used ({}): going on without it".format(e))
         return None
-    return prepare(data, ref, drives, started, out, strict=bool(getattr(rig, 'weak_min', 0.0)))
+    return prepare(data, ref, drives, started, out, strict=bool(getattr(rig, 'weak_min', 0.0)), taus=taus, delay=delay)

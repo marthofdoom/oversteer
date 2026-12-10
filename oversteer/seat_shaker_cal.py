@@ -135,6 +135,18 @@ def load(fresh=False):
     return data
 
 
+def store_erm_model(key, model):
+    """Set the ERM model (`model`: {motor: ErmModel.to_dict}) of the stored entry `key`, every other key as it is; returns the data. A controller without a
+    stored calibration is a ValueError."""
+    data = dict(load(fresh=True))
+    data['devices'] = dict(data.get('devices') or {})
+    if not isinstance(data['devices'].get(key), dict):
+        raise ValueError("no calibration of {}".format(key))
+    data['devices'][key] = dict(data['devices'][key], erm_model=model)
+    save(data)
+    return data
+
+
 def save(data):
     where = path()
     os.makedirs(os.path.dirname(where), exist_ok=True)
@@ -502,7 +514,7 @@ def erm_model(item, motor):
     """A motor's stored dynamic model (calibration's 'erm_model': seat_shaker_erm.ErmModel with its per-rate corrections in `.rates`), or None
     where it was not measured or is not whole. `motor`: 'strong', 'weak' or its index. Where the pad has a usable seated pass (item['seated']['motors'][name]
     ['steps']) the model's output map and top drive are the seated ones (a driver damps the empty mount's resonance; the empty chair's peak would cap
-    the drive too low); a file without one reads as the empty chair's. For the synth, later."""
+    the drive too low); a file without one reads as the empty chair's; a calibration made seated (conditions.seated) is used as stored. For the synth, later."""
     name = MOTORS[motor] if isinstance(motor, int) and motor in (0, 1) else motor
     entry = ((item or {}).get('erm_model') or {}).get(name) if isinstance(item, dict) and isinstance((item or {}).get('erm_model'), dict) else None
     if not isinstance(entry, dict):
@@ -511,6 +523,8 @@ def erm_model(item, motor):
     model = ErmModel.from_dict(entry)
     if model is None or model.motor != name:
         return None
+    if (item.get('conditions') or {}).get('seated'):      # (the calibration is itself the seated one: its map is the seated response, in the shaker's units: nothing to swap in)
+        return model
     try:
         seated = ((item.get('seated') or {}).get('motors') or {}).get(name) or {}
         empty = ((item.get('motors') or {}).get(name) or {}).get('steps')
