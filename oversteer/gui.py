@@ -3230,7 +3230,11 @@ class Gui:
             if self._range_est is not None:
                 logging.info("Match the car: off, the profile's range is back")
                 self._range_est = self._range_car = None
-                self.device.set_range(self.model.get_range())
+                if self.model.get_range():
+                    try:
+                        self.device.set_range(self.model.get_range())
+                    except OSError as e:
+                        logging.warning("Match the car: the profile's range could not be written back: %s", e)
             return
         values = getattr(self.ffb_engine, 'hand_force', lambda: None)()
         if not values or values.get('game') not in ('forza-fh', 'acr', 'acc', 'ac'):
@@ -3246,7 +3250,10 @@ class Gui:
         self._range_car, self._range_est = car, target
         if self.device.get_range() != target:
             logging.info("Match the car: wheel range %s -> %d degrees (estimated)", self.device.get_range(), target)
-            self.device.set_range(target)
+            try:
+                self.device.set_range(target)
+            except OSError as e:                        # (an error here would end the 1 s timer that calls this)
+                logging.warning("Match the car: the range could not be written: %s", e)
 
     def add_range(self, delta):
         max_range = self.device.get_max_range()
