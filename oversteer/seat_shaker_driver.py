@@ -494,7 +494,8 @@ class Driver:
         self.switch, self.pad, self.feel_mg, self.rate = switch, pad if pad is not None and pad.usable else None, feel_mg, rate
         self.analyser = Analyser(rate)
         self.capacity = self._capacity()
-        self.edges = self._edges() if self.switch is not None and self.pad is not None and self.capacity > 0.0 else None
+        # (a crossover only where both play: a Switch that reaches nothing, or a rig with no range, leaves the whole waveform to the pad)
+        self.edges = self._edges() if self.switch is not None and self.pad is not None and self.capacity > 0.0 and self._best() > 0.0 else None
         if self.edges:                                           # the crossover network: under and over the Switch's band the pad's
             lo, hi = self.edges
             self._ways = (_Way(lo, rate, False), _Way(lo, rate, True), _Way(hi, rate, False), _Way(hi, rate, True))
@@ -515,6 +516,10 @@ class Driver:
             return self.pad.top
         if self.switch is None:
             return 0.0
+        return self._best()
+
+    def _best(self):
+        """The felt level (mm/s) the Switch delivers at its best frequency in the band."""
         return max(self._reach(TONE_HZ[0] * (BAND[1] / TONE_HZ[0]) ** (i / 32.0)) for i in range(33))
 
     def _reach(self, hz):
@@ -540,7 +545,7 @@ class Driver:
     def shares(self, hz):
         """(the pad's, the Switch's) share of a tone at `hz` through the crossover network (powers add to 1)."""
         if self.edges is None:
-            return (1.0, 0.0) if self.switch is None else (0.0, 1.0)
+            return (1.0, 0.0) if self.pad is not None else (0.0, 1.0)
         lo, hi = self.edges
         return (math.hypot(way_share(hz, lo, False), way_share(hz, lo, True) * way_share(hz, hi, True)),
                 way_share(hz, lo, True) * way_share(hz, hi, False))
@@ -561,7 +566,10 @@ class Driver:
                                  math.sqrt(pad.weak[-1][1] * pad.strong[0][1]), PAD_HOLD),
                              'represents': "the felt level at {:.0f} Hz".format(pad.weak_hz),
                              'compensation': "its curve inverted: {:.2f} to {:.2f} mm/s felt".format(pad.weak[0][1], pad.weak[-1][1])})
-        if self.switch is not None:
+        if self.switch is not None and self.pad is not None and self.edges is None:
+            rows.append({'emitter': "Switch, two LRAs (left, right)", 'band': "none", 'crossover': "none", 'represents': "nothing: its model reaches nothing in the band, the pad plays it all",
+                         'compensation': "none"})
+        elif self.switch is not None:
             from .seat_shaker_hd import LOW_HZ, HIGH_HZ
             lo, hi = self.edges or (LOW_ON[0], TONE_HZ[1])
             marks = [f for f in (60.0, 80.0, 100.0, 120.0, 135.0, 150.0, 165.0, 180.0, 200.0, 250.0, 300.0) if lo * 0.9 <= f <= hi * 1.1]
@@ -622,7 +630,8 @@ class Driver:
         rig's most, less only what the ceiling takes), 'tones': ((Hz, felt mm/s asked), ...) the low channel's and the high
         channel's, 'switch': the felt each is predicted to deliver}. `strengths` (pad, Switch) 0..1 scale each output's part.
         `split` is not used (the crossover is the configuration's, from the emitters' responses)."""
-        analyser, model, pad = self.analyser, self.switch, self.pad
+        analyser, pad = self.analyser, self.pad
+        model = self.switch if self.edges or pad is None else None          # (beside a pad the Switch plays only through the crossover)
         dt = len(samples) / self.rate
         if self.edges:                                           # the crossover network
             low_way, rest_way, mid_way, high_way = self._ways
@@ -644,7 +653,7 @@ class Driver:
         held = math.hypot(*asked)
         asked = [a * inner / held * gain for a in asked] if held > 0.0 else [0.0, 0.0]      # the band's felt level kept in its tones (two tones are all an actuator plays)
         left = right = None
-        delivered = [0.0, 0.0]
+        delivered = (0.0, 0.0)
         if model is not None and self.capacity > 0.0:
             sides = []
             for slot, (tone, edge) in enumerate(zip(analyser.tones, (LOW_ON, HIGH_ON))):
@@ -656,7 +665,6 @@ class Driver:
                     amp = min(felt_mg(asked[slot], tone.hz) * _ramp(tone.hz, edge) / per_unit, model.cap(tone.hz, w)) if per_unit > 0.0 else 0.0
                     want = (tone.hz, amp * strengths[1], w, per_unit)
                 sides.append(self._voice(slot, want, dt, analyser.ranges[slot][0]))
-                delivered[slot] = sides[-1][3]
             (hz_l, a_l, w_l, _fl), (hz_h, a_h, w_h, _fh) = sides
             if a_l + a_h > 1.0:                                  # (the two channels of an actuator never over its range together: both scaled alike)
                 a_l, a_h = a_l / (a_l + a_h), a_h / (a_l + a_h)
@@ -674,6 +682,8 @@ class Driver:
             hz = self._sent_hz = [f if goal[slot] + goal[slot + 2] > 0.0 or sent[slot] + sent[slot + 2] <= 0.0 else was      # (a channel let go rings out at its own frequency)
                                   for slot, (f, was) in enumerate(zip((hz_l, hz_h), self._sent_hz))]
             left, right = (hz[0], sent[0], hz[1], sent[1]), (hz[0], sent[2], hz[1], sent[3])
+            # what each channel is predicted to deliver: read from what is SENT (after the scaling under the range and the smoothing)
+            delivered = tuple(felt(model.delivered(f, (sent[slot], sent[slot + 2]), high=slot == 1), f) if f > 0.0 else 0.0 for slot, f in enumerate(hz))
         self.last = {'left': left, 'right': right, 'pad': math.sqrt(outer) * gain * strengths[0] if pad is not None else 0.0, 'target': target, 'level': level,
                      'unit': felt_mg(gain, REF_HZ), 'tones': tuple((t.hz, a) for t, a in zip(analyser.tones, asked)), 'switch': tuple(delivered)}
         return self.last

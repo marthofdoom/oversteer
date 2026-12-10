@@ -1189,7 +1189,12 @@ ERM's start for one). `--speaker-load seated` (or `empty`) gives the readings as
 through that variant's OWN shaker process (its `live_player`, with all its guards) in a process of its own, recorded on the phone play by play (`speaker-ab-<date>.npz`). A variant is `TREE[@key=value,...]`: a
 source tree (`.`: this one) and settings beyond the app's (e.g. `.@system=motor` against `.@system=sonic`, or two worktrees). Per band (pad 18 to 70 Hz, Switch 110 to 150, 150 to 200, 300 to 340 Hz) it prints
 each variant's level, B over A, the plays' own spread, and a verdict: `differs` only where the two means are further apart than twice the standard error the plays' own spread gives; otherwise `within the
-spread`. Nothing is stored.
+spread`. Per kind of event it also says how many the seat shows, their peak, delay and contrast (the peak over the level before it, of
+the events that showed; where some did not, the contrast over all of them as well), and the engine's level under events against
+without. Nothing is stored.
+
+A Switch that re-enumerates under the suite (the daemon's hang recovery binding its driver again) is waited for (`REBIND_SETTLE`),
+its nodes are fetched again and the suite starts over once, as the calibration's passes do; the first attempt's record is kept.
 
 Not verified on hardware yet: the suite and the A/B have run on a simulated chair only (`tests/speaker_fakes.py`: known complex transfers, locked or free-running phases, a knee, intermodulation, ERM motors
 with a rise and a fall). Whether the Switch's two sides (and its two bands) keep a fixed phase to each other, and whether a detune steers it, is exactly what the first run answers.

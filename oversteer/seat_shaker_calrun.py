@@ -3562,7 +3562,7 @@ def _main(argv=None, tools=None):
             return 2
         if speaker_run:
             from . import seat_shaker_speaker
-            return seat_shaker_speaker.main(args, found, phone_url, tools, out, detail)
+            return seat_shaker_speaker.main(args, found, phone_url, tools, out, detail, refind=lambda: find(args.pad, not args.no_pad, not args.no_hd))
         if args.engine_check:
             if args.check or args.check_first or args.interact or args.off_ab or args.seated or args.replay is not None or args.store:
                 out("--engine-check is a pass of its own: leave out --check, --check-first, --interact, --off-ab, --seated, --replay and --store.")

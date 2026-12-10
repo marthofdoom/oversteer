@@ -547,3 +547,27 @@ def test_the_amplitudes_sent_ramp_whatever_moves_them():
     sent = np.array(sent)
     assert sent.max() > 0.3 and np.abs(np.diff(sent, axis=0)).max() <= dr.OUT_RATE * 0.005 + 1e-9      # no pass moves an amplitude by more than the rate allows
     assert (sent[:, 0] + sent[:, 1]).max() <= 1.0 + 1e-9 and (sent[:, 2] + sent[:, 3]).max() <= 1.0 + 1e-9     # an actuator's two channels within its range together
+
+
+def test_a_switch_that_reaches_nothing_leaves_the_whole_waveform_to_the_pad():
+    class Dead(Law):
+        def gain(self, mode, hz):
+            return 0.0
+    switch, pad = dr.SwitchModel(Dead()), dr.PadModel(CURVES, SPEEDS, 55.0)
+    driver = dr.Driver(switch, pad)
+    assert driver.capacity == pad.top and driver.edges is None and driver.shares(150.0) == (1.0, 0.0)
+    for hz in (33.0, 150.0):
+        _t, _p, passes, drives = play(tone(hz, 0.3), switch, pad)
+        assert passes[-1]['pad'] == pytest.approx(passes[-1]['target'], rel=0.03) and passes[-1]['left'] is None and drives[-1][2] > 0.0
+    assert 'nothing' in driver.configuration()[-1]['represents']
+
+
+def test_what_a_channel_delivers_is_read_from_what_is_sent():
+    switch, _pad = rig(pad=False)
+    _t, _p, loud, _d = play(tone(95.0, 0.5) + tone(160.0, 0.5), switch, None)     # over the actuator's range: both channels scaled down
+    last = loud[-1]
+    for slot, (hz, _asked) in enumerate(last['tones']):
+        k = 1 + 2 * slot
+        mg = switch.delivered(last['left'][2 * slot], (last['left'][k], last['right'][k]), high=slot == 1)
+        assert last['switch'][slot] == pytest.approx(dr.felt(mg, last['left'][2 * slot]), rel=1e-9)
+    assert sum(last['switch']) < sum(a for _hz, a in last['tones'])            # less than asked: the scaling counted

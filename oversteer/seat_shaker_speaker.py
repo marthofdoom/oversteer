@@ -1357,12 +1357,15 @@ def ab_event_report(meta, raw, stretch, out=print, detail=None):
         for which in (0, 1):
             mine = seen[which].get(kind, [])
             shows = [v for v in mine if v['shows']]
-            contrast = [v['peak'] / v['before'] for v in mine if v['before'] > 0.0]
+            contrast = [v['peak'] / v['before'] for v in shows if v['before'] > 0.0]          # (of the events that showed, as the peak and the delays are)
+            every = [v['peak'] / v['before'] for v in mine if v['before'] > 0.0]               # and of all of them, those that did not show too
             row.append({'n': len(mine), 'shows': len(shows), 'peak': med([v['peak'] for v in shows]) * 1000.0 / cal.G if shows else None,
-                        'contrast': med(contrast) if contrast else None, 'delay': med([v['delay'] for v in shows]) if shows else None,
+                        'contrast': med(contrast) if contrast else None, 'contrast_all': med(every) if every else None,
+                        'delay': med([v['delay'] for v in shows]) if shows else None,
                         'onset': med([v['onset'] for v in shows if v['onset'] is not None] or [None]) if shows else None})
-            cells.append("{} shows in {} of {}{}".format('AB'[which], len(shows), len(mine), '' if not shows else ", peak {:.0f} mg, x{} the level before, half way up {} ms after it (the peak {:.0f} ms)".format(
-                row[-1]['peak'], _n(row[-1]['contrast'], '{:.1f}'), _n(None if row[-1]['onset'] is None else 1000.0 * row[-1]['onset']), 1000.0 * row[-1]['delay'])))
+            cells.append("{} shows in {} of {}{}{}".format('AB'[which], len(shows), len(mine), '' if not shows else ", peak {:.0f} mg, x{} the level before, half way up {} ms after it (the peak {:.0f} ms)".format(
+                row[-1]['peak'], _n(row[-1]['contrast'], '{:.1f}'), _n(None if row[-1]['onset'] is None else 1000.0 * row[-1]['onset']), 1000.0 * row[-1]['delay']),
+                '' if len(shows) == len(mine) else "; x{} the level before over all {}".format(_n(row[-1]['contrast_all'], '{:.1f}'), len(mine))))
         result['events'][kind] = row
         out("  {}: {}".format('gear changes' if kind == 'gear' else kind, '; '.join(cells)))
     cells = []
@@ -1485,8 +1488,9 @@ def reanalyse_main(path, out=print, detail=None):
     return 0
 
 
-def main(args, found, phone_url, tools, out, detail=None):
-    """--speaker, --speaker-ab, --speaker-plan and --speaker-fit-norm from the command line (run.main's). Returns the exit code."""
+def main(args, found, phone_url, tools, out, detail=None, refind=None):
+    """--speaker, --speaker-ab, --speaker-plan and --speaker-fit-norm from the command line (run.main's). Returns the exit code. `refind()`: the
+    controllers found again (run.find), for the suite to start over once where the Switch re-enumerates under it, as the other passes do."""
     detail = detail or out
     sections = tuple(s for s in (args.speaker_sections or ','.join(SECTIONS)).split(',') if s)
     if any(s not in SECTIONS for s in sections):
@@ -1536,14 +1540,33 @@ def main(args, found, phone_url, tools, out, detail=None):
             seconds = ab_seconds(args.replay_seconds)
             ab(phone, variants, path, args.replay_from or 0.0, seconds, args.speaker_rounds or AB_ROUNDS, args.speaker_load, out, detail, record)
         else:
-            quiet = {which: (dict(target, imu=None) if target else None) for which, target in found.items()}        # (no controller sensor is read: the phone is the reference)
-            rig = run.open_rig(quiet, out=out)
-            rig.phone = phone_module.Phone(phone_url, out=out)
-            rig.weak_min = run.SEATED_WEAK_MIN
             if hd_item is None and found.get('hd'):
                 out("The Switch Pro Controller has no stored calibration: no measured limits, the encoding's ceiling only.")
-            record = os.path.join(os.path.dirname(run.LOG), time.strftime('speaker-%Y%m%d-%H%M%S.npz'))
-            speaker(rig, limit, out, detail, record, **options)
+            for attempt in (0, 1):
+                quiet = {which: (dict(target, imu=None) if target else None) for which, target in found.items()}        # (no controller sensor is read: the phone is the reference)
+                record = os.path.join(os.path.dirname(run.LOG), time.strftime('speaker-%Y%m%d-%H%M%S.npz'))
+                try:
+                    rig = run.open_rig(quiet, out=out)
+                    rig.phone = phone_module.Phone(phone_url, out=out)
+                    rig.weak_min = run.SEATED_WEAK_MIN
+                    speaker(rig, limit, out, detail, record, **options)
+                    break
+                except (OSError, RuntimeError) as e:
+                    if attempt or refind is None or not run.rebound(e):
+                        if run.rebound(e) and attempt:
+                            out("The controller re-enumerated again: giving up.")
+                        raise
+                    out("The Switch Pro Controller re-enumerated under the suite ({}: the daemon's hang recovery binds its driver again): waiting {:.0f} s for its nodes "
+                        "to settle, fetching them again, and starting over once (what was read so far is kept in {}).".format(e, run.REBIND_SETTLE, record))
+                    if rig is not None:
+                        try:
+                            rig.close()
+                            rig.gate.close()
+                        except OSError:
+                            pass
+                        rig = None
+                    time.sleep(run.REBIND_SETTLE)
+                    found = refind()
     except run.Busy as e:
         out("Stopped: {}".format(e))
         return 2

@@ -524,6 +524,35 @@ def test_ab_reads_the_events_and_the_engine_under_them_per_variant():
     assert (a['n'], a['shows'], b['shows']) == (4, 4, 4) and b['peak'] == pytest.approx(2.0 * a['peak'], rel=0.25)     # two lock-ups in each of two plays
     assert b['contrast'] > 1.5 * a['contrast'] and -0.1 <= a['onset'] <= 0.1 and a['onset'] <= a['delay']
     assert got['events']['gear'][0]['shows'] == 0                              # the gear change the seat does not show
+    assert a['contrast'] == a['contrast_all'] and got['events']['gear'][0]['contrast'] is None and got['events']['gear'][0]['contrast_all'] > 0.0     # the contrast of those that showed; all of them apart
+    assert any('gear changes: A shows in 0 of' in line and 'over all' in line for line in lines)
     assert got['engine'][0]['ratio'] == pytest.approx(0.3, rel=0.2) and got['engine'][1]['ratio'] == pytest.approx(1.0, rel=0.1)   # A's engine goes down under the events, B's does not
     assert any('lock: A shows in 4 of 4' in line for line in lines) and any('Engine under events' in line for line in lines)
     assert 'events' not in sp.ab_report(dict(meta, kind=sp.KIND_AB), raw, lambda _l: None, stretch=([], []))           # no stretch read: the bands alone
+
+
+def test_the_suite_starts_over_once_where_the_switch_re_enumerates_under_it(monkeypatch, tmp_path):
+    import errno
+    calls, found, lines = [], [], []
+
+    def suite(rig, limit, out, detail, record, **options):
+        calls.append(rig)
+        if len(calls) <= tries:
+            raise OSError(errno.ENODEV, 'No such device')
+
+    def opened(quiet, out=None):
+        return types.SimpleNamespace(close=lambda: None, gate=types.SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(sp, 'speaker', suite)
+    monkeypatch.setattr(run, 'open_rig', opened)
+    monkeypatch.setattr(run, 'REBIND_SETTLE', 0.0)
+    monkeypatch.setattr(run, 'LOG', str(tmp_path / 'latest.log'))
+    monkeypatch.setattr(sp.phone_module, 'Phone', lambda url, out=None: object())
+    args = types.SimpleNamespace(speaker_sections=None, speaker_repeats=None, speaker_seed=None, speaker_load='jug', speaker_plan=False, speaker_ab=None)
+    for tries, code in ((1, 0), (2, 1)):
+        calls.clear()
+        assert sp.main(args, {'hd': None, 'erm': None}, 'http://phone', None, lines.append, refind=lambda: found.append(1) or {'hd': None, 'erm': None}) == code
+        assert len(calls) == 2 and any('re-enumerated under the suite' in line for line in lines)
+    assert any('giving up' in line for line in lines) and len(found) == 2
+    calls.clear()
+    tries = 1
+    assert sp.main(args, {'hd': None, 'erm': None}, 'http://phone', None, lines.append) == 1 and len(calls) == 1      # (without a way to find them again: stopped)
