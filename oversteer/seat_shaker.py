@@ -468,8 +468,9 @@ FELT_CORNER_HZ = 16.0            # Hz: under it the sensation follows accelerati
 PAD_EVENT_HZ = 33.0              # Hz: the pad's strong motor playing an event (the seated calibration's 24 Hz at 0.45 to 43 Hz at 1.0, geometric mean)
 SWITCH_EVENT_HZ = 160.0          # Hz: the Switch playing an event (the low resonance the events take, seat_shaker_hd.RESONANCE)
 ENGINE_PLAY_HZ = (41.0, 300.0)   # Hz: what an output plays of the engine's firing frequency (seat_shaker_hd.ENGINE_HZ): above, the half order
-EVENT_ANCHOR_HZ = None           # Hz: the playing frequency the events' level is anchored at (the engine's part of the power, felt there). None: the engine's own, engine_play_hz of
-                                 # its firing frequency (what the Switch's engine law does not play: it plays a tone of its own, seat_shaker_engine); a number: that fixed one (a later change)
+EVENT_ANCHOR_HZ = PAD_EVENT_HZ   # Hz: the playing frequency the events' level is anchored at (the engine's part of the power, felt there): the constant reference the engine law levels the Switch's engine in
+                                 # (EngineLaw.wanted_mg: felt units at PAD_EVENT_HZ at every rpm), so an event keeps its proportion to the engine at every rpm. None: the engine's own, engine_play_hz of its firing
+                                 # frequency (it made an event relatively weaker the higher the rpm, as the law plays the engine at the same felt level at all of them)
 ENGINE_HZ_DEFAULT = 110.0        # Hz: the engine's playing frequency where no engine runs (the range's geometric mean)
 
 

@@ -37,6 +37,7 @@ from . import seat_shaker as ss
 TARGET_BAND = (127.0, 230.0)     # Hz: the band the engine is played in where the actuators allow it (a choice: 1.5 x from low to high, over the 113 Hz where the seat starts to feel the tone)
 BAND_FELT = 1.1                  # mm/s: the engine's felt level at full load (docs/seat-shaker.md, the engine sweep) the right actuator alone must reach, times the Switch's share
 BAND_REACH = 0.9                 # the share of that it must reach for a frequency to be in the band
+ENGINE_BALANCE = 0.8             # the Switch's engine in felt units against what the events play (the user, 2026-12-09: a bit of the engine's strength for a better balance; the seated replay: the engine alone came through)
 BOTH_BIAS = 1.1                  # a side alone is played over both only where it feels this much more (no flapping where the two are close)
 BAND_STEPS = 200                 # the frequencies checked along the band (log spaced)
 BAND_MIN_RATIO = 1.1             # a band narrower than this (hi / lo) is no band: the engine keeps its true pitch there
@@ -267,7 +268,7 @@ class EngineLaw:
     def wanted_mg(self, level, hz, floor=1.0):
         """mg at the body for the intended level `level` (the engine's units): (floor + slope x level) thresholds as the pad plays it at PAD_EVENT_HZ, in felt units
         at `hz` (felt_ratio). `floor`: the threshold's share (1, less where this output carries a minor share of the part)."""
-        return self.feel_mg * (floor + self.slope * level) * ss.felt_ratio(ss.PAD_EVENT_HZ, hz)
+        return ENGINE_BALANCE * self.feel_mg * (floor + self.slope * level) * ss.felt_ratio(ss.PAD_EVENT_HZ, hz)
 
     def amplitude(self, mode, hz, mg):
         """(the per-actuator amplitude that delivers `mg` at the body at `hz` in `mode`, soft-capped at its limit; whether the cap held it)."""

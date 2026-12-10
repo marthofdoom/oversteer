@@ -722,6 +722,19 @@ class HdMapper:
         self._carriers[key] = min(kept)[1] if kept else RESONANCE[0]
         return self._carriers[key]
 
+    def _event_hz(self):
+        """The tone a strong event plays: RESONANCE[0], or with the engine law the frequency in STRONG_HZ where the strongest way of playing delivers the most mg per unit of amplitude (the seated
+        sweep, 2026-12-09: 178 Hz delivers 3.3 times the mg of 160 Hz, 300 against 90). At 160 Hz an event cannot be felt more than the engine, which the law puts on that peak: its capacity there is
+        0.9 mm/s against the engine's 0.9. Kept per law."""
+        law = self.law
+        if law is None or not law.usable:
+            return RESONANCE[0]
+        if getattr(self, '_event_key', None) is not law:
+            grid = [STRONG_HZ[0] * (STRONG_HZ[1] / STRONG_HZ[0]) ** (i / 48.0) for i in range(49)]
+            self._event_tone = max(grid, key=lambda hz: (round(law.best_gain(hz), 3), -abs(math.log(hz / RESONANCE[0]))))
+            self._event_key = law
+        return self._event_tone
+
     def reset_weak(self):
         """The weak events' state to rest: the room each actuator's engine has yielded to them (`_weak_room`, with the event's own amplitude the last pass: how fast it may rise) and the tone state (`_wk`)."""
         self._weak_room, self._weak_ev, self._weak_new, self._weak_last = [0.0, 0.0], [0.0, 0.0], False, None
@@ -917,7 +930,8 @@ class HdMapper:
                 """The high channel of (left, right) at pulse `level`: (Hz, amplitude) or None each."""
                 level *= scale * tshare
                 if strong_w > 0.0:
-                    hz, a = RESONANCE[0], self._felt(RESONANCE[0], level, fade=tshare)
+                    hz = self._event_hz()
+                    a = self._felt(hz, level, fade=tshare)
                     if carrier is not None:
                         pos = math.log2(carrier / STRONG_HZ[0])
                         lv = self._felt(carrier, level, fade=tshare)

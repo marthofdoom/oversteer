@@ -236,8 +236,8 @@ def test_equal_intended_level_feels_the_same_at_every_pitch():
     # the body's mg grows with the tone's frequency (felt_ratio): the velocity a / 2 pi f is the same
     felt = [ss.seat_felt(law_.wanted_mg(0.2, hz), hz) for hz in (130.0, 150.0, 178.0)]
     assert felt[0] == pytest.approx(felt[1]) == pytest.approx(felt[2])
-    # and it is the pad's: 1 + slope x thresholds at the pad's own frequency
-    assert felt[0] == pytest.approx(ss.seat_felt(10.0 * (1.0 + 4.6 * 0.2) * 1.0, ss.PAD_EVENT_HZ), rel=1e-6)
+    # and it is the pad's: 1 + slope x thresholds at the pad's own frequency, ENGINE_BALANCE of it (the engine's strength against the events')
+    assert felt[0] == pytest.approx(eng.ENGINE_BALANCE * ss.seat_felt(10.0 * (1.0 + 4.6 * 0.2) * 1.0, ss.PAD_EVENT_HZ), rel=1e-6)
     assert law_.wanted_mg(0.4, 160.0) > law_.wanted_mg(0.2, 160.0)                           # more load, more level
 
 
@@ -281,12 +281,13 @@ def test_the_engine_is_on_both_actuators_with_the_same_tone_while_no_event_plays
 
 def test_a_strong_event_the_left_can_make_up_plays_on_the_left_high_channel_at_the_amplitude_both_gave_and_the_engine_keeps_its_channel():
     m = mapper(NEAR)
+    ev = m._event_hz()                                                                 # (the tone an event plays: the strongest of the law's response)
     base = m.bands(parts(7000.0), 0.0, 'full')[1]
     event = dict(parts(7000.0), spin=0.5, v_spinning=0.0)
-    felt = m._felt(hd.RESONANCE[0], 0.5) * m.law.gain('both', 160.0)                  # the event's mg at the body (both actuators at its amplitude)
+    felt = m._felt(ev, 0.5) * m.law.gain('both', ev)                  # the event's mg at the body (both actuators at its amplitude)
     left, right = _steady(m, event)
-    assert left[2] == hd.RESONANCE[0] and right[3] == 0.0                              # on the left's high channel; the right adds nothing (the left reaches it)
-    want = min(felt / m.law.gain('left', 160.0), m.law.cap('left', 160.0))
+    assert left[2] == ev and right[3] == 0.0                              # on the left's high channel; the right adds nothing (the left reaches it)
+    want = min(felt / m.law.gain('left', ev), m.law.cap('left', ev))
     assert left[3] == pytest.approx(min(want, hd.AMP_CEILING - left[1])) and left[3] >= 0.85 * want      # the event plays within the room the engine's felt floor leaves
     assert left[0] == right[0] == base[0]                                              # the engine keeps its tone and its (low) channel
     assert left[1] + left[3] <= hd.AMP_CEILING + 1e-9 and right[1] + right[3] <= hd.AMP_CEILING + 1e-9      # the two channels together stay under the ceiling
@@ -294,15 +295,16 @@ def test_a_strong_event_the_left_can_make_up_plays_on_the_left_high_channel_at_t
 
 
 def test_a_strong_event_the_left_cannot_make_up_gets_the_rest_from_the_right_as_power_and_the_felt_level_is_kept():
-    m = mapper()                                                                      # the left is about half of both: 2.3 x the event's amplitude is over its ceiling
+    m = mapper()
+    ev = m._event_hz()                                                                 # the left is about half of both: 2.3 x the event's amplitude is over its ceiling
     event = dict(parts(7000.0), spin=0.8, v_spinning=0.0)
-    felt = m._felt(hd.RESONANCE[0], 0.8) * m.law.gain('both', 160.0)
+    felt = m._felt(ev, 0.8) * m.law.gain('both', ev)
     left, right = _steady(m, event)
-    gl, gr = m.law.gain('left', 160.0), m.law.gain('right', 160.0)
-    assert left[3] == pytest.approx(min(hd.AMP_CEILING - left[1], m.law.cap('left', 160.0)))     # the left at its limit, or at the room the engine's felt floor leaves
+    gl, gr = m.law.gain('left', ev), m.law.gain('right', ev)
+    assert left[3] == pytest.approx(min(hd.AMP_CEILING - left[1], m.law.cap('left', ev)))     # the left at its limit, or at the room the engine's felt floor leaves
     assert math.hypot(gl * left[3], gr * right[3]) >= 0.85 * felt                      # and the right the rest: the felt level is near the old chain's
     assert left[1] >= hd.ENGINE_KEEP * m.bands(parts(7000.0), 0.0, 'full')[0][1] - 1e-9 and right[1] > 0.0       # (the engine stays felt on both)
-    assert right[2] == hd.RESONANCE[0] and left[1] + left[3] <= hd.AMP_CEILING + 1e-9 and right[1] + right[3] <= hd.AMP_CEILING + 1e-9
+    assert right[2] == ev and left[1] + left[3] <= hd.AMP_CEILING + 1e-9 and right[1] + right[3] <= hd.AMP_CEILING + 1e-9
 
 
 def test_an_event_starts_at_once_on_its_first_pass_even_where_the_random_gate_would_be_off():
@@ -614,7 +616,7 @@ def test_the_process_merges_and_scales_sides_and_builds_the_law_from_a_calibrati
     heat = hot.heat
     sp.clamp_side(hot, (150.0, 0.6, 320.0, 0.8))
     assert hot.heat == heat                                                            # (clamping accounts nothing: what is sent is accounted)
-    assert ss.EVENT_ANCHOR_HZ is None                                                  # (the events' anchor is the engine's own playing frequency until a later change)
+    assert ss.EVENT_ANCHOR_HZ == ss.PAD_EVENT_HZ                                       # (the events' anchor is the constant reference the engine law levels in: an event keeps its proportion at every rpm)
     item = {'conditions': {'feel_mg': 10.0}, 'sweep_response_amp': 0.9,
             'sweep_sides': {mode: {'response': [[hz, g * 0.9, 'acc'] for hz, g in table]} for mode, table in RESPONSES.items()}}
     law_ = sp.engine_law(item)
@@ -904,3 +906,9 @@ def test_the_engine_plays_the_left_alone_where_both_partly_cancel_and_both_is_ne
     m = mapper(responses)
     left_out, right_out = m.bands(parts(2000.0, engine=0.9, cylinders=4, hz_fire=126.0, order=1.0), 0.0, 'full')
     assert m.law.mode_at(left_out[0]) == 'left' and left_out[1] > 0.0 and (right_out is None or right_out[1] == 0.0)     # (the engine on the left alone, the right free)
+
+
+def test_a_strong_event_plays_where_the_switch_delivers_the_most_not_on_a_fixed_160_hz():
+    m = mapper()
+    assert m._event_hz() == pytest.approx(max((hz for hz, _g in BOTH), key=lambda hz: m.law.best_gain(hz)), rel=0.02)
+    assert hd.HdMapper(compensate=True)._event_hz() == hd.RESONANCE[0]                  # (without the law: the fixed resonance)

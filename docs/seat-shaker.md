@@ -232,8 +232,9 @@ data every strong event) the event takes both low bands and the engine is muted 
 only) plays on both actuators' high band and leaves the engine on both. With the law each actuator has its own `DutyGuard` (`HD_SIDE_DUTY`, a mean square of 0.5, the borrowed 50 %
 duty figure of vibration motors: nothing is published for these actuators and this is a choice; the old chain has none, as before): a side is held under its guard's
 ceiling first, what a pad's guard could not make up (`take_load`) goes on the right and is held again, and each guard accounts what was really sent (after the sag
-watch's backing off and the onset hold). The Switch's watch reads the two sides merged (`seat_shaker_process.merge_sides`). The events' level is still anchored at the
-engine's own playing frequency (`seat_shaker.EVENT_ANCHOR_HZ` None; a number there is a one-line switch to a fixed anchor, a later change).
+watch's backing off and the onset hold). The Switch's watch reads the two sides merged (`seat_shaker_process.merge_sides`). The events' level is anchored at the constant
+reference the engine law levels the Switch's engine in (`seat_shaker.EVENT_ANCHOR_HZ` = `PAD_EVENT_HZ`, felt units at 33 Hz at every rpm); anchored at the engine's own playing
+frequency (None) an event grew relatively weaker the higher the rpm, as the law plays the engine at one felt level at all of them.
 
 **Where it is checked.** `scripts/seat-shaker-check.py --engine-sweep` (a synthetic engine) and `--engine-bands CAPTURE` (the engine's mm/s at the body per rpm band
 of a drive, pad and Switch, before and after, at the calibrated crossover; the Switch by the seated sweep, not a phone reading), and `scripts/seat-shaker-calibrate.py

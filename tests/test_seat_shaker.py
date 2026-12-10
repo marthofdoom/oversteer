@@ -392,7 +392,7 @@ def test_the_pads_event_levels_rise_from_zero_at_the_peak_and_are_clear_by_1_5_u
     synth = ss.Synth()
     synth.update(frame(rpm=3000.0, speed=30.0, tyre_slip_angle=(0.3, 0.3, 0.1, 0.1)))
     assert synth.traction['slide'] >= ss.SLIP_BEND
-    plain = ss.power_amplitude(synth.power['slide'], synth.power['rated']) * ss.felt_ratio(ss.engine_play_hz(synth.target['hz']), ss.SWITCH_EVENT_HZ)
+    plain = ss.power_amplitude(synth.power['slide'], synth.power['rated']) * ss.felt_ratio(ss.EVENT_ANCHOR_HZ or ss.engine_play_hz(synth.target["hz"]), ss.SWITCH_EVENT_HZ)
     assert abs(synth.target['slide'] - min(plain, 1.0) * 0.7) < 1e-12
     assert ss.TRACTION_HZ['slide'] == 65.0
 
