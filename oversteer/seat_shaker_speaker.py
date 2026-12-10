@@ -57,6 +57,8 @@ REST_HD = HOLD_S                                    # s of rest after a Switch-o
 REST_PAD = 1.15                                     # x the run: the rest after a trial that drives the pad (the 50 % duty rule with a margin)
 SETTLE_S = 0.12                                     # s into a segment its reading starts (the actuators ring for about 0.1 s; the phone's alignment is good to some ms)
 TAIL_S = 0.03                                       # s before a segment's end its reading stops
+SPIN_OCTAVE = 0.2                                   # the share of the strongest line's power from which the line an octave under it is taken as the motor's spin
+STEADY_ERM = 0.33                                   # s: a motor's steady reading is the END of its segment only (its rise to 63 % takes up to 0.36 s on the jug: an earlier window reads it still rising)
 SETTLE_ERM = 0.6                                    # s into a motor's segment its steady reading starts (rise about 0.13 s seated, the pitch slower)
 LEAD_S = run.REST_S                                 # s of rest at the start of each block (the phone's noise)
 END_S = 1.5                                         # s of rest at the end of each block
@@ -557,6 +559,11 @@ def edges(stream, t_on, t_off, steady, noise, lead=0.1, after=0.6):
     return out
 
 
+def _alias(hz, rate):
+    """The frequency a line at `hz` is read at on a sensor of `rate` (folded into 0 .. rate / 2)."""
+    return abs(hz - rate * round(hz / rate))
+
+
 def spin(stream, t0, t1, band=ERM_BAND, refine=True):
     """A motor's spin in a window: (its frequency in Hz: the strongest line of the three axes' summed spectrum in `band`, refined by a fit; that line's level;
     the whole high-passed level), m/s2; (None, None, level) where the window is too short or holds no line."""
@@ -574,6 +581,10 @@ def spin(stream, t0, t1, band=ERM_BAND, refine=True):
     if not inside.any() or power[inside].max() <= 0.0:
         return None, None, whole
     hz = float(freq[inside][int(np.argmax(power[inside]))])
+    # (the turning itself, not its second harmonic: where the line an octave under the strongest is in the band and holds SPIN_OCTAVE of its power, that is the spin)
+    under = inside & (np.abs(freq - 0.5 * hz) <= 1.5)
+    if under.any() and power[under].max() >= SPIN_OCTAVE * power[inside].max():
+        hz = float(freq[under][int(np.argmax(power[under]))])
     if not refine:                                       # (the pitch track: the spectrum's peak is enough, to about a tenth of a bin)
         return hz, None, whole
     got = fit_lines(stream, t0, [(t0, t1)], [(hz, [1.0])], search=0.04)
@@ -655,7 +666,8 @@ def read_trial(stream, trial, played, noise, shift=0.0, rate=None):
                           superpose=level(both - total) / max(level(both), level(total), 1e-9), low=_c3(low), high=_c3(high), both=_c3(both))
         else:
             products = [f for f in (abs(f2 - f1), abs(2 * f1 - f2), abs(2 * f2 - f1), f1 + f2, 2 * f1, 2 * f2)
-                        if f > 12.0 and not refused(f, rate) and min(abs(f - f1), abs(f - f2)) > 6.0]
+                        if f > 12.0 and not refused(f, rate) and min(abs(_alias(f, rate) - _alias(g, rate)) for g in (f1, f2)) > 6.0]
+            # (apart from the tones AS THE PHONE READS THEM: a product over half the rate folds down, and one that folds onto a tone would read the tone's level)
             products = sorted(set(round(f, 2) for f in products))
             got = fit_lines(stream, on[0], spans, [(f1, [1.0, 1.0, 0.0]), (f2, [0.0, 1.0, 1.0])],
                             free=[(f1, 0), (f1, 1), (f2, 1), (f2, 2)] + [(f, 1) for f in products] + [(f, 0) for f in products])
@@ -708,7 +720,7 @@ def read_trial(stream, trial, played, noise, shift=0.0, rate=None):
         drives = read['drives']
         steady = []
         for j, (t0, t1) in enumerate(zip(on, ends)):
-            hz_spin, line, whole = spin(stream, max(t0 + min(SETTLE_ERM, 0.6 * (t1 - t0)), t1 - 0.45), t1 - TAIL_S)
+            hz_spin, line, whole = spin(stream, max(t0 + min(SETTLE_ERM, 0.6 * (t1 - t0)), t1 - STEADY_ERM), t1 - TAIL_S)
             steady.append({'drive': drives[j], 'hz': hz_spin, 'line_mg': _mg(line), 'mg': None if whole is None else _mg(math.sqrt(max(whole * whole - noise * noise, 0.0)))})
         result.update(motor=read['motor'], drives=list(drives), steady=steady, track=[[t, _mg(w), hz] for t, w, hz in track(stream, on[0] - 0.2, off + 1.0, noise)],
                       t_change=[t - on[0] + 0.2 for t in on[1:] + [off]])

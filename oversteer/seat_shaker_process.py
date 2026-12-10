@@ -312,13 +312,15 @@ class SonicStage:
             else:
                 first = next(iter(self.models.values()), None)
                 gain = next((getattr(pad, 'gain', None) or 1.0 for pid, pad in pads.items() if pid != 'hd'), 1.0)
-                self.system = sonic.System(law if hd_open else None, first, law.feel_mg if hd_open else ss.FEEL_MG / gain)
+                fit = sonic.driver.load_fit() if hd_open else None        # (the Switch's emitters as a speaker suite record measured them, where one was fitted)
+                self.system = sonic.System(law if hd_open else None, first, law.feel_mg if hd_open else ss.FEEL_MG / gain, fit)
                 self.why = None if self.system.usable else "the calibration gives the outputs no range"
             if self.why:
                 self.system = None
                 logging.info("Seat shaker: Sonic target cannot play here (%s): Motor driven plays", self.why)
             else:
-                logging.info("Seat shaker: Sonic target plays (the rig's most %.1f mm/s felt)", self.system.driver.capacity)
+                logging.info("Seat shaker: Sonic target plays (the rig's most %.1f mm/s felt; the Switch's model from %s)", self.system.driver.capacity,
+                             "the speaker suite's fit" if hd_open and fit else "the calibration's sweep")
         goal = 1.0 if wanted == 'sonic' and self.system is not None and key == self.key else 0.0
         step = n / ss.RATE / sonic.SYSTEM_FADE_S
         self.x += min(max(goal - self.x, -step), step)

@@ -1109,7 +1109,14 @@ and its own models of the emitters, the predicted seat against what the limiter 
 2026-12-09: the whole felt level is reproduced within 0.5 dB with a pad; the Switch reproduces a tone 1:1 from about 150 Hz to its
 resonance (-0.6 dB at 150 Hz, -0.2 dB at 180 Hz), -7 dB at 120 Hz, and hardly anything under 100 Hz or over 250 Hz, where the level
 is the pad's and lands at the motor's own 24 to 43 Hz. The models are the stored calibration's (levels; the left/right phase only as
-far as the 'both' sweep implies it) until a speaker suite record is fitted (`SwitchModel(fit=)`).
+far as the 'both' sweep implies it) until a speaker suite record is fitted: `scripts/seat-shaker-calibrate.py --speaker-fit RECORD.npz`
+writes the Switch's model (`seat-shaker-sonic-fit.json` beside the calibration, which is not touched; delete the file to go back):
+each side's level per frequency as a person's (the jug's factors), the two sides adding in POWER where the record's left/right
+phase ran free and by what 'both' measured where it repeated within 25 degrees. The record of 2026-12-09 (jug, 205 trials): the
+phase was locked at 2 of 16 frequencies only, so both sides play nearly everywhere; two tones on one actuator keep their levels
+(x0.95 to 1.19, 10.7 Hz apart and more) but the SAME frequency on both tones of one actuator cancels (60 mg against 167), which
+the driver never does (two tones nearer than 16 Hz are followed as one). With that fit the driver's own prediction is 1:1 from
+120 to 180 Hz (-0.4 dB at 120 Hz) and -18 dB at 80 Hz. The pad's model stays the seated calibration's (a jug moves its levels).
 
 ## The speaker characterization suite (`--speaker`, `--speaker-ab`)
 

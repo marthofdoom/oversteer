@@ -3,7 +3,7 @@
 bursts, band noise) through the driver and its own models of the emitters (the stored calibration, read only), and what the models
 predict the seat does against what the limiter asked, band by band (felt mm/s and dB). Nothing is opened or played.
 
-    scripts/seat-shaker-driver-check.py [--rig both|switch|pad] [--rise S --fall S]
+    scripts/seat-shaker-driver-check.py [--rig both|switch|pad] [--fit FILE|none] [--rise S --fall S]
 
 --rise / --fall: the strong motor's run-up and run-down (s to 63 %; 0: the command's own level, the default).
 The full log goes to ~/.cache/seat-shaker-driver-check/latest.log.
@@ -22,7 +22,7 @@ from oversteer import seat_shaker_cal as cal, seat_shaker_driver as dr, seat_sha
 LOG = os.path.expanduser('~/.cache/seat-shaker-driver-check/latest.log')
 
 
-def models():
+def models(fit=None):
     """(SwitchModel or None, PadModel or None, feel mg) from the stored calibration."""
     devices = (cal.load().get('devices') or {}).values()
     hd = next((i for i in devices if isinstance(i, dict) and i.get('kind') == 'hd'), None)
@@ -31,7 +31,7 @@ def models():
     quiet.propagate = False
     law = sp.engine_law(hd, log=quiet) if hd else None
     pad = dr.PadModel(cal.erm_curves(erm), cal.erm_speeds(erm), sp._weak_hz(erm) or 55.0, sp._cal_gain(erm)) if erm and cal.erm_speeds(erm) else None
-    return (dr.SwitchModel(law) if law else None), pad, (law.feel_mg if law else 100.0 / (sp._cal_gain(erm) if erm else 1.0))
+    return (dr.SwitchModel(law, dr.load_fit(fit) if fit != 'none' else None) if law else None), pad, (law.feel_mg if law else 100.0 / (sp._cal_gain(erm) if erm else 1.0))
 
 
 def run(x, switch, pad, feel, block=5, rise=0.0, fall=0.0):
@@ -69,11 +69,12 @@ def signals(seconds=3.0):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--rig', choices=('both', 'switch', 'pad'), default='both')
+    parser.add_argument('--fit', help="the Switch's model: a --speaker-fit file (default: the stored one beside the calibration where there is one; 'none': the calibration's sweep)")
     parser.add_argument('--rise', type=float, default=0.0)
     parser.add_argument('--fall', type=float, default=0.0)
     args = parser.parse_args()
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
-    switch, pad, feel = models()
+    switch, pad, feel = models(args.fit)
     switch, pad = (switch if args.rig != 'pad' else None), (pad if args.rig != 'switch' else None)
     if switch is None and pad is None:
         sys.exit("no calibrated output to model (the stored calibration has neither a pad's curves nor the Switch's sweep)")

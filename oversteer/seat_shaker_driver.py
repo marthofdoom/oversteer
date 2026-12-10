@@ -573,6 +573,57 @@ def reproduction(target, played, rate=RATE, bands=BANDS):
     return rows
 
 
+FIT_FILE = 'seat-shaker-sonic-fit.json'       # beside the calibration: the Switch's emitter model fitted from a speaker suite record
+FIT_LOCKED = 25.0                            # degrees: the left/right phase repeats within this: the two add as waveforms there (elsewhere in power)
+
+
+def fit_switch(results):
+    """A SwitchModel fit from a speaker suite record's results (seat_shaker_speaker.summarise): {'left', 'right': ((Hz, a person's mg
+    per unit of amplitude), ...), 'cos': ((Hz, cos of the left/right phase), ...), 'high': the high tone's level over the low
+    tone's at the same frequency, 'rows': how many transfer rows}. Left and right are each side's own level at each frequency (the
+    two bands' rows at one frequency as one). The record showed the phase between the sides free-running at most frequencies, so
+    there the two add in POWER (cos 0); where the phase repeated within FIT_LOCKED degrees the cosine is what the measured
+    'both' level implies against the two alone. ValueError where the record has fewer than two usable rows."""
+    rows = {}
+    for r in results.get('transfer') or ():
+        if r.get('left_person') and r.get('right_person') and r.get('amp'):
+            rows.setdefault(round(r['hz']), []).append(r)
+    if len(rows) < 2:
+        raise ValueError("the record has no transfer rows to fit")
+    left, right, cos, ratios = [], [], [], []
+    for hz in sorted(rows):
+        group = rows[hz]
+        f = sum(r['hz'] for r in group) / len(group)
+        a, b = (sum(r[k] / r['amp'] for r in group) / len(group) for k in ('left_person', 'right_person'))
+        left.append((f, a))
+        right.append((f, b))
+        locked = [r for r in group if r.get('both_person') and r.get('phase_spread') is not None and r['phase_spread'] <= FIT_LOCKED]
+        c = sum((((r['both_person'] / r['amp']) ** 2 - a * a - b * b) / (2.0 * a * b)) for r in locked) / len(locked) if locked else 0.0
+        cos.append((f, min(max(c, -1.0), 1.0)))
+        by_band = {r['band']: r['left_person'] + r['right_person'] for r in group}
+        if len(by_band) == 2 and by_band['low'] > 0.0:
+            ratios.append(by_band['high'] / by_band['low'])
+    return {'left': left, 'right': right, 'cos': cos, 'high': sorted(ratios)[len(ratios) // 2] if ratios else 1.0, 'rows': len(rows)}
+
+
+def fit_path():
+    import os
+    from . import seat_shaker_cal
+    return os.path.join(os.path.dirname(seat_shaker_cal.path()), FIT_FILE)
+
+
+def load_fit(path=None):
+    """The stored fit (fit_switch's, written by `--speaker-fit RECORD`), or None where there is none or it does not read."""
+    import json
+    try:
+        with open(path or fit_path()) as f:
+            fit = json.load(f)
+        ok = all(len(fit[k]) >= 2 and all(len(row) == 2 for row in fit[k]) for k in ('left', 'right', 'cos'))
+        return fit if ok else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def pad_model(pad):
     """The PadModel of an open pad (anything with `curves` and `speeds` as seat_shaker_cal gives them); None where it was not
     calibrated. Its `gain` is what the curves are times the seat's mg (a seated calibration's: 10), its `weak_hz` the weak motor's speed."""

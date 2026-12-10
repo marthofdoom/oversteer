@@ -369,3 +369,34 @@ def test_the_loop_crossfades_to_sonic_target_and_every_set_stays_in_range(monkey
 def test_the_loop_stays_motor_driven_where_the_switch_has_no_calibration(monkeypatch):
     out, rows = _loop(monkeypatch, 'sonic', None)
     assert all(x == 0.0 for x, _side in rows) and out.sets and any(left is not None and left[1] > 0.0 for left, _right, _now in out.sets)
+
+
+# -- the Switch's model from a speaker suite record --
+
+def test_the_fit_takes_each_sides_level_and_adds_them_in_power_where_the_phase_runs_free(tmp_path):
+    import json
+    rows = [dict(band=band, hz=hz, amp=0.9, left_person=90.0 * g, right_person=45.0 * g, both_person=both * g, phase_spread=spread)
+            for hz, g, both, spread in ((100.0, 0.2, 110.0, 80.0), (140.0, 0.5, 60.0, 10.0), (176.0, 2.0, 100.0, 70.0), (250.0, 0.2, 99.0, 90.0)) for band in ('low', 'high')]
+    fit = dr.fit_switch({'transfer': rows})
+    assert fit['rows'] == 4 and fit['high'] == pytest.approx(1.0) and dict(fit['left'])[176.0] == pytest.approx(200.0)
+    cos = dict(fit['cos'])
+    assert cos[100.0] == 0.0 and cos[176.0] == 0.0                             # free-running: power
+    assert cos[140.0] == pytest.approx((60.0 ** 2 - 90.0 ** 2 - 45.0 ** 2) / (2 * 90.0 * 45.0))        # locked: what 'both' measured
+    model = dr.SwitchModel(Law(), fit)
+    assert model.delivered(176.0, (1.0, 1.0)) == pytest.approx(math.hypot(200.0, 100.0)) and model.best(176.0) == 'both'
+    assert model.best(140.0) == 'left' and model.delivered(140.0, (1.0, 0.0)) == pytest.approx(50.0)   # where they cancel the stronger side alone
+    path = str(tmp_path / dr.FIT_FILE)
+    with open(path, 'w') as f:
+        json.dump(fit, f)
+    assert dr.load_fit(path)['left'][0] == [100.0, pytest.approx(20.0)] and dr.load_fit(str(tmp_path / 'none.json')) is None
+    with pytest.raises(ValueError):
+        dr.fit_switch({'transfer': rows[:1]})
+
+
+def test_two_tones_of_one_actuator_are_never_at_one_frequency():
+    # (the speaker record: the same frequency on both tones of one actuator cancels, 60 mg against 167; 10.7 Hz apart they add as they should)
+    switch, _pad = rig(pad=False)
+    _t, _p, passes, _d = play(tone(170.0, 0.3) + tone(178.0, 0.3), switch, None)
+    for p in passes[100:]:
+        active = [hz for hz, asked in p['tones'] if hz > 0.0 and asked > 0.0]
+        assert len(active) < 2 or abs(active[0] - active[1]) >= 0.5 * dr.TONE_APART

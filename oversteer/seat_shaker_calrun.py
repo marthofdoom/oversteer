@@ -3459,6 +3459,8 @@ def _main(argv=None, tools=None):
     parser.add_argument('--speaker-ab', nargs=2, metavar=('A', 'B'), help="two builds or settings compared on the phone, interleaved A, B, A, B: each is TREE[@key=value,...] (a source tree, '.' this one, "
                         "and settings beyond the app's), played on --capture PATH [--start S] [--seconds N] through that build's own shaker process; nothing stored")
     parser.add_argument('--speaker-plan', action='store_true', help="print the speaker suite's plan and stop: nothing is opened or played")
+    parser.add_argument('--speaker-fit', metavar='RECORD', help="fit Sonic target's model of the Switch's emitters from a speaker suite record (levels as a person's) and write it beside the calibration; nothing played")
+    parser.add_argument('--speaker-fit-out', metavar='FILE', help="where --speaker-fit writes (default: seat-shaker-sonic-fit.json beside the calibration)")
     parser.add_argument('--speaker-fit-norm', nargs=2, metavar=('SEATED_NPZ', 'JUG_NPZ'), help="fit the jug-to-person factors again from two --replay records of the same stretch; nothing played or stored")
     parser.add_argument('--speaker-sections', metavar='LIST', help="only these sections of the suite, comma separated (transfer, linearity, twotone, detune, padsum, erm)")
     parser.add_argument('--speaker-repeats', type=int, metavar='N', help="how often every condition is played (default: 2 or 3 by section)")
@@ -3467,7 +3469,7 @@ def _main(argv=None, tools=None):
     parser.add_argument('--speaker-load', choices=('jug', 'seated', 'empty'), default='jug', help="what is on the seat (default jug: readings are also given as a person's by the fitted "
                         "jug-to-person factors; seated and empty: as read)")
     args = parser.parse_args(argv)
-    speaker_run = bool(args.speaker or args.speaker_ab or args.speaker_plan or args.speaker_fit_norm)
+    speaker_run = bool(args.speaker or args.speaker_ab or args.speaker_plan or args.speaker_fit_norm or args.speaker_fit)
     if args.engine_share is not None and args.replay is None:
         parser.error('--engine-share goes with --replay (it is the Switch engine\'s cap for the stretch played)')
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
@@ -3492,6 +3494,23 @@ def _main(argv=None, tools=None):
                             or args.replay is not None and not args.speaker_ab):
             out("The speaker suite is a pass of its own: leave out the other passes' options (--capture, --start and --seconds go with --speaker-ab).")
             return 2
+        if args.speaker_fit:
+            import json
+            from . import seat_shaker_speaker, seat_shaker_driver
+            try:
+                _plan, results, _readings = seat_shaker_speaker.reanalyse(args.speaker_fit, detail, detail)
+                fit = seat_shaker_driver.fit_switch(results)
+                fit['source'] = os.path.basename(args.speaker_fit)
+                dest = args.speaker_fit_out or seat_shaker_driver.fit_path()
+                with open(dest, 'w') as f:
+                    json.dump(fit, f)
+            except (OSError, ValueError, KeyError, RuntimeError) as e:
+                out("Stopped: {}.".format(e))
+                return 1
+            out("Sonic target's model of the Switch from {}: {} frequencies, {:.0f} to {:.0f} Hz, the sides add as waveforms at {} of them (in power elsewhere), "
+                "high tone x{:.2f}; written to {} (the calibration is not touched; delete the file to go back to the calibration's sweep)".format(
+                    fit['source'], fit['rows'], fit['left'][0][0], fit['left'][-1][0], sum(1 for _hz, c in fit['cos'] if c), fit['high'], dest))
+            return 0
         if args.speaker_fit_norm:
             from . import seat_shaker_speaker
             out("Jug to person, from {} (seated) and {} (jug):".format(*args.speaker_fit_norm))
