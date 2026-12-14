@@ -670,6 +670,12 @@ class RackForce:
     wheel_damping = None                 # FS per wheel deg/s: the wheel's own damping (ffb_dyn_wheel's), set by the engine; None: no budget
     PASSIVITY_SHARE = 0.5
     STEER_LAG_S = 0.0                    # s: the game's steer channel behind the wheel (part of the loop's delay T; 0: not measured)
+    # The angles the split and the budget work on are the wheel's measured position (`wheel_pos`, set by the engine where the position
+    # check holds: the driver's own frame, full resolution), read STEER_LAG_S back, where the game read it: FH6's steer channel has 255
+    # steps (3.5 wheel degrees each on 900), and a mirror or a rate of it steps the force (a detent of +-k 1.8 deg, a one-step limit cycle).
+    # The steer channel stands in where the position can't be read (its rate over two samples), and it alone tells the lock.
+    wheel_pos = None                     # f(age s) -> the wheel's measured position (wheel degrees) `age` ago, or None
+    LOCK_FADE = 0.07                     # |steer| over which the tangent fades out to the lock (LOCK_STEER): no step of k there
     INTERVAL_S = 1.0 / 60.0              # s: the sample interval until measured
     wheel_range = None                   # degrees: the wheel's range. Set, the split is worked out in the wheel's own
                                          # position frame (steer x range / 2, what the driver's target is in); None: in
@@ -742,7 +748,7 @@ class RackForce:
         self._engine_at = None
         self._spring = ffb_spring.DriverSpring()
         self._spring_at = None
-        self._angles = None                              # (theta, lagged, slow, rate, column, torque): _track_angle
+        self._angles = None                              # (theta, lagged, slow, rate, column, torque, alpha, theta_prev, gap): _track_angle
         self._pb_sample, self._pb_at, self._interval = None, None, self.INTERVAL_S    # (the sample interval, measured)
         self.pb_cut = 0.0                                # FS per degree: the stiffness the budget took out of ext_force last (diagnostic)
         self._now = 0.0
@@ -1045,7 +1051,7 @@ class RackForce:
             return self.ALIGN_K0
         return min(max(-s[5] / s[3], self.ALIGN_K_RANGE[0]), self.ALIGN_K_RANGE[1])
 
-    def align(self, sample, column_at=None):
+    def align(self, sample, column_at=None, alpha_at=None):
         """The aligning split at this sample: a dict of theta_a_deg (the steering wheel angle where the front tyres'
         slip angle would be zero, left positive, in degrees of steering wheel with the car's road-wheel lock
         (`lock`, learnt; ALIGN_LOCK until then) and the overall ratio), theta_deg (where the wheel is now, same
@@ -1054,7 +1060,8 @@ class RackForce:
         error, the residual carries the difference), and model (that torque, Nm: the kingpin torque of the rack's
         aligning law (_align_law) through the column ratio and the boost curve); None without steer or slip. The
         default law: the learnt stiffness and the saturating shape, at zero slip K / ratio^2 per radian times the boost
-        curve's centre slope."""
+        curve's centre slope. `column_at`, `alpha_at`: the tangent is read at this column torque and front slip instead (the slow operating
+        point: _track_angle); alpha in the dict is the front slip now."""
         alpha, steer = self._slip(sample), getattr(sample, 'steer', None)
         if alpha is None or steer is None or not math.isfinite(steer):
             return None
@@ -1062,7 +1069,7 @@ class RackForce:
         deg = 180.0 / math.pi
         theta = steer * self.lock * ratio * deg
         theta_a = theta - alpha * ratio * deg
-        kingpin, stiffness = self._align_law(sample, alpha)
+        kingpin, stiffness = self._align_law(sample, alpha, alpha_at)
         column = kingpin / ratio
         source = self.power_steering()
         cls = 0.0 if source == 'off' else self.assist * self.assist_level()
@@ -1082,13 +1089,13 @@ class RackForce:
             model = ffb_carprops.driver_from_column(column, speed, cls, hyd)
             slope = ffb_carprops.driver_slope(column if column_at is None else column_at, speed, cls, hyd)
         k = slope * stiffness / (ratio * ratio) / deg
-        return {'theta_a_deg': theta_a, 'theta_deg': theta, 'k': k, 'model': model, 'column': column}
+        return {'theta_a_deg': theta_a, 'theta_deg': theta, 'k': k, 'model': model, 'column': column, 'alpha': alpha}
 
-    def _align_law(self, sample, alpha):
+    def _align_law(self, sample, alpha, alpha_at=None):
         """(kingpin torque Nm, its tangent stiffness -dT/d(front slip) Nm/rad, never negative) the aligning spring is worked out
-        from: the learnt stiffness on the saturating shape (_sat, _sat_div)."""
+        from: the learnt stiffness on the saturating shape (_sat, _sat_div); the tangent at `alpha_at` where given."""
         stiffness = self.align_stiffness()
-        return -stiffness * self._sat(alpha), stiffness / self._sat_div(alpha)
+        return -stiffness * self._sat(alpha), stiffness / self._sat_div(alpha if alpha_at is None else alpha_at)
 
     def align_ready(self):
         """The split may play: the car's steering ratio and lock are known (learnt or from the table) and the
@@ -1360,11 +1367,19 @@ class RackForce:
                     # is the measured wheel position per expected degree, 1.0 when the mapping is the full range)
                     g = half / max(self.lock * self.ratio * 180.0 / math.pi, 1e-6) * self.wheel_slope
                     theta = min(max(theta * g, -half), half)
-                lagged, slow, rate, col_slow, torque_slow = self._track_angle(sample, theta, split['column'], torque)
+                    seen = self.wheel_pos(self.STEER_LAG_S) if self.wheel_pos is not None else None
+                    fine = seen is not None and math.isfinite(seen)
+                    if fine:
+                        theta = min(max(seen, -half), half)
+                else:
+                    fine = False
+                lagged, slow, rate, col_slow, torque_slow, alpha_slow = self._track_angle(sample, theta, split['column'], torque,
+                                                                                          split['alpha'], fine)
                 # k is the tangent about the slow operating point: the boost curve's and the mapping's slopes read at the column torque and
-                # the rim torque through ALIGN_TARGET_S (read where the wheel swings, the tangent at a swing's ends, where the curve has
-                # flattened, would stand for the whole swing: a swing's stiffness is mostly the tangent where it crosses its centre)
-                at = self.align(sample, column_at=col_slow)
+                # the rim torque through ALIGN_TARGET_S, the law's at the slip through it (read where the wheel swings, the tangent at a
+                # swing's ends, where the curve has flattened, would stand for the whole swing: a swing's stiffness is mostly the tangent
+                # where it crosses its centre)
+                at = self.align(sample, column_at=col_slow, alpha_at=alpha_slow)
                 # the driver's spring is in FS: the model's stiffness at the same scale (the hydraulic top end is in at['k']; the
                 # mapping's slope and the strength are the steering force's own, so k is the played share's tangent)
                 if classic:
@@ -1372,9 +1387,11 @@ class RackForce:
                 else:
                     k_fs = at['k'] * rho * self.hand_slope(torque_slow * rho, x_top) * self.strength / peak / g
                     k_now = split['k'] * rho * self.hand_slope(torque * rho, x_top) * self.strength / peak / g
-                steer = getattr(sample, 'steer', 0.0)
-                if abs(steer) >= self.LOCK_STEER:
-                    k_fs = k_now = 0.0           # at the game's lock the rack is at its stop: no stiffness about it (the lock stop's)
+                steer = abs(getattr(sample, 'steer', 0.0))
+                if steer > self.LOCK_STEER - self.LOCK_FADE:
+                    # at the game's lock the rack is at its stop: no stiffness about it (the lock stop's); faded in over LOCK_FADE before
+                    fade = min(max((self.LOCK_STEER - steer) / self.LOCK_FADE, 0.0), 1.0)
+                    k_fs, k_now = k_fs * fade, k_now * fade
                 k_spring = 0.0
                 if self.align_on:
                     if self._reset_jump(sample):
@@ -1394,6 +1411,8 @@ class RackForce:
                     # the spring points at the slow operating point; its mirror at the angle the force reflects comes off ext_force
                     share -= self._spring.force(slow, lagged, k_play, tau, self.align_k_limit, dt)
                     k_spring = k_eff * self._spring.fade
+                    # (the target goes out now, not the mirror's loop late: the two differ by k x the slow target's change over the loop,
+                    # nothing in steady state, and delayed it took 150-200 uFS per deg/s of the margin at 4-4.5 Hz on the replays)
                     if self.align_writer is not None:
                         self.align_writer(slow, k_play, tau)
                 if budget:
@@ -1421,25 +1440,34 @@ class RackForce:
         """s: how far the force's stiffness lags the steer angle inside the rack (a tyre relaxation it models): none."""
         return 0.0
 
-    def _track_angle(self, sample, theta, column, torque):
-        """(lagged, slow, rate, column_slow, torque_slow), stepped once per sample: the telemetry's wheel angle `theta` (wheel frame) through
+    def _track_angle(self, sample, theta, column, torque, alpha, fine=True):
+        """(lagged, slow, rate, column_slow, torque_slow, alpha_slow), stepped once per sample: the wheel angle `theta` (wheel frame) through
         the rack's own lag (_op_lag_s: the angle the force reflects now) and through ALIGN_TARGET_S (the slow operating point: the spring's
-        target), its rate (deg/s over the last sample interval, 0 after a gap), and the column and rim torques through ALIGN_TARGET_S (where
-        the spring's stiffness is read). A first sample or a gap over 0.1 s starts them where they are. Measures the interval too."""
+        target), its rate (deg/s; 0 after a gap), and the column and rim torques and the front slip through ALIGN_TARGET_S (where the
+        spring's stiffness is read). `fine`: the angle is the measured position, its rate is over the last interval; else the steer
+        channel's, over the last two (a step of its resolution is not a speed). A gap is floored at half the interval. A first sample or a
+        gap over 0.1 s starts them where they are. Measures the interval too (the first gap seeds it)."""
         if sample is not self._pb_sample:
             last, self._pb_sample, self._pb_at = self._pb_at, sample, self._now
             gap = self._now - last if last is not None else None
             st = self._angles
             if st is None or gap is None or not 0.0 < gap <= 0.1:
-                self._angles = (theta, theta, theta, 0.0, column, torque)
+                self._angles = (theta, theta, theta, 0.0, column, torque, alpha, theta, None)
             else:
+                if st[8] is None and self._interval == self.INTERVAL_S:
+                    self._interval = gap
                 self._interval += 0.05 * (gap - self._interval)
                 tau = self._op_lag_s(sample)
                 a = 1.0 - math.exp(-gap / tau) if tau > 0.0 else 1.0
                 b = 1.0 - math.exp(-gap / self.ALIGN_TARGET_S)
-                self._angles = (theta, st[1] + a * (theta - st[1]), st[2] + b * (theta - st[2]), (theta - st[0]) / gap,
-                                st[4] + b * (column - st[4]), st[5] + b * (torque - st[5]))
-        return self._angles[1:]
+                floor = max(gap, 0.5 * self._interval)
+                if fine or st[8] is None:
+                    rate = (theta - st[0]) / floor
+                else:
+                    rate = (theta - st[7]) / max(gap + st[8], self._interval)
+                self._angles = (theta, st[1] + a * (theta - st[1]), st[2] + b * (theta - st[2]), rate,
+                                st[4] + b * (column - st[4]), st[5] + b * (torque - st[5]), st[6] + b * (alpha - st[6]), st[0], gap)
+        return self._angles[1:7]
 
     def _passivity(self, theta, lagged, rate, k_tel):
         """ext_force's share that keeps the telemetry loop passive (see PASSIVITY_SHARE): of the stiffness `k_tel` (FS per wheel degree)
@@ -2500,7 +2528,7 @@ class ForzaRack(RackForce):
         self._ay_lp = self._fast_lp = self._ay_sample = self._ay_at = None
         self._ay_slip, self._gain_xy, self._gain_xx = False, 0.0, 0.0
         self._rdot_level, self._fy_slip = 0.0, False     # (the yaw acceleration over AY_LEVEL_S; _fast_ay's changes are the slip's: _newton_fy)
-        self._kp_at = None
+        self._kp_at = self._kp_slow = None
         self._lead_fy = None
         self._sa_lp = self._sa_sample = self._sa_value = None     # (the front slip angle through the tyre's relaxation lag: [game time, value], the sample it is for)
         self._impact, self._imp_mode, self._imp_cap = ffb_forza.ImpactGate(ramp=True), ffb_forza.ImpactGate.OK, math.inf
@@ -2760,6 +2788,7 @@ class ForzaRack(RackForce):
         speed = sample.speed
         w = 0.0 if not ffb_forza.finite(speed) else min(max((speed - self.MOVING_OFF) / (self.MOVING_ON - self.MOVING_OFF), 0.0), 1.0)
         self._kp_at = (sample, fy, s, tp, mu, blend, bl, w)          # (the operating point, for the aligning spring's tangent: _align_law)
+        self._kp_track(sample, fy)
         return w * torque + self.low_kp
 
     def _kingpin(self, fy, s, tp, mu, blend, bl):
@@ -2769,14 +2798,31 @@ class ForzaRack(RackForce):
         use = abs(r) / mu if r is not None and mu else None
         return ffb_forza.kingpin(fy, s, tp, mu=mu, use=use, blend=blend)
 
-    def _align_law(self, sample, alpha):
+    def _kp_track(self, sample, fy):
+        """Newton's Fy_f and the lagged front slip through ALIGN_TARGET_S on the game's clock, once per sample: the slow operating point
+        the spring's tangent is read at (_align_law), as the boost curve's slope is read at the slow column torque."""
+        lp, g, sa = self._kp_slow, sample.game_time, self._sa_value
+        if lp is not None and lp[0] is sample:
+            return
+        if sa is None or not (ffb_forza.finite(fy) and ffb_forza.finite(g)):
+            self._kp_slow = None
+            return
+        if lp is None or not 0.0 < g - lp[1] <= 0.1:
+            self._kp_slow = (sample, g, fy, sa)
+            return
+        b = 1.0 - math.exp(-(g - lp[1]) / self.ALIGN_TARGET_S)
+        self._kp_slow = (sample, g, lp[2] + b * (fy - lp[2]), lp[3] + b * (sa - lp[3]))
+
+    def _align_law(self, sample, alpha, alpha_at=None):
         """The aligning spring's (kingpin torque, tangent stiffness) from the law the force is made of, not a fit of it: the fast band of
         Newton's Fy_f is the front slip's (_fast_ay: Fy_f / (m b/L) changes by gain x tanh(lagged slip / SLIP_SCALE)), the slip in rad is
         SLIP_RAD x the game's, and at the wheel's rates the front slip follows the road wheels' angle one to one (the car's own response
         is the yaw's, 110 ms late in the packet and slow), so -dT/dalpha = -(dT/dFy_f) m (b/L) gain sech^2(slip / S) / (S SLIP_RAD),
         dT/dFy_f by a central difference of the kingpin torque (the trail's fade with the grip in use included), times _front's speed
         weight. 0 where the force has no slip term (no slip channel, or its gain not learnt yet): the spring then carries nothing. The
-        torque is the one _front made of this sample (the boost curve's slope is read there)."""
+        torque is the one _front made of this sample (the boost curve's slope is read there). `alpha_at` given: the tangent is read at the
+        slow operating point (Fy_f and the slip through ALIGN_TARGET_S: _kp_track), not where the wheel's swing has the slip now (the
+        tanh's slope at a swing's end would stand for the whole of it)."""
         at = getattr(self, '_kp_at', None)
         if at is None or at[0] is not sample:
             torque = self._front(sample, self.trail, 0.0)
@@ -2787,8 +2833,12 @@ class ForzaRack(RackForce):
         torque = w * self._kingpin(fy, s, tp, mu, blend, bl) + self.low_kp
         if not self._fy_slip or self._gain_xx <= self.SLIP_ALIVE or self._sa_value is None or self.mass <= 0.0:
             return torque, 0.0
+        sa = self._sa_value
+        slow = self._kp_slow if alpha_at is not None else None
+        if slow is not None and slow[0] is sample:
+            fy, sa = slow[2], slow[3]
         gain = min(max(self._gain_xy / self._gain_xx, -2.0 * abs(self.SLIP_GAIN0)), 0.0)
-        x = math.tanh(self._sa_value / self.SLIP_SCALE)
+        x = math.tanh(sa / self.SLIP_SCALE)
         dfy = self.mass * bl * gain * (1.0 - x * x) / (self.SLIP_SCALE * self.SLIP_RAD)
         h = max(1e-3 * abs(fy), 1.0)
         dt_dfy = (self._kingpin(fy + h, s, tp, mu, blend, bl) - self._kingpin(fy - h, s, tp, mu, blend, bl)) / (2.0 * h)
@@ -3316,6 +3366,7 @@ FADE = 0.2                               # s: ours fades in and out over the dri
 REARM = 2.5                              # s after any release before it may take over again (a car change, a refused fit, a real stall, the user)
 SOFT_REARM = 0.1                         # s after a soft release (a gap or a rate dip that lasted SOFT_HOLD, the fit unchanged) before it takes over again
 RAW_FRESH = 0.1                          # s: a raw level whose count has not moved for longer is not the game's now
+POS_KEEP_S = 0.1                         # s of the wheel's measured position kept for the rack (RackForce.wheel_pos: its steer lag back)
 RAW_TWO_EFFECTS = 1.0                    # s: a change of effect id within this: two constant effects, raw unusable
 QUICK_FADE = 0.1                         # s: the last value faded out when the wheel is wanted elsewhere or at quit
 IDLE_POLL = 0.5                          # s: the wait while off or with no wheel (samples still wake it)
@@ -3517,6 +3568,7 @@ class FfbEngine:
         self._limit_cache = None         # (that result, its usable limit)
         self._pos_req = None             # () -> (ABS_X 0..65535, ...) of the physical wheel, or None (ffb_dynamics.FrameCheck)
         self._pos_src = None
+        self._pos_hist = collections.deque()             # (time, measured wheel position): _pos_track
         self._frame = ffb_dynamics.FrameCheck()
         self._frame_range = None
         self._frame_sens = None          # the driver's sensitivity the check was fed under
@@ -4342,7 +4394,7 @@ class FfbEngine:
         model = self.rbr_rack if rbr else self.forza_rack if fz else self.model
         if stage is None or not stage.usable() or self._played_mode not in ('acr', 'rbr', 'forza-rack'):
             model.align_on = False
-            model.wheel_damping = None
+            model.wheel_damping = model.wheel_pos = None
             return
         stage.poll(t)
         if stage.k_limit is not None:
@@ -4360,6 +4412,7 @@ class FfbEngine:
         # (align_ready includes the rack force's own gate: the game's raw force agrees with our sign)
         # (the check is fed whatever the ratio gate says: the slope serves the lock stop as well)
         frame_ok = self._frame_ok(t, sample, stage) if stage.can_align() else False
+        model.wheel_pos = self._pos_track(t, stage) if frame_ok else None
         if stage.can_align() and self.align_note is None and not (model.ratio_known and model.lock_known):
             self.align_note = _("steering lock not learnt yet: the aligning spring is off")
         if self.align_note is None and model._boost < 1.0:
@@ -4387,6 +4440,34 @@ class FfbEngine:
         stage.column(t, model.impedance(), model.wheel_peak, model.rho() ** 2 if relief else model.damping_scale(),
                      not model.classic() and not relief, ffb_carprops.rack_preload() * model.rho(),
                      model.twist_hands(), None if model.classic() else model.rho())
+
+    def _pos_track(self, t, stage):
+        """The wheel's measured position kept for POS_KEEP_S (each pass), and a reader of it for the rack (RackForce.wheel_pos): the position
+        `age` s before this pass, interpolated; None where the history has none that old or a read failed."""
+        hist = self._pos_hist
+        pos, converted = self._wheel_position(t, stage)
+        if pos is None or not converted or (hist and not 0.0 <= t - hist[-1][0] <= 0.1):
+            hist.clear()
+        if pos is not None and converted and not (hist and hist[-1][0] == t):
+            hist.append((t, pos))
+        while len(hist) > 2 and hist[1][0] < t - POS_KEEP_S:
+            hist.popleft()
+        if not hist:
+            return None
+
+        def at(age):
+            want = t - age
+            if want < hist[0][0] - 0.005:
+                return None
+            for i in range(len(hist) - 1, -1, -1):
+                t1, p1 = hist[i]
+                if t1 <= want:
+                    if i + 1 < len(hist):
+                        t2, p2 = hist[i + 1]
+                        return p1 + (p2 - p1) * (want - t1) / (t2 - t1) if t2 > t1 else p2
+                    return p1
+            return hist[0][1]
+        return at
 
     def _align_write(self, theta_a_deg, k_fs, tau_fs):
         """RackForce's spring to the driver (its k already carries the overall steering strength, like the rest of the

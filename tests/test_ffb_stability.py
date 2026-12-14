@@ -47,9 +47,10 @@ class Bicycle:
         self.r += h * (self.a * self.fyf - self.b * self.fyr) / self.iz
 
 
-def released(align=True, budget=True, hold=None, seconds=30.0, release_at=26.0, kick=6.0):
+def released(align=True, budget=True, hold=None, seconds=30.0, release_at=26.0, kick=6.0, measured=True):
     """The wheel under the force: the hands steer a slow weave (the slip gain is learnt), hold the wheel at `kick` degrees left, let go at
-    `release_at`. Returns (times, wheel angle deg) after the release; `hold`: a function of time for the hands (None: the weave)."""
+    `release_at`. Returns (times, wheel angle deg) after the release; `hold`: a function of time for the hands (None: the weave). The
+    packets' steer has FH6's 255 steps; `measured`: the rack reads the wheel's position (RackForce.wheel_pos) as the engine gives it."""
     rack = fe.ForzaRack()
     rack.wheel_peak, rack.wheel_range, rack.wheel_slope = PEAK, RANGE, 1.0
     rack.align_on, rack.align_k_limit = align, K_LIMIT
@@ -75,8 +76,9 @@ def released(align=True, budget=True, hold=None, seconds=30.0, release_at=26.0, 
         car.step(seen(GAME_LAG) / (RANGE / 2.0), h)
         if t >= next_pkt:
             next_pkt += pkt
+            rack.wheel_pos = seen if measured else None
             s = fsample(t, speed=car.v, ay=car.ay, yaw=car.r, cs=0.05, car=CAR,
-                        steer=seen(GAME_LAG) / (RANGE / 2.0), slip_angle=(car.alpha_f / fe.ForzaRack.SLIP_RAD,) * 2 + (0.0, 0.0))
+                        steer=round(seen(GAME_LAG) / (RANGE / 2.0) * 127.0) / 127.0, slip_angle=(car.alpha_f / fe.ForzaRack.SLIP_RAD,) * 2 + (0.0, 0.0))
             rack.feed(t, s, None)
             rack._now = t
             x = rack.force(s)
@@ -105,6 +107,8 @@ def test_a_released_wheel_at_30_ms_settles_and_does_not_ring():
     assert rack.ready and rack._fy_slip
     first, mid, last = band_rms(t, th, 26.1, 27.0), band_rms(t, th, 28.0, 29.0), band_rms(t, th, 29.0, 30.0)
     assert last < 0.05 and last < 0.05 * first and last < mid     # no sustained oscillation: 3 s after the release it has died away
+    # (with the 255-step steer channel as the spring's angle instead of the measured position it was a 0.9-1.2 deg limit cycle, the 8-bit
+    # channel's own)
     assert fault_band(t, th, 28.0, 30.0) < 0.01
 
 
@@ -194,3 +198,16 @@ def test_the_slip_lag_is_the_exact_first_order_step():
     got = rack._lagged_slip(s1, 1.0)
     assert got == pytest.approx(1.0 - math.exp(-dt / tau), rel=1e-9)
     assert got < 0.65                          # (min(dt / tau, 1) took 0.94 of the step)
+
+
+def test_a_step_of_the_steer_channel_is_not_a_speed_the_measured_position_is():
+    # (the budget's rate: the steer channel's over the last two samples, a step of its 255 is spread; the measured position's over one)
+    def rates(fine):
+        rack, out = fe.RackForce(), []
+        for i, theta in enumerate((0.0, 0.0, 3.54, 3.54, 3.54)):
+            rack._now = i / 60.0
+            out.append(rack._track_angle(object(), theta, 0.0, 0.0, 0.0, fine)[2])
+        return out
+    assert rates(True)[2] == pytest.approx(3.54 * 60.0) and rates(True)[3] == 0.0
+    assert rates(False)[2] == pytest.approx(3.54 * 30.0) and rates(False)[3] == pytest.approx(3.54 * 30.0)
+    assert rates(False)[4] == 0.0

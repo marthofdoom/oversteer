@@ -725,6 +725,25 @@ def test_no_wheel_position_means_no_spring(tmp_path):
     engine.stop()
 
 
+def test_the_split_reads_the_wheels_measured_position_steer_lag_back(tmp_path):
+    # (the spring's angles are the wheel's position at full resolution, not the game's steer channel: FH6's has 255 steps)
+    engine, m, t = ready_engine(dyn_wheel(tmp_path))
+    t = feed(engine, t, 5.0)
+    assert m.align_on and m.wheel_pos is not None
+    half = engine._dyn.range / 2.0
+    assert m.wheel_pos(0.0) == pytest.approx(POS.raw / 65535.0 * engine._dyn.range - half)
+    hist = engine._pos_hist
+    t1, p1 = hist[-2]
+    t2, p2 = hist[-1]
+    mid = 0.5 * (t1 + t2)
+    assert m.wheel_pos(t2 - mid) == pytest.approx(0.5 * (p1 + p2))          # interpolated between passes
+    assert m.wheel_pos(1.0) is None                                         # older than it keeps
+    engine.set_position_source(None)
+    feed(engine, t, 1.0)
+    assert m.wheel_pos is None
+    engine.stop()
+
+
 def test_a_range_change_or_a_new_source_resets_the_check(tmp_path):
     path = dyn_wheel(tmp_path)
     engine, m, t = ready_engine(path)
