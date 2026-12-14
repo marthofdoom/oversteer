@@ -2532,7 +2532,7 @@ class ForzaRack(RackForce):
         self._rdot_level, self._fy_slip = 0.0, False     # (the yaw acceleration over AY_LEVEL_S; _fast_ay's changes are the slip's: _newton_fy)
         self._kp_at = self._kp_slow = None
         self._lead_fy = None
-        self._sa_lp = self._sa_sample = self._sa_value = None     # (the front slip angle through the tyre's relaxation lag: [game time, value], the sample it is for)
+        self._sa_value = None                                    # (the mean front slip angle of the last sample as the tyre sees it: _lagged_slip)
         self._impact, self._imp_mode, self._imp_cap = ffb_forza.ImpactGate(ramp=True), ffb_forza.ImpactGate.OK, math.inf
         self._tyre, self._tyre_fy, self._xf, self._xf_at, self._pkt = ffb_forza.SlipLead(), None, 0.0, None, 1.0 / 60.0   # (the tyres' own Fy_f for the impacts, its share played)
         self._fy_last = [0.0, 0.0]                      # (the last good Fy_f of _front and of the lead)
@@ -2692,8 +2692,8 @@ class ForzaRack(RackForce):
         self._imp_mode, self._imp_cap = mode, cap_f
 
     def _tyre_update(self, t, sample):
-        """What the front tyres are doing from their own slip, for the samples the impact gate does not pass: the slip through its relaxation
-        lag (_lagged_slip) on the curve (ffb_forza.SlipLead.curve) at the slope learnt, while the gate says OK, against the Newton Fy_f that is
+        """What the front tyres are doing from their own slip, for the samples the impact gate does not pass: the slip as the tyre sees it
+        (_lagged_slip: FH6's channel carries its relaxation) on the curve (ffb_forza.SlipLead.curve) at the slope learnt, while the gate says OK, against the Newton Fy_f that is
         played (from _fast_ay), within the grip's mu x the static front load. `_xf` is the share of it played: up while the gate holds or
         clips Newton (a contact force, not a tyre's), down when it passes again, each edge over max(sigma / V, two packets on the game's
         clock) (the reading resolves no finer than a packet; above about 24 m/s sigma / V is under one packet and would be a switch)."""
@@ -2847,7 +2847,8 @@ class ForzaRack(RackForce):
         return torque, max(-w * dt_dfy * dfy, 0.0)
 
     def _op_lag_s(self, sample):
-        """The front slip's relaxation lag (_lagged_slip) where the force's changes are the slip's: the stiffness reflects the angle that late."""
+        """The front slip's relaxation lag where the force's changes are the slip's: the stiffness reflects the angle that late. It is in FH6's
+        slip channel as sent (_lagged_slip), not added here, but the force still reflects the wheel's angle sigma / V late."""
         return ffb_forza.relaxation_s(sample.speed) if self._fy_slip and sample is not None else 0.0
 
     def _filter_s(self):
@@ -2961,22 +2962,14 @@ class ForzaRack(RackForce):
         return self.rdot + gain * (kd - self._kd_lag)
 
     def _lagged_slip(self, sample, slip):
-        """The mean front slip angle as the tyre sees it: through its relaxation lag sigma / V (ffb_forza.relaxation_s), once per sample. A slip
-        step shorter than the lag is the car's kinematics, not a tyre force (4.4 m/s: 91 ms; +0.11 rad in one 17 ms packet), and the slip lead
-        would play it as one."""
-        if sample is self._sa_sample:
-            return self._sa_value
-        g = sample.game_time
-        lp = self._sa_lp
-        if lp is None or not ffb_forza.finite(g) or not 0.0 <= g - lp[0] <= 0.1:
-            self._sa_lp = lp = [g, slip]
-        else:
-            # (the exact step of the first-order lag: min(dt / tau, 1) took the whole step at a packet near sigma / V, 17 ms against 18 at
-            # 22 m/s, and the lag was gone)
-            a = 1.0 - math.exp(-(g - lp[0]) / ffb_forza.relaxation_s(sample.speed))
-            self._sa_lp = lp = [g, lp[1] + a * (slip - lp[1])]
-        self._sa_sample, self._sa_value = sample, lp[1]
-        return lp[1]
+        """The mean front slip angle as the tyre sees it: FH6's channel as sent, its relaxation already in it. Decisive (20261210-140114 and
+        -160320, car 323): the game's own force follows the front slip channel at a constant -5 ms (the force first) from 3 to 45 m/s, where
+        a relaxation sigma / V of its own would lag it 73 to 11 ms (the same method finds an injected sigma / V). The channel itself lags the
+        kinematic slip (steer, v_y and yaw rate) by 57 ms at 5 m/s and 38 at 10 on -160320 (sigma 0.4 m: 73, 38), only 17 and 8 on -140114;
+        ACR's tyre slip channel 60 ms at 10 m/s (20261208-212822). A second sigma / V here counted the tyre's lag twice (18 ms at 22 m/s,
+        91 at 4.4)."""
+        self._sa_value = slip
+        return slip
 
     def _fast_ay(self, sample, ay):
         """The lateral acceleration on time. A scan of every value in FH6's packet against its own force: a_y is 170 ms behind, the

@@ -154,19 +154,22 @@ def test_the_assist_is_unchanged_at_full_boost_and_continuous_when_the_engine_st
     assert abs(out[1] - out[0]) < 0.1 * abs(out[0]) and abs(out[2] - out[1]) < 0.1 * abs(out[0])
 
 
-def test_a_one_packet_slip_step_at_low_speed_is_not_a_tyre_force():
+def test_the_slip_lead_reads_fh6s_slip_as_sent():
+    # FH6's front slip channel carries the tyre's relaxation already (its own force follows it at a constant lag from 3 to 45 m/s, and the
+    # channel lags the kinematic slip by about sigma / V: ForzaRack._lagged_slip), so a step of it is the tyre's and is played in that packet
     rack = fe.ForzaRack()
     rack.reset('forza-fh/4259')
     t, dt, out = 0.0, 1.0 / 60.0, []
     for i in range(60):
-        sa = (-0.02, -0.01, -0.1, -0.1) if i < 40 else (0.09, 0.09, -0.1, -0.1)       # FH6 20261105-204107 t+3306.69: +0.11 rad on both fronts in one packet, 4.4 m/s
+        sa = (-0.02, -0.01, -0.1, -0.1) if i < 40 else (0.09, 0.09, -0.1, -0.1)
         s = fsample(t, speed=4.4, ay=0.5, yaw=0.0, dt='awd', slip_angle=sa)
         rack.feed(t, s, None)
-        rack._gain_xx, rack._gain_xy = 0.5, -4.5              # (the lead alive, the car's learnt gain -9 m/s^2 per unit, as the capture's)
+        rack._gain_xx, rack._gain_xy = 0.5, -4.5              # (the lead alive, the car's learnt gain -9 m/s^2 per unit)
         out.append(rack._fast_ay(s, 0.5))
         t += dt
-    jump = abs(out[40] - out[39])
-    assert jump < 0.5                                         # (unlagged the lead moves a_y by gain x the tanh step, about 1.4 m/s^2 here; through the lag about a fifth of it in the first packet)
+    gain = max(-4.5 / 0.5, -2.0 * abs(rack.SLIP_GAIN0))
+    step = gain * (math.tanh(0.09 / rack.SLIP_SCALE) - math.tanh(-0.015 / rack.SLIP_SCALE))
+    assert out[40] - out[39] == pytest.approx(step, rel=0.05)  # (through a second sigma / V, 91 ms here, about a fifth of it)
 
 
 def _yawing(rack, t, dt, n, rate):
