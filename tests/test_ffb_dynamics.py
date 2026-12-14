@@ -731,7 +731,7 @@ def test_the_split_reads_the_wheels_measured_position_steer_lag_back(tmp_path):
     t = feed(engine, t, 5.0)
     assert m.align_on and m.wheel_pos is not None
     half = engine._dyn.range / 2.0
-    assert m.wheel_pos(0.0) == pytest.approx(POS.raw / 65535.0 * engine._dyn.range - half)
+    assert m.wheel_pos(0.0) == pytest.approx(-(POS.raw / 65535.0 * engine._dyn.range - half))    # left positive, as steer
     hist = engine._pos_hist
     t1, p1 = hist[-2]
     t2, p2 = hist[-1]
@@ -741,6 +741,23 @@ def test_the_split_reads_the_wheels_measured_position_steer_lag_back(tmp_path):
     engine.set_position_source(None)
     feed(engine, t, 1.0)
     assert m.wheel_pos is None
+    engine.stop()
+
+
+def test_in_a_held_corner_the_split_sits_on_the_wheel_and_takes_nothing_off(tmp_path):
+    # (end to end through the engine: the measured position in the split's left-positive frame; the target has steer's sign, and with the
+    # wheel where the game has it the mirror nets nothing)
+    engine, m, t = ready_engine(dyn_wheel(tmp_path))
+    t = feed(engine, t, 5.0)
+    assert m.align_on
+    seen, write = [], m.align_writer
+    m.align_writer = lambda th, k, tau: (seen.append((th, k)), write(th, k, tau))
+    t = feed(engine, t, 3.0, steer=0.3)
+    want = 0.3 * engine._dyn.range / 2.0
+    theta, lagged, slow = m._angles[0], m._angles[1], m._angles[2]
+    assert theta == pytest.approx(want, abs=0.1) and slow == pytest.approx(want, abs=0.5)
+    assert seen and seen[-1][0] > 0.0 and seen[-1][0] == pytest.approx(want, abs=0.5)
+    assert abs(m._spring.force(slow, lagged, seen[-1][1], 0.8, m.align_k_limit, 0.0)) < 1e-2 * max(seen[-1][1], 1e-9) + 1e-6
     engine.stop()
 
 

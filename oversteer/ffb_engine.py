@@ -673,7 +673,8 @@ class RackForce:
     # The angles the split and the budget work on are the wheel's measured position (`wheel_pos`, set by the engine where the position
     # check holds: the driver's own frame, full resolution), read STEER_LAG_S back, where the game read it: FH6's steer channel has 255
     # steps (3.5 wheel degrees each on 900), and a mirror or a rate of it steps the force (a detent of +-k 1.8 deg, a one-step limit cycle).
-    # The steer channel stands in where the position can't be read (its rate over two samples), and it alone tells the lock.
+    # The steer channel stands in for the spring's target where the position can't be read (the spring does not play then; the budget is
+    # off: its prediction on the channel's steps is noise), and it alone tells the lock.
     wheel_pos = None                     # f(age s) -> the wheel's measured position (wheel degrees) `age` ago, or None
     LOCK_FADE = 0.07                     # |steer| over which the tangent fades out to the lock (LOCK_STEER): no step of k there
     INTERVAL_S = 1.0 / 60.0              # s: the sample interval until measured
@@ -1415,7 +1416,8 @@ class RackForce:
                     # nothing in steady state, and delayed it took 150-200 uFS per deg/s of the margin at 4-4.5 Hz on the replays)
                     if self.align_writer is not None:
                         self.align_writer(slow, k_play, tau)
-                if budget:
+                if budget and fine:
+                    # (only on the measured position: on the steer channel's steps its prediction is noise, FH6's 255 left the ring as it was)
                     # (the budget plays the stiffness the force has here, never more: taken back beyond it, the force would push away)
                     share += self._passivity(theta, lagged, rate, min(k_fs, k_now) - k_spring)
         share = self._kicked(sample, share, ratio, assist)
@@ -4442,14 +4444,14 @@ class FfbEngine:
                      model.twist_hands(), None if model.classic() else model.rho())
 
     def _pos_track(self, t, stage):
-        """The wheel's measured position kept for POS_KEEP_S (each pass), and a reader of it for the rack (RackForce.wheel_pos): the position
+        """The wheel's measured position kept for POS_KEEP_S (each pass), and a reader of it for the rack (RackForce.wheel_pos, left positive): the position
         `age` s before this pass, interpolated; None where the history has none that old or a read failed."""
         hist = self._pos_hist
         pos, converted = self._wheel_position(t, stage)
         if pos is None or not converted or (hist and not 0.0 <= t - hist[-1][0] <= 0.1):
             hist.clear()
         if pos is not None and converted and not (hist and hist[-1][0] == t):
-            hist.append((t, pos))
+            hist.append((t, -pos))         # (ABS_X grows to the right; the split's angles are left positive, as steer)
         while len(hist) > 2 and hist[1][0] < t - POS_KEEP_S:
             hist.popleft()
         if not hist:
