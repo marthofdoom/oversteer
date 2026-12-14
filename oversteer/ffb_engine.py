@@ -2962,11 +2962,12 @@ class ForzaRack(RackForce):
         return self.rdot + gain * (kd - self._kd_lag)
 
     def _lagged_slip(self, sample, slip):
-        """The mean front slip angle as the tyre sees it: FH6's channel as sent, its relaxation already in it. Measured on 20261210-140114 and
-        -160320 (car 323): the game's own force follows the front slip channel at a constant -5 ms (the force first) from 3 to 45 m/s, where
-        a relaxation sigma / V of its own would lag it 73 to 11 ms; and the channel itself lags the kinematic slip (steer, v_y and yaw rate)
-        by about sigma / V, 57 ms at 5 m/s and 38 at 10 (sigma 0.4 m: 73, 38), as ACR's tyre slip channel does (20261208-212822: 60 ms at
-        10 m/s). A second sigma / V here counted the tyre's lag twice (6 ms at 22 m/s, 91 at 4.4)."""
+        """The mean front slip angle as the tyre sees it: FH6's channel as sent, its relaxation already in it. Decisive (20261210-140114 and
+        -160320, car 323): the game's own force follows the front slip channel at a constant -5 ms (the force first) from 3 to 45 m/s, where
+        a relaxation sigma / V of its own would lag it 73 to 11 ms (the same method finds an injected sigma / V). The channel itself lags the
+        kinematic slip (steer, v_y and yaw rate) by 57 ms at 5 m/s and 38 at 10 on -160320 (sigma 0.4 m: 73, 38), only 17 and 8 on -140114;
+        ACR's tyre slip channel 60 ms at 10 m/s (20261208-212822). A second sigma / V here counted the tyre's lag twice (18 ms at 22 m/s,
+        91 at 4.4)."""
         self._sa_value = slip
         return slip
 

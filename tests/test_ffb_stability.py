@@ -110,7 +110,7 @@ def test_a_released_wheel_at_30_ms_settles_and_does_not_ring():
     # (with the 255-step steer channel as the spring's angle instead of the measured position it was a 0.9-1.2 deg limit cycle, the 8-bit
     # channel's own)
     # (the car sends its relaxed front slip, as FH6 does: ForzaRack._lagged_slip; the 4 Hz band still dies away, halving each second)
-    assert fault_band(t, th, 29.0, 30.0) < 0.02 and fault_band(t, th, 29.0, 30.0) < 0.6 * fault_band(t, th, 28.0, 29.0)
+    assert fault_band(t, th, 29.0, 30.0) < 0.01 and fault_band(t, th, 29.0, 30.0) < 0.6 * fault_band(t, th, 28.0, 29.0)
 
 
 def test_the_same_loop_without_the_spring_or_the_budget_rings_the_fault_reproduced():
