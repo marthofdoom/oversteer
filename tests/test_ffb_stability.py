@@ -24,7 +24,7 @@ PEAK = 3.08
 
 class Bicycle:
     """A linear single-track car (m 1400 kg, Iz = m a b, L = WHEELBASE, b/L of the drivetrain's prior), the front force through the tyre's
-    relaxation lag; left positive."""
+    relaxation lag; left positive. It sends the front slip the force is made of (fyf / cf), relaxed, as FH6's channel is."""
 
     def __init__(self, v=30.0, cf=110000.0, cr=130000.0, lock=0.75, dt_name='rwd'):
         self.v, self.cf, self.cr, self.lock = v, cf, cr, lock
@@ -78,7 +78,7 @@ def released(align=True, budget=True, hold=None, seconds=30.0, release_at=26.0, 
             next_pkt += pkt
             rack.wheel_pos = seen if measured else None
             s = fsample(t, speed=car.v, ay=car.ay, yaw=car.r, cs=0.05, car=CAR,
-                        steer=round(seen(GAME_LAG) / (RANGE / 2.0) * 127.0) / 127.0, slip_angle=(car.alpha_f / fe.ForzaRack.SLIP_RAD,) * 2 + (0.0, 0.0))
+                        steer=round(seen(GAME_LAG) / (RANGE / 2.0) * 127.0) / 127.0, slip_angle=(car.fyf / car.cf / fe.ForzaRack.SLIP_RAD,) * 2 + (0.0, 0.0))
             rack.feed(t, s, None)
             rack._now = t
             x = rack.force(s)
@@ -109,7 +109,8 @@ def test_a_released_wheel_at_30_ms_settles_and_does_not_ring():
     assert last < 0.05 and last < 0.05 * first and last < mid     # no sustained oscillation: 3 s after the release it has died away
     # (with the 255-step steer channel as the spring's angle instead of the measured position it was a 0.9-1.2 deg limit cycle, the 8-bit
     # channel's own)
-    assert fault_band(t, th, 28.0, 30.0) < 0.01
+    # (the car sends its relaxed front slip, as FH6 does: ForzaRack._lagged_slip; the 4 Hz band still dies away, halving each second)
+    assert fault_band(t, th, 29.0, 30.0) < 0.01 and fault_band(t, th, 29.0, 30.0) < 0.6 * fault_band(t, th, 28.0, 29.0)
 
 
 def test_the_same_loop_without_the_spring_or_the_budget_rings_the_fault_reproduced():
@@ -186,18 +187,12 @@ def test_the_yaw_term_is_not_counted_twice_in_the_fast_band():
     assert abs(moved2) > 0.5 * abs(rack2.mass * fz.front_share('rwd') * a * rack2.rdot_tyre)
 
 
-def test_the_slip_lag_is_the_exact_first_order_step():
+def test_fh6s_slip_is_played_without_a_second_relaxation():
+    # (FH6's front slip channel already lags the kinematic slip by sigma / V and its own force follows it with none: ForzaRack._lagged_slip)
     rack = fe.ForzaRack()
     rack.reset(CAR)
-    v = 22.0
-    tau = fz.relaxation_s(v)
-    s0 = fsample(0.0, speed=v, slip_angle=(0.0, 0.0, 0.0, 0.0))
-    assert rack._lagged_slip(s0, 0.0) == 0.0
-    dt = 0.017                                 # a 60/s packet, about sigma / V at 22 m/s
-    s1 = fsample(dt, speed=v)
-    got = rack._lagged_slip(s1, 1.0)
-    assert got == pytest.approx(1.0 - math.exp(-dt / tau), rel=1e-9)
-    assert got < 0.65                          # (min(dt / tau, 1) took 0.94 of the step)
+    for i, (v, slip) in enumerate(((22.0, 0.0), (22.0, 1.0), (4.4, -0.3))):
+        assert rack._lagged_slip(fsample(i * 0.017, speed=v), slip) == slip
 
 
 def test_a_step_of_the_steer_channel_is_not_a_speed_the_measured_position_is():
