@@ -67,4 +67,4 @@ modules:
     sources:
       - type: git
         url: https://github.com/marthofdoom/oversteer.git
-        tag: v0.18.0-rc3
+        tag: v0.18.0

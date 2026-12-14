@@ -1,6 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.18.0 — 2026-12-14
+
+Summary of this release. The detailed notes of everything since 0.18.0-rc3 follow it.
+
+### Steering force (FFB)
+- 1:1 force mode is the default: the torque at your hands is played 1:1 up to a point read from your wheel's calibration, eased into the wheel's limit above it, the same for every car.
+- Forza Horizon answers faster (about 12 ms less lag at the yaw acceleration), and a released wheel no longer oscillates on a straight.
+- Settings the wheel calibration can determine are Auto by default, with the chosen value shown and an "Auto" box to override: soft clip, friction compensation, column damping, and the "1:1 up to" point.
+- The wheel calibration has a gear-backlash step (about 20 s, hands off) that tells a gear-driven wheel from a belt one and sets the gear guard.
+- "Match the car's rotation" for RBR, ACR and Forza Horizon.
+- The car's steering wheel diameter follows its class (rally 350 mm, road 370 mm).
+
+### Seat shaker (off by default)
+- Motor driven (the default) is better: 1:1 engine pitch, engine order, headroom compression, clunks at gear changes, crossfaded modes.
+- New under "Controller system": Sonic target, which makes the waveform a bass shaker would play and has all the controller motors reproduce it together.
+- Calibration is done seated, with a phone running phyphox on the seat.
+
+### Also
+- Data view in Telemetry: browse every run, stage PB history, replay in Live, car totals.
+
+### Details since 0.18.0-rc3
 
 ### Countersteer FFB (steering stability)
 - Forza Horizon: a released wheel no longer oscillates on a straight (4-4.5 Hz, 5-8 deg at 21-41 m/s on a G29). The centring stiffness about where the wheel sits (the tangent of the force against the wheel angle, from the car's own slip law, read at the slow operating point) now goes to the driver's local aligning spring, which acts on the wheel's position in its own ~12 ms loop; the telemetry path (35-50 ms on FH6) keeps the rest, so the steady force is unchanged. The spring now points at the slow operating point (the telemetry's wheel angle over 0.2 s) instead of the zero-slip angle, for every game: it is linear about where the wheel is in a corner too, and a spring the driver does not render leaves the force whole. The spring and the budget work on the wheel's measured position (full resolution, read where the game read it), not the game's steer channel: Forza's has 255 steps, a detent and a small limit cycle of their own. The stiffness fades out over the last of the steering before the lock instead of stepping off there.

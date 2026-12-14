@@ -1,5 +1,5 @@
 project('oversteer',
-  version: '0.18.0-rc3',
+  version: '0.18.0',
   meson_version: '>= 0.56.0'
 )
 

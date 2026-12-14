@@ -58,6 +58,15 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.18.0" date="2026-12-14">
+      <description>
+        <ul>
+          <li>Steering force: 1:1 mode by default, faster Forza Horizon response and no oscillation on a straight, settings chosen automatically from the wheel calibration (with an override), a gear-backlash calibration step, match the car's rotation.</li>
+          <li>Seat shaker: better Motor driven mode, and a Sonic target option under Controller system.</li>
+          <li>Telemetry: a Data view to browse every run, with stage PB history and replay in Live.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.18.0-rc3" date="2026-11-08" type="development">
       <description>
         <ul>
