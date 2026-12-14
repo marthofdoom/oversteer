@@ -239,33 +239,43 @@ def drive(r, t0, seconds, writes, dt=0.005, **kw):
     return t
 
 
+def settled(r, seen, t0, seconds=2.0, **kw):
+    """Fresh samples every 5 ms for `seconds` (the spring's target settles on the slow operating point): the last write."""
+    drive(r, t0, seconds, seen, **kw)
+    return seen[-1]
+
+
 def test_the_spring_is_worked_out_in_the_wheels_own_position_frame():
     r = rack()
     r.align_on = True
     seen = []
     r.align_writer = lambda *a: seen.append(a)
-    s = slip_sample(0.0)
-    car = r.align(s)
-    r.force(s)
-    assert seen[-1][0] == pytest.approx(car['theta_a_deg'])             # no range known: the car's own frame
-    seen.clear()
+    car = r.align(slip_sample(0.0))
+    target, _k, _tau = settled(r, seen, 0.0)
+    assert target == pytest.approx(car['theta_deg'], rel=1e-6)          # no range known: the car's own frame (the operating point)
     r.wheel_range = 900.0
-    r._now = 0.005
-    r.force(s)
+    target, k, tau = settled(r, seen, 2.0)
     g = 450.0 / (r.lock * r.ratio * 180.0 / math.pi)
-    theta_a, k, tau = seen[-1]
-    assert theta_a == pytest.approx(max(-450.0, min(450.0, car['theta_a_deg'] * g)))
+    assert target == pytest.approx(max(-450.0, min(450.0, car['theta_deg'] * g)), rel=1e-4)
+    s = slip_sample(4.0)
     slope = r.rho() * wheel_torque.rim_share_slope(r.rim_torque(s) * r.rho(), 3.5, 1.0, r.top_torque() * r.rho(), r.knee)
-    assert k == pytest.approx(slope * car['k'] / 3.5 / g)
-    # steer 1 at the lock puts the zero-slip angle at the wheel's own steer * range / 2, whatever the car's lock
-    s = slip_sample(0.01, steer=0.5, alpha=0.0)
-    r._now = 0.01
-    r.force(s)
-    assert seen[-1][0] == pytest.approx(0.5 * 450.0)
-    s = slip_sample(0.02, steer=1.0, alpha=-0.2)                       # held to the range
-    r._now = 0.02
-    r.force(s)
-    assert seen[-1][0] == 450.0
+    assert k == pytest.approx(slope * car['k'] / 3.5 / g, rel=1e-4)
+    # the target is the wheel's own steer * range / 2 (once settled), whatever the car's lock or slip
+    assert settled(r, seen, 4.0, steer=0.5, alpha=0.0)[0] == pytest.approx(0.5 * 450.0, rel=1e-4)
+    assert settled(r, seen, 6.0, steer=0.5, alpha=-0.2)[0] == pytest.approx(0.5 * 450.0, rel=1e-4)
+    target, k, _tau = settled(r, seen, 8.0, steer=1.0, alpha=-0.2)    # held to the range, and no stiffness at the game's lock
+    assert target == pytest.approx(450.0, rel=1e-4) and k == 0.0
+
+
+def test_the_target_follows_the_telemetry_slowly_not_the_wheels_fast_motion():
+    r = rack()
+    r.align_on, r.wheel_range = True, 900.0
+    seen = []
+    r.align_writer = lambda *a: seen.append(a)
+    settled(r, seen, 0.0, steer=0.0, alpha=0.0)
+    drive(r, 2.0, r.ALIGN_TARGET_S, seen, steer=0.2, alpha=0.0)       # a step of the telemetry's angle: one time constant later ...
+    half = 0.2 * 450.0
+    assert seen[-1][0] == pytest.approx(half * (1.0 - math.exp(-1.0)), rel=0.05)   # ... 63 % of the way
 
 
 def test_a_measured_wheel_slope_scales_the_target_and_the_stiffness():
@@ -274,16 +284,11 @@ def test_a_measured_wheel_slope_scales_the_target_and_the_stiffness():
     r.wheel_range = 900.0
     seen = []
     r.align_writer = lambda *a: seen.append(a)
-    s = slip_sample(0.0, steer=0.5, alpha=0.0)
-    r._now = 0.0
-    r.force(s)
-    theta_a1, k1, _ = seen[-1]
+    target1, k1, _ = settled(r, seen, 0.0, steer=0.5, alpha=0.0)
     r.wheel_slope = 0.6
-    r._now = 0.005
-    r.force(s)
-    theta_a2, k2, _ = seen[-1]
-    assert theta_a2 == pytest.approx(0.6 * theta_a1)                    # the wheel turns 0.60 of the expected angle
-    assert k2 == pytest.approx(k1 / 0.6)                                # the same torque per (fewer) wheel degrees
+    target2, k2, _ = settled(r, seen, 2.0, steer=0.5, alpha=0.0)
+    assert target2 == pytest.approx(0.6 * target1, rel=1e-4)            # the wheel turns 0.60 of the expected angle
+    assert k2 == pytest.approx(k1 / 0.6, rel=1e-6)                      # the same torque per (fewer) wheel degrees
 
 
 def test_a_reset_writes_k_zero_first_and_comes_back_after_the_hold():

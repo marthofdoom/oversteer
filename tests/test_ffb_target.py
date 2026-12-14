@@ -340,28 +340,45 @@ def test_the_driver_spring_mirror_follows_the_drivers_limits():
     assert ffb_spring.sat(5.0) == 1.0 and ffb_spring.sat(-5.0) == -1.0 and ffb_spring.sat(0.0) == 0.0
 
 
-def test_with_the_split_on_ext_force_plays_the_residual_and_the_writer_gets_the_spring():
+def test_with_the_split_on_the_spring_carries_the_tangent_about_the_operating_point_and_the_sum_is_unchanged():
     rack = rack_for(20.0)
     s = slipping(-300.0, 0.05, 0.3)
     plain = rack.force(s)
     seen = []
-    rack.align_on, rack.align_writer = True, lambda theta_a, k, tau: seen.append((theta_a, k, tau))
+    rack.align_on, rack.align_writer = True, lambda target, k, tau: seen.append((target, k, tau))
     assert rack.force(s) == pytest.approx(plain)                       # the spring is still faded out: all through ext_force
     for _ in range(200):                                               # the fade-in (0.2 s) and the slew
         rack._now += 0.005
         resid = rack.force(s)
     split = rack.align(s)
     k_fs = split['k'] * rack.rho() * wheel_torque.rim_share_slope(rack.rim_torque(s) * rack.rho(), 20.0, 1.0, rack.top_torque() * rack.rho(), rack.knee) / 20.0
-    tau = max(rack.ALIGN_SHARE_MAX * abs(plain) / fe.FULL, rack.ALIGN_TAU_MIN)        # the spring is held to a share of the force now
-    assert seen[-1] == pytest.approx((split['theta_a_deg'], k_fs, tau))
+    tau = min(rack.ALIGN_TAU_CAP, max(rack.ALIGN_SHARE_MAX * abs(plain) / fe.FULL, rack.ALIGN_TAU_MIN,
+                                      min(k_fs, rack.align_k_limit) * rack.ALIGN_LINEAR_DEG))
+    assert seen[-1] == pytest.approx((split['theta_deg'], k_fs, tau))   # toward the operating point: the telemetry's angle
+    # the mirror at the operating point renders nothing once its target has slewed there: ext_force is today's force whole, and the
+    # driver's spring adds k (theta_op - theta_wheel), 0 where the wheel is where the telemetry says
+    assert resid == pytest.approx(plain, rel=1e-9)
     spring = ffb_spring.DriverSpring()
     for _ in range(200):
-        want = spring.force(split['theta_a_deg'], split['theta_deg'], k_fs, tau, rack.align_k_limit, 0.005)
-    assert resid == pytest.approx(plain - fe.FULL * want, rel=1e-6)
-    assert abs(resid) < abs(plain)
+        at_op = spring.force(split['theta_deg'], split['theta_deg'], k_fs, tau, rack.align_k_limit, 0.005)
+    assert at_op == 0.0
+    moved = spring.force(split['theta_deg'], split['theta_deg'] + 2.0, k_fs, tau, rack.align_k_limit, 0.0)
+    assert moved == pytest.approx(-tau * ffb_spring.sat(min(k_fs, rack.align_k_limit) * 2.0 / tau))   # restoring, about the operating point
     rack.align_k_limit = 0.0                                           # a driver that allows no spring: all through ext_force
     rack._now += 0.005
     assert rack.force(s) == pytest.approx(plain)
+
+
+def test_the_spring_takes_no_steady_force_off_ext_force_in_a_corner_or_at_the_centre():
+    for front, alpha, steer in ((-300.0, 0.05, 0.3), (-900.0, 0.12, 0.5), (0.0, 0.0, 0.0), (300.0, -0.05, -0.3)):
+        rack = rack_for(3.5)
+        s = slipping(front, alpha, steer)
+        plain = rack.force(s)
+        rack.align_on, rack.align_writer = True, lambda *a: None
+        for _ in range(300):
+            rack._now += 0.005
+            got = rack.force(s)
+        assert got == pytest.approx(plain, rel=1e-9, abs=1e-9)
 
 
 # -- power steering: detection and the INI keys --

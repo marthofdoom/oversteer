@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Countersteer FFB (steering stability)
+- Forza Horizon: a released wheel no longer oscillates on a straight (4-4.5 Hz, 5-8 deg at 21-41 m/s on a G29). The centring stiffness about where the wheel sits (the tangent of the force against the wheel angle, from the car's own slip law, read at the slow operating point) now goes to the driver's local aligning spring, which acts on the wheel's position in its own ~12 ms loop; the telemetry path (35-50 ms on FH6) keeps the rest, so the steady force is unchanged. The spring now points at the slow operating point (the telemetry's wheel angle over 0.2 s) instead of the zero-slip angle, for every game: it is linear about where the wheel is in a corner too, and a spring the driver does not render leaves the force whole.
+- A passivity budget for the stiffness that stays in the telemetry loop (over the driver's k_limit, or while the spring is held off): above half of the wheel's own calibrated damping over the loop's delay it plays the wheel angle one delay ahead, so it adds no negative damping and nothing changes in steady state.
+- Forza Horizon: the yaw acceleration is no longer counted twice in the fast part of the front force (the front slip's changes are the front force already), and the front slip's relaxation lag steps exactly (at a 60/s packet it had all but vanished).
+
 ### Countersteer FFB (Auto from the calibration)
 - Settings a calibration can determine are Auto by default, shown with their chosen value and an "Auto" box to override (saved profiles move once, `countersteer_schema = 3`: a value still at its old default becomes Auto, a value you set stays).
 - Soft clip: Auto is the knee of the stored torque curve (where its slope falls under 0.7 of the mid-range median, about 90 % on a G29), the point the usable limit is read at. Friction compensation: Auto is half the live friction (the driver's re-identification, else the stored one), never more than 0.8 of the lowest directional breakaway torque. Column damping: Auto adds what the wheel's measured own damping leaves of a real column's 0.17 Nm s/rad at the hands (none on a G29).
