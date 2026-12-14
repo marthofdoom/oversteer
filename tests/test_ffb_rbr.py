@@ -1385,7 +1385,7 @@ def test_a_large_slip_or_a_missing_column_is_not_learnt():
     assert rack._align.s[0] == 0.0
 
 
-def test_the_split_plays_the_models_share_less_what_the_mirror_renders():
+def test_the_split_plays_the_models_share_less_what_the_mirror_renders_nothing_in_steady_state():
     from oversteer import ffb_spring
     rack = table_rack()
     rack.set_level(0.0, level_for(0.2), 100.0)
@@ -1404,7 +1404,9 @@ def test_the_split_plays_the_models_share_less_what_the_mirror_renders():
         want = mirror.force(theta_a, split['theta_deg'], k, tau, rack.align_k_limit, 0.0 if last is None else t - last)
         last = t
         assert got == pytest.approx(plain - fe.FULL * want, abs=1e-6)
-    assert seen[-1][1] > 0.0 and abs(plain - got) > 0.0                      # the spring is carrying part of it
+    # the spring carries the stiffness (k > 0) about the slow operating point: a car held still in a corner has the wheel there, so its
+    # mirror takes nothing off and the share is the model's whole (the stiffness acts on the wheel's motion about it)
+    assert seen[-1][1] > 0.0 and got == pytest.approx(plain, abs=1e-9)
     from oversteer import ffb_carprops as cp
     column = -fe.RbrRack.ALIGN_K0 * rack._sat(rack._slip(s)) / rack.ratio      # (the model's torque, through the played boost curve)
     assert split['model'] == pytest.approx(cp.driver_from_column(column, 20.0, 1.0, True))

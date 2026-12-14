@@ -1246,7 +1246,18 @@ class OutputFilter:
 
     def corner(self):
         """The low-pass corner (Hz)."""
-        return min(max(self.rate / self.FC_RATIO, self.FC_MIN), self.FC_MAX)
+        return self.corner_at(self.rate)
+
+    @classmethod
+    def corner_at(cls, rate):
+        """The low-pass corner (Hz) at a packet rate (packets/s)."""
+        return min(max(rate / cls.FC_RATIO, cls.FC_MIN), cls.FC_MAX)
+
+    @classmethod
+    def delay_s(cls, rate):
+        """The low-pass's group delay at low frequency (s) at a packet rate: the critically damped pair's two time constants
+        (8.5 ms at 60/s). The slew limit adds nothing while it does not bind."""
+        return 2.0 * cls.ZETA_TAU / (2.0 * math.pi * cls.corner_at(rate))
 
     def slew(self, steady=True):
         """The most the output moves per second (ext_force units): the fast limit while the input's last two changes went the same way

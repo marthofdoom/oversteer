@@ -552,8 +552,8 @@ def _sim_slide(rack, fit, theta0, theta_a, speed, cls, x_top, peak, align_on, k_
                scale=None, column_damping=None, rho=1.0, gear=None):
     """A released wheel (steering wheel degrees) at theta0 under the model's restoring torque toward theta_a, through
     the driver's shaping and the fitted wheel. The engine's part sees the state `delay_s` late (the telemetry loop);
-    with align_on the driver's spring (ffb_spring.DriverSpring) renders the engine-subtracted part locally (no delay
-    in its position). `gear`: the driver's crossing stage (ffb_gear.Crossing) on the summed force, before the shaping.
+    with align_on the driver's spring (ffb_spring.DriverSpring) carries the tangent stiffness toward that late angle at the
+    wheel's own (no delay in its position). `gear`: the driver's crossing stage (ffb_gear.Crossing) on the summed force, before the shaping.
     Returns (settle_s or None, overshoot share of the first error, zero crossings, final error)."""
     result = fit.result
     a_fs, f, beta = result['a_fs'], result['friction'], result['damping']
@@ -582,6 +582,7 @@ def _sim_slide(rack, fit, theta0, theta_a, speed, cls, x_top, peak, align_on, k_
         return rack.align(probe)
 
     spring_e, spring_d = ffb_spring.DriverSpring(), ffb_spring.DriverSpring()
+    slow = None
     hist = [theta0] * (delay + 2)
     theta, omega = theta0, 0.0
     e0 = theta0 - theta_a
@@ -604,11 +605,11 @@ def _sim_slide(rack, fit, theta0, theta_a, speed, cls, x_top, peak, align_on, k_
             k_fs = (scale * al['k'] / peak) if classic else \
                 al['k'] * rho * wheel_torque.rim_share_slope(torque * rho, peak, 1.0, x_top * rho, wheel_torque.KNEE) / peak
             tau = wheel_torque.STEER_BUDGET
-            cmd -= spring_e.force(al['theta_a_deg'], al['theta_deg'], k_fs, tau, k_limit, h)
-            al_now = split(theta)
-            k_now = (scale * al_now['k'] / peak) if classic else \
-                al_now['k'] * rho * wheel_torque.rim_share_slope(al_now['model'] * rho, peak, 1.0, x_top * rho, wheel_torque.KNEE) / peak
-            cmd += spring_d.force(al_now['theta_a_deg'], theta, k_now, tau, k_limit, h)
+            # (the engine's split: the spring points at the slow operating point, the late angle `seen` through ALIGN_TARGET_S; its
+            # mirror at `seen` comes off, and the driver renders it at the wheel's own angle)
+            slow = al['theta_deg'] if slow is None else slow + (1.0 - math.exp(-h / fe.RackForce.ALIGN_TARGET_S)) * (al['theta_deg'] - slow)
+            cmd -= spring_e.force(slow, al['theta_deg'], k_fs, tau, k_limit, h)
+            cmd += spring_d.force(slow, theta, k_fs, tau, k_limit, h)
         cmd = min(max(cmd, -1.0), 1.0)
         if gear is not None:
             cmd = gear.step(cmd, h, omega, False)        # released: the observer's hands off
